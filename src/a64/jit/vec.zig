@@ -2030,10 +2030,18 @@ pub fn emit(e: *Emit, v: V, at: At) void {
                 vop(e, v.code);
             }
             e.set(lq);
-            if (v.q) get(e, v.d) else e.get(lq);
-            e.get(lq);
-            shuffle(e, v.idx);
-            cm.setVq(e, v.d, v.q);
+            if (v.q) {
+                get(e, v.d);
+                e.get(lq);
+                shuffle(e, v.idx);
+            } else {
+                e.get(lq);
+                k128(e, 0, 0);
+                var zidx = v.idx;
+                for (zidx[8..]) |*b| b.* = 16;
+                shuffle(e, zidx);
+            }
+            cm.setV(e, v.d);
         },
         .shuf => {
             switch (v.x) {
@@ -2394,10 +2402,18 @@ pub fn emit(e: *Emit, v: V, at: At) void {
                 }
             }
             e.set(lq);
-            if (v.q) get(e, v.d) else e.get(lq);
-            e.get(lq);
-            shuffle(e, v.idx);
-            cm.setVq(e, v.d, v.q);
+            if (v.q) {
+                get(e, v.d);
+                e.get(lq);
+                shuffle(e, v.idx);
+            } else {
+                e.get(lq);
+                k128(e, 0, 0);
+                var zidx = v.idx;
+                for (zidx[8..]) |*b| b.* = 16;
+                shuffle(e, zidx);
+            }
+            cm.setV(e, v.d);
         },
         .mul8 => {
             if (v.x != 0) get(e, v.d);
@@ -3735,21 +3751,26 @@ fn twoSumV(e: *Emit, a: u32, b: u32, s_: u32, err: u32, bb: u32) void {
 /// Locals lq .. lq + 7 (lq + 3 also scratch for range checks).
 fn emitFpMlaD(e: *Emit, v: V, at: At) void {
     const sub = v.x == 1;
+    const is_sq = !v.bc and v.n == v.m;
     const m = lq;
     const n_ = cm.vloc(v.n & 31);
     const d_ = cm.vloc(v.d & 31);
     const t7 = lt + 7;
-    getM(e, v);
-    e.set(m);
+    if (!is_sq) {
+        getM(e, v);
+        e.set(m);
+    }
     // Combined f64x2 input range check: |n|,|m|,|d| in [2^-443, 2^+438) or +-0.0
     // (3 v128.consts instead of 15!).
     e.get(n_);
     e.vop(cm.S.f64x2_abs);
     e.tee(lq + 1);
-    e.get(m);
-    e.vop(cm.S.f64x2_abs);
-    e.tee(lq + 2);
-    e.vop(cm.S.f64x2_max);
+    if (!is_sq) {
+        e.get(m);
+        e.vop(cm.S.f64x2_abs);
+        e.tee(lq + 2);
+        e.vop(cm.S.f64x2_max);
+    }
     e.get(d_);
     e.vop(cm.S.f64x2_abs);
     e.vop(cm.S.f64x2_max);
@@ -3759,7 +3780,8 @@ fn emitFpMlaD(e: *Emit, v: V, at: At) void {
     e.set(lq + 4);
     k128(e, 0, 0);
     e.set(lq + 5);
-    for (0..2) |i| {
+    const n_chk: usize = if (is_sq) 1 else 2;
+    for (0..n_chk) |i| {
         const aloc = lq + 1 + @as(u32, @intCast(i));
         e.get(aloc);
         e.get(lq + 4);
@@ -3785,35 +3807,66 @@ fn emitFpMlaD(e: *Emit, v: V, at: At) void {
     }
     e.open(W.@"if", W.i32_t);
     {
-        // u = +-n (lq + 1); split u (hi lq + 4, lo lq + 5) and m (hi lq + 6, lo lq + 7)
-        e.get(n_);
-        if (sub) e.vop(cm.S.f64x2_neg);
-        e.set(lq + 1);
-        splitV(e, lq + 1, lq + 4, lq + 5, lq + 2);
-        splitV(e, m, lq + 6, lq + 7, lq + 2);
-        // p = u * m (lq + 2); perr (lq + 1) = ((uh*mh - p) + uh*ml + ul*mh) + ul*ml
-        e.get(lq + 1);
-        e.get(m);
-        e.vop(cm.S.f64x2_mul);
-        e.set(lq + 2);
-        e.get(lq + 4);
-        e.get(lq + 6);
-        e.vop(cm.S.f64x2_mul);
-        e.get(lq + 2);
-        e.vop(cm.S.f64x2_sub);
-        e.get(lq + 4);
-        e.get(lq + 7);
-        e.vop(cm.S.f64x2_mul);
-        e.vop(cm.S.f64x2_add);
-        e.get(lq + 5);
-        e.get(lq + 6);
-        e.vop(cm.S.f64x2_mul);
-        e.vop(cm.S.f64x2_add);
-        e.get(lq + 5);
-        e.get(lq + 7);
-        e.vop(cm.S.f64x2_mul);
-        e.vop(cm.S.f64x2_add);
-        e.set(lq + 1);
+        if (is_sq) {
+            // Dekker TwoSquare(n_) -> p (lq+2), perr (lq+1): 1 split + 4 ops (saves 7 f64x2 ops!)
+            splitV(e, n_, lq + 4, lq + 5, lq + 2);
+            e.get(n_);
+            e.get(n_);
+            e.vop(cm.S.f64x2_mul);
+            e.set(lq + 2); // p_pos
+            e.get(lq + 4);
+            e.get(lq + 4);
+            e.vop(cm.S.f64x2_mul);
+            e.get(lq + 2);
+            e.vop(cm.S.f64x2_sub);
+            e.get(lq + 4);
+            e.get(lq + 4);
+            e.vop(cm.S.f64x2_add);
+            e.get(lq + 5);
+            e.vop(cm.S.f64x2_mul);
+            e.vop(cm.S.f64x2_add);
+            e.get(lq + 5);
+            e.get(lq + 5);
+            e.vop(cm.S.f64x2_mul);
+            e.vop(cm.S.f64x2_add);
+            if (sub) e.vop(cm.S.f64x2_neg);
+            e.set(lq + 1);
+            if (sub) {
+                e.get(lq + 2);
+                e.vop(cm.S.f64x2_neg);
+                e.set(lq + 2);
+            }
+        } else {
+            // u = +-n (lq + 1); split u (hi lq + 4, lo lq + 5) and m (hi lq + 6, lo lq + 7)
+            e.get(n_);
+            if (sub) e.vop(cm.S.f64x2_neg);
+            e.set(lq + 1);
+            splitV(e, lq + 1, lq + 4, lq + 5, lq + 2);
+            splitV(e, m, lq + 6, lq + 7, lq + 2);
+            // p = u * m (lq + 2); perr (lq + 1) = ((uh*mh - p) + uh*ml + ul*mh) + ul*ml
+            e.get(lq + 1);
+            e.get(m);
+            e.vop(cm.S.f64x2_mul);
+            e.set(lq + 2);
+            e.get(lq + 4);
+            e.get(lq + 6);
+            e.vop(cm.S.f64x2_mul);
+            e.get(lq + 2);
+            e.vop(cm.S.f64x2_sub);
+            e.get(lq + 4);
+            e.get(lq + 7);
+            e.vop(cm.S.f64x2_mul);
+            e.vop(cm.S.f64x2_add);
+            e.get(lq + 5);
+            e.get(lq + 6);
+            e.vop(cm.S.f64x2_mul);
+            e.vop(cm.S.f64x2_add);
+            e.get(lq + 5);
+            e.get(lq + 7);
+            e.vop(cm.S.f64x2_mul);
+            e.vop(cm.S.f64x2_add);
+            e.set(lq + 1);
+        }
         // s, serr = TwoSum(p=lq+2, d)     -> lq + 4, lq + 5
         twoSumV(e, lq + 2, d_, lq + 4, lq + 5, lq + 3);
         // e = serr + perr (lq + 6); exact error |delta| <= 2^-53 * |e| (0 when serr == 0).
@@ -4247,7 +4300,7 @@ fn emitFpRint(e: *Emit, v: V, at: At) void {
     e.open(W.@"if", W.void_t);
     e.get(r_loc);
     cm.setVq(e, v.d, v.q);
-    if (v.x == rnd_x) {
+    if (v.x == rnd_x and !e.x.fp_checked) {
         e.get(r_loc);
         e.get(a_loc);
         e.vop(if (dbl) cm.S.f64x2_ne else cm.S.f32x4_ne);
@@ -4301,11 +4354,13 @@ fn emitFpCvti(e: *Emit, v: V, at: At) void {
         e.vop(if (unsigned) cm.S.i32x4_trunc_sat_f32x4_u else cm.S.i32x4_trunc_sat_f32x4_s);
     }
     cm.setVq(e, v.d, v.q);
-    e.get(r_loc);
-    e.get(a_loc);
-    e.vop(if (dbl) cm.S.f64x2_ne else cm.S.f32x4_ne);
-    e.vop(v128_any_true);
-    orIxcV(e);
+    if (!e.x.fp_checked) {
+        e.get(r_loc);
+        e.get(a_loc);
+        e.vop(if (dbl) cm.S.f64x2_ne else cm.S.f32x4_ne);
+        e.vop(v128_any_true);
+        orIxcV(e);
+    }
     e.op(W.@"else");
     vecFpSlow(e, v, at);
     e.close();
@@ -4316,6 +4371,18 @@ fn emitFpCvti(e: *Emit, v: V, at: At) void {
 /// rounding mode; otherwise FPCR.RMode must be nearest, and IXC is ORed in.
 fn emitFpCvtf2(e: *Emit, v: V, at: At) void {
     const unsigned = v.x == 1;
+    if (e.x.fp_checked) {
+        // RMode == nearest and FPSR.IXC already set: unconditional conversion!
+        k128(e, 0, 0);
+        for (0..2) |i| {
+            get(e, v.n);
+            e.vlane(cm.S.i64x2_extract_lane, @intCast(i));
+            e.op(if (unsigned) W.f64_convert_i64_u else W.f64_convert_i64_s);
+            e.vlane(cm.S.f64x2_replace_lane, @intCast(i));
+        }
+        cm.setV(e, v.d);
+        return;
+    }
     for (0..2) |i| {
         const li: u8 = @intCast(i);
         get(e, v.n);
@@ -4460,14 +4527,16 @@ fn emitFpCvtn(e: *Emit, v: V, at: At) void {
         cm.setV(e, v.d);
     } else {
         e.get(r_loc);
-        cm.setVq(e, v.d, false);
+        cm.setV(e, v.d); // f32x4.demote_f64x2_zero already zeroed upper 64 bits
     }
-    e.get(r_loc);
-    e.vop(cm.S.f64x2_promote_low_f32x4);
-    e.get(a_loc);
-    e.vop(cm.S.f64x2_ne);
-    e.vop(v128_any_true);
-    orIxcV(e);
+    if (!e.x.fp_checked) {
+        e.get(r_loc);
+        e.vop(cm.S.f64x2_promote_low_f32x4);
+        e.get(a_loc);
+        e.vop(cm.S.f64x2_ne);
+        e.vop(v128_any_true);
+        orIxcV(e);
+    }
     e.op(W.@"else");
     vecFpSlow(e, v, at);
     e.close();
@@ -4498,9 +4567,9 @@ fn emitFpAcross(e: *Emit, v: V, at: At) void {
     andFzClear(e);
     e.open(W.@"if", W.void_t);
     e.get(lq);
-    e.vlane(cm.S.i32x4_extract_lane, 0);
-    e.op(W.i64_ext_u);
-    cm.setScalar(e, ops.v0_slot + 2 * v.d);
+    k128(e, 0xffff_ffff, 0);
+    e.vop(v128_and);
+    cm.setV(e, v.d);
     e.op(W.@"else");
     vecFpSlow(e, v, at);
     e.close();

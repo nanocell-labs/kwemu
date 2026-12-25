@@ -352,11 +352,17 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             const lo = e.x.mem.head_lo[p.cluster];
             const span = e.x.mem.head_span[p.cluster];
             const chk_off: u64 = if (p.is_write) jc.tlb_w_off else jc.tlb_r_off;
-            if (p.is_const) {
+            if (is_reg) {
+                normalVa(e, o, p, true, false, 0);
+                if (narrow(e, if (e.rg) |rg| rg.cur else 0) or @as(u64, span) + 1 == size)
+                    e.tlbCheck(at.k, at.pc, chk_off, @as(u64, span) + 1)
+                else
+                    e.tlbCheckSpan(at.k, at.pc, chk_off, @as(u64, span) + 1);
+            } else if (p.is_const) {
                 e.tlbCheckConst(at.k, at.pc, chk_off, @bitCast(lo), @as(u64, span) + 1);
             } else {
                 vaImm(e, o.b, @bitCast(lo));
-                if (narrow(e, if (e.rg) |rg| rg.cur else 0))
+                if (narrow(e, if (e.rg) |rg| rg.cur else 0) or @as(u64, span) + 1 == size)
                     e.tlbCheck(at.k, at.pc, chk_off, @as(u64, span) + 1)
                 else
                     e.tlbCheckSpan(at.k, at.pc, chk_off, @as(u64, span) + 1);
@@ -850,14 +856,20 @@ const Node = struct {
     eligible: bool = false,
     is_write: bool = false,
     is_const: bool = false,
+    is_reg: bool = false,
     from_reg_const: bool = false, // base != zr and sym[base] was constant
     size: u8 = 0,
     seg: u8 = 0,
     epoch: u8 = 0,
+    s1: u8 = 0,
+    s2: u8 = 0,
     root: u16 = 0,
+    idx_root: u16 = 0,
     sym_off: i64 = 0, // sym[base].off before op k
     eff_off: i64 = 0, // sym[base].off + mi.off (for !is_const)
-    const_addr: u64 = 0, // full address (for is_const)
+    idx_off: i64 = 0, // sym[idx].off (for is_reg)
+    const_addr: u64 = 0, // full address (for is_const) or reg_mask (for is_reg)
+    base_const: u64 = 0, // sym[base].val when is_reg and base is constant
     cluster: u8 = 0xff,
 };
 
@@ -866,8 +878,15 @@ const Cluster = struct {
     seg: u8 = 0,
     is_write: bool = false,
     is_const: bool = false,
+    is_reg: bool = false,
+    s1: u8 = 0,
+    s2: u8 = 0,
     root: u16 = 0,
-    const_page: u64 = 0,
+    idx_root: u16 = 0,
+    const_page: u64 = 0, // page (const imm) or reg_mask (is_reg)
+    base_const: u64 = 0, // sym[base].val (is_reg + is_const)
+    base_off: i64 = 0, // sym[base].off (is_reg + !is_const)
+    idx_off: i64 = 0, // sym[idx].off (is_reg)
     min_off: i64 = 0,
     max_off: i64 = 0,
     first_k: u8 = 0,
@@ -1774,7 +1793,32 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                         }
                     }
                 }
-                if (!claimed_rg and !mi.is_reg) {
+                if (!claimed_rg and mi.is_reg and mi.base < 32 and op.c < 32 and (!e.table or !isVLoad(op.h))) {
+                    const sb = syms[mi.base];
+                    const si = syms[op.c];
+                    if (si.kind == .reg_off) {
+                        const s1: u8 = if (op.h == .ldr_v) op.f else op.e;
+                        const s2: u8 = if (op.h == .ldr_v) op.g else op.f;
+                        nodes[k] = .{
+                            .eligible = true,
+                            .is_write = mi.is_write,
+                            .is_const = sb.kind == .constant,
+                            .is_reg = true,
+                            .size = mi.size,
+                            .seg = seg,
+                            .epoch = epoch,
+                            .s1 = s1 & 63,
+                            .s2 = s2 & 63,
+                            .root = sb.root,
+                            .idx_root = si.root,
+                            .eff_off = sb.off,
+                            .idx_off = si.off,
+                            .const_addr = op.imm,
+                            .base_const = sb.val,
+                        };
+                        mem_count += 1;
+                    }
+                } else if (!claimed_rg and !mi.is_reg) {
                     if (mi.base == ops.zr) {
                         const addr: u64 = @bitCast(mi.off);
                         if ((addr & 0xfff) + mi.size <= 4096) {
@@ -1840,13 +1884,30 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
         var matched: ?usize = null;
         for (0..n_cl) |ci| {
             const c = &clusters[ci];
-            if (c.epoch != nd.epoch or c.is_const != nd.is_const) continue;
+            if (c.epoch != nd.epoch or c.is_reg != nd.is_reg or c.is_const != nd.is_const) continue;
             // R/W compatibility: same RW, W->R anywhere (ARMv8 EL0 write implies read,
             // kwemu.zig translate rejects pte_w without pte_r), or R->W in same segment.
             const need_rw_upgrade = (!c.is_write and nd.is_write);
             if (need_rw_upgrade and nd.seg != c.seg) continue;
 
-            if (nd.is_const) {
+            if (nd.is_reg) {
+                if (nd.is_const) {
+                    if (nd.base_const != c.base_const) continue;
+                } else {
+                    if (nd.root != c.root or nd.eff_off != c.base_off) continue;
+                }
+                if (nd.idx_root != c.idx_root or nd.idx_off != c.idx_off or
+                    nd.s1 != c.s1 or nd.s2 != c.s2 or nd.const_addr != c.const_page) continue;
+                const hi = @max(c.max_off, @as(i64, nd.size) - 1);
+                if (own and hi != c.max_off) continue;
+                if (nd.seg != c.seg and hi != c.max_off) continue;
+                c.max_off = hi;
+                if (need_rw_upgrade) c.is_write = true;
+                c.last_k = @intCast(k);
+                c.count += 1;
+                matched = ci;
+                break;
+            } else if (nd.is_const) {
                 if ((nd.const_addr >> 12) != c.const_page) continue;
                 if (need_rw_upgrade) c.is_write = true;
                 c.last_k = @intCast(k);
@@ -1888,10 +1949,17 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                 .seg = nd.seg,
                 .is_write = nd.is_write,
                 .is_const = nd.is_const,
+                .is_reg = nd.is_reg,
+                .s1 = nd.s1,
+                .s2 = nd.s2,
                 .root = nd.root,
-                .const_page = nd.const_addr >> 12,
-                .min_off = nd.eff_off,
-                .max_off = nd.eff_off + @as(i64, nd.size) - 1,
+                .idx_root = nd.idx_root,
+                .const_page = if (nd.is_reg) nd.const_addr else nd.const_addr >> 12,
+                .base_const = nd.base_const,
+                .base_off = nd.eff_off,
+                .idx_off = nd.idx_off,
+                .min_off = if (nd.is_reg) 0 else nd.eff_off,
+                .max_off = if (nd.is_reg) @as(i64, nd.size) - 1 else nd.eff_off + @as(i64, nd.size) - 1,
                 .first_k = @intCast(k),
                 .last_k = @intCast(k),
                 .count = 1,
@@ -1915,7 +1983,10 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                 const hi = head_used;
                 head_used += 1;
                 cl_head_idx[ci] = @intCast(hi);
-                if (c.is_const) {
+                if (c.is_reg) {
+                    ext.head_lo[hi] = 0;
+                    ext.head_span[hi] = @intCast(c.max_off);
+                } else if (c.is_const) {
                     ext.head_lo[hi] = @bitCast(c.const_page << 12);
                     ext.head_span[hi] = 0;
                 } else {
@@ -1936,12 +2007,12 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
             const c = &clusters[ci];
             if (c.slot != 0xff) {
                 const hi = cl_head_idx[ci];
-                const delta: u16 = if (c.is_const) @intCast(nd.const_addr & 0xfff) else @intCast(nd.eff_off - c.min_off);
+                const delta: u16 = if (c.is_reg) 0 else if (c.is_const) @intCast(nd.const_addr & 0xfff) else @intCast(nd.eff_off - c.min_off);
                 ext.plan[k] = .{
                     .mode = if (k == c.first_k) .head else .use,
                     .slot = @intCast(c.slot),
                     .is_write = c.is_write,
-                    .is_const = c.is_const,
+                    .is_const = c.is_const and !c.is_reg,
                     .cluster = @intCast(hi),
                     .delta = delta,
                 };

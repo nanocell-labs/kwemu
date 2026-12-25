@@ -848,29 +848,49 @@ const LiftState = struct {
     fn liftBits(self: *LiftState, o: Op) void {
         switch (o.h) {
             .ubfm => { // ((b << d) >> e) << f
-                // Narrow common W-mode UBFM (e.g. LSL/LSR/UBFX/UXTB/UXTH on W regs: d >= 32, e >= 32, f == 0)
-                if (o.d >= 32 and o.e >= 32 and o.f == 0) {
-                    var v = self.getW(o.b);
-                    if (o.d == o.e and o.d > 32) {
-                        // UXTB / UXTH / UBFX lsb=0: single mask instead of 2 shifts!
-                        const mask: u32 = @as(u32, 0xffff_ffff) >> @intCast(o.d - 32);
-                        v = self.ir.bin(.and32, .i32, v, self.ir.k32(@bitCast(mask)));
-                    } else if (o.e > o.d and o.d > 32) {
-                        // UBFX lsb>0: (v >> (e - d)) & (0xffffffff >> (e - 32)) lets zmask drop redundant masks!
-                        const sh: u5 = @intCast(o.e - o.d);
-                        const mask: u32 = @as(u32, 0xffff_ffff) >> @intCast(o.e - 32);
-                        v = self.ir.bin(.shr_u32, .i32, v, self.ir.k32(sh));
-                        v = self.ir.bin(.and32, .i32, v, self.ir.k32(@bitCast(mask)));
-                    } else {
-                        if (o.d > 32) v = self.ir.bin(.shl32, .i32, v, self.ir.k32(o.d - 32));
-                        if (o.e > 32) v = self.ir.bin(.shr_u32, .i32, v, self.ir.k32(o.e - 32));
+                // W-mode UBFM (`LSL W`, `LSR W`, `UBFX W`, `UBFIZ W`, `UXTB`, `UXTH`)
+                if (o.d >= 32 and o.e >= 32 and o.d < 64 and o.e < 64) {
+                    if (o.f == 0) {
+                        var v = self.getW(o.b);
+                        if (o.d == o.e and o.d > 32) {
+                            // UXTB / UXTH / UBFX lsb=0: single mask instead of 2 shifts!
+                            const mask: u32 = @as(u32, 0xffff_ffff) >> @intCast(o.d - 32);
+                            v = self.ir.bin(.and32, .i32, v, self.ir.k32(@bitCast(mask)));
+                        } else if (o.e > o.d and o.d > 32) {
+                            // UBFX lsb>0: (v >> (e - d)) & (0xffffffff >> (e - 32)) lets zmask drop redundant masks!
+                            const sh: u5 = @intCast(o.e - o.d);
+                            const mask: u32 = @as(u32, 0xffff_ffff) >> @intCast(o.e - 32);
+                            v = self.ir.bin(.shr_u32, .i32, v, self.ir.k32(sh));
+                            v = self.ir.bin(.and32, .i32, v, self.ir.k32(@bitCast(mask)));
+                        } else {
+                            if (o.d > 32) v = self.ir.bin(.shl32, .i32, v, self.ir.k32(o.d - 32));
+                            if (o.e > 32) v = self.ir.bin(.shr_u32, .i32, v, self.ir.k32(o.e - 32));
+                        }
+                        self.setW(o.a, v);
+                        return;
+                    } else if (o.d == o.e and o.f < 32 and o.d >= 32 + o.f) {
+                        // LSL Wd, Wn, #f (o.d == 32 + f) -> 1 op shl32!
+                        // UBFIZ Wd, Wn, #f, #w (o.d > 32 + f) -> mask32 + shl32!
+                        var v = self.getW(o.b);
+                        if (o.d > 32 + o.f) {
+                            const mask: u32 = @as(u32, 0xffff_ffff) >> @intCast(o.d - 32);
+                            v = self.ir.bin(.and32, .i32, v, self.ir.k32(@bitCast(mask)));
+                        }
+                        v = self.ir.bin(.shl32, .i32, v, self.ir.k32(o.f));
+                        self.setW(o.a, v);
+                        return;
                     }
-                    self.setW(o.a, v);
-                    return;
                 }
                 var v = self.getX(o.b);
-                if (o.d == o.e and o.d > 0 and o.f == 0) {
+                if (o.d == o.e and o.f == 0 and o.d > 0) {
                     v = self.ir.bin(.and64, .i64, v, self.ir.k64(u64_all >> @intCast(o.d)));
+                } else if (o.d == o.e and o.f > 0 and o.d >= o.f) {
+                    // LSL Xd, Xn, #f (o.d == o.f) -> 1 op shl64 (drops dead mask)!
+                    // UBFIZ Xd, Xn, #f, #w (o.d > o.f) -> mask64 + shl64!
+                    if (o.d > o.f) {
+                        v = self.ir.bin(.and64, .i64, v, self.ir.k64(u64_all >> @intCast(o.d)));
+                    }
+                    v = self.ir.bin(.shl64, .i64, v, self.ir.k64(o.f));
                 } else if (o.e > o.d and o.d > 0 and o.f == 0) {
                     v = self.ir.bin(.shr_u64, .i64, v, self.ir.k64(o.e - o.d));
                     v = self.ir.bin(.and64, .i64, v, self.ir.k64(u64_all >> @intCast(o.e)));
@@ -882,6 +902,14 @@ const LiftState = struct {
                 self.setX(o.a, v);
             },
             .sbfm => { // (((b << d) >>a e) << f) & (~0 >> g)
+                // W-mode SBFM (`ASR W`, `SBFX W`, `SXTB W`, `SXTH W`): native i32!
+                if (o.g == 32 and o.f == 0 and o.d >= 32 and o.e >= 32 and o.d < 64 and o.e < 64) {
+                    var v = self.getW(o.b);
+                    if (o.d > 32) v = self.ir.bin(.shl32, .i32, v, self.ir.k32(o.d - 32));
+                    if (o.e > 32) v = self.ir.bin(.shr_s32, .i32, v, self.ir.k32(o.e - 32));
+                    self.setW(o.a, v);
+                    return;
+                }
                 var v = self.getX(o.b);
                 if (o.f == 0 and o.d == o.e and (o.d == 56 or o.d == 48 or o.d == 32)) {
                     v = switch (o.d) {
@@ -1272,6 +1300,7 @@ const LowerState = struct {
     self_loop: bool,
     first_write_ir: u16,
     alu_flags_val: Val = no_val,
+    packed_flags_val: Val = no_val,
     top_val: Val = no_val,
     rem_uses: [ir_mod.max_inst]u16 = undefined,
     free_i64: u16 = 0xffff,
@@ -1292,6 +1321,7 @@ const LowerState = struct {
             .self_loop = self_loop,
             .first_write_ir = first_write_ir,
             .alu_flags_val = no_val,
+            .packed_flags_val = no_val,
             .top_val = no_val,
             .free_i64 = @intCast((@as(u32, 1) << n64) - 1),
             .free_i32 = @intCast((@as(u32, 1) << n32) - 1),
@@ -1454,6 +1484,7 @@ const LowerState = struct {
         // Ensure `alu.Ext` starts clean (exact in l_nzcv).
         alu.exactNow(self.e);
         self.alu_flags_val = no_val;
+        self.packed_flags_val = no_val;
         const n: usize = self.ir.len;
         for (0..n) |i| {
             if (i >= self.first_write_ir) self.e.x.alu.loop_lazy_active = false;
@@ -1514,22 +1545,33 @@ const LowerState = struct {
                 e.set(cm.l_nzcv);
                 alu.exactNow(e);
                 self.alu_flags_val = no_val;
+                self.packed_flags_val = no_val;
             },
             .legacy_op => {
                 const k: usize = inst.aux;
                 if (inst.b != no_val) {
-                    // Memory op with dirty lazy flags: skip TLB-check-free planned accesses,
-                    // else stage lazy flags into l_fa/l_fb/l_fr ONCE so only a cold TLB miss packs NZCV!
+                    // Memory op with dirty lazy flags: skip TLB-check-free planned accesses.
+                    // If these flags reach an unconditional exit sync anyway, pack ONCE
+                    // into `l_nzcv` now (eliminates `loadLazyIntoAlu` on the hot path AND
+                    // eliminates duplicated cold `alu.materialise` across every TLB-miss arm!).
                     const o = self.ops[k];
                     const no_check = jit.family(o.h) == .mem and k < e.x.mem.plan.len and switch (e.x.mem.plan[k].mode) {
                         .use, .hoist_use, .rg_hoist_use, .iv_use => true,
                         else => false,
                     };
-                    if (!no_check and self.alu_flags_val != inst.b) {
-                        if (self.loadLazyIntoAlu(inst.b, false)) {
-                            self.alu_flags_val = inst.b;
-                        } else {
+                    if (!no_check) {
+                        if (self.packed_flags_val == inst.b) {
+                            alu.exactNow(e);
+                        } else if (self.flagsAlwaysExitPacked(v, inst.b)) {
                             self.syncFlagsForExit(inst.b);
+                            self.packed_flags_val = inst.b;
+                        } else if (self.alu_flags_val != inst.b) {
+                            if (self.loadLazyIntoAlu(inst.b, false)) {
+                                self.alu_flags_val = inst.b;
+                            } else {
+                                self.syncFlagsForExit(inst.b);
+                                self.packed_flags_val = inst.b;
+                            }
                         }
                     }
                     jit.emitOp(e, o, k, self.pcs[k], self.b, self.self_loop);
@@ -1540,6 +1582,7 @@ const LowerState = struct {
                 } else {
                     alu.exactNow(e);
                     self.alu_flags_val = no_val;
+                    self.packed_flags_val = no_val;
                     jit.emitOp(e, self.ops[k], k, self.pcs[k], self.b, self.self_loop);
                     // Legacy ops (like `adc` or `fcmp`) may leave lazy state in `alu.Ext`;
                     // sync it to exact `l_nzcv` only if `alu.Ext` became unsynced.
@@ -1597,6 +1640,10 @@ const LowerState = struct {
                 const target = self.ir.immOf(inst);
                 if (inst.fl.sub) { // self_loop
                     self.pushVal(inst.a);
+                    if (inst.b != no_val and self.packed_flags_val != inst.b and !e.x.alu.head_dead and !e.x.alu.loop_lazy and !self.isSingleDeadTarget(self.b.end_pc)) {
+                        self.syncFlagsForExit(inst.b);
+                        self.packed_flags_val = inst.b;
+                    }
                     e.open(W.@"if", W.void_t);
                     self.emitBackEdge(inst.b);
                     e.close();
@@ -1629,8 +1676,13 @@ const LowerState = struct {
                         const pos_cur: usize = if (e.v2) rg.pos[rg.cur] else rg.cur;
                         const pos_tk: usize = if (e.v2) rg.pos[t_taken.?] else t_taken.?;
                         const same_cl_tk = !e.v2 or rg.cl[t_taken.?] == rg.cl[rg.cur];
+                        const pack_once = inst.b != no_val and self.packed_flags_val != inst.b and !self.isSingleDeadTarget(target) and !self.isSingleDeadTarget(self.b.end_pc);
                         if (same_cl_tk and pos_tk == pos_cur + 1) {
                             self.pushCondInverted(inst.a);
+                            if (pack_once) {
+                                self.syncFlagsForExit(inst.b);
+                                self.packed_flags_val = inst.b;
+                            }
                             e.open(W.@"if", W.void_t);
                             self.syncFlagsForTarget(inst.b, t_fall.?);
                             e.toMember(rg, t_fall.?);
@@ -1639,6 +1691,10 @@ const LowerState = struct {
                             e.toMember(rg, t_taken.?);
                         } else {
                             self.pushVal(inst.a);
+                            if (pack_once) {
+                                self.syncFlagsForExit(inst.b);
+                                self.packed_flags_val = inst.b;
+                            }
                             e.open(W.@"if", W.void_t);
                             self.syncFlagsForTarget(inst.b, t_taken.?);
                             e.toMember(rg, t_taken.?);
@@ -1648,6 +1704,10 @@ const LowerState = struct {
                         }
                     } else if (t_taken) |t| {
                         self.pushVal(inst.a);
+                        if (inst.b != no_val and self.packed_flags_val != inst.b and !self.isSingleDeadTarget(target)) {
+                            self.syncFlagsForExit(inst.b);
+                            self.packed_flags_val = inst.b;
+                        }
                         e.open(W.@"if", W.void_t);
                         self.syncFlagsForTarget(inst.b, t);
                         e.toMember(rg, t);
@@ -1656,6 +1716,10 @@ const LowerState = struct {
                         e.exit(self.b.end_pc, jc.code_done);
                     } else {
                         self.pushCondInverted(inst.a);
+                        if (inst.b != no_val and self.packed_flags_val != inst.b and !self.isSingleDeadTarget(self.b.end_pc)) {
+                            self.syncFlagsForExit(inst.b);
+                            self.packed_flags_val = inst.b;
+                        }
                         e.open(W.@"if", W.void_t);
                         self.syncFlagsForTarget(inst.b, t_fall.?);
                         e.toMember(rg, t_fall.?);
@@ -1761,10 +1825,53 @@ const LowerState = struct {
         e.op(W.i32_eqz);
     }
 
+    fn isSingleDeadTarget(self: *const LowerState, target_pc: u64) bool {
+        const rg = self.e.rg orelse return false;
+        const t = rg.memberAt(target_pc) orelse return false;
+        return t < jc.max_members and (self.e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(t))) != 0;
+    }
+
+    /// True iff lazy flags `fv` survive to the member's terminator AND every
+    /// outgoing path through that terminator (and any intervening `side_exit`)
+    /// requires exact `l_nzcv` anyway — so packing ONCE into `l_nzcv` before the
+    /// first TLB-checked `legacy_op` eliminates `loadLazyIntoAlu` on the hot path
+    /// AND removes duplicated cold `alu.materialise` in every TLB-miss arm!
+    fn flagsAlwaysExitPacked(self: *const LowerState, from_i: usize, fv: Val) bool {
+        const n: usize = self.ir.len;
+        for (from_i..n) |j| {
+            const m = self.ir.insts[j];
+            if (m.fl.dead or m.op == .nop) continue;
+            switch (m.op) {
+                .set_nzcv => return false,
+                .legacy_op => if (m.fl.sub) return false,
+                .side_exit => {
+                    if (m.b != fv) return false;
+                    if (self.isSingleDeadTarget(self.ir.immOf(m))) return false;
+                },
+                .term_goto => {
+                    if (m.b != fv) return false;
+                    if (m.fl.sub and (self.e.x.alu.head_dead or self.e.x.alu.loop_lazy)) return false;
+                    if (!m.fl.sub and self.isSingleDeadTarget(self.ir.immOf(m))) return false;
+                    return true;
+                },
+                .term_cond => {
+                    if (m.b != fv) return false;
+                    if (m.fl.sub and (self.e.x.alu.head_dead or self.e.x.alu.loop_lazy)) return false;
+                    if (!m.fl.sub and self.isSingleDeadTarget(self.ir.immOf(m))) return false;
+                    if (self.isSingleDeadTarget(self.b.end_pc)) return false;
+                    return true;
+                },
+                .term_indirect => return m.b == fv,
+                else => {},
+            }
+        }
+        return false;
+    }
+
     /// Materialise `flags_v` into `l_nzcv` (for any exit path).
     fn syncFlagsForExit(self: *LowerState, flags_v: Val) void {
         self.alu_flags_val = no_val;
-        if (flags_v == no_val) {
+        if (flags_v == no_val or self.packed_flags_val == flags_v) {
             alu.exactNow(self.e);
             return;
         }
@@ -1780,7 +1887,7 @@ const LowerState = struct {
     fn syncFlagsForTarget(self: *LowerState, flags_v: Val, t: usize) void {
         const e = self.e;
         self.alu_flags_val = no_val;
-        if (flags_v == no_val) {
+        if (flags_v == no_val or self.packed_flags_val == flags_v) {
             alu.exactNow(e);
             return;
         }
@@ -1795,6 +1902,11 @@ const LowerState = struct {
     fn emitBackEdge(self: *LowerState, flags_v: Val) void {
         const e = self.e;
         self.alu_flags_val = no_val;
+        if (flags_v != no_val and self.packed_flags_val == flags_v) {
+            alu.exactNow(e);
+            e.backEdge(self.b);
+            return;
+        }
         if (flags_v != no_val and (e.x.alu.head_dead or e.x.alu.loop_lazy) and self.loadLazyIntoAlu(flags_v, e.x.alu.loop_lazy)) {
             e.backEdge(self.b);
             alu.exactNow(e);
@@ -2406,6 +2518,79 @@ const LowerState = struct {
         const e = self.e;
         const kb = if (f.op != .flags_logic) self.ir.constVal(f.b) else null;
         const b_zero = kb != null and @as(u32, @truncate(kb.?)) == 0;
+        // Zero-wrap 64-bit compare when W-operand(s) came from zero-extended narrow loads
+        // (LDRB/LDRH/LDR W/LDP W -> zmask <= u32_mask): skips i32.wrap_i64 completely!
+        const a_inst = self.ir.insts[f.a];
+        if (a_inst.fl.tree and a_inst.op == .wrap32 and self.ir.zmask[a_inst.a] <= u32_mask) {
+            const ax = a_inst.a;
+            if (f.op == .flags_logic and (cc == 0 or cc == 1)) {
+                self.peekVal(ax);
+                if (!pos) {
+                    e.k64(0);
+                    e.op(W.i64_ne);
+                } else e.op(W.i64_eqz);
+                return;
+            }
+            if (f.op == .flags_sub) {
+                const is_uns_eq = cc <= 3 or cc == 8 or cc == 9;
+                const is_signed = cc >= 10 and cc <= 13;
+                if (is_uns_eq or (is_signed and self.ir.zmask[ax] <= 0x7fff_ffff)) {
+                    if (kb) |kv| {
+                        const kv32: u32 = @truncate(kv);
+                        if (is_uns_eq or kv32 <= 0x7fff_ffff) {
+                            if (kv32 == 0 and (cc == 0 or cc == 9)) {
+                                self.peekVal(ax);
+                                e.op(W.i64_eqz);
+                                return;
+                            }
+                            if (kv32 == 0 and (cc == 2 or cc == 3)) {
+                                e.k32(@intFromBool(pos));
+                                return;
+                            }
+                            self.peekVal(ax);
+                            e.k64(kv32);
+                            e.op(switch (cc) {
+                                0 => W.i64_eq,
+                                1 => W.i64_ne,
+                                2 => W.i64_ge_u,
+                                3 => W.i64_lt_u,
+                                8 => W.i64_gt_u,
+                                9 => W.i64_le_u,
+                                10 => W.i64_ge_s,
+                                11 => W.i64_lt_s,
+                                12 => W.i64_gt_s,
+                                13 => W.i64_le_s,
+                                else => unreachable,
+                            });
+                            return;
+                        }
+                    } else {
+                        const b_inst = self.ir.insts[f.b];
+                        if (b_inst.fl.tree and b_inst.op == .wrap32) {
+                            const b_lim: u64 = if (is_uns_eq) u32_mask else 0x7fff_ffff;
+                            if (self.ir.zmask[b_inst.a] <= b_lim) {
+                                self.peekVal(ax);
+                                self.peekVal(b_inst.a);
+                                e.op(switch (cc) {
+                                    0 => W.i64_eq,
+                                    1 => W.i64_ne,
+                                    2 => W.i64_ge_u,
+                                    3 => W.i64_lt_u,
+                                    8 => W.i64_gt_u,
+                                    9 => W.i64_le_u,
+                                    10 => W.i64_ge_s,
+                                    11 => W.i64_lt_s,
+                                    12 => W.i64_gt_s,
+                                    13 => W.i64_le_s,
+                                    else => unreachable,
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         switch (f.op) {
             .flags_sub => switch (cc >> 1) {
                 2 => { // MI / PL: sign of (a - b)

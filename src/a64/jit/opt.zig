@@ -700,7 +700,12 @@ fn forward(buf: *IrBuf) void {
                         continue;
                     }
                     const src = buf.insts[inst.a];
-                    if (src.op == .shl64) {
+                    if (src.op == .and64) {
+                        if (buf.constVal(src.b)) |m| if ((m << sh) == (u64_all << sh)) {
+                            inst.a = src.a;
+                            buf.uses[inst.a] +|= 1;
+                        };
+                    } else if (src.op == .shl64) {
                         if (buf.constVal(src.b)) |k1| {
                             const tot: u32 = @as(u32, @intCast(k1 & 63)) + sh;
                             if (tot >= 64) {
@@ -1063,7 +1068,12 @@ fn forward(buf: *IrBuf) void {
                         continue;
                     }
                     const src = buf.insts[inst.a];
-                    if (src.op == .shl32) {
+                    if (src.op == .and32) {
+                        if (buf.constVal(src.b)) |m| if ((@as(u32, @truncate(m)) << sh) == (@as(u32, 0xffff_ffff) << sh)) {
+                            inst.a = src.a;
+                            buf.uses[inst.a] +|= 1;
+                        };
+                    } else if (src.op == .shl32) {
                         if (buf.constVal(src.b)) |k1| {
                             const tot: u32 = @as(u32, @intCast(k1 & 31)) + sh;
                             if (tot >= 32) {
@@ -1235,8 +1245,16 @@ fn forward(buf: *IrBuf) void {
                     setK32(buf, i, @intFromBool(@as(u32, @truncate(v)) == 0));
                     continue;
                 }
-                // eqz32(eqz32(x)) -> x when x is already boolean (0 or 1)!
                 const src = buf.insts[inst.a];
+                // eqz32(wrap32(x)) -> eqz64(x) when x is already zero-extended <= 32 bits!
+                if (src.op == .wrap32 and buf.zmask[src.a] <= u32_mask) {
+                    inst.op = .eqz64;
+                    inst.a = src.a;
+                    buf.uses[inst.a] +|= 1;
+                    buf.zmask[i] = 1;
+                    continue;
+                }
+                // eqz32(eqz32(x)) -> x when x is already boolean (0 or 1)!
                 if (src.op == .eqz32 and (buf.zmask[src.a] & ~@as(u64, 1)) == 0) {
                     alias[i] = src.a;
                     inst.op = .nop;
@@ -1291,11 +1309,36 @@ fn forward(buf: *IrBuf) void {
                 }
                 const cc32: Cmp = @enumFromInt(inst.aux);
                 if (cc32 == .eq and kb != null and @as(u32, @truncate(kb.?)) == 0) {
-                    inst.op = .eqz32;
+                    const sa = buf.insts[inst.a];
+                    if (sa.op == .wrap32 and buf.zmask[sa.a] <= u32_mask) {
+                        inst.op = .eqz64;
+                        inst.a = sa.a;
+                        buf.uses[inst.a] +|= 1;
+                    } else {
+                        inst.op = .eqz32;
+                    }
                     inst.b = no_val;
                     inst.aux = 0;
                     buf.zmask[i] = 1;
                     continue;
+                }
+                // cmp32(cc, wrap32(ax), wrap32(bx)) -> cmp64(cc, ax, bx) when both already zero-extended!
+                {
+                    const sa = buf.insts[inst.a];
+                    const sb = buf.insts[inst.b];
+                    if (sa.op == .wrap32 and sb.op == .wrap32) {
+                        const lim: u64 = switch (cc32) {
+                            .eq, .ne, .lt_u, .le_u, .gt_u, .ge_u => u32_mask,
+                            .lt_s, .le_s, .gt_s, .ge_s => 0x7fff_ffff,
+                        };
+                        if (buf.zmask[sa.a] <= lim and buf.zmask[sb.a] <= lim) {
+                            inst.op = .cmp64;
+                            inst.a = sa.a;
+                            inst.b = sb.a;
+                            buf.uses[inst.a] +|= 1;
+                            buf.uses[inst.b] +|= 1;
+                        }
+                    }
                 }
                 buf.zmask[i] = 1;
                 continue;
@@ -1553,6 +1596,17 @@ fn backward(buf: *IrBuf) void {
         if (inst.op == .nop) {
             inst.fl.dead = true;
             continue;
+        }
+        // Eliminate redundant self-copy `set_x(s, get_x(s))` exposed by zmask/folding
+        // when slot `s` was not modified between the read and write!
+        if (inst.op == .set_x and inst.a != no_val) {
+            const src = buf.insts[inst.a];
+            if (src.op == .get_x and src.aux == inst.aux and safeToSink(buf, inst.a, i)) {
+                inst.op = .nop;
+                inst.fl.side_fx = false;
+                inst.fl.dead = true;
+                continue;
+            }
         }
         if (!inst.fl.side_fx and buf.uses[i] == 0) {
             inst.fl.dead = true;
@@ -2027,4 +2081,36 @@ test "a64 jit ir opt: v4 post-load narrow zmask, zext32/sext32(wrap32), and flag
     try std.testing.expectEqual(Op.nop, buf.insts[sx].op);
     try std.testing.expect(buf.insts[w4].fl.tree);
     try std.testing.expect(buf.insts[x4].fl.tree);
+}
+
+test "a64 jit ir opt: v5 eqz32/cmp32 zero-wrap, shl(and) mask drop, and dead self-set_x" {
+    var buf: IrBuf = .{};
+    buf.reset();
+    const x0 = buf.getX(0);
+    buf.insts[x0].fl.w32 = true;
+    buf.insts[x0].aux16 = 8;
+    const x1 = buf.getX(1);
+    buf.insts[x1].fl.w32 = true;
+    buf.insts[x1].aux16 = 16;
+
+    // 1. eqz32(wrap32(x0)) -> eqz64(x0)
+    const ez = buf.un(.eqz32, .i32, buf.un(.wrap32, .i32, x0));
+    _ = buf.setX(2, buf.un(.zext32, .i64, ez));
+    // 2. cmp32(lt_s, wrap32(x0), wrap32(x1)) -> cmp64(lt_s, x0, x1)
+    const cmp = buf.cmp32(.lt_s, buf.un(.wrap32, .i32, x0), buf.un(.wrap32, .i32, x1));
+    _ = buf.setX(3, buf.un(.zext32, .i64, cmp));
+    // 3. shl64(and64(x4, ~0 >> 3), 3) -> shl64(x4, 3)
+    const x4 = buf.getX(4);
+    const m = buf.bin(.and64, .i64, x4, buf.k64(u64_all >> 3));
+    const sh = buf.bin(.shl64, .i64, m, buf.k64(3));
+    _ = buf.setX(5, sh);
+    // 4. Dead self-copy set_x(0, x0) -> nop!
+    const self_set = buf.setX(0, x0);
+
+    run(&buf);
+    try std.testing.expectEqual(Op.eqz64, buf.insts[ez].op);
+    try std.testing.expectEqual(Op.cmp64, buf.insts[cmp].op);
+    try std.testing.expectEqual(x4, buf.insts[sh].a);
+    try std.testing.expect(buf.insts[m].fl.dead);
+    try std.testing.expect(buf.insts[self_set].fl.dead);
 }

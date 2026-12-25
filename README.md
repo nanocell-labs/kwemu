@@ -63,7 +63,35 @@ compilation strategies:
 3. **`aot` (AOT `.cwasm`)**: Precompiled harness modules (`precompile`) plus a
    content-addressed SHA-256 `.cwasm` disk cache (`--aot-cache <dir>`) powered by
    position-independent `cap_relocatable` JIT modules for cold/warm AOT
-   benchmarking and near-instant warm startup.
+   benchmarking and near-instant warm startup (`0.01–0.05 ms` deserialization).
+4. **`--winch-to-aot` (Tiered Background AOT)**: Executes immediately on Winch
+   FastJIT (`~90%` of solo Winch throughput) while a bounded QoS-isolated LPT
+   background thread pool compiles Cranelift `.cwasm` artifacts to disk for
+   subsequent warm runs (`0.2 ms` cold drain wait on 6/9 E2E workloads).
+
+### Verified Performance Highlights (Wasmtime 52.0.1, Apple M5)
+
+Measured across **45 benchmarks** (9 real-world E2E + 30 diverse corpus + 6 core
+guests; 1 warmup + 5 interleaved randomized rounds; **260 / 260** bit-exact
+differential parity across all 52 ELFs). See
+[`bench/OPTIMIZATION_LOG.md`](bench/OPTIMIZATION_LOG.md) for the full v0 → v5
+longitudinal report and per-benchmark tables:
+
+| Backend | 45-Bench Geomean MIPS | 9-E2E Geomean | 30-Corpus Geomean | Speedup vs v0 | Total Compile (45 benches) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `native` (decoded-op tier) | **526.9** | 508.3 | 502.4 | — | 0 ms |
+| `wasmtime-winch` (FastJIT) | **651.6** | 563.2 | 601.2 | **1.90× (+90.2%)** | 603.9 ms (`-26.2%`) |
+| `wasmtime-cranelift` (JIT) | **1,279.2** | 1,061.1 | 1,131.2 | **2.24× (+124.5%)** | 2,588.1 ms (`-56.9%`) |
+| `wasmtime-aot-cold` (AOT cold) | **1,264.9** | 1,048.0 | 1,121.9 | **2.29× (+129.0%)** | 2,587.5 ms (`-57.2%`) |
+| `wasmtime-aot-warm` (AOT warm) | **2,120.4** | 1,847.8 | 1,924.2 | **2.01× (+101.4%)** | **0 ms** (`deser 0.01–0.05 ms`) |
+
+Selected warm AOT (`wasmtime-aot-warm`) guest throughput: `core/kbench-sha`
+**7,430 MIPS**, `core/kbench-mem` **4,864 MIPS**, `mem_scan_simd` **4,279 MIPS**,
+`bignum_rsa` **4,071 MIPS**, `blake2_sip` **4,057 MIPS**, `regex_nfa`
+**3,573 MIPS**, `e2e_http_crypto_pipeline` **2,858 MIPS**, `e2e_graphics_png`
+**2,823 MIPS**, `e2e_compiler_vm` **2,249 MIPS**, `e2e_kv_engine` **2,196 MIPS**,
+`e2e_zstd` **2,168 MIPS**, `e2e_transformer` **1,945 MIPS**, `e2e_chess`
+**1,900 MIPS**, `e2e_quickjs` **928 MIPS**, `e2e_sqlite` **848 MIPS**.
 
 ```sh
 cd host/wasmtime && cargo build --release
@@ -129,6 +157,10 @@ regression analysis:
   two `bench-suite.mjs` JSON reports using Mann-Whitney U tests + IQR overlap +
   noise-floor filtering to classify `WIN`, `REG`, and `~` (noise), plus
   compile-time and JIT bytecode-size deltas.
+- **`tools/stats-profile.mjs`** — `-Dkwemu-stats` X-ray profiler: builds an
+  instrumented harness into `vendor/build/kwemu-stats/` without clobbering
+  `zig-out/` and extracts JIT entries, hand-backs, region hops, chaining counts,
+  TLB walks, and top executed A64 decoded ops.
 
 ```sh
 node tools/verify-matrix.mjs --parallel 4 --json bench/verify.json

@@ -7,7 +7,8 @@
 //! exactly what the selected compiler backend (`winch` or `cranelift`) can
 //! compile and execute on this host CPU.
 
-use serde::Serialize;
+use crate::engine::atomic_write;
+use serde::{Deserialize, Serialize};
 use wasmtime::{Engine, Instance, Module, Store};
 
 // Shared capability bitmask contract with `src/emu/jitcore.zig` (KW_ABI_VERSION 9).
@@ -27,7 +28,7 @@ pub const CAP_RELOCATABLE: u32 = 1 << 11; // 2048
 pub const CAP_FAST_JIT: u32 = 1 << 12; // 4096
 pub const CAP_NO_BRANCH_HINT: u32 = 1 << 13; // 8192
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureProbe {
     pub supported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,7 +56,7 @@ impl FeatureProbe {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbedCaps {
     pub memory64: FeatureProbe,
     pub table64: FeatureProbe,
@@ -68,6 +69,29 @@ pub struct ProbedCaps {
 }
 
 impl ProbedCaps {
+    /// Load cached `ProbedCaps` for this exact `(engine_fingerprint, is_winch)`
+    /// or run the live probes once and cache atomically under temp dir.
+    /// Avoids recompiling 7 probe Wasm modules on every warm CLI invocation.
+    pub fn probe_cached(engine: &Engine, fp: &str, is_winch: bool) -> Self {
+        let dir = std::env::temp_dir().join("kwemu-wasmtime-probe");
+        let path = dir.join(format!(
+            "{}-{}-{}.json",
+            env!("KWEMU_WASMTIME_DEP_VERSION"),
+            fp,
+            if is_winch { "w" } else { "c" }
+        ));
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(cached) = serde_json::from_str::<ProbedCaps>(&text) {
+                return cached;
+            }
+        }
+        let probed = Self::probe(engine, is_winch);
+        if let Ok(json) = serde_json::to_vec(&probed) {
+            let _ = atomic_write(&path, &json);
+        }
+        probed
+    }
+
     pub fn probe(engine: &Engine, is_winch: bool) -> Self {
         let memory64 = probe_memory64(engine);
         let table64 = probe_table64(engine);

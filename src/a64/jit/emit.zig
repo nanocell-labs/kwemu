@@ -962,8 +962,8 @@ fn scanMemberDemand(e: *Emit, slice: []const Op, dem: *Demand) void {
                             dem.n_t = 8;
                             if (e.simd) {
                                 dem.n_q = @max(dem.n_q, 1);
-                                if (f.h == 1 and cm.isDOnly(e, f.d)) dem.n_irf64 = @max(dem.n_irf64, 1);
-                                if (f.h == 0 and cm.isSOnly(e, f.d)) dem.n_irf32 = @max(dem.n_irf32, 1);
+                                if (f.h == 1 and cm.isDOnly(e, f.d)) dem.n_irf64 = @max(dem.n_irf64, 8);
+                                if (f.h == 0 and cm.isSOnly(e, f.d)) dem.n_irf32 = @max(dem.n_irf32, 8);
                             }
                         },
                         .fmadd => {
@@ -971,12 +971,20 @@ fn scanMemberDemand(e: *Emit, slice: []const Op, dem: *Demand) void {
                             dem.need_u = true;
                             if (e.simd) {
                                 dem.n_q = @max(dem.n_q, 1);
-                                if (f.h == 1 and cm.isDOnly(e, f.d)) dem.n_irf64 = @max(dem.n_irf64, 1);
-                                if (f.h == 0 and cm.isSOnly(e, f.d)) dem.n_irf32 = @max(dem.n_irf32, 1);
+                                if (f.h == 1 and cm.isDOnly(e, f.d)) dem.n_irf64 = @max(dem.n_irf64, 8);
+                                if (f.h == 0 and cm.isSOnly(e, f.d)) dem.n_irf32 = @max(dem.n_irf32, 8);
                             }
                             if (!e.simd or !jc.fma_ok) {
                                 dem.n_irf64 = @max(dem.n_irf64, if (f.h == 1) @as(u8, 8) else 3);
                             }
+                        },
+                        .fcmp, .fccmp => {
+                            dem.n_t = 8;
+                            if (f.h == 1) dem.n_irf64 = @max(dem.n_irf64, 2) else dem.n_irf32 = @max(dem.n_irf32, 2);
+                        },
+                        .cvtz, .cvta, .cvtr, .frint => {
+                            dem.n_t = 8;
+                            dem.n_irf64 = @max(dem.n_irf64, 3);
                         },
                         .fcvt, .fminmax => {
                             dem.n_t = 8;

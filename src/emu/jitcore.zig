@@ -1415,6 +1415,7 @@ pub const W = struct {
     pub const return_call = 0x12;
     pub const i32_add = 0x6a;
     pub const i32_sub = 0x6b;
+    pub const i32_ge_s = 0x4e;
     pub const i32_ge_u = 0x4f;
     pub const global_get = 0x23;
     pub const global_set = 0x24;
@@ -2527,7 +2528,6 @@ pub fn Jit(comptime I: type) type {
                 e.get(I.l_code);
                 e.k64(code_v2_xfer);
                 e.op(W.i64_eq);
-                e.hintUnlikely();
                 e.open(W.@"if", W.void_t);
                 // Name the running member in cpu.jit.cur in case target's checkedEntry stops.
                 e.ptrCpu();
@@ -2570,8 +2570,10 @@ pub fn Jit(comptime I: type) type {
                     e.emitV2Call(targets[0]);
                 } else if (nt == 2) {
                     e.get(l_next);
-                    e.k64(0xff);
-                    e.op(W.i64_and);
+                    if (e.v2_xfer_has_pos) {
+                        e.k64(0xff);
+                        e.op(W.i64_and);
+                    }
                     e.k64(targets[0]);
                     e.op(W.i64_eq);
                     e.open(W.@"if", W.void_t);
@@ -2582,8 +2584,10 @@ pub fn Jit(comptime I: type) type {
                     for (0..nt) |_| e.open(W.block, W.void_t);
                     e.get(l_next);
                     e.op(W.i32_wrap);
-                    e.k32(0xff);
-                    e.op(W.i32_and);
+                    if (e.v2_xfer_has_pos) {
+                        e.k32(0xff);
+                        e.op(W.i32_and);
+                    }
                     e.op(W.br_table);
                     e.uleb(nc);
                     for (0..nc) |ci| {
@@ -3392,9 +3396,20 @@ pub fn Jit(comptime I: type) type {
                 // leaving `cap_fast_jit` and integer/memcpy code untouched).
                 if (s == cpu.priv.jit.threshold and s > 32768) {
                     const all = I.ops(cpu, b);
-                    const is_fp_slow = if (@hasField(@TypeOf(all[0].h), "generic") and @hasField(Use, "vread") and @hasField(Use, "vwrite")) blk: {
+                    const is_fp_slow = if (@hasField(@TypeOf(all[0].h), "generic") and @hasDecl(@TypeOf(all[0]), "aux") and @hasField(Use, "vread") and @hasField(Use, "vwrite")) blk: {
                         for (all, 0..) |o, idx| {
                             if (o.h == .generic) {
+                                const raw: u32 = o.aux();
+                                // Skip pure data-movement / zero-init V ops emitted in integer code:
+                                // MOVI/MVNI, AdvSIMD copy (DUP/INS/UMOV), GP<->V FMOV, MOV Vd,Vn (ORR n==m), LD1/ST1.
+                                if (raw & 0x9ff8_0c00 == 0x0f00_0400) continue; // MOVI / MVNI
+                                if (raw & 0xbfe0_8400 == 0x0e00_0400) continue; // DUP / INS / UMOV / SMOV
+                                if (raw & 0xfffe_fc00 == 0x1e26_0000 or
+                                    raw & 0xfffe_fc00 == 0x9e66_0000 or
+                                    raw & 0xfffe_fc00 == 0x9eae_0000) continue; // FMOV GP <-> V
+                                if (raw & 0xbfe0_fc00 == 0x0ea0_1c00 and
+                                    ((raw >> 5) & 31) == ((raw >> 16) & 31)) continue; // ORR Vd, Vn, Vn (MOV)
+                                if (raw & 0xbf00_0000 == 0x0c00_0000) continue; // LD1 / ST1
                                 const u = I.blockUse(all[idx .. idx + 1]);
                                 if ((u.vread | u.vwrite) != 0) break :blk true;
                             }

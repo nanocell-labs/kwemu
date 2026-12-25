@@ -5045,3 +5045,61 @@ test "a64 jit: v4 post-load 8/16/32 zmask, tbz/tbnz sign bits, and alu.sync nati
         try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
     }
 }
+
+test "a64 jit: v5 LSL/ASR/UBFIZ/SBFX W32+X64, early-pack-once flags, and zero-wrap narrow compares match reference" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // Exercises:
+    //  - LSL X / LSL W / UBFIZ X / UBFIZ W (ubfm with f > 0)
+    //  - ASR W / SBFX W / SXTB W / SXTH W (sbfm W-mode native i32)
+    //  - Zero-wrap narrow-load compares (LDRB/LDRH/LDR W -> CMP W + CSEL/B.cond)
+    //  - Early-pack-once flags across multiple loads + dual-exit B.NE
+    const words = [_]u32{
+        0xd37d_f001, // 0x10000: lsl   x1, x0, #3           (ubfm d=3, e=3, f=3 -> 1 op shl64!)
+        0x531b_6802, // 0x10004: lsl   w2, w0, #5           (ubfm d=37, e=37, f=5 -> 1 op shl32!)
+        0xd37c_1c03, // 0x10008: ubfiz x3, x0, #4, #8       (ubfm d=56, e=56, f=4)
+        0x531c_1c04, // 0x1000c: ubfiz w4, w0, #4, #8       (ubfm d=56, e=56, f=4)
+        0x1304_7c05, // 0x10010: asr   w5, w0, #4           (sbfm d=32, e=36, g=32 -> 1 op shr_s32!)
+        0x1308_3c06, // 0x10014: sbfx  w6, w0, #8, #8       (sbfm d=48, e=56, g=32)
+        0x1300_1c07, // 0x10018: sxtb  w7, w0               (sbfm d=56, e=56, g=32)
+        0x1300_3c08, // 0x1001c: sxth  w8, w0               (sbfm d=48, e=48, g=32)
+        0x3940_0289, // 0x10020: ldrb  w9, [x20]            (zmask = 0xff)
+        0x7940_068a, // 0x10024: ldrh  w10, [x20, #2]       (zmask = 0xffff)
+        0x6b0a_013f, // 0x10028: cmp   w9, w10              (zero-wrap narrow-load compare!)
+        0xf940_068b, // 0x1002c: ldr   x11, [x20, #8]       (flags packed once before both loads!)
+        0xf900_0a8b, // 0x10030: str   x11, [x20, #16]
+        0x9a82_b02c, // 0x10034: csel  x12, x1, x2, lt      (signed narrow-load LT!)
+        0x5400_0041, // 0x10038: b.ne  +8 -> 0x10040        (dual-exit term_cond shares packed l_nzcv!)
+        0x9100_058c, // 0x1003c: add   x12, x12, #1
+        svc, //         0x10040: svc
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    var ref = try Machine.init(t.allocator);
+    defer ref.deinit();
+    for ([_]*Machine{ &m, &ref }) |x| {
+        x.code(0x10000, &words);
+        x.mapData(0x40000, 1);
+    }
+    const cases = [_]struct { x0: u64, b: u8, h: u16 }{
+        .{ .x0 = 0x1234_5678_9abc_def0, .b = 0x10, .h = 0x0020 },
+        .{ .x0 = 0xffff_ffff_8000_8080, .b = 0xff, .h = 0x00ff },
+        .{ .x0 = 0x0000_0000_7fff_ff01, .b = 0x80, .h = 0x0010 },
+        .{ .x0 = 0, .b = 0, .h = 0 },
+    };
+    for (cases) |tc| {
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.at(0x40000)[0] = tc.b;
+            std.mem.writeInt(u16, x.at(0x40000)[2..4], tc.h, .little);
+            std.mem.writeInt(u64, x.at(0x40000)[8..16], tc.x0 ^ 0x55aa_55aa_55aa_55aa, .little);
+            x.regs.pc = 0x10000;
+            x.regs.x[0] = tc.x0;
+            x.regs.x[20] = 0x40000;
+            x.regs.nzcv = 0;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(200));
+        try t.expectEqual(@as(u64, 0), jitStats(&m).fails);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+        try t.expectEqualSlices(u8, ref.at(0x40000)[0..24], m.at(0x40000)[0..24]);
+    }
+}

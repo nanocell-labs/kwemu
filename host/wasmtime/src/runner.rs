@@ -309,12 +309,13 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     let probed = if opts.aot_profile == AotProfileArg::WinchCompat
         && compiler != CompilerKind::Winch
     {
-        // Probe an actual Winch engine so `winch-compat` matches Winch's exact
-        // capabilities on this Wasmtime version (e.g. Wasmtime 51 vs 53 SIMD).
+        // Probe an actual Winch engine (cached by fingerprint) so `winch-compat`
+        // matches Winch's exact capabilities on this Wasmtime version.
         let winch_engine = build_engine(CompilerKind::Winch, tuning)?;
-        ProbedCaps::probe(&winch_engine, true)
+        let winch_fp = engine_fingerprint(&winch_engine, CompilerKind::Winch, tuning, None);
+        ProbedCaps::probe_cached(&winch_engine, &winch_fp, true)
     } else {
-        ProbedCaps::probe(&engine, compiler == CompilerKind::Winch)
+        ProbedCaps::probe_cached(&engine, &fp, compiler == CompilerKind::Winch)
     };
 
     // If Winch cannot compile memory64/table64 natively, fall back automatically to mem32 lowering.
@@ -560,12 +561,13 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
     let probed = if opts.aot_profile == AotProfileArg::WinchCompat
         && compiler != CompilerKind::Winch
     {
-        // Probe an actual Winch engine so `winch-compat` matches Winch's exact
-        // capabilities on this Wasmtime version (e.g. Wasmtime 51 vs 53 SIMD).
+        // Probe an actual Winch engine (cached by fingerprint) so `winch-compat`
+        // matches Winch's exact capabilities on this Wasmtime version.
         let winch_engine = build_engine(CompilerKind::Winch, tuning)?;
-        ProbedCaps::probe(&winch_engine, true)
+        let winch_fp = engine_fingerprint(&winch_engine, CompilerKind::Winch, tuning, None);
+        ProbedCaps::probe_cached(&winch_engine, &winch_fp, true)
     } else {
-        ProbedCaps::probe(&engine, compiler == CompilerKind::Winch)
+        ProbedCaps::probe_cached(&engine, &fp, compiler == CompilerKind::Winch)
     };
     let mut effective_opts = opts.clone();
     if !effective_opts.mem32 && (!probed.memory64.supported || !probed.table64.supported) {

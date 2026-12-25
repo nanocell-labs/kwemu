@@ -12,11 +12,12 @@
 //!   worker threads while Winch executes the guest with zero stall.
 
 use crate::engine::atomic_write;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use wasmtime::{Engine, Module};
@@ -65,6 +66,40 @@ pub enum BgJob {
     WriteFile { bytes: Vec<u8>, dest: PathBuf },
 }
 
+struct PrioritizedJob {
+    /// Priority key for LPT (Longest Processing Time first) scheduling:
+    /// larger `.wasm` modules compile first to minimize tail drain wait.
+    priority: usize,
+    seq: u64,
+    job: BgJob,
+}
+
+impl PartialEq for PrioritizedJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority == other.priority && self.seq == other.seq
+    }
+}
+impl Eq for PrioritizedJob {}
+
+impl PartialOrd for PrioritizedJob {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PrioritizedJob {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct QueueState {
+    heap: BinaryHeap<PrioritizedJob>,
+    closed: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BgAotSummary {
     pub queued: u64,
@@ -74,11 +109,12 @@ pub struct BgAotSummary {
 }
 
 pub struct BgAotPool {
-    tx: Option<mpsc::Sender<BgJob>>,
+    queue: Arc<(Mutex<QueueState>, Condvar)>,
     handles: Vec<JoinHandle<()>>,
     harness_handle: Option<JoinHandle<()>>,
     seen_dests: HashSet<PathBuf>,
     queued: u64,
+    next_seq: u64,
     compiled: Arc<AtomicU64>,
     cpu_ns: Arc<AtomicU64>,
     drained: bool,
@@ -93,14 +129,19 @@ impl BgAotPool {
         wasm_opt_level: Option<String>,
     ) -> Self {
         let threads = num_threads.max(1);
-        let (tx, rx) = mpsc::channel::<BgJob>();
-        let rx = Arc::new(Mutex::new(rx));
+        let queue = Arc::new((
+            Mutex::new(QueueState {
+                heap: BinaryHeap::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
         let compiled = Arc::new(AtomicU64::new(0));
         let cpu_ns = Arc::new(AtomicU64::new(0));
 
         let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
-            let rx = Arc::clone(&rx);
+            let queue = Arc::clone(&queue);
             let engine = compile_engine.clone();
             let wasm_opt = wasm_opt_path.clone();
             let opt_level = wasm_opt_level.clone();
@@ -111,13 +152,20 @@ impl BgAotPool {
                 set_thread_qos_background();
                 loop {
                     let job = {
-                        let guard = match rx.lock() {
+                        let (lock, cvar) = &*queue;
+                        let mut st = match lock.lock() {
                             Ok(g) => g,
                             Err(_) => break,
                         };
-                        match guard.recv() {
-                            Ok(j) => j,
-                            Err(_) => break,
+                        while st.heap.is_empty() && !st.closed {
+                            st = match cvar.wait(st) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        match st.heap.pop() {
+                            Some(pj) => pj.job,
+                            None => break,
                         }
                     };
 
@@ -186,15 +234,32 @@ impl BgAotPool {
         }
 
         Self {
-            tx: Some(tx),
+            queue,
             handles,
             harness_handle: None,
             seen_dests: HashSet::new(),
             queued: 0,
+            next_seq: 0,
             compiled,
             cpu_ns,
             drained: false,
             drain_wait_ns: 0,
+        }
+    }
+
+    fn push_job(&mut self, priority: usize, job: BgJob) -> bool {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut st) = lock.lock() {
+            if st.closed {
+                return false;
+            }
+            st.heap.push(PrioritizedJob { priority, seq, job });
+            cvar.notify_one();
+            true
+        } else {
+            false
         }
     }
 
@@ -238,19 +303,15 @@ impl BgAotPool {
     }
 
     pub fn enqueue_write(&mut self, bytes: Vec<u8>, dest: PathBuf) {
-        if let Some(ref tx) = self.tx {
-            let _ = tx.send(BgJob::WriteFile { bytes, dest });
-        }
+        self.push_job(0, BgJob::WriteFile { bytes, dest });
     }
 
     pub fn enqueue_serialize(&mut self, module: Module, dest: PathBuf) {
         if !self.seen_dests.insert(dest.clone()) || dest.exists() {
             return;
         }
-        if let Some(ref tx) = self.tx {
-            if tx.send(BgJob::SerializeModule { module, dest }).is_ok() {
-                self.queued += 1;
-            }
+        if self.push_job(1, BgJob::SerializeModule { module, dest }) {
+            self.queued += 1;
         }
     }
 
@@ -264,29 +325,34 @@ impl BgAotPool {
         if !self.seen_dests.insert(dest.clone()) || dest.exists() {
             return;
         }
-        if let Some(ref tx) = self.tx {
-            if tx
-                .send(BgJob::CompileWasm {
-                    wasm_bytes,
-                    fallback_module,
-                    dest,
-                    is_mem32,
-                })
-                .is_ok()
-            {
-                self.queued += 1;
-            }
+        let prio = wasm_bytes.len();
+        if self.push_job(
+            prio,
+            BgJob::CompileWasm {
+                wasm_bytes,
+                fallback_module,
+                dest,
+                is_mem32,
+            },
+        ) {
+            self.queued += 1;
         }
     }
 
-    /// Close the channel and wait for all worker threads to finish committing
+    /// Close the queue and wait for all worker threads to finish committing
     /// `.cwasm` files to disk. Returns summary telemetry including how long
     /// the caller actually had to wait after guest execution finished.
     pub fn drain(&mut self) -> BgAotSummary {
         if !self.drained {
             self.drained = true;
             let t0 = Instant::now();
-            self.tx.take();
+            {
+                let (lock, cvar) = &*self.queue;
+                if let Ok(mut st) = lock.lock() {
+                    st.closed = true;
+                    cvar.notify_all();
+                }
+            }
             if let Some(h) = self.harness_handle.take() {
                 let _ = h.join();
             }
