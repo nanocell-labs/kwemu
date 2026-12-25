@@ -171,7 +171,7 @@ pub const cap_fast_jit: u32 = 4096;
 /// Omit the `metadata.code.branch_hint` custom section from emitted modules.
 pub const cap_no_branch_hint: u32 = 8192;
 /// Modest region limit for `cap_fast_jit` single-pass backends.
-pub const fast_jit_max_members: u32 = 12;
+pub const fast_jit_max_members: u32 = 15;
 /// Exits that stay in compiled code (`chainOut`) cost little, so a region
 /// grows along them only after 2^chain_grow_shift times as many exits as
 /// along exits through `run` (each grow compiles the region again).
@@ -2224,8 +2224,46 @@ pub fn Jit(comptime I: type) type {
                 e.tlbHost(tlb_off);
             }
 
-            /// Opens the `if` of `tlbCheck`'s miss.
-            fn tlbMiss(e: *Emit, tlb_off: u64, size: u64) void {
+            /// Push the data-TLB mismatch predicate (`tag != ((l_va + size - 1) >> 12)`)
+            /// as an `i32` (nonzero on miss), leaving the entry address in `I.lE32()`
+            /// (on `mem32` with `hasPtrs()`) or offset in `I.l_e`.
+            /// For `size == 1` on `hasPtrs()`, computes `vpn = l_va >> 12` once into
+            /// `I.l_e` and hashes in native `i32`, cutting `i64.shr_u` from 3 to 1.
+            /// For `size > 1`, keeps `va >> 8` and `va >> 15` independent in `tlbTag`
+            /// so OoO hosts execute both shifts in parallel on the critical path.
+            fn tlbCompare(e: *Emit, tlb_off: u64, size: u64) void {
+                if (e.hasPtrs() and size == 1) {
+                    e.get(I.l_va);
+                    e.k64(12);
+                    e.op(W.i64_shr_u);
+                    e.tee(I.l_e);
+                    e.op(W.i32_wrap);
+                    e.tee(I.lE32());
+                    e.k32(4);
+                    e.op(W.i32_shl);
+                    e.get(I.lE32());
+                    e.k32(3);
+                    e.op(W.i32_shr_u);
+                    e.k32(@intCast(dtlb_hi_mask));
+                    e.op(W.i32_and);
+                    e.op(W.i32_xor);
+                    e.k32(@intCast(dtlb_mask));
+                    e.op(W.i32_and);
+                    if (e.relocatable) {
+                        e.ptrCpu();
+                        e.op(W.i32_add);
+                        e.tee(I.lE32());
+                        e.mem(W.i64_load, 3, tlb_off);
+                    } else {
+                        e.k32(@bitCast(@as(u32, @truncate(@intFromPtr(e.cpu()) + tlb_off))));
+                        e.op(W.i32_add);
+                        e.tee(I.lE32());
+                        e.mem(W.i64_load, 3, 0);
+                    }
+                    e.get(I.l_e);
+                    e.op(W.i64_ne);
+                    return;
+                }
                 e.tlbTag(tlb_off);
                 e.get(I.l_va);
                 if (size > 1) {
@@ -2235,6 +2273,45 @@ pub fn Jit(comptime I: type) type {
                 e.k64(12);
                 e.op(W.i64_shr_u);
                 e.op(W.i64_ne);
+            }
+
+            /// Compile-time constant virtual address TLB check: hashes `va` at emit
+            /// time so runtime emits direct TLB tag load + compare + addend load +
+            /// constant VA add (zero `l_va`, zero shifts/masks/wraps).
+            pub fn tlbCheckConst(e: *Emit, k: usize, pc: u64, tlb_off: u64, va: u64, size: u64) void {
+                const vpn = va >> 12;
+                const slot_off: u64 = ((vpn ^ ((vpn >> 15) << 8)) & (kwemu.dtlb_n - 1)) << 4;
+                const end_vpn: u64 = if ((va & 4095) + size <= 4096) vpn else (@as(u64, 1) << 62);
+                const use_cpu = e.relocatable or @intFromPtr(e.cpu()) + tlb_off + slot_off + 8 >= (@as(usize, 1) << 31);
+                const base_off: u64 = (if (use_cpu) tlb_off else @intFromPtr(e.cpu()) + tlb_off) + slot_off;
+                if (use_cpu) e.ptrCpu() else if (e.mem32) e.k32(0) else e.k64(0);
+                e.mem(W.i64_load, 3, base_off);
+                e.k64(end_vpn);
+                e.op(W.i64_ne);
+                e.hintUnlikely();
+                e.open(W.@"if", W.void_t);
+                e.handBack(k, pc);
+                e.close();
+                if (use_cpu) e.ptrCpu() else if (e.mem32) e.k32(0) else e.k64(0);
+                if (e.mem32) {
+                    e.mem(W.i32_load, 2, base_off + 8);
+                    const va32: u32 = @truncate(va);
+                    if (va32 != 0) {
+                        e.k32(@bitCast(va32));
+                        e.op(W.i32_add);
+                    }
+                } else {
+                    e.mem(W.i64_load, 3, base_off + 8);
+                    if (va != 0) {
+                        e.k64(va);
+                        e.op(W.i64_add);
+                    }
+                }
+            }
+
+            /// Opens the `if` of `tlbCheck`'s miss.
+            fn tlbMiss(e: *Emit, tlb_off: u64, size: u64) void {
+                e.tlbCompare(tlb_off, size);
                 e.hintUnlikely();
                 e.open(W.@"if", W.void_t);
             }
@@ -2246,13 +2323,13 @@ pub fn Jit(comptime I: type) type {
                 e.tlbMiss(tlb_off, size);
                 e.ptrCpu();
                 e.get(I.l_va);
-                e.k64(4095);
-                e.op(W.i64_and);
-                e.k64(size - 1);
-                e.op(W.i64_add);
-                e.k64(12);
-                e.op(W.i64_shr_u);
                 e.op(W.i32_wrap);
+                e.k32(4095);
+                e.op(W.i32_and);
+                e.k32(@intCast(size - 1));
+                e.op(W.i32_add);
+                e.k32(12);
+                e.op(W.i32_shr_u);
                 e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "span_flag"));
                 e.handBack(k, pc);
                 e.close();
@@ -2268,15 +2345,7 @@ pub fn Jit(comptime I: type) type {
             pub fn tlbCheckSplit(e: *Emit, k: usize, pc: u64, size: u64) void {
                 std.debug.assert(size <= split_max);
                 if (!e.table) return e.tlbCheck(k, pc, tlb_r_off, size);
-                e.tlbTag(tlb_r_off);
-                e.get(I.l_va);
-                if (size > 1) {
-                    e.k64(size - 1);
-                    e.op(W.i64_add);
-                }
-                e.k64(12);
-                e.op(W.i64_shr_u);
-                e.op(W.i64_ne);
+                e.tlbCompare(tlb_r_off, size);
                 e.hintUnlikely();
                 e.open(W.@"if", if (e.mem32) W.i32_t else W.i64_t);
                 e.get(l_x);
@@ -2301,15 +2370,7 @@ pub fn Jit(comptime I: type) type {
             /// `I.l_e` then holds the entry (its addend at `tlbAt(tlb_off) + 8`
             /// from there). An `if` on it is a miss arm: `hintUnlikely` it.
             pub fn tlbProbe(e: *Emit, tlb_off: u64, size: u64) void {
-                e.tlbTag(tlb_off);
-                e.get(I.l_va);
-                if (size > 1) {
-                    e.k64(size - 1);
-                    e.op(W.i64_add);
-                }
-                e.k64(12);
-                e.op(W.i64_shr_u);
-                e.op(W.i64_ne);
+                e.tlbCompare(tlb_off, size);
             }
 
             /// Self-loop back edge: stop (pc = block start, done) when `I.poll`
@@ -2591,16 +2652,19 @@ pub fn Jit(comptime I: type) type {
                 const lt = l_tg; // a region local of the core, free at the exit
                 const xfer_off = jit_off + @offsetOf(State, "xfer");
                 const xfer_mask: u64 = (xfer_sets - 1) << 5;
-                // done or side exit (not stop / syscall / handback)
+                e.open(W.block, W.void_t); // leave: return to run
+                // done or side exit (not stop / syscall / handback); straight-line fast path
                 e.get(I.l_code);
                 e.k64(code_done);
                 e.op(W.i64_sub);
                 e.k64(code_done_stop - code_done);
-                e.op(W.i64_lt_u);
-                e.open(W.@"if", W.void_t);
-                e.open(W.block, W.void_t); // leave: return to run
+                e.op(W.i64_ge_u);
+                e.hintUnlikely();
+                e.op(W.br_if);
+                e.uleb(0);
                 // 2-way MRU transfer cache probe (populated by `enter`,
-                // invalidated on TLB flush / slot free / code invalidation):
+                // invalidated on TLB flush / slot free / code invalidation).
+                // Way-0 hit is the MRU straight-line fast path; way-0 miss is hinted unlikely.
                 if (e.hasPtrs()) {
                     const xe = I.lE32();
                     const xbase: u64 = if (e.relocatable) xfer_off else 0;
@@ -2621,19 +2685,12 @@ pub fn Jit(comptime I: type) type {
                         e.k32(@bitCast(@as(u32, @truncate(@intFromPtr(e.cpu()) + xfer_off))));
                     }
                     e.op(W.i32_add);
-                    e.set(xe);
-                    e.open(W.block, W.void_t); // hit
-                    e.get(xe);
+                    e.tee(xe);
                     e.mem(W.i64_load, 3, xbase);
                     e.get(I.l_npc);
-                    e.op(W.i64_eq);
-                    e.open(W.@"if", W.void_t);
-                    e.get(xe);
-                    e.mem(W.i64_load, 3, xbase + 8);
-                    e.set(lt);
-                    e.op(W.br);
-                    e.uleb(1); // hit
-                    e.close();
+                    e.op(W.i64_ne);
+                    e.hintUnlikely();
+                    e.open(W.@"if", W.i64_t);
                     e.get(xe);
                     e.mem(W.i64_load, 3, xbase + 16);
                     e.get(I.l_npc);
@@ -2643,8 +2700,11 @@ pub fn Jit(comptime I: type) type {
                     e.uleb(1); // miss -> leave (return to run, populates xfer)
                     e.get(xe);
                     e.mem(W.i64_load, 3, xbase + 24);
+                    e.op(W.@"else");
+                    e.get(xe);
+                    e.mem(W.i64_load, 3, xbase + 8);
+                    e.close();
                     e.set(lt);
-                    e.close(); // hit
                 } else {
                     // l_e = cpu + (((l_npc << 3) ^ (l_npc >> 8)) & ((xfer_sets - 1) << 5))
                     e.get(l_cpu);
@@ -2658,21 +2718,13 @@ pub fn Jit(comptime I: type) type {
                     e.k64(xfer_mask);
                     e.op(W.i64_and);
                     e.op(W.i64_add);
-                    e.set(I.l_e);
-                    e.open(W.block, W.void_t); // hit
-                    e.get(I.l_e);
+                    e.tee(I.l_e);
                     e.addr();
                     e.mem(W.i64_load, 3, xfer_off);
                     e.get(I.l_npc);
-                    e.op(W.i64_eq);
-                    e.open(W.@"if", W.void_t);
-                    e.get(I.l_e);
-                    e.addr();
-                    e.mem(W.i64_load, 3, xfer_off + 8);
-                    e.set(lt);
-                    e.op(W.br);
-                    e.uleb(1); // hit
-                    e.close();
+                    e.op(W.i64_ne);
+                    e.hintUnlikely();
+                    e.open(W.@"if", W.i64_t);
                     e.get(I.l_e);
                     e.addr();
                     e.mem(W.i64_load, 3, xfer_off + 16);
@@ -2684,8 +2736,12 @@ pub fn Jit(comptime I: type) type {
                     e.get(I.l_e);
                     e.addr();
                     e.mem(W.i64_load, 3, xfer_off + 24);
+                    e.op(W.@"else");
+                    e.get(I.l_e);
+                    e.addr();
+                    e.mem(W.i64_load, 3, xfer_off + 8);
+                    e.close();
                     e.set(lt);
-                    e.close(); // hit
                 }
                 // Hit: lt holds packed target info (boff:24 | ninsn:8 | slot:16 | tidx:16)
                 e.get(lt);
@@ -2694,16 +2750,16 @@ pub fn Jit(comptime I: type) type {
                 e.k64(0xff);
                 e.op(W.i64_and);
                 e.set(I.l_va); // target ninsn
-                // Compute target block address once into I.l_e (reused by both `can_grow` and `cur` store).
-                e.get(l_cpu);
-                e.get(lt);
-                e.k64(0xffffff);
-                e.op(W.i64_and);
-                e.op(W.i64_add);
-                e.set(I.l_e);
                 // Open regions count exit-growth hits on targets of another slot.
                 // Keep `l_cur` intact (used by `regionExit` if we fall through to `run`).
                 if (can_grow) {
+                    // Compute target block address once into I.l_e (reused for `hits` and `cur`).
+                    e.get(l_cpu);
+                    e.get(lt);
+                    e.k64(0xffffff);
+                    e.op(W.i64_and);
+                    e.op(W.i64_add);
+                    e.set(I.l_e);
                     const own = l_next;
                     const h = l_g;
                     const hits_off = @offsetOf(Block, "jx") + @offsetOf(BlockState, "hits");
@@ -2829,14 +2885,12 @@ pub fn Jit(comptime I: type) type {
                     }
                     e.close();
                 }
-                // the budget covers it, nothing stops it
+                // the budget covers it, nothing stops it (single merged branch)
+                I.poll(e);
                 e.get(l_jl);
                 e.get(I.l_va);
                 e.op(W.i64_lt_u);
-                e.hintUnlikely();
-                e.op(W.br_if);
-                e.uleb(0);
-                I.poll(e);
+                e.op(W.i32_or);
                 e.hintUnlikely();
                 e.op(W.br_if);
                 e.uleb(0);
@@ -2846,7 +2900,15 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_sub);
                 e.set(l_jl);
                 e.ptrCpu();
-                e.get(I.l_e);
+                if (can_grow) {
+                    e.get(I.l_e);
+                } else {
+                    e.get(l_cpu);
+                    e.get(lt);
+                    e.k64(0xffffff);
+                    e.op(W.i64_and);
+                    e.op(W.i64_add);
+                }
                 e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
                 e.ptrCpu();
                 e.get(lt);
@@ -2869,7 +2931,6 @@ pub fn Jit(comptime I: type) type {
                 }
                 e.close(); // leave
                 e.statCx(Cx.chain_left);
-                e.close(); // if done
             }
 
             fn tailCallSlot(e: *Emit, lt: u32) void {
@@ -3130,8 +3191,9 @@ pub fn Jit(comptime I: type) type {
                 // Compiled code exited directly to a tiny uncompiled block: charge
                 // a minimum floor of 16 per JIT->run->interp round-trip so hot short
                 // stubs/switch cases enter compiled code & `xfer` sooner without
-                // over-compiling large cold blocks.
-                if (bst > 1 and b.ninsn < 16 and cpu.priv.jit.threshold > 4096) {
+                // over-compiling large cold blocks. Skip on `cap_fast_jit` (Winch
+                // already runs at 1/4 threshold and premature splits hurt v1 loops).
+                if (bst > 1 and b.ninsn < 16 and (cpu.priv.jit.caps & cap_fast_jit == 0) and cpu.priv.jit.threshold > 4096) {
                     const bonus: u32 = 16 - b.ninsn;
                     b.jx.st = @max(@as(u32, 1), bst -| bonus);
                 }

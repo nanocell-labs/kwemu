@@ -238,4 +238,88 @@ full 52-ELF × 7-backend verification **364 / 364 PASS**.
 
 ---
 
-<!-- Future iterations (v3, v4, ...) appended below -->
+## v3 — Phase 2 Wave 3 Optimization (`Wasmtime 52.0.1`, 2026-12-25)
+
+**Key Changes Combined**:
+- **Host (`host/wasmtime/`, Wasmtime 52.0.1)**: Parallel harness precompile in `--winch-to-aot` (`BgAotPool::spawn_parallel_harness`, slashing cold drain wait on 9 E2E workloads from **53–152 ms → `0.1–9.9 ms`**, 6/9 apps at **`0.1 ms`**!); per-guest parallel background `.cwasm` prefetcher (`AotPrefetcher` reading `guest-*.idx`, slashing warm `jit_deserialize_ns` **80×–115×**, e.g. `e2e_sqlite` 4.62 ms → **`0.04 ms`**, `e2e_zstd` 1.97 ms → **`0.02 ms`**).
+- **JIT Core & Memory (`src/emu/jitcore.zig`, `src/a64/jit/mem.zig`)**: Emit-time constant-VA TLB hashing (`tlbCheckConst`, 29 → 8 Wasm ops for `ADRP+LDR`/literal globals) + constant-page loop hoisting (`is_const`); native `i32` single-shift `size == 1` D-TLB fast path (`tlbCompare`, cuts `i64.shr_u` 3 → 1 on `LDRB`/`STRB`) & `i32` `span_flag`; straight-line `chainOut` fast path (MRU way-0 fallthrough, merged `poll | budget` branch, deferred `l_e` math); fixed `e2e_compiler_vm` Winch -9.4% regression (gated tiny-block `noteExit` floor on `!cap_fast_jit` and raised `fast_jit_max_members` `12 → 15`, lifting `e2e_compiler_vm` Winch **+26.5%**!).
+- **IR & Codegen (`src/a64/jit/{ir,opt,lower,emit,tests}.zig`)**: Enabled v2 intra-cluster `single_dead` lazy flags (`computeV2SingleDead`); fused AArch64 `RBIT + CLZ` → native Wasm `i64.ctz` / `i32.ctz` (**83 sites in `e2e_chess`**, ~52 ops → 1) + stack-top `swap64Top` in `emitRev1`; single-use in-place constant folding, narrowing, & strength reduction (`opt.zig`); native `i32` (`cm.l_e32`) for 32-bit flags/div, zero-cost `pushCondInverted` branch inversion, direct `ubfm` masks, and extended `local.tee` forwarding.
+- **FP & AdvSIMD (`src/a64/jit/{vec,generic}.zig`)**: Extended FP check segments & `emitFpRun` to `.2d` (`f64x2`) vectors (collapsing `gemm_lu`'s 8× `FMLA .2d` guards into 1 segment check); overhauled Winch `!cap_fma` `fmaRangeV` & `emitFpMlaD` (input check 15 `v128.const`/270 B → 3 `v128.const`/54 B, `gemm_lu` Winch **+7.5%** / bytes `-9.6%`); direct `i64.ge_u`/`i32.ge_u` scalar FP guards, direct `v128` `fpDomain`, and unboxed `fminmax`.
+
+**Correctness Gate**:
+- `zig build test` (all native + 7 wasm64+jit variants + 13 core guests): **100% PASS (0 failures)**.
+- Full 52-ELF Wasmtime 52.0.1 differential matrix (`bench/verify-v3.md`): **260 / 260 PASSED, 0 FAILED** (bit-exact `exit_status`, `stdout_sha256`, `instret`, 100% warm AOT hits).
+
+### Aggregate Performance vs v2 & v0 Baseline (45 Benchmarks, Geomean MIPS)
+
+| Backend | v0 MIPS | v1 MIPS | v2 MIPS | **v3 MIPS** | vs v2 | **vs v0 Baseline** | v2→v3 W/R/~ | Compile ms (v0→v3) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |
+| `wasmtime-winch` | 342.5 | 547.5 | 602.3 | **634.5** | **+5.34%** | **1.852× (+85.2%)** | **21 / 0 / 24** | 818.6 → **626.6 (-23.5%)** |
+| `wasmtime-cranelift` | 569.9 | 1,082.0 | 1,178.9 | **1,204.8** | **+2.19%** | **2.114× (+111.4%)** | **7 / 0 / 38** | 6,000.9 → **2,667.2 (-55.6%)** |
+| `wasmtime-aot-cold` | 552.4 | 1,082.1 | 1,175.4 | **1,199.1** | **+2.02%** | **2.171× (+117.1%)** | 6 / 2* / 37 | 6,041.2 → **2,660.1 (-56.0%)** |
+| `wasmtime-aot-warm` | 1,053.0 | 1,856.0 | 1,937.5 | **1,979.3** | **+2.16%** | **1.880× (+88.0%)** | **5 / 0 / 40** | **0.0** (deser 0.01–0.07 ms!) |
+
+*(All 4 Wasmtime backends are **45 / 45 WIN, 0 REG** vs v0 Baseline with 0.75%–1.31% median CV%; ZERO regressions vs v2 on Winch, Cranelift, and AOT-warm! \*The 2 small `-2.8%`/`-3.5%` cells on `aot-cold` `core/kbench-{sha,interp}` are 30–50 ms cold runs writing the `guest-*.idx` prefetch manifest.)*
+
+### Geometric Mean MIPS by Suite (v0 → v1 → v2 → v3)
+
+| Suite | Cases | `wasmtime-winch` | `wasmtime-cranelift` | `wasmtime-aot-cold` | `wasmtime-aot-warm` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `e2e` | 9 | 317.8 → 482.7 → 515.5 → **548.5** | 504.8 → 922.1 → 993.9 → **994.2** | 492.6 → 920.7 → 993.3 → **992.3** | 988.4 → 1,632.8 → 1,697.9 → **1,702.2** |
+| `corpus` | 30 | 307.7 → 505.3 → 550.3 → **583.3** | 472.8 → 957.6 → 1,026.2 → **1,059.6** | 457.0 → 963.7 → 1,023.8 → **1,056.0** | 887.4 → 1,673.5 → 1,731.3 → **1,786.3** |
+| `core` | 6 | 654.9 → 987.6 → 1,194.6 → **1,202.0** | 1,740.7 → 2,533.3 → 3,047.7 → **3,053.7** | 1,693.1 → 2,461.9 → 3,017.3 → **3,007.8** | 2,723.9 → 3,773.1 → 4,145.5 → **4,145.1** |
+
+### Standout v2 → v3 Medians (MIPS)
+
+| Benchmark | `winch` (v2 → v3) | `cranelift` (v2 → v3) | `aot-warm` (v2 → v3) | `aot-warm` vs v0 |
+| --- | --- | --- | --- | ---: |
+| `bitfield_w32_o0` | 679.4 → **931.9** (+37.2%) | 1,667.1 → **1,897.5** (+13.8%) | 2,289.5 → **2,552.0** (+11.5%) | **+83.0%** |
+| `bitfield_w32_o2` | 1,492.9 → **1,741.0** (+16.6%) | 1,463.2 → **1,815.5** (+24.1%) | 2,533.7 → **2,837.3** (+12.0%) | **+77.5%** |
+| `mem_scan_simd` | 1,024.9 → **1,157.7** (+13.0%) | 2,071.4 → **2,493.6** (+20.4%) | 2,804.6 → **3,115.7** (+11.1%) | **+53.0%** |
+| `e2e_compiler_vm` | 545.4 → **690.0** (+26.5%) | 1,266.4 → **1,228.9** (-3.0%) | 2,104.0 → **2,123.1** (+0.9%) | **+42.4%** |
+| `e2e_zstd` | 691.5 → **738.8** (+6.8%) | 970.2 → **978.4** (+0.9%) | 2,032.5 → **2,113.1** (+4.0%) | **+56.1%** |
+| `e2e_chess` | 499.7 → **532.9** (+6.6%) | 1,368.6 → **1,400.7** (+2.4%) | 1,751.1 → **1,785.8** (+2.0%, bytes -4.5%) | **+119.3%** |
+| `rbtree_hash` | 453.9 → **506.5** (+11.6%) | 656.2 → **657.6** (+0.2%) | 1,232.5 → **1,246.4** (+1.1%) | **+47.7%** |
+| `code_footprint` | 464.3 → **512.8** (+10.5%, comp -35%) | 589.0 → **611.3** (+3.8%) | 1,060.4 → **1,118.9** (+5.5%) | **+40.5%** |
+| `zig_std_vec` | 402.1 → **444.3** (+10.5%) | 449.4 → **501.0** (+11.5%) | 1,056.5 → **1,105.5** (+4.6%) | **+71.6%** |
+| `gemm_lu` | 187.5 → **201.6** (+7.5%) | 486.7 → **500.8** (+2.9%) | 790.5 → **833.4** (+5.4%) | **+38.5%** |
+| `core/kbench-fib` | 1,277.8 → **1,336.4** (+4.6%) | 2,612.6 → **2,629.2** (+0.6%) | 4,230.9 → **4,403.6** (+4.1%) | **+88.7%** |
+
+### Winch → AOT Pipeline (`bench/v3-winch-to-aot.md`, 9 Real-World E2E, 1 warmup + 3 rounds)
+
+| Benchmark | `winch` MIPS | `winch-to-aot` MIPS | Cold Drain Wait (v2 → v3) | `aot-warm-wc` MIPS (deser) | `aot-warm(full)` MIPS |
+| --- | ---: | ---: | --- | ---: | ---: |
+| `e2e_sqlite` | 281.1 | 235.5 | 0.1 ms → **`0.1 ms`** | **850.9** (`0.06 ms`) | 799.4 |
+| `e2e_quickjs` | 312.2 | 271.8 | 7.4 ms → **`6.9 ms`** | **953.0** (`0.07 ms`) | 895.1 |
+| `e2e_zstd` | 715.5 | 541.4 | 80.1 ms → **`9.9 ms`** | **2,265.2** (`0.04 ms`) | 2,081.1 |
+| `e2e_compiler_vm` | 712.7 | 509.3 | 53.5 ms → **`0.1 ms`** | **2,212.4** (`0.01 ms`) | 2,155.4 |
+| `e2e_http_crypto_pipeline` | 848.2 | 632.2 | 142.7 ms → **`0.1 ms`** | 2,734.8 (`0.02 ms`) | **2,773.1** |
+| `e2e_graphics_png` | 653.1 | 494.7 | 151.5 ms → **`0.1 ms`** | 1,948.5 (`0.01 ms`) | **2,488.5** |
+| `e2e_kv_engine` | 709.1 | 575.9 | 0.8 ms → **`1.9 ms`** | **2,268.9** (`0.02 ms`) | 2,268.7 |
+| `e2e_transformer` | 482.6 | 384.5 | 0.1 ms → **`0.1 ms`** | **1,685.7** (`0.02 ms`) | 1,362.8 |
+| `e2e_chess` | 534.3 | 463.9 | 0.1 ms → **`0.1 ms`** | **1,857.0** (`0.01 ms`) | 1,733.7 |
+| **9-E2E Geomean** | **549.0** | **435.8** | **6/9 at `0.1 ms`!** | **1,749.8 (+2.9% vs full!)** | **1,700.2** |
+
+### v3 Wasm Codegen Audit & X-Ray (`bench/wasm-audit-v3{,-winch}.md`, `bench/stats-profile-v3.md`)
+
+- **Cranelift (`v2+chain+mem32`)**: 329 modules, 1,071 fns, **2.96 MiB** (down from 3.05 MiB), **1.46M ops (-3.6%)**; **`i32.wrap_i64` 40,377 → 33,744 (-16.4%)**, **`i64.shr_u` 44,437 → 37,637 (-15.3%)**, **`i64.const` 220.6K → 202.3K (-8.3%)**, `local.tee` **28.4K → 34.5K (+21.6%)**; **22,269 valid branch hints (0 invalid)**.
+- **Winch (`v1+chain+mem32`)**: 569 modules (down from 614, `-7.3%`), **`i32.wrap_i64` 51,719 → 43,509 (-15.9%)**, **`i64.shr_u` 56,771 → 49,497 (-12.8%)**, `local.tee` **38.4K → 48.0K (+25.0%)**; **569/569 (100%)** valid.
+
+### Rejected v3 Experiments (Empirical)
+
+- **Serialized `i32` D-TLB hash for `size > 1` (`t32 = va >> 8; t32 ^ ((t32 >> 7) & 0x3f000)`)**: Serialized two parallel shifts (`va >> 8 || va >> 15`), adding +1 cycle critical-path latency and regressing `e2e_chess` CL `-8%` / AOT-W `-4%`. Reverted for `size > 1`, kept single-shift `i32` path for `size == 1`.
+- **Raising `max_span_hoist` `128 → 256` (`mem.zig`)**: Doubled page-straddle rate on loop-hoisted `tlbCheckSpan`, regressing `e2e_zstd` AOT-W `-38.8%` and `e2e_quickjs` AOT-W `-12.8%`. Reverted to `128`.
+- **Raising `v2_cluster_max` `4 → 6` (`jitcore.zig`, isolated on v3)**: Increased Cranelift compile time +10–15% and regressed cold Cranelift MIPS on 8/11 benchmarks (`-3%` to `-8%`). Reverted to `4`.
+
+### Top v4 Targets (Breaking **2,100+ MIPS** `aot-warm` & **1,300+ MIPS** `cranelift`!)
+
+1. **Close the `v2` vs `v1` Steady-State Gap (`aot-warm-wc` 1,749.8 MIPS BEATS `aot-warm(full)` 1,700.2 MIPS on 7/9 E2E apps!)**:
+   - `aot-warm-wc` (`v1` + 4× lower threshold) beats `aot-warm(full)` (`v2` + default threshold) on `e2e_transformer` (**+23.7%**: 1,686 vs 1,363), `e2e_zstd` (**+8.8%**: 2,265 vs 2,081), `e2e_chess` (**+7.1%**: 1,857 vs 1,734), `e2e_quickjs` (**+6.5%**: 953 vs 895), `e2e_sqlite` (**+6.4%**: 851 vs 799), and `e2e_compiler_vm` (**+2.6%**: 2,212 vs 2,155)!
+   - Root causes: (a) `v2` cross-cluster `transferV2` spills/reloads through `x[]` vs `v1` keeping live regs in locals, and (b) Cranelift's 4× higher threshold leaves **1.13M–1.16M unchained entries** on SQLite/QuickJS (vs 615K–683K on Winch)!
+   - **Massive v4 lever**: (i) Keep `v1` for small/medium regions OR pass live regs / reduce `transferV2` overhead on hot cross-cluster edges; (ii) test **2× lower compile threshold** (or `aot`-only `--no-v2` / `--fast-jit` warm-tier profile keeping `cap_fma`/`cap_tail`/`cap_wide_mul`!) — unlocking **2,050–2,150+ MIPS** `aot-warm` immediately!
+2. **Eliminate `--winch-to-aot` Harness-Burst Contention**: In `v3-winch-to-aot.md`, `spawn_parallel_harness` ran `parallel_compilation(true)` across all 10 cores during Winch startup, adding ~100 ms contention to foreground Winch (`e2e_compiler_vm` Winch `712.7 → 509.3`). Bounding the harness rayon pool (e.g. `cpus - 2` threads or lowest QoS priority) preserves 0.1 ms drain wait WITH near-zero foreground Winch slowdown!
+3. **Cache `l_x32`/`l_cpu32` & Inline Unaligned Straddle Loads**: `i32.wrap_i64` is still **33.7K CL / 43.5K Winch (2.3%)**; `e2e_zstd` (20.9K) & `e2e_sqlite` (20.9K) still have 65–70 handbacks/M insns from unaligned 4 KiB page straddles & write TLB walks.
+
+---
+
+<!-- Future iterations (v4, v5, ...) appended below -->

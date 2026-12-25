@@ -3,7 +3,7 @@
 //! Harness loader and runners for guest ELFs (`kwh_buf` / `kwh_run`) and
 //! kwemu Wasm unit-test modules (`run_tests`).
 
-use crate::bg_aot::BgAotPool;
+use crate::bg_aot::{AotPrefetcher, BgAotPool};
 use crate::caps::{
     CAP_CHAIN, CAP_EAGER, CAP_FAST_JIT, CAP_FMA, CAP_NO_BRANCH_HINT, CAP_RELOCATABLE, CAP_SIMD,
     CAP_TAIL, CAP_V2, CAP_WIDE_MUL, ProbedCaps,
@@ -52,6 +52,7 @@ pub struct RunOptions {
     pub aot_wasm_opt_level: String,
     pub winch_to_aot: Option<PathBuf>,
     pub mmap_cache: bool,
+    pub prefetch_cache: bool,
     pub adaptive_cost: bool,
     pub wasm_path: PathBuf,
     pub mem32: bool,
@@ -332,68 +333,6 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     let (module, actual_mem32, harness_load_ns, harness_wasm_bytes) =
         load_harness_module(&engine, &effective_opts, cache_subdir.as_deref())?;
 
-    // Set up optional background AOT precompiler / super-optimizer pool.
-    let (winch_to_aot_subdir, mut bg_pool) = if let Some(ref w2a_root) = effective_opts.winch_to_aot
-    {
-        // Note: `parallel_compilation` is NOT part of `precompile_compatibility_hash`,
-        // so disabling internal rayon parallelism here prevents `bg_threads * cpus`
-        // oversubscription against the Winch foreground thread while keeping the
-        // exact same Cranelift fingerprint as `--backend aot --aot-profile winch-compat`!
-        let cl_tuning = EngineTuning {
-            opt_level: effective_opts.opt_level,
-            regalloc: effective_opts.regalloc,
-            inlining: effective_opts.inlining,
-            enable_branch_hinting: !effective_opts.no_branch_hint,
-            unwind_info: effective_opts.unwind_info,
-            spectre_mitigations: effective_opts.spectre_mitigations,
-            pauth: effective_opts.pauth,
-            parallel_compilation: false,
-            pooling: false,
-        };
-        let cl_engine = build_engine(CompilerKind::Cranelift, cl_tuning)?;
-        let cl_fp = engine_fingerprint(&cl_engine, CompilerKind::Cranelift, cl_tuning, wopt_lvl);
-        let dir = w2a_root.join(&cl_fp);
-        std::fs::create_dir_all(&dir)?;
-        let wopt_bin = if effective_opts.aot_wasm_opt {
-            find_wasm_opt(effective_opts.wasm_opt.as_deref())
-        } else {
-            None
-        };
-        let mut pool = BgAotPool::spawn(
-            effective_opts.bg_threads,
-            Some(cl_engine),
-            wopt_bin,
-            wopt_lvl.map(str::to_string),
-        );
-        // Precompile the harness `.cwasm` in the background while Winch executes
-        // (skipping completely if already present on disk).
-        if let Some(hbytes) = harness_wasm_bytes {
-            let mode = if actual_mem32 { "m32" } else { "m64" };
-            if let Ok(key) = file_stat_key(&effective_opts.wasm_path) {
-                let hdest = dir.join(format!("harness-{mode}-{key}.cwasm"));
-                if !hdest.exists() {
-                    pool.enqueue_compile(hbytes, None, hdest, actual_mem32);
-                }
-            }
-        }
-        (Some(dir), Some(pool))
-    } else if cache_subdir.is_some() && effective_opts.bg_serialize {
-        let (threads, comp_eng, wopt_bin, wopt_s) = if effective_opts.aot_wasm_opt {
-            (
-                effective_opts.bg_threads,
-                Some(engine.clone()),
-                find_wasm_opt(effective_opts.wasm_opt.as_deref()),
-                wopt_lvl.map(str::to_string),
-            )
-        } else {
-            (1, None, None, None)
-        };
-        (None, Some(BgAotPool::spawn(threads, comp_eng, wopt_bin, wopt_s)))
-    } else {
-        (None, None)
-    };
-    let _ = &mut bg_pool;
-
     let has_unkernel = module.imports().any(|i| i.module() == "unkernel");
     let caps = if has_unkernel {
         compute_caps(&effective_opts, &probed, actual_mem32)
@@ -401,12 +340,96 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
         0
     };
 
+    // Per-guest index filename `<dir>/guest-<elf_stat_key>-<caps>.idx` for
+    // parallel warm-AOT prefetching (works in both per-guest and shared caches!).
+    let guest_key = file_stat_key(guest_elf).ok();
+    let idx_filename = guest_key.map(|k| format!("guest-{k}-{caps}.idx"));
+
+    // Set up optional background AOT precompiler / super-optimizer pool.
+    let (winch_to_aot_subdir, bg_pool, guest_idx_path, prefetcher) =
+        if let Some(ref w2a_root) = effective_opts.winch_to_aot {
+            // Guest modules use `parallel_compilation: false` so worker threads
+            // don't oversubscribe cores against the foreground Winch thread.
+            let cl_tuning = EngineTuning {
+                opt_level: effective_opts.opt_level,
+                regalloc: effective_opts.regalloc,
+                inlining: effective_opts.inlining,
+                enable_branch_hinting: !effective_opts.no_branch_hint,
+                unwind_info: effective_opts.unwind_info,
+                spectre_mitigations: effective_opts.spectre_mitigations,
+                pauth: effective_opts.pauth,
+                parallel_compilation: false,
+                pooling: false,
+            };
+            let cl_engine = build_engine(CompilerKind::Cranelift, cl_tuning)?;
+            let cl_fp =
+                engine_fingerprint(&cl_engine, CompilerKind::Cranelift, cl_tuning, wopt_lvl);
+            let dir = w2a_root.join(&cl_fp);
+            std::fs::create_dir_all(&dir)?;
+            let wopt_bin = if effective_opts.aot_wasm_opt {
+                find_wasm_opt(effective_opts.wasm_opt.as_deref())
+            } else {
+                None
+            };
+            let mut pool = BgAotPool::spawn(
+                effective_opts.bg_threads,
+                Some(cl_engine),
+                wopt_bin,
+                wopt_lvl.map(str::to_string),
+            );
+            // Precompile the 1.4 MiB harness `.wasm` using a dedicated
+            // `parallel_compilation: true` Cranelift engine (~4x faster: ~125ms vs ~550ms!)
+            // while keeping identical `precompile_compatibility_hash`.
+            if let Some(hbytes) = harness_wasm_bytes {
+                let mode = if actual_mem32 { "m32" } else { "m64" };
+                if let Ok(key) = file_stat_key(&effective_opts.wasm_path) {
+                    let hdest = dir.join(format!("harness-{mode}-{key}.cwasm"));
+                    if !hdest.exists() {
+                        let mut par_tuning = cl_tuning;
+                        par_tuning.parallel_compilation = true;
+                        let par_engine = build_engine(CompilerKind::Cranelift, par_tuning)?;
+                        pool.spawn_parallel_harness(par_engine, hbytes, hdest);
+                    }
+                }
+            }
+            let idx_path = idx_filename.as_ref().map(|n| dir.join(n));
+            (Some(dir), Some(pool), idx_path, None)
+        } else if let Some(ref cdir) = cache_subdir {
+            let idx_path = idx_filename.as_ref().map(|n| cdir.join(n));
+            let pf = if effective_opts.prefetch_cache && effective_opts.mmap_cache {
+                idx_path
+                    .as_deref()
+                    .and_then(|p| AotPrefetcher::spawn(engine.clone(), cdir.clone(), p))
+            } else {
+                None
+            };
+            let pool = if effective_opts.bg_serialize {
+                let (threads, comp_eng, wopt_bin, wopt_s) = if effective_opts.aot_wasm_opt {
+                    (
+                        effective_opts.bg_threads,
+                        Some(engine.clone()),
+                        find_wasm_opt(effective_opts.wasm_opt.as_deref()),
+                        wopt_lvl.map(str::to_string),
+                    )
+                } else {
+                    (1, None, None, None)
+                };
+                Some(BgAotPool::spawn(threads, comp_eng, wopt_bin, wopt_s))
+            } else {
+                None
+            };
+            (None, pool, idx_path, pf)
+        } else {
+            (None, None, None, None)
+        };
+
     let jit_cfg = JitConfig {
         caps,
         strict: effective_opts.strict,
         is_mem32: actual_mem32,
         aot_cache_dir: cache_subdir,
         winch_to_aot_dir: winch_to_aot_subdir,
+        guest_idx_path,
         aot_wasm_opt: effective_opts.aot_wasm_opt,
         mmap_cache: effective_opts.mmap_cache,
         adaptive_cost: effective_opts.adaptive_cost,
@@ -415,7 +438,7 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
 
     let mut store = Store::new(
         &engine,
-        HostState::new(jit_cfg, bg_pool, effective_opts.quiet_guest),
+        HostState::new(jit_cfg, bg_pool, prefetcher, effective_opts.quiet_guest),
     );
     store.limiter(|s| &mut s.limits);
     store.data_mut().timing.harness_load_ns = harness_load_ns;
@@ -570,6 +593,7 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
         is_mem32: actual_mem32,
         aot_cache_dir: cache_subdir,
         winch_to_aot_dir: None,
+        guest_idx_path: None,
         aot_wasm_opt: false,
         mmap_cache: effective_opts.mmap_cache,
         adaptive_cost: effective_opts.adaptive_cost,
@@ -578,7 +602,7 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
 
     let mut store = Store::new(
         &engine,
-        HostState::new(jit_cfg, bg_pool, effective_opts.quiet_guest),
+        HostState::new(jit_cfg, bg_pool, None, effective_opts.quiet_guest),
     );
     store.limiter(|s| &mut s.limits);
     store.data_mut().timing.harness_load_ns = harness_load_ns;

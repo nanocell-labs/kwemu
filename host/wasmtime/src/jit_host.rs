@@ -8,11 +8,11 @@
 //! Supports Cranelift JIT, Winch FastJIT, and content-addressed AOT `.cwasm`
 //! disk caching (`<cache_dir>/<engine_fingerprint>/<sha256>.cwasm`).
 
-use crate::bg_aot::BgAotPool;
+use crate::bg_aot::{AotPrefetcher, BgAotPool};
 use crate::engine::atomic_write;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -56,6 +56,7 @@ pub struct JitConfig {
     pub is_mem32: bool,
     pub aot_cache_dir: Option<PathBuf>,
     pub winch_to_aot_dir: Option<PathBuf>,
+    pub guest_idx_path: Option<PathBuf>,
     pub aot_wasm_opt: bool,
     pub mmap_cache: bool,
     pub adaptive_cost: bool,
@@ -77,6 +78,9 @@ pub struct HostState {
     // JIT host state.
     pub jit_cfg: JitConfig,
     pub bg_pool: Option<BgAotPool>,
+    pub prefetcher: Option<AotPrefetcher>,
+    pub recorded_hashes: Vec<String>,
+    pub recorded_set: HashSet<String>,
     pub saved_slots: HashMap<u32, Ref>,
     pub jit_stats: JitStats,
     pub timing: TimingStats,
@@ -85,7 +89,12 @@ pub struct HostState {
 }
 
 impl HostState {
-    pub fn new(jit_cfg: JitConfig, bg_pool: Option<BgAotPool>, quiet_guest: bool) -> Self {
+    pub fn new(
+        jit_cfg: JitConfig,
+        bg_pool: Option<BgAotPool>,
+        prefetcher: Option<AotPrefetcher>,
+        quiet_guest: bool,
+    ) -> Self {
         Self {
             start_time: Instant::now(),
             quiet_guest,
@@ -97,6 +106,9 @@ impl HostState {
             compile_refuse: None,
             jit_cfg,
             bg_pool,
+            prefetcher,
+            recorded_hashes: Vec::new(),
+            recorded_set: HashSet::new(),
             saved_slots: HashMap::new(),
             jit_stats: JitStats::default(),
             timing: TimingStats::default(),
@@ -109,7 +121,16 @@ impl HostState {
         }
     }
 
+    pub fn record_hash(&mut self, hash: &str) {
+        if self.jit_cfg.guest_idx_path.is_some() && self.recorded_set.insert(hash.to_string()) {
+            self.recorded_hashes.push(hash.to_string());
+        }
+    }
+
     pub fn drain_bg_pool(&mut self) {
+        if let Some(ref mut pf) = self.prefetcher {
+            pf.stop_and_join();
+        }
         if let Some(ref mut pool) = self.bg_pool {
             let s = pool.drain();
             self.jit_stats.bg_aot_queued = s.queued;
@@ -117,6 +138,22 @@ impl HostState {
             self.jit_stats.bg_aot_cpu_ms = s.cpu_ns as f64 / 1e6;
             self.jit_stats.bg_aot_drain_wait_ms = s.drain_wait_ns as f64 / 1e6;
             self.timing.jit_serialize_ns += s.cpu_ns;
+        }
+        // Persist per-guest module manifest for next warm run's parallel prefetcher
+        // if we observed misses (or winch->aot) and have >= 4 modules.
+        if let Some(ref idx_path) = self.jit_cfg.guest_idx_path {
+            if self.recorded_hashes.len() >= 4
+                && (!idx_path.exists()
+                    || self.jit_stats.aot_cache_misses > 0
+                    || self.jit_cfg.winch_to_aot_dir.is_some())
+            {
+                let mut content = String::with_capacity(self.recorded_hashes.len() * 65);
+                for h in &self.recorded_hashes {
+                    content.push_str(h);
+                    content.push('\n');
+                }
+                let _ = atomic_write(idx_path, content.as_bytes());
+            }
         }
     }
 
@@ -265,7 +302,14 @@ fn handle_jit_compile(
             let cwasm_path = dir.join(format!("{hash}.cwasm"));
             let use_mmap = caller.data().jit_cfg.mmap_cache;
             let t_deser = Instant::now();
-            let loaded = if use_mmap {
+            let prefetched = caller
+                .data()
+                .prefetcher
+                .as_ref()
+                .and_then(|pf| pf.take(&hash));
+            let loaded = if prefetched.is_some() {
+                prefetched
+            } else if use_mmap {
                 // SAFETY: `.cwasm` files in our engine-fingerprinted cache directory
                 // are produced by this exact Wasmtime engine and written atomically.
                 unsafe { Module::deserialize_file(&engine, &cwasm_path) }.ok()
@@ -276,6 +320,7 @@ fn handle_jit_compile(
             } else {
                 None
             };
+            caller.data_mut().record_hash(&hash);
             if let Some(m) = loaded {
                 let dt = t_deser.elapsed().as_nanos() as u64;
                 caller.data_mut().timing.jit_deserialize_ns += dt;
@@ -571,6 +616,7 @@ fn compile_or_load_module(
     // Cranelift background pool with zero stall on the Winch thread.
     if let Some(winch_aot_dir) = caller.data().jit_cfg.winch_to_aot_dir.clone() {
         let hash = hex::encode(Sha256::digest(wasm_bytes));
+        caller.data_mut().record_hash(&hash);
         let dest = winch_aot_dir.join(format!("{hash}.cwasm"));
         let is_mem32 = caller.data().jit_cfg.is_mem32;
         if let Some(ref mut pool) = caller.data_mut().bg_pool {

@@ -650,11 +650,89 @@ pub fn beginRegion(e: *Emit, cpu: *Cpu, rg: *const jc.Region, use: Use) void {
     alu.beginRegion(e, cpu, rg);
 }
 
+/// Intra-cluster `single_dead` analysis for v2 clusters (mirrors `alu.beginRegion`):
+/// bit `t` is set iff member `t` is in cluster `cl`, kills NZCV before reading it
+/// or leaving (`memberKills.flags`), has exactly 1 incoming static edge across the
+/// entire region (from a strictly earlier member `p` in the same cluster `cl`),
+/// and cannot be reached by indirect branches (`BR`/`BLR`/`RET`) or `genericCall`.
+fn computeV2SingleDead(e: *Emit, cpu: *Cpu, rg: *const jc.Region, cl: u8) u16 {
+    if (rg.n < 2 or rg.n > jc.max_members) return 0;
+    var k: usize = 0;
+    for (0..rg.n) |m| if (rg.cl[m] == cl) {
+        k += 1;
+    };
+    if (k < 2) return 0;
+
+    var in_cnt: [jc.max_members]u8 = @splat(0);
+    var src_m: [jc.max_members]u8 = @splat(0);
+    var external: [jc.max_members]bool = @splat(false);
+
+    for (0..rg.n) |m| {
+        const blk = rg.block(m);
+        const all = ops(cpu, blk);
+        var u: usize = 0;
+        while (u < all.len and supported(all[u])) u += 1;
+        var pc = blk.pc;
+        for (all[0..u]) |o| {
+            // Non-RET indirect branches target all members; RET only targets call
+            // return sites (`branch.memberTail`), and a generic call's `regionSide`
+            // only targets `pc + 4`.
+            if (o.h == .blr or (o.h == .br and o.d == 0)) return 0;
+            if (o.h == .br and o.d != 0) {
+                for (0..rg.n) |t| if (t != m and branch.isCallReturnSite(rg.block(t))) {
+                    in_cnt[t] +|= 2;
+                };
+            } else if (family(o.h) == .none and mem.isGenericCall(e, o)) {
+                if (rg.memberAt(pc +% 4)) |t| if (t != m) {
+                    in_cnt[t] +|= 2;
+                };
+            }
+            switch (o.h) {
+                .bcond_x, .cbz_x, .tbz_x, .b, .bl, .goto => {
+                    if (rg.memberAt(o.imm)) |t| if (t != m) {
+                        in_cnt[t] +|= 1;
+                        if (rg.cl[m] == cl) src_m[t] = @intCast(m) else external[t] = true;
+                    };
+                },
+                .bcond, .cbz, .tbz => {
+                    if (o.imm != blk.pc) {
+                        if (rg.memberAt(o.imm)) |t| if (t != m) {
+                            in_cnt[t] +|= 1;
+                            if (rg.cl[m] == cl) src_m[t] = @intCast(m) else external[t] = true;
+                        };
+                    }
+                    if (rg.memberAt(blk.end_pc)) |t| if (t != m) {
+                        in_cnt[t] +|= 1;
+                        if (rg.cl[m] == cl) src_m[t] = @intCast(m) else external[t] = true;
+                    };
+                },
+                else => {},
+            }
+            pc = nextPc(o, pc);
+        }
+    }
+
+    var mask: u16 = 0;
+    for (0..rg.n) |t| {
+        if (rg.cl[t] != cl or in_cnt[t] != 1 or external[t]) continue;
+        const p = src_m[t];
+        if (rg.pos[p] >= rg.pos[t]) continue;
+        const blk = rg.block(t);
+        const all = ops(cpu, blk);
+        var u: usize = 0;
+        while (u < all.len and supported(all[u])) u += 1;
+        if (memberKills(all[0..u]).flags) {
+            mask |= @as(u16, 1) << @intCast(t);
+        }
+    }
+    return mask;
+}
+
 pub fn beginCheckedEntry(e: *Emit, m: usize) void {
     e.x.stale = false;
     e.x.dw_written = 0;
     vec.beginMember(e);
-    if (!e.v2 and m < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(m))) != 0) {
+    if (m < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(m))) != 0) {
         alu.restoreState(e, e.x.alu_rg.saved[m]);
     } else {
         alu.exactNow(e);
@@ -665,7 +743,7 @@ pub fn syncToMember(e: *Emit, t: usize) void {
     syncDw(e);
     vec.sync(e);
     if (e.x.stale) reload(e);
-    if (!e.v2 and t < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(t))) != 0) {
+    if (t < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(t))) != 0) {
         e.x.alu_rg.saved[t] = alu.saveState(e);
     } else {
         alu.sync(e);
@@ -955,6 +1033,7 @@ pub fn locals(e: *Emit, region: bool) void {
             e.x.d_only = sc.d_only;
             e.x.s_only = sc.s_only;
             e.x.dw_written = 0;
+            e.x.alu_rg.single_dead = computeV2SingleDead(e, c_cpu, rg, cl);
             break :blk cl;
         } else null;
         for (0..rg.n) |m| {

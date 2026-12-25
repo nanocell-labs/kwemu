@@ -101,8 +101,8 @@ fn isCommutative(op: Op) bool {
 fn isGvnEligible(op: Op) bool {
     return switch (op) {
         .k32, .k64,
-        .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .eqz32, .cmp32, .sel32,
-        .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .eqz64, .cmp64, .sel64,
+        .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .ctz32, .eqz32, .cmp32, .sel32,
+        .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .ctz64, .eqz64, .cmp64, .sel64,
         .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64, .rev1 => true,
         else => false,
     };
@@ -167,13 +167,29 @@ fn evalCmp64(cc: Cmp, a: u64, b: u64) i32 {
 ///    `and64(x, 0xffffffff)` when `zmask[x] <= 0xffffffff`.
 ///  - Narrows `and64(bin64(a, b), 0xffffffff)` (and `wrap32(bin64(a, b))`) to
 ///    native `i32` ops so chains of A64 W-register arithmetic stay in `i32`.
+inline fn canMutateConst(buf: *const IrBuf, v: Val) bool {
+    if (v == no_val or buf.uses[v] != 1) return false;
+    const op = buf.insts[v].op;
+    return op == .k64 or op == .k32;
+}
+
 fn forward(buf: *IrBuf) void {
     const n: usize = buf.len;
     // Reuse `buf.loc` as the alias map during the forward pass (zero extra stack!).
+    // Pre-count references into `buf.uses` (overwritten by `backward`) so we can
+    // safely mutate single-use k64/k32 operands in place while preserving dominance.
     const alias = &buf.loc;
     for (0..n) |i| {
         alias[i] = @intCast(i);
         buf.zmask[i] = u64_all;
+        buf.uses[i] = 0;
+    }
+    for (0..n) |i| {
+        const inst = buf.insts[i];
+        if (inst.fl.dead or inst.op == .nop) continue;
+        if (IrBuf.hasA(inst.op) and inst.a != no_val) buf.uses[inst.a] +|= 1;
+        if (IrBuf.hasB(inst.op) and inst.b != no_val) buf.uses[inst.b] +|= 1;
+        if (IrBuf.hasC(inst.op) and inst.c != no_val) buf.uses[inst.c] +|= 1;
     }
 
     for (0..n) |i| {
@@ -181,9 +197,27 @@ fn forward(buf: *IrBuf) void {
         if (inst.fl.dead or inst.op == .nop) continue;
 
         // 1. Follow aliases for operand inputs.
-        if (IrBuf.hasA(inst.op) and inst.a != no_val) inst.a = alias[inst.a];
-        if (IrBuf.hasB(inst.op) and inst.b != no_val) inst.b = alias[inst.b];
-        if (IrBuf.hasC(inst.op) and inst.c != no_val) inst.c = alias[inst.c];
+        if (IrBuf.hasA(inst.op) and inst.a != no_val) {
+            const na = alias[inst.a];
+            if (na != inst.a) {
+                buf.uses[na] +|= 1;
+                inst.a = na;
+            }
+        }
+        if (IrBuf.hasB(inst.op) and inst.b != no_val) {
+            const nb = alias[inst.b];
+            if (nb != inst.b) {
+                buf.uses[nb] +|= 1;
+                inst.b = nb;
+            }
+        }
+        if (IrBuf.hasC(inst.op) and inst.c != no_val) {
+            const nc = alias[inst.c];
+            if (nc != inst.c) {
+                buf.uses[nc] +|= 1;
+                inst.c = nc;
+            }
+        }
 
         // Canonicalize commutative binary ops so constants land in `b` and GVN matches `a op b == b op a`.
         if (isCommutative(inst.op)) {
@@ -225,16 +259,24 @@ fn forward(buf: *IrBuf) void {
                     // wrap32(and64(x, m)) when m has all low 32 bits set -> wrap32(x)
                     // wrap32(or64/xor64/add64/sub64(x, k)) when low 32 bits of k are 0 -> wrap32(x)
                     // wrap32(sext32_64(x)) -> wrap32(x)
+                    const orig_a = inst.a;
                     if (src.op == .and64) {
                         if (buf.constVal(src.b)) |m| {
-                            if ((m & u32_mask) == u32_mask) inst.a = src.a;
+                            if ((m & u32_mask) == u32_mask) {
+                                inst.a = src.a;
+                                buf.uses[inst.a] +|= 1;
+                            }
                         }
                     } else if (src.op == .or64 or src.op == .xor64 or src.op == .add64 or src.op == .sub64) {
                         if (buf.constVal(src.b)) |k| {
-                            if ((k & u32_mask) == 0) inst.a = src.a;
+                            if ((k & u32_mask) == 0) {
+                                inst.a = src.a;
+                                buf.uses[inst.a] +|= 1;
+                            }
                         }
                     } else if (src.op == .sext32_64) {
                         inst.a = src.a;
+                        buf.uses[inst.a] +|= 1;
                     }
                     const s2 = buf.insts[inst.a];
                     if (s2.op == .zext32 or s2.op == .sext32) {
@@ -242,6 +284,49 @@ fn forward(buf: *IrBuf) void {
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[s2.a];
                         continue;
+                    }
+                    // Narrow wrap32(bin64(ext32(x), ext32(y) or k64)) -> bin32!
+                    if (s2.op == .add64 or s2.op == .sub64 or s2.op == .mul64 or s2.op == .and64 or s2.op == .or64 or s2.op == .xor64) {
+                        const narrow_op: Op = switch (s2.op) {
+                            .add64 => .add32,
+                            .sub64 => .sub32,
+                            .mul64 => .mul32,
+                            .and64 => .and32,
+                            .or64 => .or32,
+                            .xor64 => .xor32,
+                            else => unreachable,
+                        };
+                        const sa = buf.insts[s2.a];
+                        const sb = buf.insts[s2.b];
+                        if ((sa.op == .zext32 or sa.op == .sext32) and (sb.op == .zext32 or sb.op == .sext32)) {
+                            inst.op = narrow_op;
+                            inst.a = sa.a;
+                            inst.b = sb.a;
+                            buf.uses[inst.a] +|= 1;
+                            buf.uses[inst.b] +|= 1;
+                            buf.zmask[i] = switch (narrow_op) {
+                                .and32 => (buf.zmask[inst.a] & buf.zmask[inst.b]) & u32_mask,
+                                .or32, .xor32 => (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask,
+                                else => u32_mask,
+                            };
+                            continue;
+                        }
+                        if (inst.a == orig_a and (sa.op == .zext32 or sa.op == .sext32) and buf.uses[inst.a] == 1 and canMutateConst(buf, s2.b)) {
+                            if (buf.constVal(s2.b)) |kv| {
+                                buf.insts[inst.a].op = .nop;
+                                setK32(buf, s2.b, @truncate(kv));
+                                inst.op = narrow_op;
+                                inst.a = sa.a;
+                                inst.b = s2.b;
+                                buf.uses[inst.a] +|= 1;
+                                buf.zmask[i] = switch (narrow_op) {
+                                    .and32 => (buf.zmask[inst.a] & buf.zmask[inst.b]) & u32_mask,
+                                    .or32, .xor32 => (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask,
+                                    else => u32_mask,
+                                };
+                                continue;
+                            }
+                        }
                     }
                     buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
                 }
@@ -363,6 +448,9 @@ fn forward(buf: *IrBuf) void {
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[src.a];
                                 continue;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                setK64(buf, inst.b, comb);
+                                inst.a = src.a;
                             }
                         }
                     }
@@ -387,12 +475,29 @@ fn forward(buf: *IrBuf) void {
                     const src = buf.insts[inst.a];
                     if (src.op == .add64 or src.op == .sub64) {
                         if (buf.constVal(src.b)) |k1| {
-                            const comb = if (src.op == .add64) k1 -% kb.? else (0 -% k1) -% kb.?;
-                            if (comb == 0) {
-                                alias[i] = src.a;
-                                inst.op = .nop;
-                                buf.zmask[i] = buf.zmask[src.a];
-                                continue;
+                            if (src.op == .add64) {
+                                const comb = k1 -% kb.?;
+                                if (comb == 0) {
+                                    alias[i] = src.a;
+                                    inst.op = .nop;
+                                    buf.zmask[i] = buf.zmask[src.a];
+                                    continue;
+                                } else if (canMutateConst(buf, inst.b)) {
+                                    inst.op = .add64;
+                                    setK64(buf, inst.b, comb);
+                                    inst.a = src.a;
+                                }
+                            } else {
+                                const comb = k1 +% kb.?;
+                                if (comb == 0) {
+                                    alias[i] = src.a;
+                                    inst.op = .nop;
+                                    buf.zmask[i] = buf.zmask[src.a];
+                                    continue;
+                                } else if (canMutateConst(buf, inst.b)) {
+                                    setK64(buf, inst.b, comb);
+                                    inst.a = src.a;
+                                }
                             }
                         }
                     }
@@ -411,6 +516,13 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a];
+                    continue;
+                }
+                if (kb != null and kb.? > 1 and (kb.? & (kb.? - 1)) == 0 and canMutateConst(buf, inst.b)) {
+                    const sh: u6 = @intCast(@ctz(kb.?));
+                    inst.op = .shl64;
+                    setK64(buf, inst.b, sh);
+                    buf.zmask[i] = buf.zmask[inst.a] << sh;
                     continue;
                 }
             },
@@ -456,16 +568,28 @@ fn forward(buf: *IrBuf) void {
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[src.a];
                                 continue;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                setK64(buf, inst.b, m);
+                                inst.a = src.a;
                             }
                         }
                     }
                 }
-                buf.zmask[i] = buf.zmask[inst.a] & buf.zmask[inst.b];
+                const zm = buf.zmask[inst.a] & buf.zmask[inst.b];
+                if (zm == 0) {
+                    setK64(buf, i, 0);
+                    continue;
+                }
+                buf.zmask[i] = zm;
                 continue;
             },
             .or64 => {
                 if (ka != null and kb != null) {
                     setK64(buf, i, ka.? | kb.?);
+                    continue;
+                }
+                if ((ka != null and ka.? == u64_all) or (kb != null and kb.? == u64_all)) {
+                    setK64(buf, i, u64_all);
                     continue;
                 }
                 if (kb != null and kb.? == 0) {
@@ -486,6 +610,15 @@ fn forward(buf: *IrBuf) void {
                     buf.zmask[i] = buf.zmask[inst.a];
                     continue;
                 }
+                if (kb != null and canMutateConst(buf, inst.b)) {
+                    const src = buf.insts[inst.a];
+                    if (src.op == .or64) {
+                        if (buf.constVal(src.b)) |k1| {
+                            setK64(buf, inst.b, k1 | kb.?);
+                            inst.a = src.a;
+                        }
+                    }
+                }
                 buf.zmask[i] = buf.zmask[inst.a] | buf.zmask[inst.b];
                 continue;
             },
@@ -504,6 +637,23 @@ fn forward(buf: *IrBuf) void {
                     setK64(buf, i, 0);
                     continue;
                 }
+                if (kb != null) {
+                    const src = buf.insts[inst.a];
+                    if (src.op == .xor64) {
+                        if (buf.constVal(src.b)) |k1| {
+                            const m = k1 ^ kb.?;
+                            if (m == 0) {
+                                alias[i] = src.a;
+                                inst.op = .nop;
+                                buf.zmask[i] = buf.zmask[src.a];
+                                continue;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                setK64(buf, inst.b, m);
+                                inst.a = src.a;
+                            }
+                        }
+                    }
+                }
                 buf.zmask[i] = buf.zmask[inst.a] | buf.zmask[inst.b];
                 continue;
             },
@@ -513,14 +663,37 @@ fn forward(buf: *IrBuf) void {
                     continue;
                 }
                 if (kb != null) {
-                    const sh: u6 = @intCast(kb.? & 63);
+                    var sh: u6 = @intCast(kb.? & 63);
                     if (sh == 0) {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a];
                         continue;
                     }
-                    buf.zmask[i] = buf.zmask[inst.a] << sh;
+                    const src = buf.insts[inst.a];
+                    if (src.op == .shl64) {
+                        if (buf.constVal(src.b)) |k1| {
+                            const tot: u32 = @as(u32, @intCast(k1 & 63)) + sh;
+                            if (tot >= 64) {
+                                setK64(buf, i, 0);
+                                continue;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                sh = @intCast(tot);
+                                setK64(buf, inst.b, sh);
+                                inst.a = src.a;
+                            }
+                        }
+                    }
+                    const zm = buf.zmask[inst.a] << sh;
+                    if (zm == 0) {
+                        setK64(buf, i, 0);
+                        continue;
+                    }
+                    buf.zmask[i] = zm;
+                    continue;
+                }
+                if (ka != null and ka.? == 0) {
+                    setK64(buf, i, 0);
                     continue;
                 }
             },
@@ -530,14 +703,55 @@ fn forward(buf: *IrBuf) void {
                     continue;
                 }
                 if (kb != null) {
-                    const sh: u6 = @intCast(kb.? & 63);
+                    var sh: u6 = @intCast(kb.? & 63);
                     if (sh == 0) {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a];
                         continue;
                     }
-                    buf.zmask[i] = buf.zmask[inst.a] >> sh;
+                    const src = buf.insts[inst.a];
+                    if (src.op == .shr_u64) {
+                        if (buf.constVal(src.b)) |k1| {
+                            const tot: u32 = @as(u32, @intCast(k1 & 63)) + sh;
+                            if (tot >= 64) {
+                                setK64(buf, i, 0);
+                                continue;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                sh = @intCast(tot);
+                                setK64(buf, inst.b, sh);
+                                inst.a = src.a;
+                            }
+                        }
+                    } else if (src.op == .shl64) {
+                        if (buf.constVal(src.b)) |k1| {
+                            if ((k1 & 63) == sh) {
+                                const mask = u64_all >> sh;
+                                if ((buf.zmask[src.a] & ~mask) == 0) {
+                                    alias[i] = src.a;
+                                    inst.op = .nop;
+                                    buf.zmask[i] = buf.zmask[src.a];
+                                    continue;
+                                } else if (canMutateConst(buf, inst.b)) {
+                                    inst.op = .and64;
+                                    inst.a = src.a;
+                                    setK64(buf, inst.b, mask);
+                                    buf.zmask[i] = buf.zmask[src.a] & mask;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    const zm = buf.zmask[inst.a] >> sh;
+                    if (zm == 0) {
+                        setK64(buf, i, 0);
+                        continue;
+                    }
+                    buf.zmask[i] = zm;
+                    continue;
+                }
+                if (ka != null and ka.? == 0) {
+                    setK64(buf, i, 0);
                     continue;
                 }
             },
@@ -601,6 +815,9 @@ fn forward(buf: *IrBuf) void {
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[src.a] & u32_mask;
                                 continue;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                setK32(buf, inst.b, comb);
+                                inst.a = src.a;
                             }
                         }
                     }
@@ -627,12 +844,29 @@ fn forward(buf: *IrBuf) void {
                     const src = buf.insts[inst.a];
                     if (src.op == .add32 or src.op == .sub32) {
                         if (buf.constVal(src.b)) |k1| {
-                            const comb: u32 = if (src.op == .add32) @as(u32, @truncate(k1)) -% @as(u32, @truncate(kb.?)) else (0 -% @as(u32, @truncate(k1))) -% @as(u32, @truncate(kb.?));
-                            if (comb == 0) {
-                                alias[i] = src.a;
-                                inst.op = .nop;
-                                buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                continue;
+                            if (src.op == .add32) {
+                                const comb: u32 = @as(u32, @truncate(k1)) -% @as(u32, @truncate(kb.?));
+                                if (comb == 0) {
+                                    alias[i] = src.a;
+                                    inst.op = .nop;
+                                    buf.zmask[i] = buf.zmask[src.a] & u32_mask;
+                                    continue;
+                                } else if (canMutateConst(buf, inst.b)) {
+                                    inst.op = .add32;
+                                    setK32(buf, inst.b, comb);
+                                    inst.a = src.a;
+                                }
+                            } else {
+                                const comb: u32 = @as(u32, @truncate(k1)) +% @as(u32, @truncate(kb.?));
+                                if (comb == 0) {
+                                    alias[i] = src.a;
+                                    inst.op = .nop;
+                                    buf.zmask[i] = buf.zmask[src.a] & u32_mask;
+                                    continue;
+                                } else if (canMutateConst(buf, inst.b)) {
+                                    setK32(buf, inst.b, comb);
+                                    inst.a = src.a;
+                                }
                             }
                         }
                     }
@@ -654,6 +888,16 @@ fn forward(buf: *IrBuf) void {
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
                     continue;
+                }
+                if (kb != null and canMutateConst(buf, inst.b)) {
+                    const kv: u32 = @truncate(kb.?);
+                    if (kv > 1 and (kv & (kv - 1)) == 0) {
+                        const sh: u5 = @intCast(@ctz(kv));
+                        inst.op = .shl32;
+                        setK32(buf, inst.b, sh);
+                        buf.zmask[i] = (@as(u32, @truncate(buf.zmask[inst.a])) << sh);
+                        continue;
+                    }
                 }
                 buf.zmask[i] = u32_mask;
                 continue;
@@ -693,16 +937,28 @@ fn forward(buf: *IrBuf) void {
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[src.a] & u32_mask;
                                 continue;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                setK32(buf, inst.b, m);
+                                inst.a = src.a;
                             }
                         }
                     }
                 }
-                buf.zmask[i] = (buf.zmask[inst.a] & buf.zmask[inst.b]) & u32_mask;
+                const zm = (buf.zmask[inst.a] & buf.zmask[inst.b]) & u32_mask;
+                if (zm == 0) {
+                    setK32(buf, i, 0);
+                    continue;
+                }
+                buf.zmask[i] = zm;
                 continue;
             },
             .or32 => {
                 if (ka != null and kb != null) {
                     setK32(buf, i, @as(u32, @truncate(ka.?)) | @as(u32, @truncate(kb.?)));
+                    continue;
+                }
+                if ((ka != null and @as(u32, @truncate(ka.?)) == 0xffff_ffff) or (kb != null and @as(u32, @truncate(kb.?)) == 0xffff_ffff)) {
+                    setK32(buf, i, 0xffff_ffff);
                     continue;
                 }
                 if (kb != null and @as(u32, @truncate(kb.?)) == 0) {
@@ -716,6 +972,15 @@ fn forward(buf: *IrBuf) void {
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
                     continue;
+                }
+                if (kb != null and canMutateConst(buf, inst.b)) {
+                    const src = buf.insts[inst.a];
+                    if (src.op == .or32) {
+                        if (buf.constVal(src.b)) |k1| {
+                            setK32(buf, inst.b, @as(u32, @truncate(k1)) | @as(u32, @truncate(kb.?)));
+                            inst.a = src.a;
+                        }
+                    }
                 }
                 buf.zmask[i] = (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask;
                 continue;
@@ -735,6 +1000,23 @@ fn forward(buf: *IrBuf) void {
                     setK32(buf, i, 0);
                     continue;
                 }
+                if (kb != null) {
+                    const src = buf.insts[inst.a];
+                    if (src.op == .xor32) {
+                        if (buf.constVal(src.b)) |k1| {
+                            const m: u32 = @as(u32, @truncate(k1)) ^ @as(u32, @truncate(kb.?));
+                            if (m == 0) {
+                                alias[i] = src.a;
+                                inst.op = .nop;
+                                buf.zmask[i] = buf.zmask[src.a] & u32_mask;
+                                continue;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                setK32(buf, inst.b, m);
+                                inst.a = src.a;
+                            }
+                        }
+                    }
+                }
                 buf.zmask[i] = (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask;
                 continue;
             },
@@ -744,14 +1026,37 @@ fn forward(buf: *IrBuf) void {
                     continue;
                 }
                 if (kb != null) {
-                    const sh: u5 = @intCast(kb.? & 31);
+                    var sh: u5 = @intCast(kb.? & 31);
                     if (sh == 0) {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
                         continue;
                     }
-                    buf.zmask[i] = (@as(u32, @truncate(buf.zmask[inst.a])) << sh);
+                    const src = buf.insts[inst.a];
+                    if (src.op == .shl32) {
+                        if (buf.constVal(src.b)) |k1| {
+                            const tot: u32 = @as(u32, @intCast(k1 & 31)) + sh;
+                            if (tot >= 32) {
+                                setK32(buf, i, 0);
+                                continue;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                sh = @intCast(tot);
+                                setK32(buf, inst.b, sh);
+                                inst.a = src.a;
+                            }
+                        }
+                    }
+                    const zm: u32 = (@as(u32, @truncate(buf.zmask[inst.a])) << sh);
+                    if (zm == 0) {
+                        setK32(buf, i, 0);
+                        continue;
+                    }
+                    buf.zmask[i] = zm;
+                    continue;
+                }
+                if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
+                    setK32(buf, i, 0);
                     continue;
                 }
                 buf.zmask[i] = u32_mask;
@@ -763,14 +1068,55 @@ fn forward(buf: *IrBuf) void {
                     continue;
                 }
                 if (kb != null) {
-                    const sh: u5 = @intCast(kb.? & 31);
+                    var sh: u5 = @intCast(kb.? & 31);
                     if (sh == 0) {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
                         continue;
                     }
-                    buf.zmask[i] = (@as(u32, @truncate(buf.zmask[inst.a])) >> sh);
+                    const src = buf.insts[inst.a];
+                    if (src.op == .shr_u32) {
+                        if (buf.constVal(src.b)) |k1| {
+                            const tot: u32 = @as(u32, @intCast(k1 & 31)) + sh;
+                            if (tot >= 32) {
+                                setK32(buf, i, 0);
+                                continue;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                sh = @intCast(tot);
+                                setK32(buf, inst.b, sh);
+                                inst.a = src.a;
+                            }
+                        }
+                    } else if (src.op == .shl32) {
+                        if (buf.constVal(src.b)) |k1| {
+                            if ((k1 & 31) == sh) {
+                                const mask: u32 = @as(u32, 0xffff_ffff) >> sh;
+                                if (((buf.zmask[src.a] & u32_mask) & ~@as(u64, mask)) == 0) {
+                                    alias[i] = src.a;
+                                    inst.op = .nop;
+                                    buf.zmask[i] = buf.zmask[src.a] & u32_mask;
+                                    continue;
+                                } else if (canMutateConst(buf, inst.b)) {
+                                    inst.op = .and32;
+                                    inst.a = src.a;
+                                    setK32(buf, inst.b, mask);
+                                    buf.zmask[i] = buf.zmask[src.a] & mask;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    const zm: u32 = (@as(u32, @truncate(buf.zmask[inst.a])) >> sh);
+                    if (zm == 0) {
+                        setK32(buf, i, 0);
+                        continue;
+                    }
+                    buf.zmask[i] = zm;
+                    continue;
+                }
+                if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
+                    setK32(buf, i, 0);
                     continue;
                 }
                 buf.zmask[i] = u32_mask;
@@ -813,11 +1159,45 @@ fn forward(buf: *IrBuf) void {
                 buf.zmask[i] = u32_mask;
                 continue;
             },
-            .clz32, .udiv32, .sdiv32 => {
+            .udiv32, .sdiv32 => {
                 buf.zmask[i] = u32_mask;
                 continue;
             },
+            .clz32 => {
+                if (ka) |v| {
+                    setK32(buf, i, @clz(@as(u32, @truncate(v))));
+                    continue;
+                }
+                buf.zmask[i] = 0x3f;
+                continue;
+            },
+            .ctz32 => {
+                if (ka) |v| {
+                    setK32(buf, i, @ctz(@as(u32, @truncate(v))));
+                    continue;
+                }
+                buf.zmask[i] = 0x3f;
+                continue;
+            },
             .clz64 => {
+                if (ka) |v| {
+                    setK64(buf, i, @clz(v));
+                    continue;
+                }
+                // AArch64 `RBIT Xd, Xn; CLZ Xm, Xd` -> single native Wasm `i64.ctz`!
+                const src = buf.insts[inst.a];
+                if (src.op == .rev1 and src.aux == 0 and !src.fl.w32) {
+                    inst.op = .ctz64;
+                    inst.a = src.a;
+                }
+                buf.zmask[i] = 0x7f;
+                continue;
+            },
+            .ctz64 => {
+                if (ka) |v| {
+                    setK64(buf, i, @ctz(v));
+                    continue;
+                }
                 buf.zmask[i] = 0x7f;
                 continue;
             },
@@ -911,7 +1291,7 @@ fn forward(buf: *IrBuf) void {
                     buf.zmask[i] = 1;
                     continue;
                 }
-                // cmp64(eq/ne/unsigned, zext32(a), zext32(b)) -> cmp32(cc, a, b)
+                // cmp64(eq/ne/unsigned, zext32(a), zext32(b) or k64<=u32_mask) -> cmp32
                 const sb = buf.insts[inst.b];
                 if (sa.op == .zext32 and sb.op == .zext32) {
                     switch (cc) {
@@ -919,6 +1299,15 @@ fn forward(buf: *IrBuf) void {
                             inst.op = .cmp32;
                             inst.a = sa.a;
                             inst.b = sb.a;
+                        },
+                        else => {},
+                    }
+                } else if (sa.op == .zext32 and kb != null and kb.? <= u32_mask and canMutateConst(buf, inst.b)) {
+                    switch (cc) {
+                        .eq, .ne, .lt_u, .le_u, .gt_u, .ge_u => {
+                            setK32(buf, inst.b, @truncate(kb.?));
+                            inst.op = .cmp32;
+                            inst.a = sa.a;
                         },
                         else => {},
                     }
@@ -930,6 +1319,18 @@ fn forward(buf: *IrBuf) void {
                             inst.b = sb.a;
                         },
                         else => {},
+                    }
+                } else if (sa.op == .sext32 and kb != null and canMutateConst(buf, inst.b)) {
+                    const ks: i64 = @bitCast(kb.?);
+                    if (ks >= std.math.minInt(i32) and ks <= std.math.maxInt(i32)) {
+                        switch (cc) {
+                            .eq, .ne, .lt_s, .le_s, .gt_s, .ge_s => {
+                                setK32(buf, inst.b, @truncate(kb.?));
+                                inst.op = .cmp32;
+                                inst.a = sa.a;
+                            },
+                            else => {},
+                        }
                     }
                 }
                 buf.zmask[i] = 1;
@@ -1363,7 +1764,7 @@ pub fn verify(buf: *const IrBuf, after_opt: bool) void {
                 std.debug.assert(inst.ty == .i32);
                 std.debug.assert(buf.insts[inst.a].ty == .i32 and buf.insts[inst.b].ty == .i32);
             },
-            .clz32, .eqz32 => {
+            .clz32, .ctz32, .eqz32 => {
                 std.debug.assert(inst.ty == .i32);
                 std.debug.assert(buf.insts[inst.a].ty == .i32);
             },
@@ -1379,7 +1780,7 @@ pub fn verify(buf: *const IrBuf, after_opt: bool) void {
                 std.debug.assert(inst.ty == .i64);
                 std.debug.assert(buf.insts[inst.a].ty == .i64 and buf.insts[inst.b].ty == .i64);
             },
-            .clz64, .rev1, .sext8_64, .sext16_64, .sext32_64 => {
+            .clz64, .ctz64, .rev1, .sext8_64, .sext16_64, .sext32_64 => {
                 std.debug.assert(inst.ty == .i64);
                 std.debug.assert(buf.insts[inst.a].ty == .i64);
             },
@@ -1507,4 +1908,59 @@ test "a64 jit ir opt: treeification hazard across set_x for lazy flags" {
 
     run(&buf);
     try std.testing.expect(!buf.insts[x5].fl.tree);
+}
+
+test "a64 jit ir opt: v3 chained const folds, shift-mask, mul->shl, cmp32, wrap32, and rbit+clz->ctz" {
+    var buf: IrBuf = .{};
+    buf.reset();
+    const x0 = buf.getX(0);
+    const w0 = buf.un(.wrap32, .i32, x0);
+
+    // 1. Chained add64: (x0 + 10) + 22 -> x0 + 32
+    const a1 = buf.bin(.add64, .i64, x0, buf.k64(10));
+    const a2 = buf.bin(.add64, .i64, a1, buf.k64(22));
+    _ = buf.setX(1, a2);
+
+    // 2. Shift pair -> mask: (x0 << 48) >>u 48 -> x0 & 0xffff
+    const sh1 = buf.bin(.shl64, .i64, x0, buf.k64(48));
+    const sh2 = buf.bin(.shr_u64, .i64, sh1, buf.k64(48));
+    _ = buf.setX(2, sh2);
+
+    // 3. mul64 by power of 2 -> shl64
+    const m1 = buf.bin(.mul64, .i64, x0, buf.k64(8));
+    _ = buf.setX(3, m1);
+
+    // 4. cmp64(lt_u, zext32(w0), 100) -> cmp32(lt_u, w0, 100)
+    const zx = buf.un(.zext32, .i64, w0);
+    const cmp = buf.cmp64(.lt_u, zx, buf.k64(100));
+    _ = buf.setX(4, buf.un(.zext32, .i64, cmp));
+
+    // 5. wrap32(add64(zext32(w0), 7)) -> add32(w0, 7)
+    const zx2 = buf.un(.zext32, .i64, w0);
+    const add64_w = buf.bin(.add64, .i64, zx2, buf.k64(7));
+    const wr = buf.un(.wrap32, .i32, add64_w);
+    _ = buf.setX(5, buf.un(.zext32, .i64, wr));
+
+    // 6. clz64(rev1(aux=0, !w32, x0)) -> ctz64(x0)
+    const rb = buf.append(.{ .op = .rev1, .ty = .i64, .aux = 0, .a = x0 });
+    const cz = buf.un(.clz64, .i64, rb);
+    _ = buf.setX(6, cz);
+
+    run(&buf);
+
+    try std.testing.expectEqual(Op.add64, buf.insts[a2].op);
+    try std.testing.expectEqual(@as(?u64, 32), buf.constVal(buf.insts[a2].b));
+    try std.testing.expect(buf.insts[a1].fl.dead);
+
+    try std.testing.expectEqual(Op.and64, buf.insts[sh2].op);
+    try std.testing.expectEqual(@as(?u64, 0xffff), buf.constVal(buf.insts[sh2].b));
+    try std.testing.expect(buf.insts[sh1].fl.dead);
+
+    try std.testing.expectEqual(Op.shl64, buf.insts[m1].op);
+    try std.testing.expectEqual(@as(?u64, 3), buf.constVal(buf.insts[m1].b));
+
+    try std.testing.expectEqual(Op.cmp32, buf.insts[cmp].op);
+    try std.testing.expectEqual(Op.add32, buf.insts[wr].op);
+    try std.testing.expectEqual(Op.ctz64, buf.insts[cz].op);
+    try std.testing.expect(buf.insts[rb].fl.dead);
 }

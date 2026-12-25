@@ -12,10 +12,10 @@
 //!   worker threads while Winch executes the guest with zero stall.
 
 use crate::engine::atomic_write;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -45,6 +45,7 @@ pub struct BgAotSummary {
 pub struct BgAotPool {
     tx: Option<mpsc::Sender<BgJob>>,
     handles: Vec<JoinHandle<()>>,
+    harness_handle: Option<JoinHandle<()>>,
     seen_dests: HashSet<PathBuf>,
     queued: u64,
     compiled: Arc<AtomicU64>,
@@ -151,6 +152,7 @@ impl BgAotPool {
         Self {
             tx: Some(tx),
             handles,
+            harness_handle: None,
             seen_dests: HashSet::new(),
             queued: 0,
             compiled,
@@ -158,6 +160,27 @@ impl BgAotPool {
             drained: false,
             drain_wait_ns: 0,
         }
+    }
+
+    /// Precompile the 1.4 MiB harness `.wasm` on a dedicated `parallel_compilation(true)`
+    /// Cranelift engine in the background so short `<500ms` `--winch-to-aot` runs finish
+    /// harness precompilation ~4x faster (~125ms instead of ~550ms) with near-zero drain wait.
+    pub fn spawn_parallel_harness(&mut self, harness_engine: Engine, wasm_bytes: Vec<u8>, dest: PathBuf) {
+        if !self.seen_dests.insert(dest.clone()) || dest.exists() {
+            return;
+        }
+        self.queued += 1;
+        let compiled = Arc::clone(&self.compiled);
+        let cpu_ns = Arc::clone(&self.cpu_ns);
+        self.harness_handle = Some(thread::spawn(move || {
+            let t0 = Instant::now();
+            if let Ok(cwasm) = harness_engine.precompile_module(&wasm_bytes) {
+                if atomic_write(&dest, &cwasm).is_ok() {
+                    compiled.fetch_add(1, Ordering::Relaxed);
+                    cpu_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+            }
+        }));
     }
 
     pub fn enqueue_serialize(&mut self, module: Module, dest: PathBuf) {
@@ -204,6 +227,9 @@ impl BgAotPool {
             self.drained = true;
             let t0 = Instant::now();
             self.tx.take();
+            if let Some(h) = self.harness_handle.take() {
+                let _ = h.join();
+            }
             for h in self.handles.drain(..) {
                 let _ = h.join();
             }
@@ -221,6 +247,87 @@ impl BgAotPool {
 impl Drop for BgAotPool {
     fn drop(&mut self) {
         self.drain();
+    }
+}
+
+/// Parallel background `.cwasm` prefetcher for warm AOT runs.
+/// Reads a per-guest `.idx` manifest (written on cold runs in execution order)
+/// and pre-deserializes `.cwasm` files on background threads while the guest
+/// starts up, turning per-module `Module::deserialize_file` (~27 us) into an
+/// `O(1)` in-memory `HashMap` hit (~0.2 us).
+pub struct AotPrefetcher {
+    map: Arc<Mutex<HashMap<String, Module>>>,
+    stop: Arc<AtomicBool>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl AotPrefetcher {
+    pub fn spawn(engine: Engine, cache_dir: PathBuf, idx_path: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(idx_path).ok()?;
+        let hashes: Vec<String> = text
+            .lines()
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_string)
+            .collect();
+        if hashes.len() < 4 {
+            return None;
+        }
+
+        let num_threads = (hashes.len() / 8).clamp(1, 4);
+        let hashes = Arc::new(hashes);
+        let next_idx = Arc::new(AtomicUsize::new(0));
+        let map = Arc::new(Mutex::new(HashMap::with_capacity(hashes.len())));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut handles = Vec::with_capacity(num_threads);
+        for _ in 0..num_threads {
+            let engine = engine.clone();
+            let dir = cache_dir.clone();
+            let hashes = Arc::clone(&hashes);
+            let next_idx = Arc::clone(&next_idx);
+            let map = Arc::clone(&map);
+            let stop = Arc::clone(&stop);
+            handles.push(thread::spawn(move || {
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= hashes.len() {
+                        break;
+                    }
+                    let hash = &hashes[i];
+                    let path = dir.join(format!("{hash}.cwasm"));
+                    // SAFETY: `.cwasm` files in our engine-fingerprinted cache
+                    // directory are written atomically by this exact engine.
+                    if let Ok(module) = unsafe { Module::deserialize_file(&engine, &path) } {
+                        if let Ok(mut guard) = map.lock() {
+                            guard.insert(hash.clone(), module);
+                        }
+                    }
+                }
+            }));
+        }
+
+        Some(Self { map, stop, handles })
+    }
+
+    pub fn take(&self, hash: &str) -> Option<Module> {
+        self.map.lock().ok()?.remove(hash)
+    }
+
+    pub fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for AotPrefetcher {
+    fn drop(&mut self) {
+        self.stop_and_join();
     }
 }
 

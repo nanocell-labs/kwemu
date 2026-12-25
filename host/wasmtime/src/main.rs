@@ -111,6 +111,10 @@ struct CommonJitArgs {
     #[arg(long)]
     no_mmap_cache: bool,
 
+    /// Disable parallel background `.cwasm` prefetching on warm AOT runs
+    #[arg(long)]
+    no_prefetch: bool,
+
     /// Return adaptive costShift=2 from kw_host_jit_compile when compiles are slow (>180 us/KiB)
     #[arg(long)]
     adaptive_cost: bool,
@@ -387,6 +391,7 @@ fn common_to_run_options(
         aot_wasm_opt_level: c.aot_wasm_opt_level.clone(),
         winch_to_aot: c.winch_to_aot.clone(),
         mmap_cache: !c.no_mmap_cache,
+        prefetch_cache: !c.no_prefetch,
         adaptive_cost: c.adaptive_cost,
         wasm_path,
         mem32: (c.mem32 || default_mem32) && !c.no_mem32,

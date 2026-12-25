@@ -1264,10 +1264,14 @@ fn fpDomain(e: *Emit, f: Fast, at: At) void {
                 if (e.x.fp_calls) e.close();
                 return;
             }
+            // FMUL/FDIV: out-of-range check directly on stack i64 (zero t0, zero i32.eqz).
             e.op(Fo.i64_reinterpret);
-            e.set(t0);
-            inRange(e, t0, true);
-            e.op(W.i32_eqz);
+            e.k64(1);
+            e.op(W.i64_shl);
+            e.k64(@as(u64, 2) << 53);
+            e.op(W.i64_sub);
+            e.k64(@as(u64, 0x7ff - 3) << 53);
+            e.op(W.i64_ge_u);
             e.hintUnlikely();
             e.open(W.@"if", W.void_t);
             // Direct f64.eq(r, 0.0) in IEEE 754 matches +-0.0 without i64 reinterpret!
@@ -1370,15 +1374,14 @@ fn fpDomain(e: *Emit, f: Fast, at: At) void {
                 if (e.x.fp_calls) e.close();
                 return;
             }
-            // FMUL/FDIV: inRange directly on i32 bits (zero i64 ops).
+            // FMUL/FDIV: out-of-range check directly on stack i32 (zero i64, zero i32.eqz).
             e.op(Fo.i32_reinterpret);
             e.k32(1);
             e.op(W.i32_shl);
             e.k32(@bitCast(@as(u32, 2 << 24)));
             e.op(W.i32_sub);
             e.k32(@bitCast(@as(u32, (0xff - 3) << 24)));
-            e.op(0x49); // i32.lt_u
-            e.op(W.i32_eqz);
+            e.op(W.i32_ge_u);
             e.hintUnlikely();
             e.open(W.@"if", W.void_t);
             e.get(ft);
@@ -1446,18 +1449,92 @@ fn fpDomain(e: *Emit, f: Fast, at: At) void {
         return;
     }
     const vr = cm.l_q;
-    const rep: u32 = if (dbl) cm.S.f64x2_replace_lane else cm.S.f32x4_replace_lane;
-    k128(e, 0, 0); // the other lanes zero (zero cross-bank GPR->SIMD move)
-    if (dbl) cm.getF64(e, f.n) else cm.getF32(e, f.n);
-    if (f.kind == .farith) {
-        if (dbl) cm.getF64(e, f.m) else cm.getF32(e, f.m);
-        farithOp(e, f.op, dbl);
-    } else fop(e, dbl, Fo.f64_sqrt, Fo.f32_sqrt);
-    e.vlane(rep, 0);
-    e.tee(vr);
+    // For v128-to-v128 FADD/FSUB/FMUL (never FDIV/FSQRT to avoid dead-lane denormal/NaN
+    // assist), run vector op + lane-0 mask directly: avoids 2x extract_lane + replace_lane.
+    const vec_direct = f.kind == .farith and f.op != 1 and
+        (if (dbl) !cm.isDOnly(e, f.n) and !cm.isDOnly(e, f.m) else !cm.isSOnly(e, f.n) and !cm.isSOnly(e, f.m));
+    if (vec_direct) {
+        cm.getV(e, f.n);
+        cm.getV(e, f.m);
+        e.vop(if (dbl) switch (f.op) {
+            0 => cm.S.f64x2_mul,
+            2 => cm.S.f64x2_add,
+            else => cm.S.f64x2_sub,
+        } else switch (f.op) {
+            0 => cm.S.f32x4_mul,
+            2 => cm.S.f32x4_add,
+            else => cm.S.f32x4_sub,
+        });
+        k128(e, if (dbl) ~@as(u64, 0) else 0xffff_ffff, 0);
+        e.vop(cm.S.v128_and);
+        e.tee(vr);
+    } else {
+        const rep: u32 = if (dbl) cm.S.f64x2_replace_lane else cm.S.f32x4_replace_lane;
+        k128(e, 0, 0); // the other lanes zero (zero cross-bank GPR->SIMD move)
+        if (dbl) cm.getF64(e, f.n) else cm.getF32(e, f.n);
+        if (f.kind == .farith) {
+            if (dbl) cm.getF64(e, f.m) else cm.getF32(e, f.m);
+            farithOp(e, f.op, dbl);
+        } else fop(e, dbl, Fo.f64_sqrt, Fo.f32_sqrt);
+        e.vlane(rep, 0);
+        e.tee(vr);
+    }
+    if (e.x.fp_checked) {
+        if (e.x.fp_level == 1 and !dbl and (f.kind == .farith and f.op <= 1)) {
+            // Direct i32x4.extract_lane 0 -> i32.ge_u (avoids i64x2.extract + t0 + i32.wrap + i32.eqz).
+            e.vlane(cm.S.i32x4_extract_lane, 0);
+            e.k32(1);
+            e.op(W.i32_shl);
+            e.k32(@bitCast(@as(u32, 2 << 24)));
+            e.op(W.i32_sub);
+            e.k32(@bitCast(@as(u32, (0xff - 3) << 24)));
+            e.op(W.i32_ge_u);
+            e.hintUnlikely();
+            e.open(W.@"if", W.void_t);
+            e.get(vr);
+            e.vlane(cm.S.f32x4_extract_lane, 0);
+            f32zero(e);
+            e.op(Fo.f32_eq);
+            cm.getF32(e, f.n);
+            f32zero(e);
+            e.op(Fo.f32_eq);
+            if (f.op == 0) {
+                cm.getF32(e, f.m);
+                f32zero(e);
+                e.op(Fo.f32_eq);
+                e.op(W.i32_or);
+            }
+            e.op(W.i32_and);
+            e.op(W.i32_eqz);
+            e.open(W.@"if", W.void_t);
+            if (e.x.fp_calls) {
+                fpSlow(e, f, at);
+                e.op(W.@"else");
+                e.get(vr);
+                if (f.neg) negLane0(e, false);
+                cm.setV(e, f.d);
+                e.close();
+                e.op(W.@"else");
+                e.get(vr);
+                if (f.neg) negLane0(e, false);
+                cm.setV(e, f.d);
+                e.close();
+            } else {
+                e.handBackFpFail(at.k, at.pc);
+                e.close();
+                e.close();
+                e.get(vr);
+                if (f.neg) negLane0(e, false);
+                cm.setV(e, f.d);
+            }
+            return;
+        }
+        e.vlane(cm.S.i64x2_extract_lane, 0);
+        e.set(t0);
+        return fpCheckedResult(e, f, at, dbl, t0, vr);
+    }
     e.vlane(cm.S.i64x2_extract_lane, 0);
     e.set(t0);
-    if (e.x.fp_checked) return fpCheckedResult(e, f, at, dbl, t0, vr);
     inRange(e, t0, dbl);
     fastIxc(e, t7);
     e.op(W.i32_and);
@@ -1655,6 +1732,46 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
             e.vlane(cm.S.f64x2_replace_lane, 0);
             cm.setV(e, f.d);
         }
+        e.close();
+        return;
+    }
+    if (f.kind == .fminmax and e.simd and ((f.h == 1 and cm.isDOnly(e, f.d)) or (f.h == 0 and cm.isSOnly(e, f.d)))) {
+        const dbl_m = f.h == 1;
+        if (dbl_m) {
+            cm.getF64(e, f.n);
+            cm.getF64(e, f.n);
+            e.op(Fo.f64_eq);
+            cm.getF64(e, f.m);
+            cm.getF64(e, f.m);
+            e.op(Fo.f64_eq);
+        } else {
+            cm.getF32(e, f.n);
+            cm.getF32(e, f.n);
+            e.op(Fo.f32_eq);
+            cm.getF32(e, f.m);
+            cm.getF32(e, f.m);
+            e.op(Fo.f32_eq);
+        }
+        e.op(W.i32_and);
+        if (!e.x.fp_checked) {
+            fzClear(e);
+            e.op(W.i32_and);
+        }
+        e.op(W.i32_eqz);
+        e.hintUnlikely();
+        e.open(W.@"if", W.void_t);
+        fpSlow(e, f, at);
+        e.op(W.@"else");
+        if (dbl_m) {
+            cm.getF64(e, f.n);
+            cm.getF64(e, f.m);
+            e.op(if (f.op & 1 != 0) Fo.f64_min else Fo.f64_max);
+        } else {
+            cm.getF32(e, f.n);
+            cm.getF32(e, f.m);
+            e.op(if (f.op & 1 != 0) Fo.f32_min else Fo.f32_max);
+        }
+        e.set(cm.vloc(f.d));
         e.close();
         return;
     }
@@ -2217,32 +2334,54 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
         const ft = cm.l_irf64;
         e.vlane(cm.S.f64x2_extract_lane, 0);
         e.tee(ft);
-        if (e.x.fp_checked and e.x.fp_level == 2) {
-            e.get(ft);
-            e.op(Fo.f64_ne);
-            e.hintUnlikely();
-            e.open(W.@"if", W.void_t);
-            checkFailed(e, f, at);
-            e.get(ft);
-            e.set(cm.vloc(f.d));
-            if (e.x.fp_calls) e.close();
-            return;
+        if (e.x.fp_checked) {
+            if (e.x.fp_level == 2) {
+                e.get(ft);
+                e.op(Fo.f64_ne);
+                e.hintUnlikely();
+                e.open(W.@"if", W.void_t);
+                checkFailed(e, f, at);
+                e.get(ft);
+                e.set(cm.vloc(f.d));
+                if (e.x.fp_calls) e.close();
+                return;
+            }
+            // Level 1: direct stack i64.ge_u out-of-range check (no t0 store/load, no i32.eqz).
+            e.op(Fo.i64_reinterpret);
+            e.k64(1);
+            e.op(W.i64_shl);
+            e.k64(@as(u64, 2) << 53);
+            e.op(W.i64_sub);
+            e.k64(@as(u64, 0x7ff - 3) << 53);
+            e.op(W.i64_ge_u);
+            return fmaCheckedUnboxedCold(e, f, at, true, ft);
         }
         e.op(Fo.i64_reinterpret);
     } else if (s_unboxed) {
         const ft = cm.l_irf32;
         e.vlane(cm.S.f32x4_extract_lane, 0);
         e.tee(ft);
-        if (e.x.fp_checked and e.x.fp_level == 2) {
-            e.get(ft);
-            e.op(Fo.f32_ne);
-            e.hintUnlikely();
-            e.open(W.@"if", W.void_t);
-            checkFailed(e, f, at);
-            e.get(ft);
-            e.set(cm.vloc(f.d));
-            if (e.x.fp_calls) e.close();
-            return;
+        if (e.x.fp_checked) {
+            if (e.x.fp_level == 2) {
+                e.get(ft);
+                e.op(Fo.f32_ne);
+                e.hintUnlikely();
+                e.open(W.@"if", W.void_t);
+                checkFailed(e, f, at);
+                e.get(ft);
+                e.set(cm.vloc(f.d));
+                if (e.x.fp_calls) e.close();
+                return;
+            }
+            // Level 1: direct stack i32.ge_u out-of-range check (no i64_ext_u, t0, i32_wrap, i32_eqz).
+            e.op(Fo.i32_reinterpret);
+            e.k32(1);
+            e.op(W.i32_shl);
+            e.k32(@bitCast(@as(u32, 2 << 24)));
+            e.op(W.i32_sub);
+            e.k32(@bitCast(@as(u32, (0xff - 3) << 24)));
+            e.op(W.i32_ge_u);
+            return fmaCheckedUnboxedCold(e, f, at, false, ft);
         }
         e.op(Fo.i32_reinterpret);
         e.op(W.i64_ext_u);
@@ -2299,6 +2438,44 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
     e.op(W.@"else");
     fmaWrite(e, f, dbl);
     e.close();
+}
+
+fn fmaCheckedUnboxedCold(e: *Emit, f: Fast, at: At, dbl: bool, ft: u32) void {
+    e.hintUnlikely();
+    e.open(W.@"if", W.void_t);
+    e.get(ft);
+    fzero(e, dbl);
+    e.op(if (dbl) Fo.f64_eq else Fo.f32_eq);
+    const ln = srcLocal(e, vlo(f.n), cm.l_t + 4);
+    const lm = srcLocal(e, vlo(f.m), cm.l_t + 5);
+    const la = srcLocal(e, vlo(f.a), cm.l_t + 6);
+    isZero(e, la, dbl);
+    isZero(e, ln, dbl);
+    isZero(e, lm, dbl);
+    e.op(W.i32_or);
+    e.op(W.i32_and);
+    fineProduct(e, ln, lm, dbl);
+    e.op(W.i32_or);
+    e.op(W.i32_and);
+    e.op(W.i32_eqz);
+    e.open(W.@"if", W.void_t);
+    if (e.x.fp_calls) {
+        fpSlow(e, f, at);
+        e.op(W.@"else");
+        e.get(ft);
+        e.set(cm.vloc(f.d));
+        e.close();
+        e.op(W.@"else");
+        e.get(ft);
+        e.set(cm.vloc(f.d));
+        e.close();
+    } else {
+        e.handBackFpFail(at.k, at.pc);
+        e.close();
+        e.close();
+        e.get(ft);
+        e.set(cm.vloc(f.d));
+    }
 }
 
 fn fmaWrite(e: *Emit, f: Fast, dbl: bool) void {

@@ -816,7 +816,9 @@ test "a64 jit: fused FMLA/FMLS behind the FP entry check match the interpreter a
             try fpLevelCase(&single, c.FPSR_CUMULATIVE, 2, case.l2, &S.setSingle);
         }
         if (in_double) {
-            try fpLevelCase(&double, c.FPSR_IXC, 1, case.l1, &S.setDouble);
+            // The .2d ops also form a check segment, whose test passes an exact
+            // zero from a cancellation (row 3).
+            try fpLevelCase(&double, c.FPSR_IXC, 1, case.l1 and i != 3, &S.setDouble);
             try fpLevelCase(&double, c.FPSR_CUMULATIVE, 2, case.l2, &S.setDouble);
         }
     }
@@ -4890,5 +4892,98 @@ test "a64 jit: op_wmask sinking across loads/stores and const-b NZCV packing mat
         try t.expectEqual(@as(u64, 0), jitStats(&m).fails);
         try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
         try t.expectEqualSlices(u8, ref.at(0x40000)[0..16], m.at(0x40000)[0..16]);
+    }
+}
+
+test "a64 jit: RBIT+CLZ fuses to native ctz and rev1/ubfm/div32 match reference" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const words = [_]u32{
+        0xdac0_0001, // rbit x1, x0
+        0xdac0_1022, // clz  x2, x1   -> fuses to i64.ctz(x0)
+        0x5ac0_0003, // rbit w3, w0
+        0x5ac0_1064, // clz  w4, w3   -> fuses to i32.ctz(w0)
+        0xdac0_0c05, // rev  x5, x0   (exercises swap64Top)
+        0x5ac0_0806, // rev  w6, w0
+        0xdac0_0407, // rev16 x7, x0
+        0x5300_1c08, // uxtb w8, w0   (ubfm mask)
+        0x5308_3c09, // ubfx w9, w0, #8, #8
+        0xd344_2c0a, // ubfx x10, x0, #4, #8
+        0x1ac1_080b, // udiv w11, w0, w1  (uses cm.l_e32 on mem32)
+        0x1ac1_0c0c, // sdiv w12, w0, w1
+        0x7100_040d, // subs w13, w0, #1
+        0x1a82_61ae, // csel w14, w13, w2, vs
+        0x3100_040f, // adds w15, w0, #1
+        0x1a82_c1f0, // csel w16, w15, w2, gt
+        svc,
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    var ref = try Machine.init(t.allocator);
+    defer ref.deinit();
+    for ([_]*Machine{ &m, &ref }) |x| {
+        x.code(0x10000, &words);
+    }
+    const cases = [_][2]u64{
+        .{ 0, 0 },
+        .{ 1, 1 },
+        .{ 0x8000_0000, 0xffff_ffff }, // INT32_MIN / -1 in sdiv w!
+        .{ 0x0000_0001_0000_0000, 3 },
+        .{ 0x8000_0000_0000_0000, 7 },
+        .{ 0x1234_5678_9abc_def0, 13 },
+        .{ 0xffff_ffff_ffff_ffff, 0xffff_ffff },
+    };
+    for (cases) |pair| {
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.regs.pc = 0x10000;
+            x.regs.x[0] = pair[0];
+            x.regs.x[1] = pair[1];
+            x.regs.nzcv = 0;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(200));
+        try t.expectEqual(@as(u64, 0), jitStats(&m).fails);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+    }
+}
+
+test "a64 jit: v2 intra-cluster single_dead lazy flags and cbnz/tbnz inversion match reference" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // Block 0 (0x10000): subs x0, x0, #1; cbnz w0, 0x1000c; b 0x10018
+    // Block 1 (0x1000c): subs x2, x2, #1 (headDead, 1 pred from Block 0!); tbnz w2, #0, 0x10000; b 0x10000
+    // Block 2 (0x10018): ret (tests RET present in region with v2 single_dead!)
+    // Block 3 (0x1001c): svc (return target of x30)
+    const words = [_]u32{
+        0xf100_0400, // 0x10000: subs x0, x0, #1
+        0x3500_0040, // 0x10004: cbnz w0, +8 -> 0x1000c
+        0x1400_0004, // 0x10008: b +16 -> 0x10018
+        0xf100_0442, // 0x1000c: subs x2, x2, #1
+        0x3707_ffa2, // 0x10010: tbnz w2, #0, -16 -> 0x10000
+        0x17ff_fffa, // 0x10014: b -24 -> 0x10000
+        0xd65f_03c0, // 0x10018: ret
+        svc, //         0x1001c: svc
+    };
+    var budgets: [26]u64 = undefined;
+    for (0..25) |i| budgets[i] = i + 1;
+    budgets[25] = 500;
+    for (budgets) |budget| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var ref = try Machine.init(t.allocator);
+        defer ref.deinit();
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.code(0x10000, &words);
+            x.regs.pc = 0x10000;
+            x.regs.x[0] = 7;
+            x.regs.x[2] = 15;
+            x.regs.x[30] = 0x1001c;
+            x.regs.nzcv = 0;
+            if (jc.enabled) x.cpu.priv.jit.grow_threshold = 1;
+        }
+        const kt = m.run(budget);
+        const kr = ref.runRef(budget);
+        try t.expectEqual(kr, kt);
+        try t.expectEqual(ref.cpu.icount, m.cpu.icount);
+        try t.expectEqual(@as(u64, 0), jitStats(&m).fails);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
     }
 }

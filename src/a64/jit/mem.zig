@@ -321,13 +321,17 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
     const p: Plan = if (at.k < max_plan_ops) e.x.mem.plan[at.k] else .{};
     switch (p.mode) {
         .normal => {
+            if (p.is_const) {
+                e.tlbCheckConst(at.k, at.pc, tlb_off, @bitCast(e.x.mem.head_lo[p.cluster]), size);
+                return .{ .off = 0, .base = lHost(e) };
+            }
+            if (!is_reg and !wb and o.b == ops.zr and (o.imm & 4095) + size <= 4096) {
+                e.tlbCheckConst(at.k, at.pc, tlb_off, o.imm, size);
+                return .{ .off = 0, .base = lHost(e) };
+            }
             normalVa(e, o, p, is_reg, wb, pre);
             if (isVLoad(o.h)) {
-                if (p.is_const) {
-                    e.tlbCheck(at.k, at.pc, tlb_off, size);
-                } else {
-                    vCheck(e, at, !is_reg and !wb and o.b == ops.zr, o.imm, size);
-                }
+                vCheck(e, at, !is_reg and !wb and o.b == ops.zr, o.imm, size);
             } else {
                 e.tlbCheck(at.k, at.pc, tlb_off, size);
             }
@@ -347,17 +351,16 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
         .head => {
             const lo = e.x.mem.head_lo[p.cluster];
             const span = e.x.mem.head_span[p.cluster];
+            const chk_off: u64 = if (p.is_write) jc.tlb_w_off else jc.tlb_r_off;
             if (p.is_const) {
-                e.k64(@bitCast(lo));
-                e.set(cm.l_va);
+                e.tlbCheckConst(at.k, at.pc, chk_off, @bitCast(lo), @as(u64, span) + 1);
             } else {
                 vaImm(e, o.b, @bitCast(lo));
+                if (narrow(e, if (e.rg) |rg| rg.cur else 0))
+                    e.tlbCheck(at.k, at.pc, chk_off, @as(u64, span) + 1)
+                else
+                    e.tlbCheckSpan(at.k, at.pc, chk_off, @as(u64, span) + 1);
             }
-            const chk_off: u64 = if (p.is_write) jc.tlb_w_off else jc.tlb_r_off;
-            if (p.is_const or narrow(e, if (e.rg) |rg| rg.cur else 0))
-                e.tlbCheck(at.k, at.pc, chk_off, @as(u64, span) + 1)
-            else
-                e.tlbCheckSpan(at.k, at.pc, chk_off, @as(u64, span) + 1);
             const l_base = lCache(e, p.slot);
             if (e.hasPtrs()) {
                 e.tee(l_base);
@@ -392,14 +395,13 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             e.op(W.i64_eqz);
             e.hintUnlikely();
             e.open(W.@"if", W.void_t);
+            const chk_off: u64 = if (h.is_write) jc.tlb_w_off else jc.tlb_r_off;
             if (h.is_const) {
-                e.k64(@bitCast(h.min_off));
-                e.set(cm.l_va);
+                e.tlbCheckConst(at.k, at.pc, chk_off, @bitCast(h.min_off), 1);
             } else {
                 vaImm(e, h.reg, @bitCast(h.min_off));
+                e.tlbCheckSpan(at.k, at.pc, chk_off, @as(u64, h.span) + 1);
             }
-            const chk_off: u64 = if (h.is_write) jc.tlb_w_off else jc.tlb_r_off;
-            e.tlbCheckSpan(at.k, at.pc, chk_off, @as(u64, h.span) + 1);
             if (!e.hasPtrs() and e.mem32) e.op(W.i64_ext_u);
             e.set(l_base);
             e.get(l_g);
@@ -874,11 +876,13 @@ const Cluster = struct {
     slot: u8 = 0xff,
 };
 
-/// A region-invariant base register's accesses (`beginRegion`).
+/// A region-invariant base register or constant page's accesses (`beginRegion`).
 const Cand = struct {
     valid: bool = false,
+    is_const: bool = false,
     is_write: bool = false,
     reg: u8 = 0,
+    const_page: u64 = 0,
     min_off: i64 = 0,
     max_off: i64 = 0,
     hits: u16 = 0,
@@ -1021,7 +1025,31 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
         var next_id: u16 = 32;
         for (all[0..lim]) |op| {
             if (memDesc(op)) |mi| {
-                if (!mi.is_reg and mi.base < 32 and (!e.table or !isVLoad(op.h))) {
+                if (!mi.is_reg and (mi.base == ops.zr or (mi.base < 32 and syms[mi.base].kind == .constant))) {
+                    const addr: u64 = if (mi.base == ops.zr) @bitCast(mi.off) else syms[mi.base].val +% @as(u64, @bitCast(mi.off));
+                    if ((addr & 0xfff) + mi.size <= 4096) {
+                        const pg = addr >> 12;
+                        var found = false;
+                        for (0..n_cand) |ci| {
+                            const c = &cands[ci];
+                            if (c.is_const and c.const_page == pg and c.is_write == mi.is_write) {
+                                c.hits += 1;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found and n_cand < cands.len) {
+                            cands[n_cand] = .{
+                                .valid = true,
+                                .is_const = true,
+                                .is_write = mi.is_write,
+                                .const_page = pg,
+                                .hits = 1,
+                            };
+                            n_cand += 1;
+                        }
+                    }
+                } else if (!mi.is_reg and mi.base < 32 and (!e.table or !isVLoad(op.h))) {
                     const sv = syms[mi.base];
                     if (sv.kind == .reg_off and sv.root < 32 and (region_use.write & (@as(u32, 1) << @intCast(sv.root))) == 0 and inSymRange(mi.off)) {
                         const eff = sv.off + mi.off;
@@ -1031,7 +1059,7 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
                             var found = false;
                             for (0..n_cand) |ci| {
                                 const c = &cands[ci];
-                                if (c.reg == reg and c.is_write == mi.is_write) {
+                                if (!c.is_const and c.reg == reg and c.is_write == mi.is_write) {
                                     const lo = @min(c.min_off, eff);
                                     const hi = @max(c.max_off, end_off);
                                     if (hi - lo <= max_span_hoist) {
@@ -1073,7 +1101,13 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
         const bi = best orelse break;
         const c = cands[bi];
         cands[bi].valid = false;
-        e.x.mem.rg_hoist[picked] = .{
+        e.x.mem.rg_hoist[picked] = if (c.is_const) .{
+            .is_const = true,
+            .is_write = c.is_write,
+            .reg = 0,
+            .span = 0,
+            .min_off = @bitCast(c.const_page << 12),
+        } else .{
             .is_const = false,
             .is_write = c.is_write,
             .reg = c.reg,
@@ -1204,9 +1238,7 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
         c.slot = @intCast(slot);
         const l_base = lHoist(e, @intCast(slot));
         if (c.is_const) {
-            e.k64(c.const_page << 12);
-            e.set(cm.l_va);
-            e.tlbCheck(0, b.pc, if (c.is_write) jc.tlb_w_off else jc.tlb_r_off, 1);
+            e.tlbCheckConst(0, b.pc, if (c.is_write) jc.tlb_w_off else jc.tlb_r_off, c.const_page << 12, 1);
         } else {
             vaImm(e, c.reg, @bitCast(c.min_off));
             const span: u64 = @intCast(c.max_off - c.min_off);
@@ -1692,27 +1724,50 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
             if (memDesc(op)) |mi| {
                 // First check if claimed by a region-level loop-invariant hoist slot
                 var claimed_rg = false;
-                if (use_rg_hoist and !mi.is_reg and mi.base < 32 and (!e.table or !isVLoad(op.h))) {
-                    const sv = syms[mi.base];
-                    if (sv.kind == .reg_off and sv.root < 32 and inSymRange(mi.off)) {
-                        const eff = sv.off + mi.off;
-                        if (inSymRange(eff)) {
-                            const end_off = eff + @as(i64, mi.size) - 1;
+                if (use_rg_hoist and !mi.is_reg) {
+                    if (mi.base == ops.zr or (mi.base < 32 and syms[mi.base].kind == .constant)) {
+                        const addr: u64 = if (mi.base == ops.zr) @bitCast(mi.off) else syms[mi.base].val +% @as(u64, @bitCast(mi.off));
+                        if ((addr & 0xfff) + mi.size <= 4096) {
+                            const pg_va: i64 = @bitCast(addr & ~@as(u64, 0xfff));
                             for (0..ext.n_rg_hoist) |s| {
                                 const h = ext.rg_hoist[s];
-                                if (!h.is_const and h.reg == sv.root and (h.is_write == mi.is_write or (h.is_write and !mi.is_write))) {
-                                    if (eff >= h.min_off and end_off <= h.min_off + @as(i64, h.span)) {
-                                        const sbit = @as(u8, 1) << @intCast(s);
-                                        const is_first = (rg_hoist_seen & sbit) == 0;
-                                        rg_hoist_seen |= sbit;
-                                        ext.plan[k] = .{
-                                            .mode = if (is_first) .rg_hoist_head else .rg_hoist_use,
-                                            .slot = @intCast(s),
-                                            .delta = @intCast(eff - h.min_off),
-                                        };
-                                        eff_skip |= @as(u64, 1) << @intCast(k);
-                                        claimed_rg = true;
-                                        break;
+                                if (h.is_const and h.min_off == pg_va and (h.is_write == mi.is_write or (h.is_write and !mi.is_write))) {
+                                    const sbit = @as(u8, 1) << @intCast(s);
+                                    const is_first = (rg_hoist_seen & sbit) == 0;
+                                    rg_hoist_seen |= sbit;
+                                    ext.plan[k] = .{
+                                        .mode = if (is_first) .rg_hoist_head else .rg_hoist_use,
+                                        .slot = @intCast(s),
+                                        .delta = @intCast(addr & 0xfff),
+                                    };
+                                    eff_skip |= @as(u64, 1) << @intCast(k);
+                                    claimed_rg = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if (mi.base < 32 and (!e.table or !isVLoad(op.h))) {
+                        const sv = syms[mi.base];
+                        if (sv.kind == .reg_off and sv.root < 32 and inSymRange(mi.off)) {
+                            const eff = sv.off + mi.off;
+                            if (inSymRange(eff)) {
+                                const end_off = eff + @as(i64, mi.size) - 1;
+                                for (0..ext.n_rg_hoist) |s| {
+                                    const h = ext.rg_hoist[s];
+                                    if (!h.is_const and h.reg == sv.root and (h.is_write == mi.is_write or (h.is_write and !mi.is_write))) {
+                                        if (eff >= h.min_off and end_off <= h.min_off + @as(i64, h.span)) {
+                                            const sbit = @as(u8, 1) << @intCast(s);
+                                            const is_first = (rg_hoist_seen & sbit) == 0;
+                                            rg_hoist_seen |= sbit;
+                                            ext.plan[k] = .{
+                                                .mode = if (is_first) .rg_hoist_head else .rg_hoist_use,
+                                                .slot = @intCast(s),
+                                                .delta = @intCast(eff - h.min_off),
+                                            };
+                                            eff_skip |= @as(u64, 1) << @intCast(k);
+                                            claimed_rg = true;
+                                            break;
+                                        }
                                     }
                                 }
                             }

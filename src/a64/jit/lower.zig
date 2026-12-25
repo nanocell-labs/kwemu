@@ -848,15 +848,34 @@ const LiftState = struct {
                 // Narrow common W-mode UBFM (e.g. LSL/LSR/UBFX/UXTB/UXTH on W regs: d >= 32, e >= 32, f == 0)
                 if (o.d >= 32 and o.e >= 32 and o.f == 0) {
                     var v = self.getW(o.b);
-                    if (o.d > 32) v = self.ir.bin(.shl32, .i32, v, self.ir.k32(o.d - 32));
-                    if (o.e > 32) v = self.ir.bin(.shr_u32, .i32, v, self.ir.k32(o.e - 32));
+                    if (o.d == o.e and o.d > 32) {
+                        // UXTB / UXTH / UBFX lsb=0: single mask instead of 2 shifts!
+                        const mask: u32 = @as(u32, 0xffff_ffff) >> @intCast(o.d - 32);
+                        v = self.ir.bin(.and32, .i32, v, self.ir.k32(@bitCast(mask)));
+                    } else if (o.e > o.d and o.d > 32) {
+                        // UBFX lsb>0: (v >> (e - d)) & (0xffffffff >> (e - 32)) lets zmask drop redundant masks!
+                        const sh: u5 = @intCast(o.e - o.d);
+                        const mask: u32 = @as(u32, 0xffff_ffff) >> @intCast(o.e - 32);
+                        v = self.ir.bin(.shr_u32, .i32, v, self.ir.k32(sh));
+                        v = self.ir.bin(.and32, .i32, v, self.ir.k32(@bitCast(mask)));
+                    } else {
+                        if (o.d > 32) v = self.ir.bin(.shl32, .i32, v, self.ir.k32(o.d - 32));
+                        if (o.e > 32) v = self.ir.bin(.shr_u32, .i32, v, self.ir.k32(o.e - 32));
+                    }
                     self.setW(o.a, v);
                     return;
                 }
                 var v = self.getX(o.b);
-                if (o.d != 0) v = self.ir.bin(.shl64, .i64, v, self.ir.k64(o.d));
-                if (o.e != 0) v = self.ir.bin(.shr_u64, .i64, v, self.ir.k64(o.e));
-                if (o.f != 0) v = self.ir.bin(.shl64, .i64, v, self.ir.k64(o.f));
+                if (o.d == o.e and o.d > 0 and o.f == 0) {
+                    v = self.ir.bin(.and64, .i64, v, self.ir.k64(u64_all >> @intCast(o.d)));
+                } else if (o.e > o.d and o.d > 0 and o.f == 0) {
+                    v = self.ir.bin(.shr_u64, .i64, v, self.ir.k64(o.e - o.d));
+                    v = self.ir.bin(.and64, .i64, v, self.ir.k64(u64_all >> @intCast(o.e)));
+                } else {
+                    if (o.d != 0) v = self.ir.bin(.shl64, .i64, v, self.ir.k64(o.d));
+                    if (o.e != 0) v = self.ir.bin(.shr_u64, .i64, v, self.ir.k64(o.e));
+                    if (o.f != 0) v = self.ir.bin(.shl64, .i64, v, self.ir.k64(o.f));
+                }
                 self.setX(o.a, v);
             },
             .sbfm => { // (((b << d) >>a e) << f) & (~0 >> g)
@@ -977,11 +996,22 @@ const LiftState = struct {
                 }
             },
             .rev1 => {
-                if (o.d == 4) { // CLZ
+                if (o.d == 4) { // CLZ (fuse RBIT + CLZ into native Wasm i32.ctz / i64.ctz!)
                     if (o.e != 0) {
-                        self.setW(o.a, self.ir.un(.clz32, .i32, self.getW(o.b)));
+                        const xsrc = if (isTrackedX(o.b)) self.reg_val[o.b] else no_val;
+                        if (xsrc != no_val and self.ir.insts[xsrc].op == .rev1 and self.ir.insts[xsrc].aux == 0 and self.ir.insts[xsrc].fl.w32) {
+                            const wsrc = self.ir.un(.wrap32, .i32, self.ir.insts[xsrc].a);
+                            self.setW(o.a, self.ir.un(.ctz32, .i32, wsrc));
+                        } else {
+                            self.setW(o.a, self.ir.un(.clz32, .i32, self.getW(o.b)));
+                        }
                     } else {
-                        self.setX(o.a, self.ir.un(.clz64, .i64, self.getX(o.b)));
+                        const xsrc = self.getX(o.b);
+                        if (self.ir.insts[xsrc].op == .rev1 and self.ir.insts[xsrc].aux == 0 and !self.ir.insts[xsrc].fl.w32) {
+                            self.setX(o.a, self.ir.un(.ctz64, .i64, self.ir.insts[xsrc].a));
+                        } else {
+                            self.setX(o.a, self.ir.un(.clz64, .i64, xsrc));
+                        }
                     }
                 } else {
                     const r = self.ir.append(.{
@@ -1006,18 +1036,22 @@ const LiftState = struct {
                 break :blk self.ir.append(.{ .op = .test_cond, .ty = .i32, .a = self.getFlags(), .aux16 = m });
             },
             .cbz, .cbz_x => blk: {
-                const z = if (o.e == 32)
-                    self.ir.un(.eqz32, .i32, self.getW(o.a))
-                else
-                    self.ir.un(.eqz64, .i32, self.getX(o.a));
+                if (o.e == 32) {
+                    const w = self.getW(o.a);
+                    // Wasm `if` / `select` test `i32 != 0` directly: skip double `i32.eqz` on CBNZ W!
+                    break :blk if (o.d != 0) w else self.ir.un(.eqz32, .i32, w);
+                }
+                const z = self.ir.un(.eqz64, .i32, self.getX(o.a));
                 break :blk if (o.d != 0) self.ir.un(.eqz32, .i32, z) else z;
             },
             .tbz, .tbz_x => blk: {
                 const bit = @as(u64, 1) << @intCast(o.d & 63);
-                const z = if ((o.d & 63) < 32)
-                    self.ir.un(.eqz32, .i32, self.ir.bin(.and32, .i32, self.getW(o.a), self.ir.k32(@bitCast(@as(u32, @truncate(bit))))))
-                else
-                    self.ir.un(.eqz64, .i32, self.ir.bin(.and64, .i64, self.getX(o.a), self.ir.k64(bit)));
+                if ((o.d & 63) < 32) {
+                    const masked = self.ir.bin(.and32, .i32, self.getW(o.a), self.ir.k32(@bitCast(@as(u32, @truncate(bit)))));
+                    // Skip double `i32.eqz` on TBNZ (bit < 32)!
+                    break :blk if (o.e != 0) masked else self.ir.un(.eqz32, .i32, masked);
+                }
+                const z = self.ir.un(.eqz64, .i32, self.ir.bin(.and64, .i64, self.getX(o.a), self.ir.k64(bit)));
                 break :blk if (o.e != 0) self.ir.un(.eqz32, .i32, z) else z;
             },
             else => unreachable,
@@ -1299,7 +1333,7 @@ const LowerState = struct {
             const inst = ir.insts[cur];
             if (!inst.fl.tree) return false;
             switch (inst.op) {
-                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .eqz32, .cmp32, .sel32, .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .eqz64, .cmp64, .sel64, .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64 => cur = inst.a,
+                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .ctz32, .eqz32, .cmp32, .sel32, .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .ctz64, .eqz64, .cmp64, .sel64, .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64 => cur = inst.a,
                 else => return false,
             }
         }
@@ -1326,11 +1360,18 @@ const LowerState = struct {
                         const always = if (self.ir.constVal(ni.a)) |kc| @as(u32, @truncate(kc)) != 0 else false;
                         break :blk !always and leftmostIs(self.ir, ni.a, target);
                     },
+                    .term_cond => blk: {
+                        if (ni.fl.sub) break :blk leftmostIs(self.ir, ni.a, target);
+                        const rg = self.e.rg orelse break :blk false;
+                        const target_pc = self.ir.immOf(ni);
+                        const has_internal = rg.memberAt(target_pc) != null or rg.memberAt(self.b.end_pc) != null;
+                        break :blk has_internal and leftmostIs(self.ir, ni.a, target);
+                    },
                     else => false,
                 };
             }
             return switch (ni.op) {
-                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .eqz32, .cmp32, .sel32, .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .eqz64, .cmp64, .sel64, .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64 => leftmostIs(self.ir, ni.a, target),
+                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .ctz32, .eqz32, .cmp32, .sel32, .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .ctz64, .eqz64, .cmp64, .sel64, .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64 => leftmostIs(self.ir, ni.a, target),
                 .udiv32, .sdiv32, .udiv64, .sdiv64 => leftmostIs(self.ir, ni.b, target),
                 else => false,
             };
@@ -1545,8 +1586,7 @@ const LowerState = struct {
                         const pos_tk: usize = if (e.v2) rg.pos[t_taken.?] else t_taken.?;
                         const same_cl_tk = !e.v2 or rg.cl[t_taken.?] == rg.cl[rg.cur];
                         if (same_cl_tk and pos_tk == pos_cur + 1) {
-                            self.pushVal(inst.a);
-                            e.op(W.i32_eqz);
+                            self.pushCondInverted(inst.a);
                             e.open(W.@"if", W.void_t);
                             self.syncFlagsForTarget(inst.b, t_fall.?);
                             e.toMember(rg, t_fall.?);
@@ -1571,8 +1611,7 @@ const LowerState = struct {
                         self.syncFlagsForExit(inst.b);
                         e.exit(self.b.end_pc, jc.code_done);
                     } else {
-                        self.pushVal(inst.a);
-                        e.op(W.i32_eqz);
+                        self.pushCondInverted(inst.a);
                         e.open(W.@"if", W.void_t);
                         self.syncFlagsForTarget(inst.b, t_fall.?);
                         e.toMember(rg, t_fall.?);
@@ -1616,6 +1655,48 @@ const LowerState = struct {
         }
     }
 
+    /// Push the logical negation of boolean/i32 condition `v` for Wasm `if`
+    /// (zero-cost inversion of treeified comparisons, `test_cond`, and `eqz32`).
+    fn pushCondInverted(self: *LowerState, v: Val) void {
+        const e = self.e;
+        if (v != self.top_val) {
+            const inst = self.ir.insts[v];
+            if (inst.fl.tree) {
+                switch (inst.op) {
+                    .eqz32 => {
+                        // if (eqz32(x) == 0) === if (x != 0)
+                        self.pushVal(inst.a);
+                        self.releaseVal(v);
+                        return;
+                    },
+                    .cmp32 => {
+                        self.pushVal(inst.a);
+                        self.pushVal(inst.b);
+                        e.op(cmpOp32(@as(Cmp, @enumFromInt(inst.aux)).invert()));
+                        self.releaseVal(v);
+                        return;
+                    },
+                    .cmp64 => {
+                        self.pushVal(inst.a);
+                        self.pushVal(inst.b);
+                        e.op(cmpOp64(@as(Cmp, @enumFromInt(inst.aux)).invert()));
+                        self.releaseVal(v);
+                        return;
+                    },
+                    .test_cond => {
+                        self.emitTestCond(inst.a, ~inst.aux16);
+                        self.releaseVal(inst.a);
+                        self.releaseVal(v);
+                        return;
+                    },
+                    else => {},
+                }
+            }
+        }
+        self.pushVal(v);
+        e.op(W.i32_eqz);
+    }
+
     /// Materialise `flags_v` into `l_nzcv` (for any exit path).
     fn syncFlagsForExit(self: *LowerState, flags_v: Val) void {
         self.alu_flags_val = no_val;
@@ -1639,7 +1720,7 @@ const LowerState = struct {
             alu.exactNow(e);
             return;
         }
-        if (!e.v2 and t < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(t))) != 0) {
+        if (t < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(t))) != 0) {
             if (self.loadLazyIntoAlu(flags_v, false)) return;
         }
         self.syncFlagsForExit(flags_v);
@@ -1810,47 +1891,87 @@ const LowerState = struct {
                 self.pushVal(inst.a);
                 e.op(W.i32_clz);
             },
-            .udiv32 => {
-                const t = cm.l_t;
-                self.pushVal(inst.b);
-                e.op(W.i64_ext_u);
-                e.tee(t);
-                e.op(W.i64_eqz);
-                e.hintUnlikely();
-                e.open(W.@"if", W.i32_t);
-                e.k32(0);
-                e.op(W.@"else");
+            .ctz32 => {
                 self.pushVal(inst.a);
-                e.get(t);
-                e.op(W.i32_wrap);
-                e.op(0x6e); // i32.div_u
-                e.close();
+                e.op(0x68); // i32.ctz
+            },
+            .udiv32 => {
+                self.pushVal(inst.b);
+                if (self.hasTmp32()) {
+                    e.tee(cm.l_e32);
+                    e.op(W.i32_eqz);
+                    e.hintUnlikely();
+                    e.open(W.@"if", W.i32_t);
+                    e.k32(0);
+                    e.op(W.@"else");
+                    self.pushVal(inst.a);
+                    e.get(cm.l_e32);
+                    e.op(0x6e); // i32.div_u
+                    e.close();
+                } else {
+                    const t = cm.l_t;
+                    e.op(W.i64_ext_u);
+                    e.tee(t);
+                    e.op(W.i64_eqz);
+                    e.hintUnlikely();
+                    e.open(W.@"if", W.i32_t);
+                    e.k32(0);
+                    e.op(W.@"else");
+                    self.pushVal(inst.a);
+                    e.get(t);
+                    e.op(W.i32_wrap);
+                    e.op(0x6e); // i32.div_u
+                    e.close();
+                }
             },
             .sdiv32 => {
-                const t = cm.l_t;
                 self.pushVal(inst.b);
-                e.op(W.i64_ext_s);
-                e.tee(t);
-                e.k64(u64_all);
-                e.op(W.i64_eq);
-                e.hintUnlikely();
-                e.open(W.@"if", W.i32_t);
-                e.k32(0);
-                self.peekVal(inst.a);
-                e.op(i32_sub);
-                e.op(W.@"else");
-                e.get(t);
-                e.op(W.i64_eqz);
-                e.hintUnlikely();
-                e.open(W.@"if", W.i32_t);
-                e.k32(0);
-                e.op(W.@"else");
-                self.pushVal(inst.a);
-                e.get(t);
-                e.op(W.i32_wrap);
-                e.op(W.i32_div_s);
-                e.close();
-                e.close();
+                if (self.hasTmp32()) {
+                    e.tee(cm.l_e32);
+                    e.k32(-1);
+                    e.op(0x46); // i32.eq
+                    e.hintUnlikely();
+                    e.open(W.@"if", W.i32_t);
+                    e.k32(0);
+                    self.peekVal(inst.a);
+                    e.op(i32_sub);
+                    e.op(W.@"else");
+                    e.get(cm.l_e32);
+                    e.op(W.i32_eqz);
+                    e.hintUnlikely();
+                    e.open(W.@"if", W.i32_t);
+                    e.k32(0);
+                    e.op(W.@"else");
+                    self.pushVal(inst.a);
+                    e.get(cm.l_e32);
+                    e.op(W.i32_div_s);
+                    e.close();
+                    e.close();
+                } else {
+                    const t = cm.l_t;
+                    e.op(W.i64_ext_s);
+                    e.tee(t);
+                    e.k64(u64_all);
+                    e.op(W.i64_eq);
+                    e.hintUnlikely();
+                    e.open(W.@"if", W.i32_t);
+                    e.k32(0);
+                    self.peekVal(inst.a);
+                    e.op(i32_sub);
+                    e.op(W.@"else");
+                    e.get(t);
+                    e.op(W.i64_eqz);
+                    e.hintUnlikely();
+                    e.open(W.@"if", W.i32_t);
+                    e.k32(0);
+                    e.op(W.@"else");
+                    self.pushVal(inst.a);
+                    e.get(t);
+                    e.op(W.i32_wrap);
+                    e.op(W.i32_div_s);
+                    e.close();
+                    e.close();
+                }
             },
             .eqz32 => {
                 self.pushVal(inst.a);
@@ -1935,6 +2056,10 @@ const LowerState = struct {
             .clz64 => {
                 self.pushVal(inst.a);
                 e.op(W.i64_clz);
+            },
+            .ctz64 => {
+                self.pushVal(inst.a);
+                e.op(0x7a); // i64.ctz
             },
             .udiv64 => {
                 const t = cm.l_t;
@@ -2102,8 +2227,8 @@ const LowerState = struct {
         }
     }
 
-    fn swap64(e: *Emit, l: u32, s: u64, m: u64) void {
-        e.get(l);
+    fn swap64Top(e: *Emit, l: u32, s: u64, m: u64) void {
+        e.tee(l);
         e.k64(s);
         e.op(W.i64_shr_u);
         e.k64(m);
@@ -2114,7 +2239,6 @@ const LowerState = struct {
         e.k64(s);
         e.op(W.i64_shl);
         e.op(W.i64_or);
-        e.set(l);
     }
 
     fn emitRev1(self: *LowerState, inst: Inst) void {
@@ -2124,15 +2248,13 @@ const LowerState = struct {
         switch (inst.aux) {
             0, 1, 2, 3 => {
                 self.pushVal(inst.a);
-                e.set(t);
                 if (inst.aux == 0) {
-                    swap64(e, t, 1, 0x5555_5555_5555_5555);
-                    swap64(e, t, 2, 0x3333_3333_3333_3333);
-                    swap64(e, t, 4, 0x0f0f_0f0f_0f0f_0f0f);
+                    swap64Top(e, t, 1, 0x5555_5555_5555_5555);
+                    swap64Top(e, t, 2, 0x3333_3333_3333_3333);
+                    swap64Top(e, t, 4, 0x0f0f_0f0f_0f0f_0f0f);
                 }
-                swap64(e, t, 8, 0x00ff_00ff_00ff_00ff);
-                if (inst.aux != 1) swap64(e, t, 16, 0x0000_ffff_0000_ffff);
-                e.get(t);
+                swap64Top(e, t, 8, 0x00ff_00ff_00ff_00ff);
+                if (inst.aux != 1) swap64Top(e, t, 16, 0x0000_ffff_0000_ffff);
                 if (w) {
                     e.k64(u32_mask);
                     e.op(W.i64_and);
@@ -2166,6 +2288,7 @@ const LowerState = struct {
     fn emitTestCond(self: *LowerState, fv: Val, mask: u16) void {
         const e = self.e;
         if (mask == 0xffff) return e.k32(1);
+        if (mask == 0) return e.k32(0);
         const f = self.ir.insts[fv];
         if (f.op == .flags_ccmp) {
             self.emitTestCond(f.b, mask);
@@ -2223,7 +2346,10 @@ const LowerState = struct {
                     self.peekVal(f.b);
                     e.op(if (pos) 0x4f else 0x49); // i32.ge_u / lt_u
                 },
-                3 => if (b_zero) e.k32(@intFromBool(!pos)) else { // VS / VC
+                3 => if (b_zero) e.k32(@intFromBool(!pos)) else if (kb) |kv| { // VS / VC
+                    self.emitConstOverflow32Bool(f.a, true, @truncate(kv));
+                    if (!pos) e.op(W.i32_eqz);
+                } else {
                     self.emitOverflow32(f, true);
                     e.k32(0);
                     e.op(if (pos) 0x48 else 0x4e);
@@ -2277,7 +2403,10 @@ const LowerState = struct {
                     self.peekVal(f.a);
                     e.op(if (pos) 0x49 else 0x4f); // i32.lt_u / ge_u
                 },
-                3 => if (b_zero) e.k32(@intFromBool(!pos)) else { // VS / VC
+                3 => if (b_zero) e.k32(@intFromBool(!pos)) else if (kb) |kv| { // VS / VC
+                    self.emitConstOverflow32Bool(f.a, false, @truncate(kv));
+                    if (!pos) e.op(W.i32_eqz);
+                } else {
                     self.emitOverflow32(f, false);
                     e.k32(0);
                     e.op(if (pos) 0x48 else 0x4e);
@@ -2286,16 +2415,10 @@ const LowerState = struct {
                     self.peekVal(f.a);
                     self.peekVal(f.b);
                     e.op(W.i32_add);
-                    e.op(W.i64_ext_u);
-                    e.tee(cm.l_t);
-                    e.op(W.i32_wrap);
+                    self.teeTmp32();
                     self.peekVal(f.a);
                     e.op(if (pos) 0x49 else 0x4f);
-                    e.get(cm.l_t);
-                    if (pos) {
-                        e.k64(0);
-                        e.op(W.i64_ne);
-                    } else e.op(W.i64_eqz);
+                    if (pos) self.ne0Tmp32() else self.eqzTmp32();
                     e.op(if (pos) W.i32_and else W.i32_or);
                 },
                 5, 6 => { // GE/LT, GT/LE
@@ -2311,19 +2434,13 @@ const LowerState = struct {
                         self.peekVal(f.a);
                         self.peekVal(f.b);
                         e.op(W.i32_add);
-                        e.op(W.i64_ext_u);
-                        e.tee(cm.l_t);
-                        e.op(W.i32_wrap);
-                        self.emitOverflow32WithR(f, false, cm.l_t);
+                        self.teeTmp32();
+                        self.emitOverflow32WithTmp(f, false);
                         e.op(0x73); // i32.xor
                         e.k32(0);
                         e.op(if (pos) 0x4e else 0x48);
                         if (cc >> 1 == 6) {
-                            e.get(cm.l_t);
-                            if (pos) {
-                                e.k64(0);
-                                e.op(W.i64_ne);
-                            } else e.op(W.i64_eqz);
+                            if (pos) self.ne0Tmp32() else self.eqzTmp32();
                             e.op(if (pos) W.i32_and else W.i32_or);
                         }
                     }
@@ -2360,17 +2477,75 @@ const LowerState = struct {
         }
     }
 
+    inline fn hasTmp32(self: *const LowerState) bool {
+        return self.e.mem32 and self.e.x.lm.active;
+    }
+
+    fn teeTmp32(self: *LowerState) void {
+        const e = self.e;
+        if (self.hasTmp32()) {
+            e.tee(cm.l_e32);
+        } else {
+            e.op(W.i64_ext_u);
+            e.tee(cm.l_t);
+            e.op(W.i32_wrap);
+        }
+    }
+
+    fn setTmp32(self: *LowerState) void {
+        const e = self.e;
+        if (self.hasTmp32()) {
+            e.set(cm.l_e32);
+        } else {
+            e.op(W.i64_ext_u);
+            e.set(cm.l_t);
+        }
+    }
+
+    fn getTmp32(self: *LowerState) void {
+        const e = self.e;
+        if (self.hasTmp32()) {
+            e.get(cm.l_e32);
+        } else {
+            e.get(cm.l_t);
+            e.op(W.i32_wrap);
+        }
+    }
+
+    fn eqzTmp32(self: *LowerState) void {
+        const e = self.e;
+        if (self.hasTmp32()) {
+            e.get(cm.l_e32);
+            e.op(W.i32_eqz);
+        } else {
+            e.get(cm.l_t);
+            e.op(W.i64_eqz);
+        }
+    }
+
+    fn ne0Tmp32(self: *LowerState) void {
+        const e = self.e;
+        if (self.hasTmp32()) {
+            e.get(cm.l_e32);
+            e.k32(0);
+            e.op(0x47); // i32.ne
+        } else {
+            e.get(cm.l_t);
+            e.k64(0);
+            e.op(W.i64_ne);
+        }
+    }
+
     fn emitOverflow32(self: *LowerState, f: Inst, sub: bool) void {
         const e = self.e;
         self.peekVal(f.a);
         self.peekVal(f.b);
         e.op(if (sub) i32_sub else W.i32_add);
-        e.op(W.i64_ext_u);
-        e.set(cm.l_t);
-        self.emitOverflow32WithR(f, sub, cm.l_t);
+        self.setTmp32();
+        self.emitOverflow32WithTmp(f, sub);
     }
 
-    fn emitOverflow32WithR(self: *LowerState, f: Inst, sub: bool, r_i64_loc: u32) void {
+    fn emitOverflow32WithTmp(self: *LowerState, f: Inst, sub: bool) void {
         const e = self.e;
         if (sub) {
             // (a ^ b) & (a ^ r)
@@ -2378,19 +2553,16 @@ const LowerState = struct {
             self.peekVal(f.b);
             e.op(0x73);
             self.peekVal(f.a);
-            e.get(r_i64_loc);
-            e.op(W.i32_wrap);
+            self.getTmp32();
             e.op(0x73);
             e.op(W.i32_and);
         } else {
             // (a ^ r) & (b ^ r)
             self.peekVal(f.a);
-            e.get(r_i64_loc);
-            e.op(W.i32_wrap);
+            self.getTmp32();
             e.op(0x73);
             self.peekVal(f.b);
-            e.get(r_i64_loc);
-            e.op(W.i32_wrap);
+            self.getTmp32();
             e.op(0x73);
             e.op(W.i32_and);
         }
@@ -2735,20 +2907,16 @@ const LowerState = struct {
                         e.op(W.i64_ext_u);
                         return;
                     }
-                    // Compute 32-bit R in cm.l_t (zero-extended i64), pack NZCV in native i32.
+                    // Compute 32-bit R in native i32 (cm.l_e32 on mem32, else cm.l_t), pack NZCV in i32.
                     self.peekVal(f.a);
                     self.peekVal(f.b);
                     e.op(if (sub) i32_sub else W.i32_add);
-                    e.op(W.i64_ext_u);
-                    e.set(cm.l_t);
+                    self.teeTmp32();
                     // N (bit 31) in i32
-                    e.get(cm.l_t);
-                    e.op(W.i32_wrap);
                     e.k32(@bitCast(@as(u32, 0x8000_0000)));
                     e.op(W.i32_and);
                     // Z (bit 30) in i32
-                    e.get(cm.l_t);
-                    e.op(W.i64_eqz);
+                    self.eqzTmp32();
                     e.k32(30);
                     e.op(W.i32_shl);
                     e.op(W.i32_or);
@@ -2758,8 +2926,7 @@ const LowerState = struct {
                         self.peekVal(f.b);
                         e.op(0x4f); // i32.ge_u
                     } else {
-                        e.get(cm.l_t);
-                        e.op(W.i32_wrap);
+                        self.getTmp32();
                         self.peekVal(f.a);
                         e.op(0x49); // i32.lt_u
                     }
@@ -2773,7 +2940,7 @@ const LowerState = struct {
                         e.op(W.i32_shl);
                         e.op(W.i32_or);
                     } else {
-                        self.emitOverflow32WithR(f, sub, cm.l_t);
+                        self.emitOverflow32WithTmp(f, sub);
                         e.k32(3);
                         e.op(W.i32_shr_u);
                         e.k32(1 << 28);

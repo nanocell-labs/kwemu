@@ -3070,7 +3070,7 @@ fn emitFpSingle(e: *Emit, v: V, at: At) void {
 }
 
 fn canGroup(v: V) bool {
-    return v.q and v.size == 2 and switch (v.k) {
+    return v.q and (v.size == 2 or v.size == 3) and switch (v.k) {
         .fp_bin => v.x < 2 and !v.bc,
         .fp_addp => true,
         .fp_mla => jc.fma_ok,
@@ -3078,14 +3078,16 @@ fn canGroup(v: V) bool {
     };
 }
 
-/// Share one guard over a straight-line run of adds and fused multiply-adds.
-/// External lanes are zero or have magnitude in [2^-32, 2^32). They are
-/// multiples of 2^-55, so products of two external lanes lie on the 2^-110
-/// grid. No computed lane is used as a factor. Even doubling a sum at each
-/// of 16 steps cannot overflow, and rounding to binary32 preserves the grid.
-/// Thus only IXC could be raised; the fast arm requires it already sticky.
+/// Share one guard over a straight-line run of adds and fused multiply-adds
+/// (.4s or .2d, never mixed). External lanes are zero or have magnitude in
+/// [2^-32, 2^32) (.4s) / [2^-256, 2^256) (.2d), so products of external lanes
+/// lie on the 2^-110 / 2^-616 grid (well inside normal range). No computed
+/// lane is used as a factor. Even doubling a sum at each of 16 steps cannot
+/// overflow, and rounding preserves the grid. Thus only IXC could be raised;
+/// the fast arm requires it already sticky.
 fn emitFpRun(e: *Emit, first: V, at: At) bool {
     if (!canGroup(first)) return false;
+    const dbl = first.size == 3;
     var run: [16]V = undefined;
     var count: usize = 0;
     var inputs: u32 = 0;
@@ -3093,7 +3095,7 @@ fn emitFpRun(e: *Emit, first: V, at: At) bool {
     for (e.x.member[at.k..]) |o| {
         if (count == run.len or o.h != .generic) break;
         const v = if (count == 0) first else decode(@truncate(o.aux())) orelse break;
-        if (!canGroup(v)) break;
+        if (!canGroup(v) or v.size != first.size) break;
         const factors = (@as(u32, 1) << @intCast(v.n)) | (@as(u32, 1) << @intCast(v.m));
         const dest = @as(u32, 1) << @intCast(v.d);
         if (v.k == .fp_mla and writes & factors != 0) break;
@@ -3110,22 +3112,45 @@ fn emitFpRun(e: *Emit, first: V, at: At) bool {
         fastEnvV(e);
     }
     var first_mask = true;
+    if (dbl) {
+        k64x2(e, @bitCast(@as(f64, 0x1p-256)));
+        e.set(lq + 1);
+        k64x2(e, @bitCast(@as(f64, 0x1p+256)));
+        e.set(lq + 2);
+        k128(e, 0, 0);
+        e.set(lq + 3);
+    }
     while (inputs != 0) : (inputs &= inputs - 1) {
         get(e, @ctz(inputs));
-        e.vop(cm.S.f32x4_abs);
-        e.tee(lq);
-        k32x4(e, 0x2f80_0000); // 2^-32
-        e.vop(cm.S.i32x4_sub);
-        k32x4(e, 0x4f80_0000 - 0x2f80_0000); // 2^32 minus lower bound in bit space
-        e.vop(cm.S.i32x4_lt_u);
-        e.get(lq);
-        k128(e, 0, 0);
-        e.vop(cm.S.i32x4_eq);
-        e.vop(v128_or);
+        if (dbl) {
+            e.vop(cm.S.f64x2_abs);
+            e.tee(lq);
+            e.get(lq + 1);
+            e.vop(cm.S.f64x2_ge);
+            e.get(lq);
+            e.get(lq + 2);
+            e.vop(cm.S.f64x2_lt);
+            e.vop(v128_and);
+            e.get(lq);
+            e.get(lq + 3);
+            e.vop(cm.S.f64x2_eq);
+            e.vop(v128_or);
+        } else {
+            e.vop(cm.S.f32x4_abs);
+            e.tee(lq);
+            k32x4(e, 0x2f80_0000); // 2^-32
+            e.vop(cm.S.i32x4_sub);
+            k32x4(e, 0x4f80_0000 - 0x2f80_0000); // 2^32 minus lower bound in bit space
+            e.vop(cm.S.i32x4_lt_u);
+            e.get(lq);
+            k128(e, 0, 0);
+            e.vop(cm.S.i32x4_eq);
+            e.vop(v128_or);
+        }
         if (!first_mask) e.vop(v128_and);
         first_mask = false;
     }
-    e.vop(cm.S.i32x4_all_true);
+    e.vop(if (dbl) cm.S.i64x2_all_true else cm.S.i32x4_all_true);
     if (!checked) e.op(W.i32_and);
     e.op(W.i32_eqz);
     e.hintUnlikely();
@@ -3147,7 +3172,9 @@ fn emitFpRun(e: *Emit, first: V, at: At) bool {
         }
         if (v.k == .fp_mla) {
             get(e, v.d);
-            e.vop(if (v.x == 0) cm.S.f32x4_relaxed_madd else cm.S.f32x4_relaxed_nmadd);
+            e.vop(if (dbl)
+                (if (v.x == 0) cm.S.f64x2_relaxed_madd else cm.S.f64x2_relaxed_nmadd)
+            else if (v.x == 0) cm.S.f32x4_relaxed_madd else cm.S.f32x4_relaxed_nmadd);
         } else vop(e, v.code);
         cm.setV(e, v.d);
     }
@@ -3648,23 +3675,16 @@ fn emitFpMlaFused(e: *Emit, v: V, at: At) void {
 }
 
 /// Push the v128 i64x2 mask "double lane of local l has a biased exponent
-/// in 580..1460" (where Dekker's TwoProd and Knuth's TwoSum are exact; as
-/// generic.zig's fmaRangeD).
+/// in 580..1460" (|x| in [2^-443, 2^+438); Dekker TwoProd / Knuth TwoSum exact).
 fn fmaRangeV(e: *Emit, l: u32) void {
     e.get(l);
-    e.k32(52);
-    e.vop(cm.S.i64x2_shr_u);
-    k64x2(e, 0x7ff);
-    e.vop(v128_and);
-    k64x2(e, 580);
-    e.vop(cm.S.i64x2_sub);
-    e.set(lq + 3);
+    e.vop(cm.S.f64x2_abs);
+    e.tee(lq + 3);
+    k64x2(e, @bitCast(@as(f64, 0x1p-443)));
+    e.vop(cm.S.f64x2_ge);
     e.get(lq + 3);
-    k64x2(e, 0);
-    e.vop(cm.S.i64x2_ge_s);
-    e.get(lq + 3);
-    k64x2(e, 881);
-    e.vop(cm.S.i64x2_lt_s);
+    k64x2(e, @bitCast(@as(f64, 0x1p+438)));
+    e.vop(cm.S.f64x2_lt);
     e.vop(v128_and);
 }
 
@@ -3673,8 +3693,7 @@ fn splitV(e: *Emit, l: u32, hi: u32, lo: u32, tmp: u32) void {
     e.get(l);
     k64x2(e, @bitCast(@as(f64, 134217729.0)));
     e.vop(cm.S.f64x2_mul);
-    e.set(tmp);
-    e.get(tmp);
+    e.tee(tmp);
     e.get(tmp);
     e.get(l);
     e.vop(cm.S.f64x2_sub);
@@ -3692,8 +3711,7 @@ fn twoSumV(e: *Emit, a: u32, b: u32, s_: u32, err: u32, bb: u32) void {
     e.get(a);
     e.get(b);
     e.vop(cm.S.f64x2_add);
-    e.set(s_);
-    e.get(s_);
+    e.tee(s_);
     e.get(a);
     e.vop(cm.S.f64x2_sub);
     e.set(bb);
@@ -3723,18 +3741,36 @@ fn emitFpMlaD(e: *Emit, v: V, at: At) void {
     const t7 = lt + 7;
     getM(e, v);
     e.set(m);
-    // operands in range or zero
-    fmaRangeV(e, n_);
-    isZeroMask(e, n_, true);
-    e.vop(v128_or);
-    fmaRangeV(e, m);
-    isZeroMask(e, m, true);
-    e.vop(v128_or);
-    e.vop(v128_and);
-    fmaRangeV(e, d_);
-    isZeroMask(e, d_, true);
-    e.vop(v128_or);
-    e.vop(v128_and);
+    // Combined f64x2 input range check: |n|,|m|,|d| in [2^-443, 2^+438) or +-0.0
+    // (3 v128.consts instead of 15!).
+    e.get(n_);
+    e.vop(cm.S.f64x2_abs);
+    e.tee(lq + 1);
+    e.get(m);
+    e.vop(cm.S.f64x2_abs);
+    e.tee(lq + 2);
+    e.vop(cm.S.f64x2_max);
+    e.get(d_);
+    e.vop(cm.S.f64x2_abs);
+    e.tee(lq + 3);
+    e.vop(cm.S.f64x2_max);
+    k64x2(e, @bitCast(@as(f64, 0x1p+438)));
+    e.vop(cm.S.f64x2_lt);
+    k64x2(e, @bitCast(@as(f64, 0x1p-443)));
+    e.set(lq + 4);
+    k128(e, 0, 0);
+    e.set(lq + 5);
+    for (0..3) |i| {
+        const aloc = lq + 1 + @as(u32, @intCast(i));
+        e.get(aloc);
+        e.get(lq + 4);
+        e.vop(cm.S.f64x2_ge);
+        e.get(aloc);
+        e.get(lq + 5);
+        e.vop(cm.S.f64x2_eq);
+        e.vop(v128_or);
+        e.vop(v128_and);
+    }
     if (isSc(v)) { // lane 0 only
         k128(e, 0, ~@as(u64, 0));
         e.vop(v128_or);
@@ -4782,6 +4818,7 @@ pub fn beginMember(e: *Emit) void {
 
 pub const Seg = struct {
     on: bool = false,
+    dbl: bool = false,
     start: usize = 0,
     end: usize = 0,
     pc: u64 = 0,
@@ -4793,7 +4830,7 @@ pub const Seg = struct {
 };
 
 fn segCheckable(v: V) bool {
-    return fpCheckable(v) and v.size == 2 and (v.k == .fp_mla or v.x <= 2);
+    return fpCheckable(v) and (v.size == 2 or v.size == 3) and (v.k == .fp_mla or v.x <= 2);
 }
 
 /// What a segment may hold: ops that write V and X registers only, so that
@@ -4831,6 +4868,7 @@ pub fn segBefore(e: *Emit, at: At) void {
     const m = e.x.member;
     if (!segClass(m[at.k]).ok) return;
     var fps: usize = 0;
+    var seg_size: ?u2 = null;
     var end = at.k;
     var read: u32 = 0;
     var written: u32 = 0;
@@ -4841,6 +4879,13 @@ pub fn segBefore(e: *Emit, at: At) void {
     for (m[at.k..], at.k..) |o, k| {
         const c1 = segClass(o);
         if (!c1.ok) break;
+        if (c1.fp) |fv| {
+            if (seg_size) |sz| {
+                if (fv.size != sz) break;
+            } else {
+                seg_size = fv.size;
+            }
+        }
         read |= c1.use.vread & ~written;
         vs |= c1.use.vwrite & read;
         written |= c1.use.vwrite;
@@ -4855,6 +4900,7 @@ pub fn segBefore(e: *Emit, at: At) void {
     }
     s.end = end;
     if (fps < seg_min) return;
+    s.dbl = seg_size.? == 3;
     s.start = at.k;
     s.pc = at.pc;
     s.vsave = vsave;
@@ -4907,21 +4953,51 @@ pub fn segAfter(e: *Emit, at: At) void {
     var w = o.use.vwrite;
     while (w != 0) : (w &= w - 1) s.tested[@ctz(w)] = 0;
     if (at.k + 1 < s.end) return;
-    // (a >= b, unsigned, as min(a, b) == b)
-    e.get(cm.l_seg + 1);
-    k32x4(e, if (e.x.fp_level == 1) 0xff00_0000 else 0xff00_0001);
-    e.vop(op_max_u[2]);
-    e.get(cm.l_seg + 1);
-    e.vop(cm.S.i32x4_eq);
-    if (e.x.fp_level == 1) {
-        e.get(cm.l_seg);
-        k32x4(e, 2 * ((127 - 51) << 23) - 2);
-        e.vop(op_min_u[2]);
-        e.get(cm.l_seg);
+    if (s.dbl) {
+        if (e.x.fp_level == 2) {
+            e.get(cm.l_seg + 1);
+            e.get(cm.l_seg + 1);
+            e.vop(cm.S.f64x2_ne);
+            e.vop(cm.S.v128_any_true);
+        } else {
+            // Level 1 (.2d): check upper 32-bit words (lanes 1, 3) of shifted doubles:
+            // max_res >= 0xffe0_0000 (Inf or NaN) OR min_factor <= 0x43bf_ffff (non-zero < 2^-481).
+            e.get(cm.l_seg + 1);
+            k64x2(e, 0xffff_ffff_0000_0000);
+            e.vop(v128_and);
+            e.tee(lq);
+            k32x4(e, 0xffe0_0000);
+            e.vop(op_max_u[2]);
+            e.get(lq);
+            e.vop(cm.S.i32x4_eq);
+            e.get(cm.l_seg);
+            k64x2(e, 0x0000_0000_ffff_ffff);
+            e.vop(v128_or);
+            e.tee(lq);
+            k32x4(e, 0x43bf_ffff);
+            e.vop(op_min_u[2]);
+            e.get(lq);
+            e.vop(cm.S.i32x4_eq);
+            e.vop(v128_or);
+            e.vop(cm.S.v128_any_true);
+        }
+    } else {
+        // (a >= b, unsigned, as min(a, b) == b)
+        e.get(cm.l_seg + 1);
+        k32x4(e, if (e.x.fp_level == 1) 0xff00_0000 else 0xff00_0001);
+        e.vop(op_max_u[2]);
+        e.get(cm.l_seg + 1);
         e.vop(cm.S.i32x4_eq);
-        e.vop(v128_or);
+        if (e.x.fp_level == 1) {
+            e.get(cm.l_seg);
+            k32x4(e, 2 * ((127 - 51) << 23) - 2);
+            e.vop(op_min_u[2]);
+            e.get(cm.l_seg);
+            e.vop(cm.S.i32x4_eq);
+            e.vop(v128_or);
+        }
+        e.vop(cm.S.v128_any_true);
     }
-    e.vop(cm.S.v128_any_true);
     e.hintUnlikely();
     e.open(W.@"if", W.void_t);
     segCopy(e, true);
@@ -4935,12 +5011,13 @@ pub fn segAfter(e: *Emit, at: At) void {
 fn segFactor(e: *Emit, r: u8, k: usize, now: u8) void {
     const s = &e.x.vec.seg;
     if (s.tested[r] & now == now) return;
+    const full: u8 = if (s.dbl) 3 else 15;
     var lanes: u8 = now;
     for (e.x.member[k..s.end]) |o| {
         const c1 = segClass(o);
         if (c1.fp) |v| if (v.k == .fp_mla or v.x == 2) {
-            if (v.n == r) lanes = 15;
-            if (v.m == r) lanes |= if (v.bc) laneOf(v) else 15;
+            if (v.n == r) lanes = full;
+            if (v.m == r) lanes |= if (v.bc) laneOf(v) else full;
         };
         if (c1.use.vwrite & (@as(u32, 1) << @intCast(r)) != 0) break;
     }
@@ -4948,6 +5025,21 @@ fn segFactor(e: *Emit, r: u8, k: usize, now: u8) void {
     s.tested[r] |= lanes;
     e.get(cm.l_seg);
     cm.getV(e, r);
+    if (s.dbl) {
+        if (lanes != 3) {
+            cm.getV(e, r);
+            const b: u8 = @as(u8, @ctz(lanes)) * 8;
+            shuffle(e, .{ b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7 });
+            e.tee(lq);
+            e.get(lq);
+        } else cm.getV(e, r);
+        e.vop(cm.S.i64x2_add);
+        k64x2(e, ~@as(u64, 0));
+        e.vop(cm.S.i64x2_add);
+        e.vop(op_min_u[2]);
+        e.set(cm.l_seg);
+        return;
+    }
     if (lanes != 15) {
         cm.getV(e, r);
         var ix: [16]u8 = undefined;
@@ -4967,7 +5059,7 @@ fn segFactor(e: *Emit, r: u8, k: usize, now: u8) void {
 }
 
 fn laneOf(v: V) u8 {
-    return @as(u8, 1) << @intCast(v.bidx[0] / 4);
+    return @as(u8, 1) << @intCast(v.bidx[0] >> v.size);
 }
 
 /// Checked op v of a segment: no test of its own, but its factors and, if no
@@ -4976,15 +5068,18 @@ fn laneOf(v: V) u8 {
 fn segOp(e: *Emit, v: V, at: At) void {
     const s = &e.x.vec.seg;
     const d = v.d & 31;
+    const full: u8 = if (s.dbl) 3 else 15;
     if (e.x.fp_level == 1 and (v.k == .fp_mla or v.x == 2)) {
-        segFactor(e, v.n & 31, at.k, 15);
-        segFactor(e, v.m & 31, at.k, if (v.bc) laneOf(v) else 15);
+        segFactor(e, v.n & 31, at.k, full);
+        segFactor(e, v.m & 31, at.k, if (v.bc) laneOf(v) else full);
     }
     get(e, v.n);
     getM(e, v);
     if (v.k == .fp_mla) {
         get(e, v.d);
-        e.vop(if (v.x == 1) cm.S.f32x4_relaxed_nmadd else cm.S.f32x4_relaxed_madd);
+        e.vop(if (s.dbl)
+            (if (v.x == 1) cm.S.f64x2_relaxed_nmadd else cm.S.f64x2_relaxed_madd)
+        else if (v.x == 1) cm.S.f32x4_relaxed_nmadd else cm.S.f32x4_relaxed_madd);
     } else vop(e, v.code);
     cm.setV(e, d);
     const dbit = @as(u32, 1) << @intCast(d);
@@ -4997,9 +5092,18 @@ fn segOp(e: *Emit, v: V, at: At) void {
     }
     e.get(cm.l_seg + 1);
     cm.getV(e, d);
-    cm.getV(e, d);
-    e.vop(cm.S.i32x4_add);
-    e.vop(op_max_u[2]);
+    if (s.dbl and e.x.fp_level == 2) {
+        e.vop(cm.S.f64x2_abs);
+        e.vop(cm.S.f64x2_max);
+    } else if (s.dbl) {
+        cm.getV(e, d);
+        e.vop(cm.S.i64x2_add);
+        e.vop(op_max_u[2]);
+    } else {
+        cm.getV(e, d);
+        e.vop(cm.S.i32x4_add);
+        e.vop(op_max_u[2]);
+    }
     e.set(cm.l_seg + 1);
 }
 
