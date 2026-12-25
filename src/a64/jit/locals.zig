@@ -30,6 +30,7 @@ pub const Spec = struct {
     need_flags: bool,
     need_tpidr: bool,
     has_self_loop: bool,
+    need_hoist: bool = true,
     fp_level: u8,
     fp_has_vec: bool,
     d_only: u32 = 0,
@@ -99,7 +100,7 @@ pub const LocalMap = struct {
         if (spec.need_flags) self.assignRange(cm.l_alu, cm.n_alu, &next);
         if (!spec.mem32) {
             self.assignRange(cm.l_mem, cm.n_mem, &next);
-            self.assignRange(cm.l_hoist, cm.n_hoist, &next);
+            if (spec.need_hoist) self.assignRange(cm.l_hoist, cm.n_hoist, &next);
         }
         if (spec.simd and v_vec_used) self.assign(cm.l_vtmp, &next);
         if (v_used) self.assignRange(cm.l_u, cm.n_u, &next);
@@ -123,7 +124,7 @@ pub const LocalMap = struct {
             self.assign(cm.l_irq32, &next);
             self.assign(cm.l_e32, &next);
             self.assignRange(cm.l_mem32, cm.n_mem, &next);
-            self.assignRange(cm.l_hoist32, cm.n_hoist, &next);
+            if (spec.need_hoist) self.assignRange(cm.l_hoist32, cm.n_hoist, &next);
             if (spec.has_self_loop) self.assignRange(cm.l_iv32, 6, &next);
         }
         if (spec.simd and v_vec_used) self.assignRange(cm.l_w, cm.n_w, &next);

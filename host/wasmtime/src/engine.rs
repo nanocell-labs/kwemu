@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 nanocell-labs
+//! Wasmtime `Engine` construction, fingerprinting, and optional `wasm-opt`
+//! memory32/table32 lowering.
+
+use clap::ValueEnum;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use wasmtime::error::Context;
+use wasmtime::{Config, Engine, OptLevel, Result, Strategy, bail};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendKind {
+    Winch,
+    Cranelift,
+    Aot,
+}
+
+impl BackendKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BackendKind::Winch => "winch",
+            BackendKind::Cranelift => "cranelift",
+            BackendKind::Aot => "aot",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompilerKind {
+    Cranelift,
+    Winch,
+}
+
+impl CompilerKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CompilerKind::Cranelift => "cranelift",
+            CompilerKind::Winch => "winch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptLevelArg {
+    None,
+    Speed,
+    SpeedAndSize,
+}
+
+impl OptLevelArg {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OptLevelArg::None => "none",
+            OptLevelArg::Speed => "speed",
+            OptLevelArg::SpeedAndSize => "speed_and_size",
+        }
+    }
+
+    pub fn to_wasmtime(self) -> OptLevel {
+        match self {
+            OptLevelArg::None => OptLevel::None,
+            OptLevelArg::Speed => OptLevel::Speed,
+            OptLevelArg::SpeedAndSize => OptLevel::SpeedAndSize,
+        }
+    }
+}
+
+pub fn effective_compiler(backend: BackendKind, aot_compiler: CompilerKind) -> CompilerKind {
+    match backend {
+        BackendKind::Winch => CompilerKind::Winch,
+        BackendKind::Cranelift => CompilerKind::Cranelift,
+        BackendKind::Aot => aot_compiler,
+    }
+}
+
+/// Build a Wasmtime `Engine` configured for the chosen compiler backend.
+pub fn build_engine(
+    compiler: CompilerKind,
+    opt_level: OptLevelArg,
+    enable_branch_hinting: bool,
+) -> Result<Engine> {
+    let mut config = Config::new();
+    match compiler {
+        CompilerKind::Winch => {
+            config.strategy(Strategy::Winch);
+            // Winch on aarch64 does not support threads or relaxed-simd; keep
+            // memory64 and fixed-width SIMD enabled so live probes report exact
+            // compiler support without config-time panics.
+            config.wasm_memory64(true);
+            config.wasm_simd(true);
+            config.wasm_relaxed_simd(false);
+            config.wasm_tail_call(false);
+            config.wasm_wide_arithmetic(false);
+            config.wasm_branch_hinting(false);
+        }
+        CompilerKind::Cranelift => {
+            config.strategy(Strategy::Cranelift);
+            config.cranelift_opt_level(opt_level.to_wasmtime());
+            config.wasm_memory64(true);
+            config.wasm_simd(true);
+            config.wasm_relaxed_simd(true);
+            config.wasm_tail_call(true);
+            config.wasm_wide_arithmetic(true);
+            config.wasm_branch_hinting(enable_branch_hinting);
+        }
+    }
+    Engine::new(&config).context("failed to initialize Wasmtime engine")
+}
+
+/// Deterministic SHA-256 `std::hash::Hasher` wrapper for computing a stable
+/// AOT cache fingerprint from `Engine::precompile_compatibility_hash()`.
+struct Sha256Hasher(Sha256);
+
+impl Sha256Hasher {
+    fn new() -> Self {
+        Self(Sha256::new())
+    }
+    fn finish_hex(self) -> String {
+        hex::encode(self.0.finalize())
+    }
+}
+
+impl Hasher for Sha256Hasher {
+    fn finish(&self) -> u64 {
+        0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+}
+
+/// Stable directory-safe fingerprint for AOT `.cwasm` cache isolation.
+pub fn engine_fingerprint(
+    engine: &Engine,
+    compiler: CompilerKind,
+    opt_level: OptLevelArg,
+) -> String {
+    let mut h = Sha256Hasher::new();
+    engine.precompile_compatibility_hash().hash(&mut h);
+    let digest = h.finish_hex();
+    format!(
+        "{}-{}-{}-{}-{}",
+        compiler.as_str(),
+        opt_level.as_str(),
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+        &digest[..16]
+    )
+}
+
+/// Locate `wasm-opt` binary.
+pub fn find_wasm_opt(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Ok(env_path) = std::env::var("WASM_OPT") {
+        let p = PathBuf::from(env_path);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    for candidate in ["/opt/homebrew/bin/wasm-opt", "/usr/local/bin/wasm-opt"] {
+        let p = PathBuf::from(candidate);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    // Check PATH via `which`
+    if let Ok(out) = Command::new("which").arg("wasm-opt").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
+        }
+    }
+    None
+}
+
+/// Lower a memory64/table64 `.wasm` module to memory32/table32 via `wasm-opt`.
+/// Caches the lowered file next to a temp directory keyed by SHA-256 so
+/// repeated invocations avoid re-running `wasm-opt`.
+pub fn lower_to_mem32(wasm_path: &Path, wasm_opt_override: Option<&Path>) -> Result<Vec<u8>> {
+    let input_bytes =
+        std::fs::read(wasm_path).with_context(|| format!("failed to read {}", wasm_path.display()))?;
+    let hash = hex::encode(Sha256::digest(&input_bytes));
+    let cache_dir = std::env::temp_dir().join("kwemu-wasmtime-mem32");
+    std::fs::create_dir_all(&cache_dir)?;
+    let cached_path = cache_dir.join(format!("{}.wasm", &hash[..24]));
+    if cached_path.exists() {
+        if let Ok(bytes) = std::fs::read(&cached_path) {
+            return Ok(bytes);
+        }
+    }
+
+    let wasm_opt = find_wasm_opt(wasm_opt_override)
+        .context("wasm-opt not found (required for --mem32; install binaryen or pass --wasm-opt)")?;
+
+    let tmp_out = cache_dir.join(format!(
+        "{}.{}.tmp.wasm",
+        &hash[..24],
+        std::process::id()
+    ));
+    let output = Command::new(&wasm_opt)
+        .args([
+            "-g",
+            "--enable-memory64",
+            "--enable-bulk-memory",
+            "--enable-sign-ext",
+            "--enable-nontrapping-float-to-int",
+            "--enable-mutable-globals",
+            "--enable-threads",
+            "--memory64-lowering",
+            "--table64-lowering",
+        ])
+        .arg(wasm_path)
+        .arg("-o")
+        .arg(&tmp_out)
+        .output()
+        .with_context(|| format!("failed to execute {}", wasm_opt.display()))?;
+
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&tmp_out);
+        bail!(
+            "wasm-opt memory64 lowering failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let lowered = std::fs::read(&tmp_out)?;
+    let _ = std::fs::rename(&tmp_out, &cached_path);
+    Ok(lowered)
+}
+
+/// Atomically write bytes to `dest` via a sibling temp file + rename.
+pub fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("cwasm.tmp.{}.{}", std::process::id(), seq));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}

@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 nanocell-labs
+//! Harness loader and runners for guest ELFs (`kwh_buf` / `kwh_run`) and
+//! kwemu Wasm unit-test modules (`run_tests`).
+
+use crate::caps::{
+    CAP_CHAIN, CAP_EAGER, CAP_FAST_JIT, CAP_FMA, CAP_NO_BRANCH_HINT, CAP_RELOCATABLE, CAP_SIMD,
+    CAP_TAIL, CAP_V2, CAP_WIDE_MUL, ProbedCaps,
+};
+use crate::engine::{
+    BackendKind, CompilerKind, OptLevelArg, atomic_write, build_engine, effective_compiler,
+    engine_fingerprint, lower_to_mem32,
+};
+use crate::jit_host::{HostState, JitConfig, JitStats, TimingStats, register_host_imports};
+use clap::ValueEnum;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use wasmtime::error::Context;
+use wasmtime::{Engine, Linker, Module, Result, Store, bail};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum JitModePreset {
+    Off,
+    Default,
+    Eager,
+    V2,
+    Chain,
+    Nosimd,
+    Nofma,
+    Relocatable,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub backend: BackendKind,
+    pub aot_compiler: CompilerKind,
+    pub opt_level: OptLevelArg,
+    pub wasm_path: PathBuf,
+    pub mem32: bool,
+    pub wasm_opt: Option<PathBuf>,
+    pub aot_cache: Option<PathBuf>,
+    pub jit_mode: Option<JitModePreset>,
+    pub jit_off: bool,
+    pub eager: bool,
+    pub v2: bool,
+    pub chain: bool,
+    pub relocatable: bool,
+    pub fast_jit: bool,
+    pub no_fast_jit: bool,
+    pub no_simd: bool,
+    pub no_fma: bool,
+    pub no_tail: bool,
+    pub no_wide_mul: bool,
+    pub no_branch_hint: bool,
+    pub branch_hint: bool,
+    pub dump_jit: Option<PathBuf>,
+    pub quiet_guest: bool,
+    pub strict: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunReport {
+    pub backend: String,
+    pub opt_level: String,
+    pub mem32: bool,
+    pub caps: u32,
+    pub guest: String,
+    pub exit_status: i32,
+    pub instret: u64,
+    pub mips: f64,
+    pub stdout_sha256: String,
+    pub stdout_bytes: usize,
+    pub timing_ns: TimingStats,
+    pub jit: JitStats,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UnitReport {
+    pub backend: String,
+    pub opt_level: String,
+    pub mem32: bool,
+    pub caps: u32,
+    pub unit_wasm: String,
+    pub passed: u64,
+    pub skipped: u64,
+    pub failed: u32,
+    pub branch_hints: u64,
+    pub timing_ns: TimingStats,
+    pub jit: JitStats,
+}
+
+/// Resolve final `kw_host_jit_caps` bitmask from probed features + CLI flags.
+pub fn compute_caps(opts: &RunOptions, probed: &ProbedCaps, actual_mem32: bool) -> u32 {
+    if opts.jit_off || opts.jit_mode == Some(JitModePreset::Off) {
+        return 0;
+    }
+    let compiler = effective_compiler(opts.backend, opts.aot_compiler);
+    let is_winch = compiler == CompilerKind::Winch;
+    let reloc = opts.relocatable
+        || opts.backend == BackendKind::Aot
+        || opts.aot_cache.is_some()
+        || opts.jit_mode == Some(JitModePreset::Relocatable);
+
+    let mut caps = probed.base_caps(actual_mem32, is_winch, reloc);
+
+    // Preset modes
+    if let Some(mode) = opts.jit_mode {
+        match mode {
+            JitModePreset::Off => return 0,
+            JitModePreset::Default => {}
+            JitModePreset::Eager => caps |= CAP_EAGER,
+            JitModePreset::V2 => caps |= CAP_V2,
+            JitModePreset::Chain => caps |= CAP_CHAIN,
+            JitModePreset::Nosimd => caps &= !(CAP_SIMD | CAP_FMA),
+            JitModePreset::Nofma => caps &= !CAP_FMA,
+            JitModePreset::Relocatable => caps |= CAP_RELOCATABLE,
+        }
+    }
+
+    // Explicit flag overrides
+    if opts.eager {
+        caps |= CAP_EAGER;
+    }
+    if opts.v2 {
+        caps |= CAP_V2;
+    }
+    if opts.chain {
+        caps |= CAP_CHAIN;
+    }
+    if opts.relocatable {
+        caps |= CAP_RELOCATABLE;
+    }
+    if opts.fast_jit {
+        caps |= CAP_FAST_JIT;
+    }
+    if opts.no_fast_jit {
+        caps &= !CAP_FAST_JIT;
+    }
+    if opts.no_simd {
+        caps &= !(CAP_SIMD | CAP_FMA);
+    }
+    if opts.no_fma {
+        caps &= !CAP_FMA;
+    }
+    if opts.no_tail {
+        caps &= !CAP_TAIL;
+    }
+    if opts.no_wide_mul {
+        caps &= !CAP_WIDE_MUL;
+    }
+    if opts.no_branch_hint {
+        caps |= CAP_NO_BRANCH_HINT;
+    }
+    if opts.branch_hint {
+        caps &= !CAP_NO_BRANCH_HINT;
+    }
+
+    caps
+}
+
+/// Load (compile or deserialize) the harness or unit-test module for the chosen backend.
+fn load_harness_module(
+    engine: &Engine,
+    opts: &RunOptions,
+    cache_subdir: Option<&Path>,
+) -> Result<(Module, bool, u64)> {
+    let t0 = Instant::now();
+
+    // Check if the input file is already a precompiled `.cwasm` (ELF container).
+    if matches!(Engine::detect_precompiled_file(&opts.wasm_path), Ok(Some(_))) {
+        // SAFETY: User explicitly supplied a precompiled `.cwasm` module.
+        let module = unsafe { Module::deserialize_file(engine, &opts.wasm_path) }
+            .with_context(|| format!("failed to deserialize {}", opts.wasm_path.display()))?;
+        let is_mem32 = module_is_mem32(&module);
+        return Ok((module, is_mem32, t0.elapsed().as_nanos() as u64));
+    }
+
+    // Obtain Wasm bytes (lowered to memory32 if requested).
+    let wasm_bytes = if opts.mem32 {
+        lower_to_mem32(&opts.wasm_path, opts.wasm_opt.as_deref())?
+    } else {
+        std::fs::read(&opts.wasm_path)
+            .with_context(|| format!("failed to read {}", opts.wasm_path.display()))?
+    };
+
+    let module = if opts.backend == BackendKind::Aot {
+        if let Some(dir) = cache_subdir {
+            let hash = hex::encode(Sha256::digest(&wasm_bytes));
+            let cwasm_path = dir.join(format!("harness-{hash}.cwasm"));
+            if cwasm_path.exists() {
+                // SAFETY: Produced by this exact engine fingerprint via precompile_module + atomic_write.
+                match unsafe { Module::deserialize_file(engine, &cwasm_path) } {
+                    Ok(m) => m,
+                    Err(_) => {
+                        let cwasm = engine.precompile_module(&wasm_bytes)?;
+                        atomic_write(&cwasm_path, &cwasm)?;
+                        unsafe { Module::deserialize(engine, &cwasm) }?
+                    }
+                }
+            } else {
+                let cwasm = engine.precompile_module(&wasm_bytes)?;
+                atomic_write(&cwasm_path, &cwasm)?;
+                // SAFETY: Just produced by `engine.precompile_module`.
+                unsafe { Module::deserialize(engine, &cwasm) }?
+            }
+        } else {
+            let cwasm = engine.precompile_module(&wasm_bytes)?;
+            // SAFETY: Just produced by `engine.precompile_module`.
+            unsafe { Module::deserialize(engine, &cwasm) }?
+        }
+    } else {
+        Module::new(engine, &wasm_bytes)
+            .with_context(|| format!("failed to compile {}", opts.wasm_path.display()))?
+    };
+
+    let is_mem32 = module_is_mem32(&module);
+    Ok((module, is_mem32, t0.elapsed().as_nanos() as u64))
+}
+
+fn module_is_mem32(module: &Module) -> bool {
+    for exp in module.exports() {
+        if exp.name() == "memory" {
+            if let Some(mem_ty) = exp.ty().memory() {
+                return !mem_ty.is_64();
+            }
+        }
+    }
+    false
+}
+
+/// Run a guest AArch64 ELF through `kwemu-harness*.wasm`.
+pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> Result<RunReport> {
+    let compiler = effective_compiler(opts.backend, opts.aot_compiler);
+    let enable_bh = compiler == CompilerKind::Cranelift && !opts.no_branch_hint;
+    let engine = build_engine(compiler, opts.opt_level, enable_bh)?;
+    let fp = engine_fingerprint(&engine, compiler, opts.opt_level);
+    let cache_subdir = opts.aot_cache.as_ref().map(|d| d.join(&fp));
+    if let Some(ref dir) = cache_subdir {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    let probed = ProbedCaps::probe(&engine, compiler == CompilerKind::Winch);
+
+    // If Winch cannot compile memory64/table64 natively, fall back automatically to mem32 lowering.
+    let mut effective_opts = opts.clone();
+    if !effective_opts.mem32 && (!probed.memory64.supported || !probed.table64.supported) {
+        effective_opts.mem32 = true;
+    }
+
+    let (module, actual_mem32, harness_load_ns) =
+        load_harness_module(&engine, &effective_opts, cache_subdir.as_deref())?;
+
+    let has_unkernel = module.imports().any(|i| i.module() == "unkernel");
+    let caps = if has_unkernel {
+        compute_caps(&effective_opts, &probed, actual_mem32)
+    } else {
+        0
+    };
+
+    let jit_cfg = JitConfig {
+        caps,
+        strict: effective_opts.strict,
+        aot_cache_dir: cache_subdir,
+        dump_jit_dir: effective_opts.dump_jit.clone(),
+    };
+
+    let mut store = Store::new(&engine, HostState::new(jit_cfg, effective_opts.quiet_guest));
+    store.limiter(|s| &mut s.limits);
+    store.data_mut().timing.harness_load_ns = harness_load_ns;
+
+    let mut linker = Linker::new(&engine);
+    register_host_imports(&mut linker, has_unkernel)?;
+
+    let t_inst = Instant::now();
+    let instance = linker
+        .instantiate(&mut store, &module)
+        .context("failed to instantiate harness module")?;
+    store.data_mut().timing.harness_instantiate_ns = t_inst.elapsed().as_nanos() as u64;
+
+    let memory = instance
+        .get_memory(&mut store, "memory")
+        .context("harness module does not export 'memory'")?;
+    let table = instance.get_table(&mut store, "__indirect_function_table");
+    store.data_mut().memory = Some(memory);
+    store.data_mut().table = table;
+
+    // Load guest ELF and NUL-separated argv into `kwh_buf`.
+    let elf_bytes = std::fs::read(guest_elf)
+        .with_context(|| format!("failed to read guest ELF {}", guest_elf.display()))?;
+    let mut arg_buf = Vec::new();
+    let guest_str = guest_elf.to_string_lossy().to_string();
+    arg_buf.extend_from_slice(guest_str.as_bytes());
+    arg_buf.push(0);
+    for a in guest_args {
+        arg_buf.extend_from_slice(a.as_bytes());
+        arg_buf.push(0);
+    }
+
+    let total = elf_bytes.len() + arg_buf.len();
+    let kwh_buf = instance
+        .get_typed_func::<i64, i64>(&mut store, "kwh_buf")
+        .context("harness module missing export 'kwh_buf'")?;
+    let kwh_run = instance
+        .get_typed_func::<(i64, i64, i32), i32>(&mut store, "kwh_run")
+        .context("harness module missing export 'kwh_run'")?;
+
+    let buf_ptr = kwh_buf.call(&mut store, total as i64)?;
+    if buf_ptr == 0 {
+        bail!("guest ELF + args too large for harness scratch buffer ({total} bytes)");
+    }
+    {
+        let start = buf_ptr as usize;
+        let data = memory.data_mut(&mut store);
+        data[start..start + elf_bytes.len()].copy_from_slice(&elf_bytes);
+        data[start + elf_bytes.len()..start + total].copy_from_slice(&arg_buf);
+    }
+
+    let t_run = Instant::now();
+    // flags = 1 enables `[kwemu] instret=... MIPS=...` stats output on fd 2.
+    let exit_status = kwh_run.call(&mut store, (elf_bytes.len() as i64, arg_buf.len() as i64, 1))?;
+    let guest_run_ns = t_run.elapsed().as_nanos() as u64;
+
+    let state = store.data_mut();
+    state.timing.guest_run_ns = guest_run_ns;
+    state.jit_stats.installed_end = state.saved_slots.len() as u64;
+
+    let stderr_str = String::from_utf8_lossy(&state.guest_stderr);
+    let (instret, parsed_mips) = parse_kwemu_stats(&stderr_str);
+    let mips = parsed_mips.unwrap_or_else(|| {
+        if guest_run_ns > 0 {
+            (instret as f64) / (guest_run_ns as f64) * 1000.0
+        } else {
+            0.0
+        }
+    });
+
+    let stdout_sha256 = hex::encode(Sha256::digest(&state.guest_stdout));
+    let stdout_bytes = state.guest_stdout.len();
+
+    Ok(RunReport {
+        backend: opts.backend.as_str().to_string(),
+        opt_level: opts.opt_level.as_str().to_string(),
+        mem32: actual_mem32,
+        caps,
+        guest: guest_str,
+        exit_status,
+        instret,
+        mips,
+        stdout_sha256,
+        stdout_bytes,
+        timing_ns: state.timing.clone(),
+        jit: state.jit_stats.clone(),
+    })
+}
+
+/// Run a kwemu Wasm unit-test module (`a64-unit-jit.wasm`, exporting `run_tests`).
+pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
+    let compiler = effective_compiler(opts.backend, opts.aot_compiler);
+    let enable_bh = compiler == CompilerKind::Cranelift && !opts.no_branch_hint;
+    let engine = build_engine(compiler, opts.opt_level, enable_bh)?;
+    let fp = engine_fingerprint(&engine, compiler, opts.opt_level);
+    let cache_subdir = opts.aot_cache.as_ref().map(|d| d.join(&fp));
+    if let Some(ref dir) = cache_subdir {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    let probed = ProbedCaps::probe(&engine, compiler == CompilerKind::Winch);
+    let mut effective_opts = opts.clone();
+    if !effective_opts.mem32 && (!probed.memory64.supported || !probed.table64.supported) {
+        effective_opts.mem32 = true;
+    }
+
+    let (module, actual_mem32, harness_load_ns) =
+        load_harness_module(&engine, &effective_opts, cache_subdir.as_deref())?;
+
+    let has_unkernel = module.imports().any(|i| i.module() == "unkernel");
+    let caps = if has_unkernel {
+        compute_caps(&effective_opts, &probed, actual_mem32)
+    } else {
+        0
+    };
+
+    let jit_cfg = JitConfig {
+        caps,
+        strict: effective_opts.strict,
+        aot_cache_dir: cache_subdir,
+        dump_jit_dir: effective_opts.dump_jit.clone(),
+    };
+
+    let mut store = Store::new(&engine, HostState::new(jit_cfg, effective_opts.quiet_guest));
+    store.limiter(|s| &mut s.limits);
+    store.data_mut().timing.harness_load_ns = harness_load_ns;
+
+    let mut linker = Linker::new(&engine);
+    register_host_imports(&mut linker, has_unkernel)?;
+
+    let t_inst = Instant::now();
+    let instance = linker
+        .instantiate(&mut store, &module)
+        .context("failed to instantiate unit-test module")?;
+    store.data_mut().timing.harness_instantiate_ns = t_inst.elapsed().as_nanos() as u64;
+
+    let memory = instance
+        .get_memory(&mut store, "memory")
+        .context("unit-test module does not export 'memory'")?;
+    let table = instance.get_table(&mut store, "__indirect_function_table");
+    let compile_hook = instance
+        .get_typed_func::<(), ()>(&mut store, "kwemu_test_compile_hook")
+        .ok();
+    let compile_refuse = instance
+        .get_typed_func::<(), i32>(&mut store, "kwemu_test_compile_refuse")
+        .ok();
+
+    {
+        let st = store.data_mut();
+        st.memory = Some(memory);
+        st.table = table;
+        st.compile_hook = compile_hook;
+        st.compile_refuse = compile_refuse;
+    }
+
+    let run_tests = instance
+        .get_typed_func::<(), u32>(&mut store, "run_tests")
+        .context("unit-test module missing export 'run_tests'")?;
+
+    let t_run = Instant::now();
+    let failed = match run_tests.call(&mut store, ()) {
+        Ok(n) => n,
+        Err(e) => {
+            let errs = &store.data().jit_stats.errors;
+            if !errs.is_empty() {
+                eprintln!("JIT host errors before trap ({}):", errs.len());
+                for err in errs {
+                    eprintln!("  - {err}");
+                }
+            }
+            return Err(e);
+        }
+    };
+    let run_ns = t_run.elapsed().as_nanos() as u64;
+
+    let state = store.data_mut();
+    state.timing.guest_run_ns = run_ns;
+    state.jit_stats.installed_end = state.saved_slots.len() as u64;
+
+    let stdout_str = String::from_utf8_lossy(&state.guest_stdout);
+    let mut passed = 0u64;
+    let mut skipped = 0u64;
+    for line in stdout_str.lines() {
+        if let Some((_, status)) = line.split_once('\t') {
+            if status.starts_with("ok") {
+                passed += 1;
+            } else if status.starts_with("skip") {
+                skipped += 1;
+            }
+        }
+    }
+
+    Ok(UnitReport {
+        backend: opts.backend.as_str().to_string(),
+        opt_level: opts.opt_level.as_str().to_string(),
+        mem32: actual_mem32,
+        caps,
+        unit_wasm: opts.wasm_path.to_string_lossy().to_string(),
+        passed,
+        skipped,
+        failed,
+        branch_hints: state.total_branch_hints,
+        timing_ns: state.timing.clone(),
+        jit: state.jit_stats.clone(),
+    })
+}
+
+/// Parse `instret=<N>` and `MIPS=<F>` from harness stderr `[kwemu] ...`.
+fn parse_kwemu_stats(stderr: &str) -> (u64, Option<f64>) {
+    let mut instret = 0u64;
+    let mut mips = None;
+    for line in stderr.lines() {
+        if let Some(pos) = line.find("instret=") {
+            let rest = &line[pos + "instret=".len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u64>() {
+                instret = v;
+            }
+        }
+        if let Some(pos) = line.find("MIPS=") {
+            let rest = &line[pos + "MIPS=".len()..];
+            let num: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(v) = num.parse::<f64>() {
+                mips = Some(v);
+            }
+        }
+    }
+    (instret, mips)
+}

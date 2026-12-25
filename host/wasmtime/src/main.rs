@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 nanocell-labs
+//! `kwemu-wasmtime`: Wasmtime FastJIT (Winch), JIT (Cranelift), and AOT
+//! (`.cwasm`) host runner for kwemu.
+
+mod caps;
+mod engine;
+mod jit_host;
+mod runner;
+
+use caps::{ProbedCaps, cap_names};
+use clap::{Args, Parser, Subcommand};
+use engine::{
+    BackendKind, CompilerKind, OptLevelArg, atomic_write, build_engine, effective_compiler,
+    engine_fingerprint,
+};
+use runner::{JitModePreset, RunOptions, run_guest, run_unit};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use wasmtime::error::Context;
+use wasmtime::{Result, bail};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "kwemu-wasmtime",
+    version,
+    about = "Wasmtime FastJIT (Winch), JIT (Cranelift), and AOT (.cwasm) host runner for kwemu"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run an AArch64 guest ELF under kwemu-harness*.wasm
+    Run(RunArgs),
+    /// Run a kwemu Wasm unit-test module (e.g. a64-unit-jit.wasm)
+    Unit(UnitArgs),
+    /// Probe Wasmtime backend capabilities on this host
+    Probe(ProbeArgs),
+    /// Precompile a .wasm module to a .cwasm AOT artifact
+    Precompile(PrecompileArgs),
+}
+
+#[derive(Args, Debug)]
+struct CommonJitArgs {
+    /// Wasmtime execution backend
+    #[arg(long, value_enum, default_value_t = BackendKind::Cranelift)]
+    backend: BackendKind,
+
+    /// Compiler used by `--backend aot` for precompilation and cache misses
+    #[arg(long, value_enum, default_value_t = CompilerKind::Cranelift)]
+    aot_compiler: CompilerKind,
+
+    /// Cranelift optimization level
+    #[arg(long, value_enum, default_value_t = OptLevelArg::Speed)]
+    opt_level: OptLevelArg,
+
+    /// Lower memory64/table64 harness to memory32/table32 via wasm-opt
+    #[arg(long)]
+    mem32: bool,
+
+    /// Explicit path to wasm-opt binary (for --mem32)
+    #[arg(long)]
+    wasm_opt: Option<PathBuf>,
+
+    /// Directory for AOT .cwasm cache (enables cap_relocatable automatically)
+    #[arg(long)]
+    aot_cache: Option<PathBuf>,
+
+    /// Preset JIT mode
+    #[arg(long, value_enum)]
+    jit_mode: Option<JitModePreset>,
+
+    /// Disable kwemu JIT tier (kw_host_jit_caps returns 0)
+    #[arg(long)]
+    jit_off: bool,
+
+    /// Compile every block on first entry (cap_eager)
+    #[arg(long)]
+    eager: bool,
+
+    /// Use JIT region format v2 (cap_v2)
+    #[arg(long)]
+    v2: bool,
+
+    /// Enable inter-module chaining (cap_chain)
+    #[arg(long)]
+    chain: bool,
+
+    /// Emit CPU-address-independent relocatable Wasm modules (cap_relocatable)
+    #[arg(long)]
+    relocatable: bool,
+
+    /// Enable FastJIT tuning (cap_fast_jit; on by default for winch)
+    #[arg(long)]
+    fast_jit: bool,
+
+    /// Disable FastJIT tuning even on winch
+    #[arg(long)]
+    no_fast_jit: bool,
+
+    /// Disable SIMD v128 emission (clears cap_simd and cap_fma)
+    #[arg(long)]
+    no_simd: bool,
+
+    /// Disable fused FMA emission (clears cap_fma)
+    #[arg(long)]
+    no_fma: bool,
+
+    /// Disable tail calls (clears cap_tail)
+    #[arg(long)]
+    no_tail: bool,
+
+    /// Disable wide multiply (clears cap_wide_mul)
+    #[arg(long)]
+    no_wide_mul: bool,
+
+    /// Skip metadata.code.branch_hint section (sets cap_no_branch_hint)
+    #[arg(long)]
+    no_branch_hint: bool,
+
+    /// Force branch hint emission even on winch
+    #[arg(long)]
+    branch_hint: bool,
+
+    /// Dump every JIT-emitted .wasm module into this directory as NNNN.wasm
+    #[arg(long)]
+    dump_jit: Option<PathBuf>,
+
+    /// Emit a single JSON object to stdout (suppresses guest output on stdout)
+    #[arg(long)]
+    json: bool,
+
+    /// Write JSON report to a file
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+
+    /// Suppress guest stdout/stderr on host console
+    #[arg(long)]
+    quiet_guest: bool,
+}
+
+#[derive(Args, Debug)]
+struct RunArgs {
+    #[command(flatten)]
+    common: CommonJitArgs,
+
+    /// Path to kwemu-harness*.wasm (or precompiled .cwasm). Defaults to zig-out/bin/kwemu-harness-jit.wasm
+    #[arg(long)]
+    wasm: Option<PathBuf>,
+
+    /// Guest AArch64 ELF binary followed by optional guest arguments
+    #[arg(required = true, trailing_var_arg = true)]
+    guest_and_args: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct UnitArgs {
+    #[command(flatten)]
+    common: CommonJitArgs,
+
+    /// Disable strict slot bookkeeping assertions
+    #[arg(long)]
+    no_strict: bool,
+
+    /// Path to unit-test Wasm module (e.g. a64-unit-jit.wasm)
+    #[arg(required = true)]
+    unit_wasm: PathBuf,
+}
+
+#[derive(Args, Debug)]
+struct ProbeArgs {
+    /// Wasmtime execution backend to probe
+    #[arg(long, value_enum, default_value_t = BackendKind::Cranelift)]
+    backend: BackendKind,
+
+    /// Compiler used when probing `--backend aot`
+    #[arg(long, value_enum, default_value_t = CompilerKind::Cranelift)]
+    aot_compiler: CompilerKind,
+
+    /// Cranelift optimization level
+    #[arg(long, value_enum, default_value_t = OptLevelArg::Speed)]
+    opt_level: OptLevelArg,
+
+    /// Print JSON output
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct PrecompileArgs {
+    /// Compiler backend for precompilation
+    #[arg(long, value_enum, default_value_t = CompilerKind::Cranelift)]
+    backend: CompilerKind,
+
+    /// Cranelift optimization level
+    #[arg(long, value_enum, default_value_t = OptLevelArg::Speed)]
+    opt_level: OptLevelArg,
+
+    /// Disable Cranelift branch hinting during precompilation
+    #[arg(long)]
+    no_branch_hint: bool,
+
+    /// Input .wasm file
+    #[arg(long)]
+    wasm: PathBuf,
+
+    /// Output .cwasm file
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Serialize)]
+struct ProbeReport {
+    tool: &'static str,
+    tool_version: &'static str,
+    arch: &'static str,
+    os: &'static str,
+    backend: String,
+    compiler: String,
+    opt_level: String,
+    engine_fingerprint: String,
+    default_mem32: bool,
+    default_caps: u32,
+    default_cap_names: Vec<&'static str>,
+    probes: ProbedCaps,
+}
+
+fn default_harness_wasm(jit_off: bool) -> Result<PathBuf> {
+    let preferred = if jit_off {
+        "zig-out/bin/kwemu-harness.wasm"
+    } else {
+        "zig-out/bin/kwemu-harness-jit.wasm"
+    };
+    let fallback = "zig-out/bin/kwemu-harness-jit.wasm";
+
+    // Search relative to cwd and relative to executable (e.g. host/wasmtime/target/release/kwemu-wasmtime).
+    let mut bases = vec![std::env::current_dir()?];
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..5 {
+            if let Some(p) = cur {
+                bases.push(p.to_path_buf());
+                cur = p.parent();
+            }
+        }
+    }
+
+    for base in &bases {
+        let p = base.join(preferred);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    for base in &bases {
+        let p = base.join(fallback);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    bail!("could not locate {preferred}; pass --wasm <path/to/kwemu-harness-jit.wasm>")
+}
+
+fn write_json_out<T: Serialize>(value: &T, json_stdout: bool, json_out: Option<&Path>) -> Result<()> {
+    let text = serde_json::to_string(value)?;
+    if let Some(path) = json_out {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(path, format!("{text}\n"))?;
+    }
+    if json_stdout {
+        println!("{text}");
+    }
+    Ok(())
+}
+
+fn common_to_run_options(c: &CommonJitArgs, wasm_path: PathBuf, default_eager: bool, strict: bool) -> RunOptions {
+    RunOptions {
+        backend: c.backend,
+        aot_compiler: c.aot_compiler,
+        opt_level: c.opt_level,
+        wasm_path,
+        mem32: c.mem32,
+        wasm_opt: c.wasm_opt.clone(),
+        aot_cache: c.aot_cache.clone(),
+        jit_mode: c.jit_mode,
+        jit_off: c.jit_off,
+        eager: c.eager || default_eager,
+        v2: c.v2,
+        chain: c.chain,
+        relocatable: c.relocatable,
+        fast_jit: c.fast_jit,
+        no_fast_jit: c.no_fast_jit,
+        no_simd: c.no_simd,
+        no_fma: c.no_fma,
+        no_tail: c.no_tail,
+        no_wide_mul: c.no_wide_mul,
+        no_branch_hint: c.no_branch_hint,
+        branch_hint: c.branch_hint,
+        dump_jit: c.dump_jit.clone(),
+        quiet_guest: c.quiet_guest || c.json,
+        strict,
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Probe(args) => cmd_probe(args),
+        Commands::Precompile(args) => cmd_precompile(args),
+        Commands::Run(args) => cmd_run(args),
+        Commands::Unit(args) => cmd_unit(args),
+    }
+}
+
+fn cmd_probe(args: ProbeArgs) -> Result<()> {
+    let compiler = effective_compiler(args.backend, args.aot_compiler);
+    let engine = build_engine(compiler, args.opt_level, compiler == CompilerKind::Cranelift)?;
+    let fp = engine_fingerprint(&engine, compiler, args.opt_level);
+    let is_winch = compiler == CompilerKind::Winch;
+    let probes = ProbedCaps::probe(&engine, is_winch);
+    let default_mem32 = !probes.memory64.supported || !probes.table64.supported;
+    let default_caps = probes.base_caps(default_mem32, is_winch, args.backend == BackendKind::Aot);
+    let report = ProbeReport {
+        tool: "kwemu-wasmtime",
+        tool_version: env!("CARGO_PKG_VERSION"),
+        arch: std::env::consts::ARCH,
+        os: std::env::consts::OS,
+        backend: args.backend.as_str().to_string(),
+        compiler: compiler.as_str().to_string(),
+        opt_level: args.opt_level.as_str().to_string(),
+        engine_fingerprint: fp,
+        default_mem32,
+        default_caps,
+        default_cap_names: cap_names(default_caps),
+        probes,
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "kwemu-wasmtime {} ({}/{})",
+            report.tool_version, report.arch, report.os
+        );
+        println!(
+            "  backend={} compiler={} opt_level={} fingerprint={}",
+            report.backend, report.compiler, report.opt_level, report.engine_fingerprint
+        );
+        println!(
+            "  default_mem32={} default_caps={} [{}]",
+            report.default_mem32,
+            report.default_caps,
+            report.default_cap_names.join(", ")
+        );
+        let fmt_probe = |name: &str, p: &caps::FeatureProbe| {
+            if p.supported {
+                println!("  {name:<22}: ok");
+            } else {
+                println!(
+                    "  {name:<22}: NO ({})",
+                    p.error.as_deref().unwrap_or("unsupported")
+                );
+            }
+        };
+        fmt_probe("memory64", &report.probes.memory64);
+        fmt_probe("table64", &report.probes.table64);
+        fmt_probe("simd (v128)", &report.probes.simd);
+        fmt_probe("fma (relaxed_madd)", &report.probes.fma);
+        fmt_probe("tail_call", &report.probes.tail);
+        fmt_probe("wide_mul", &report.probes.wide_mul);
+        fmt_probe("branch_hint_accepted", &report.probes.branch_hint_accepted);
+        println!("  {:<22}: {}", "branch_hint_used", report.probes.branch_hint_used);
+    }
+    Ok(())
+}
+
+fn cmd_precompile(args: PrecompileArgs) -> Result<()> {
+    let t0 = Instant::now();
+    let engine = build_engine(
+        args.backend,
+        args.opt_level,
+        args.backend == CompilerKind::Cranelift && !args.no_branch_hint,
+    )?;
+    let wasm_bytes = std::fs::read(&args.wasm)
+        .with_context(|| format!("failed to read {}", args.wasm.display()))?;
+    let cwasm = engine
+        .precompile_module(&wasm_bytes)
+        .with_context(|| format!("precompile_module failed for {}", args.wasm.display()))?;
+    atomic_write(&args.out, &cwasm)?;
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "precompiled {} ({} bytes) -> {} ({} bytes) in {:.1} ms [backend={}, opt={}]",
+        args.wasm.display(),
+        wasm_bytes.len(),
+        args.out.display(),
+        cwasm.len(),
+        ms,
+        args.backend.as_str(),
+        args.opt_level.as_str()
+    );
+    Ok(())
+}
+
+fn cmd_run(args: RunArgs) -> Result<()> {
+    let wasm_path = match args.common.wasm_or_default(args.wasm) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    let opts = common_to_run_options(&args.common, wasm_path, false, false);
+    let guest_elf = PathBuf::from(&args.guest_and_args[0]);
+    let guest_args = &args.guest_and_args[1..];
+
+    let report = run_guest(&opts, &guest_elf, guest_args)?;
+    write_json_out(&report, args.common.json, args.common.json_out.as_deref())?;
+
+    if !args.common.json {
+        if !report.jit.errors.is_empty() {
+            for e in &report.jit.errors {
+                eprintln!("jit host error: {e}");
+            }
+            std::process::exit(1);
+        }
+        if report.exit_status != 0 {
+            std::process::exit(report.exit_status);
+        }
+    }
+    Ok(())
+}
+
+impl CommonJitArgs {
+    fn wasm_or_default(&self, explicit: Option<PathBuf>) -> Result<PathBuf> {
+        match explicit {
+            Some(p) => Ok(p),
+            None => default_harness_wasm(self.jit_off),
+        }
+    }
+}
+
+fn cmd_unit(args: UnitArgs) -> Result<()> {
+    let opts = common_to_run_options(
+        &args.common,
+        args.unit_wasm,
+        true,
+        !args.no_strict,
+    );
+    let report = run_unit(&opts)?;
+    write_json_out(&report, args.common.json, args.common.json_out.as_deref())?;
+
+    if !args.common.json {
+        eprintln!(
+            "unit ({}/{}, mem32={}, caps={}): {} passed, {} skipped, {} failed; jit: {} compiles, {} frees, {} failures, {} left installed, {:.1} ms compile ({:.0} KiB), {} branch hints",
+            report.backend,
+            report.opt_level,
+            report.mem32,
+            report.caps,
+            report.passed,
+            report.skipped,
+            report.failed,
+            report.jit.compiles,
+            report.jit.frees,
+            report.jit.failures,
+            report.jit.installed_end,
+            report.timing_ns.jit_compile_ns as f64 / 1e6,
+            report.jit.bytes as f64 / 1024.0,
+            report.branch_hints
+        );
+        for e in &report.jit.errors {
+            eprintln!("FAIL jit host: {e}");
+        }
+    }
+
+    let ok = report.failed == 0
+        && report.jit.errors.is_empty()
+        && report.jit.installed_end == 0
+        && report.jit.failures == 0;
+    if !ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}

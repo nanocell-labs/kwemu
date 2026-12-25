@@ -24,6 +24,10 @@
 //!       module may import to call kwemu functions (`Emit.callTable`).
 //!       Bits 5..10: SIMD, fused multiply-add, cheap tail calls, module
 //!       format v2, chaining, signed and unsigned wide multiply.
+//!       Bits 11..13: relocatable (position-independent of `cpu` for AOT
+//!       `.cwasm` caching), fast JIT (single-pass backend such as Winch:
+//!       lower threshold, modest regions, compact locals), no branch hints
+//!       (omit `metadata.code.branch_hint`).
 //!       Called by kw_cpu_init (and kw_host_reset).
 //!   kw_host_jit_compile(ptr, len, slot: u32, flags: u32) -> i32
 //!       Compile the `len` bytes at `ptr` (a module importing env.memory,
@@ -154,6 +158,18 @@ pub const cap_v2: u32 = 256;
 pub const cap_chain: u32 = 512;
 /// The engine compiles both WebAssembly wide multiply instructions.
 pub const cap_wide_mul: u32 = 1024;
+/// Position-independent modules for AOT `.cwasm` caching & cross-CPU reuse:
+/// emitted Wasm never bakes `@intFromPtr(cpu)` (or `cpu.priv.lay.pool` /
+/// static epoch addresses) into load/store immediates or constants.
+pub const cap_relocatable: u32 = 2048;
+/// Single-pass FastJIT backend (e.g. Wasmtime Winch): lowers compile
+/// threshold to 1/4 of default, caps regions at `fast_jit_max_members`, and
+/// keeps declared local counts compact so single-pass compilation stays fast.
+pub const cap_fast_jit: u32 = 4096;
+/// Omit the `metadata.code.branch_hint` custom section from emitted modules.
+pub const cap_no_branch_hint: u32 = 8192;
+/// Modest region limit for `cap_fast_jit` single-pass backends.
+pub const fast_jit_max_members: u32 = 8;
 /// Exits that stay in compiled code (`chainOut`) cost little, so a region
 /// grows along them only after 2^chain_grow_shift times as many exits as
 /// along exits through `run` (each grow compiles the region again).
@@ -558,10 +574,22 @@ fn blockIndex(cpu: *Cpu, b: *const Block) u32 {
     return @intCast((@intFromPtr(b) - @intFromPtr(cpu.blocks().ptr)) / @sizeOf(Block));
 }
 
-/// Ask the host what it offers and set the compile threshold from it.
-fn askHost(cpu: *Cpu) void {
+/// Default compile threshold before `costShift`: 1/4 of the built-in
+/// threshold when `cap_fast_jit` is set (single-pass FastJIT compilation is
+/// much cheaper than optimizing JITs).
+pub inline fn baseThreshold(caps: u32) u32 {
+    const base = if (caps & cap_fast_jit != 0)
+        @max(@as(u32, 1), options.jit_threshold >> 2)
+    else
+        options.jit_threshold;
+    return std.math.clamp(base, 1, ref_bit - 1);
+}
+
+/// Apply host capability bits `caps` to `cpu` and update the cached host flags,
+/// compile threshold, region cap, and chaining eligibility.
+pub fn applyCaps(cpu: *Cpu, caps: u32) void {
     const st = &cpu.priv.jit;
-    st.caps = kw_host_jit_caps();
+    st.caps = caps;
     table_ok = st.caps & cap_available != 0 and st.caps & cap_table != 0;
     simd_ok = st.caps & cap_available != 0 and st.caps & cap_simd != 0;
     fma_ok = simd_ok and st.caps & cap_fma != 0;
@@ -570,8 +598,14 @@ fn askHost(cpu: *Cpu) void {
     else if (st.caps & cap_eager != 0)
         1
     else
-        std.math.clamp(options.jit_threshold, 1, ref_bit - 1);
+        baseThreshold(st.caps);
+    st.region_max = if (st.caps & cap_fast_jit != 0) fast_jit_max_members else max_members;
     stubRange(cpu);
+}
+
+/// Ask the host what it offers and set the compile threshold from it.
+fn askHost(cpu: *Cpu) void {
+    applyCaps(cpu, kw_host_jit_caps());
 }
 
 /// The table indices of the pool's stubs, and with them whether compiled
@@ -596,7 +630,7 @@ fn stubRange(cpu: *Cpu) void {
 pub fn costShift(st: *State, r: i32) void {
     if (r <= 0 or st.caps & cap_available == 0 or st.caps & cap_eager != 0) return;
     const sh: u5 = @intCast(@min(r - 1, max_cost_shift));
-    st.threshold = std.math.clamp(options.jit_threshold <<| sh, 1, ref_bit - 1);
+    st.threshold = std.math.clamp(baseThreshold(st.caps) <<| sh, 1, ref_bit - 1);
 }
 
 /// kw_host_reset: the host that compiled the slots is gone. Forget every
@@ -676,7 +710,6 @@ pub fn init(cpu: *Cpu) void {
     askHost(cpu);
     st.xfer_log_n = xfer_log_cap + 1;
     clearXfer(cpu);
-    st.region_max = max_members;
     // 0: never (no member counts that many exits)
     st.grow_threshold = if (options.jit_grow == 0) std.math.maxInt(u32) else options.jit_grow;
     // Volatile stores: no memcpy import in the wasm object.
@@ -1697,6 +1730,13 @@ pub fn Jit(comptime I: type) type {
             /// The engine compiles SIMD (cap_simd).
             simd: bool = false,
             wide_mul: bool = false,
+            /// Emit position-independent Wasm (cap_relocatable): never bake
+            /// `@intFromPtr(cpu)` into load/store offsets or constants.
+            relocatable: bool = false,
+            /// Single-pass FastJIT mode (cap_fast_jit): compact locals & regions.
+            fast_jit: bool = false,
+            /// Skip emitting `metadata.code.branch_hint` (cap_no_branch_hint).
+            no_branch_hint: bool = false,
             /// The module's register usage (what its prologue loads), from
             /// before the prologue on.
             use: ?*const Use = null,
@@ -1741,6 +1781,9 @@ pub fn Jit(comptime I: type) type {
                     .table = st.caps & cap_table != 0,
                     .simd = st.caps & cap_simd != 0,
                     .wide_mul = st.caps & cap_wide_mul != 0,
+                    .relocatable = st.caps & cap_relocatable != 0,
+                    .fast_jit = st.caps & cap_fast_jit != 0,
+                    .no_branch_hint = st.caps & cap_no_branch_hint != 0,
                     .rg = region,
                     .chain = st.chain,
                     .tail = st.caps & cap_tail != 0,
@@ -1992,7 +2035,7 @@ pub fn Jit(comptime I: type) type {
             /// branch hint section (`hintSection`).
             pub fn hintUnlikely(e: *Emit) void {
                 comptime std.debug.assert(buf_size <= 1 << 16);
-                if (e.body == 0) return;
+                if (e.no_branch_hint or e.body == 0) return;
                 const at = buf_size - 2 * (e.nhints + 1);
                 if (at < e.pos) return;
                 std.mem.writeInt(u16, e.buf[at..][0..2], @intCast(e.pos - e.body), .little);
@@ -2013,7 +2056,7 @@ pub fn Jit(comptime I: type) type {
                 const name = "metadata.code.branch_hint";
                 const n = e.nhints;
                 const room = buf_size - 2 * n;
-                if (n == 0 or e.pos > room) return 0;
+                if (e.no_branch_hint or n == 0 or e.pos > room) return 0;
                 // name, one function: index 0 and its hints (offset, size 1, value 0)
                 var payload: usize = 1 + name.len + 1 + 1 + ulebLen(n);
                 for (0..n) |i| payload += ulebLen(e.hint(i)) + 2;
@@ -2055,10 +2098,17 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i32_shr_u);
                     e.k32(@intCast(dtlb_mask));
                     e.op(W.i32_and);
-                    e.k32(@bitCast(@as(u32, @truncate(@intFromPtr(e.cpu()) + tlb_off))));
-                    e.op(W.i32_add);
-                    e.tee(I.lE32());
-                    e.mem(W.i64_load, 3, 0);
+                    if (e.relocatable) {
+                        e.ptrCpu();
+                        e.op(W.i32_add);
+                        e.tee(I.lE32());
+                        e.mem(W.i64_load, 3, tlb_off);
+                    } else {
+                        e.k32(@bitCast(@as(u32, @truncate(@intFromPtr(e.cpu()) + tlb_off))));
+                        e.op(W.i32_add);
+                        e.tee(I.lE32());
+                        e.mem(W.i64_load, 3, 0);
+                    }
                     return;
                 }
                 const add_cpu = !e.cpuInOffset();
@@ -2090,11 +2140,12 @@ pub fn Jit(comptime I: type) type {
             }
             /// The CPU's address goes into the offset immediate of the loads
             /// from TLB entries (`tlbAt`), so that a check adds no `cpu`, when
-            /// the offset stays below 2 GiB: V8 on x86-64 puts a larger one in
-            /// a register of its own. A module runs only on the CPU it was
-            /// emitted for (kwemu.md, Per-CPU code).
+            /// the offset stays below 2 GiB (and `cap_relocatable` is not set):
+            /// V8 on x86-64 puts a larger one in a register of its own. Without
+            /// `cap_relocatable`, a module runs only on the CPU it was emitted
+            /// for (kwemu.md, Per-CPU code).
             fn cpuInOffset(e: *const Emit) bool {
-                return @intFromPtr(e.cpu()) + @max(tlb_r_off, tlb_w_off) + 8 < 1 << 31;
+                return !e.relocatable and @intFromPtr(e.cpu()) + @max(tlb_r_off, tlb_w_off) + 8 < 1 << 31;
             }
             /// The offset immediate of the loads from the TLB at `tlb_off`,
             /// to which `I.l_e` adds the entry's offset (`tlbTag`).
@@ -2106,7 +2157,7 @@ pub fn Jit(comptime I: type) type {
             pub fn tlbAddend(e: *Emit, tlb_off: u64) void {
                 if (e.hasPtrs()) {
                     e.get(I.lE32());
-                    e.mem(W.i32_load, 2, 8);
+                    e.mem(W.i32_load, 2, if (e.relocatable) tlb_off + 8 else 8);
                     return;
                 }
                 e.get(I.l_e);
@@ -2461,6 +2512,7 @@ pub fn Jit(comptime I: type) type {
                 // invalidated on TLB flush / slot free / code invalidation):
                 if (e.hasPtrs()) {
                     const xe = I.lE32();
+                    const xbase: u64 = if (e.relocatable) xfer_off else 0;
                     e.get(I.l_npc);
                     e.op(W.i32_wrap);
                     e.k32(3);
@@ -2472,29 +2524,33 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i32_xor);
                     e.k32(@intCast(xfer_mask));
                     e.op(W.i32_and);
-                    e.k32(@bitCast(@as(u32, @truncate(@intFromPtr(e.cpu()) + xfer_off))));
+                    if (e.relocatable) {
+                        e.ptrCpu();
+                    } else {
+                        e.k32(@bitCast(@as(u32, @truncate(@intFromPtr(e.cpu()) + xfer_off))));
+                    }
                     e.op(W.i32_add);
                     e.set(xe);
                     e.open(W.block, W.void_t); // hit
                     e.get(xe);
-                    e.mem(W.i64_load, 3, 0);
+                    e.mem(W.i64_load, 3, xbase);
                     e.get(I.l_npc);
                     e.op(W.i64_eq);
                     e.open(W.@"if", W.void_t);
                     e.get(xe);
-                    e.mem(W.i64_load, 3, 8);
+                    e.mem(W.i64_load, 3, xbase + 8);
                     e.set(lt);
                     e.op(W.br);
                     e.uleb(1); // hit
                     e.close();
                     e.get(xe);
-                    e.mem(W.i64_load, 3, 16);
+                    e.mem(W.i64_load, 3, xbase + 16);
                     e.get(I.l_npc);
                     e.op(W.i64_ne);
                     e.op(W.br_if);
                     e.uleb(1); // miss -> leave (return to run, populates xfer)
                     e.get(xe);
-                    e.mem(W.i64_load, 3, 24);
+                    e.mem(W.i64_load, 3, xbase + 24);
                     e.set(lt);
                     e.close(); // hit
                 } else {
@@ -2561,15 +2617,21 @@ pub fn Jit(comptime I: type) type {
                     e.get(own);
                     e.op(W.i64_ne);
                     e.open(W.@"if", W.void_t);
-                    // Compute cpu + own * @sizeOf(PoolEntry) once into `own`.
+                    // Compute cpu + own * @sizeOf(PoolEntry) (+ lay.pool if relocatable) once into `own`.
+                    const pool_off: u64 = if (e.relocatable) 0 else e.cpu().priv.lay.pool;
                     e.get(l_cpu);
                     e.get(own);
                     e.k64(@sizeOf(PoolEntry));
                     e.op(W.i64_mul);
                     e.op(W.i64_add);
+                    if (e.relocatable) {
+                        e.ptrCpu();
+                        e.mem(W.i64_load32_u, 2, priv_off + @offsetOf(@FieldType(Cpu, "priv"), "lay") + @offsetOf(kwemu.Layout, "pool"));
+                        e.op(W.i64_add);
+                    }
                     e.tee(own);
                     e.addr();
-                    e.mem(W.i64_load, 3, e.cpu().priv.lay.pool + @offsetOf(PoolEntry, "page"));
+                    e.mem(W.i64_load, 3, pool_off + @offsetOf(PoolEntry, "page"));
                     e.k64(page_closed);
                     e.op(W.i64_and);
                     e.op(W.i64_eqz);
@@ -2591,7 +2653,7 @@ pub fn Jit(comptime I: type) type {
                     // max(1, size >> 10)
                     e.get(own);
                     e.addr();
-                    e.mem(W.i64_load16_u, 1, e.cpu().priv.lay.pool + @offsetOf(PoolEntry, "size"));
+                    e.mem(W.i64_load16_u, 1, pool_off + @offsetOf(PoolEntry, "size"));
                     e.k64(10);
                     e.op(W.i64_shr_u);
                     e.set(own);

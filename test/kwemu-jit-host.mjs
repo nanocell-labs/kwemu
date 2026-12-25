@@ -20,10 +20,15 @@
 // `KWEMU_JIT_TAIL=0` turns it off); v2: caps bit 8 (regions in module format v2,
 // one function per cluster of members; `KWEMU_JIT_V2=1`); chain: caps bit 9
 // (tail calls between modules or the v1 loop in enter when tail calls are
-// disabled; `KWEMU_JIT_CHAIN=1`); bit 10: the engine
-// validates both wide multiply instructions; strict: a compile into a
-// slot that is already installed is an error (it is legal after a second
-// kw_cpu_init, which forgets its slots). Errors are collected in stats.errors.
+// disabled; `KWEMU_JIT_CHAIN=1`); bit 10: the engine validates both wide
+// multiply instructions; relocatable: caps bit 11 (position-independent of
+// cpu address for AOT caching; `KWEMU_JIT_RELOCATABLE=1`); fastJit: caps
+// bit 12 (single-pass FastJIT mode: lower threshold, modest regions, compact
+// locals; `KWEMU_JIT_FAST_JIT=1`); noBranchHint: caps bit 13 (omit
+// `metadata.code.branch_hint`; `KWEMU_JIT_NO_BRANCH_HINT=1`); strict: a
+// compile into a slot that is already installed is an error (it is legal
+// after a second kw_cpu_init, which forgets its slots). Errors are collected
+// in stats.errors.
 // Every module's branch hint section is checked (`branchHints`).
 // Every compile also calls the new f with cpu = 0, which must return 0 at
 // once (what js/core/jit.ts does to have V8 compile it inside the call), and
@@ -31,7 +36,7 @@
 // tests' stand-in for another CPU acting during a compile).
 // KWEMU_JIT_DUMP=DIR keeps every module as DIR/NNNN.wasm (for wasm-dis).
 import { writeFileSync } from "node:fs";
-export function createJitHost({ available = true, eager = false, mem32 = false, strict = false, table: table_ = true, simd = process.env.KWEMU_JIT_SIMD !== "0", fma = process.env.KWEMU_JIT_FMA !== "0", tail = process.env.KWEMU_JIT_TAIL !== "0", v2 = process.env.KWEMU_JIT_V2 === "1", chain = process.env.KWEMU_JIT_CHAIN === "1" } = {}) {
+export function createJitHost({ available = true, eager = false, mem32 = false, strict = false, table: table_ = true, simd = process.env.KWEMU_JIT_SIMD !== "0", fma = process.env.KWEMU_JIT_FMA !== "0", tail = process.env.KWEMU_JIT_TAIL !== "0", v2 = process.env.KWEMU_JIT_V2 === "1", chain = process.env.KWEMU_JIT_CHAIN === "1", relocatable = process.env.KWEMU_JIT_RELOCATABLE === "1", fastJit = process.env.KWEMU_JIT_FAST_JIT === "1", noBranchHint = process.env.KWEMU_JIT_NO_BRANCH_HINT === "1" } = {}) {
   const fused = simd && fma && fusedFma();
   const wideMul = available && WebAssembly.validate(WIDE_MUL_PROBE);
   let mem, table, hook, refuse, big = true;
@@ -39,7 +44,7 @@ export function createJitHost({ available = true, eager = false, mem32 = false, 
   const stats = { compiles: 0, frees: 0, failures: 0, bytes: 0, hints: 0, compileNs: 0n, errors: [] };
   const idx = (slot) => (big ? BigInt(slot) : slot);
   const imports = {
-    kw_host_jit_caps: () => (available ? 1 : 0) | (mem32 ? 2 : 0) | (eager ? 4 : 0) | (table_ ? 16 : 0) | (simd ? 32 : 0) | (fused ? 64 : 0) | (tail ? 128 : 0) | (v2 ? 256 : 0) | (chain ? 512 : 0) | (wideMul ? 1024 : 0),
+    kw_host_jit_caps: () => (available ? 1 : 0) | (mem32 ? 2 : 0) | (eager ? 4 : 0) | (table_ ? 16 : 0) | (simd ? 32 : 0) | (fused ? 64 : 0) | (tail ? 128 : 0) | (v2 ? 256 : 0) | (chain ? 512 : 0) | (wideMul ? 1024 : 0) | (relocatable ? 2048 : 0) | (fastJit ? 4096 : 0) | (noBranchHint ? 8192 : 0),
     kw_host_jit_compile(ptr, len, slot, flags) {
       // A test's refusal (js/core/jit.ts refuses while too many freed modules are uncollected): no failure.
       if (refuse?.()) return -1;
@@ -49,6 +54,7 @@ export function createJitHost({ available = true, eager = false, mem32 = false, 
         const bytes = new Uint8Array(mem.buffer, Number(ptr), Number(len)).slice();
         if (process.env.KWEMU_JIT_DUMP) writeFileSync(`${process.env.KWEMU_JIT_DUMP}/${String(stats.compiles).padStart(4, "0")}.wasm`, bytes);
         const hints = branchHints(bytes);
+        if (noBranchHint && hints !== 0) stats.errors.push(`unexpected branch hints (${hints}) with cap_no_branch_hint (slot ${slot})`);
         const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env: { memory: mem, table } });
         if (saved.has(slot)) {
           if (strict) stats.errors.push(`compile into installed slot ${slot}`);

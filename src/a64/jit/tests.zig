@@ -15,6 +15,7 @@ const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
 const mach = @import("../machine.zig");
 const tier = @import("../tier.zig");
+const emit = @import("emit.zig");
 const Machine = mach.Machine;
 const Cpu = kwemu.Cpu;
 
@@ -1820,7 +1821,7 @@ test "a64 jit: a host's compile cost raises the threshold of new blocks, one ste
     defer m.deinit();
     const st = &m.cpu.priv.jit;
     const caps = st.caps;
-    const base = @import("kwemu_options").jit_threshold;
+    const base = jc.baseThreshold(caps);
     // The unit tests' host is eager: its threshold stays 1 whatever it says.
     jc.costShift(st, 2);
     try t.expectEqual(@as(u32, 1), st.threshold);
@@ -4410,4 +4411,300 @@ test "a64 jit: a fault inside an FP check segment counts for the access that fau
     try t.expectEqual(@as(u64, 2), p.iv_sites & 3); // the ldr, not the add
     try t.expectEqual(@as(u8, miss), p.iv_up);
     try t.expectEqual(@as(u32, 0), st.miss_op);
+}
+
+test "a64 jit: cap_relocatable emits byte-for-byte identical modules across CPU addresses" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // Self-loop with loads/stores (exercises tlbTag/tlbAddend/tlbCheck) plus a
+    // two-page region (exercises checkedEntry + cross-page branch + loads/stores).
+    const loop_words = [_]u32{
+        0xf940_0282, // ldr x2, [x20]
+        0x8b02_0021, // add x1, x1, x2
+        0xf900_0681, // str x1, [x20, #8]
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ff81, // b.ne loop
+        svc,
+    };
+    const rg_p0 = [_]u32{
+        0xf940_0282, // ldr x2, [x20]
+        0x9100_0442, // add x2, x2, #1
+        0xf900_0282, // str x2, [x20]
+        b(0x12000 + 12, 0x13000),
+    };
+    const rg_p1 = [_]u32{
+        0xf940_0683, // ldr x3, [x20, #8]
+        0x8b03_0042, // add x2, x2, x3
+        0xf900_0682, // str x2, [x20, #8]
+        svc,
+    };
+
+    var m1 = try Machine.init(t.allocator);
+    defer m1.deinit();
+    var m2 = try Machine.init(t.allocator);
+    defer m2.deinit();
+    var ref = try Machine.init(t.allocator);
+    defer ref.deinit();
+    try t.expect(@intFromPtr(m1.cpu) != @intFromPtr(m2.cpu));
+
+    for ([_]*Machine{ &m1, &m2, &ref }) |m| {
+        m.code(0x10000, &loop_words);
+        m.code(0x12000, &rg_p0);
+        m.code(0x13000, &rg_p1);
+        m.mapData(0x40000, 1);
+        std.mem.writeInt(u64, m.at(0x40000)[0..8], 0x1234_5678, .little);
+        std.mem.writeInt(u64, m.at(0x40000)[8..16], 0x100, .little);
+    }
+
+    const host_caps = m1.cpu.priv.jit.caps;
+    var mod1_buf: [jc.buf_size]u8 = undefined;
+    // 1. Self-loop compiled & executed on both CPUs with cap_relocatable.
+    // Free m1's slots before m2 compiles: both CPUs share the host's stub table.
+    m1.cpu.priv.jit.caps = host_caps | jc.cap_relocatable;
+    m1.cpu.priv.jit.max_bytes = 0;
+    m1.regs.pc = 0x10000;
+    m1.regs.x[0] = 20;
+    m1.regs.x[1] = 7;
+    m1.regs.x[20] = 0x40000;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m1.run(500));
+    try t.expect(m1.cpu.priv.jit.compiles > 0);
+    try t.expectEqual(@as(u64, 0), m1.cpu.priv.jit.fails);
+    const loop_len1 = m1.cpu.priv.jit.max_bytes;
+    @memcpy(mod1_buf[0..loop_len1], m1.cpu.priv.jit.buf[0..loop_len1]);
+    m1.cpu.resetCache();
+
+    m2.cpu.priv.jit.caps = host_caps | jc.cap_relocatable;
+    m2.cpu.priv.jit.max_bytes = 0;
+    m2.regs.pc = 0x10000;
+    m2.regs.x[0] = 20;
+    m2.regs.x[1] = 7;
+    m2.regs.x[20] = 0x40000;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m2.run(500));
+    try t.expect(m2.cpu.priv.jit.compiles > 0);
+    try t.expectEqual(@as(u64, 0), m2.cpu.priv.jit.fails);
+
+    ref.regs.pc = 0x10000;
+    ref.regs.x[0] = 20;
+    ref.regs.x[1] = 7;
+    ref.regs.x[20] = 0x40000;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(500));
+    try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m1.regs));
+    try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m2.regs));
+    try t.expectEqualSlices(u8, ref.at(0x40000)[0..16], m1.at(0x40000)[0..16]);
+    try t.expectEqualSlices(u8, ref.at(0x40000)[0..16], m2.at(0x40000)[0..16]);
+    try t.expectEqualSlices(u8, mod1_buf[0..loop_len1], m2.cpu.priv.jit.buf[0..m2.cpu.priv.jit.max_bytes]);
+    m2.cpu.resetCache();
+
+    // 2. Two-page region compiled & executed on both CPUs with cap_relocatable.
+    m1.cpu.priv.jit.caps = host_caps | jc.cap_relocatable;
+    m1.cpu.priv.jit.max_bytes = 0;
+    _ = try m1.cpu.lookupIn(tier.Blocks, 0x13000);
+    m1.regs.pc = 0x12000;
+    m1.regs.x[20] = 0x40000;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m1.run(100));
+    const rg_len1 = m1.cpu.priv.jit.max_bytes;
+    @memcpy(mod1_buf[0..rg_len1], m1.cpu.priv.jit.buf[0..rg_len1]);
+    m1.cpu.resetCache();
+
+    m2.cpu.priv.jit.caps = host_caps | jc.cap_relocatable;
+    m2.cpu.priv.jit.max_bytes = 0;
+    _ = try m2.cpu.lookupIn(tier.Blocks, 0x13000);
+    m2.regs.pc = 0x12000;
+    m2.regs.x[20] = 0x40000;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m2.run(100));
+    ref.regs.pc = 0x12000;
+    ref.regs.x[20] = 0x40000;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(100));
+    try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m1.regs));
+    try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m2.regs));
+    try t.expectEqualSlices(u8, mod1_buf[0..rg_len1], m2.cpu.priv.jit.buf[0..m2.cpu.priv.jit.max_bytes]);
+    m2.cpu.resetCache();
+
+    // 3. Direct emitModule check for BOTH mem64 and mem32 (hasPtrs + chain) paths:
+    // relocatable must produce identical bytes; non-relocatable differs when cpu < 2 GiB.
+    const b1 = try m1.cpu.lookupIn(tier.Blocks, 0x10000);
+    const b2 = try m2.cpu.lookupIn(tier.Blocks, 0x10000);
+    for ([_]bool{ false, true }) |mem32| {
+        const base_c = (host_caps & ~(jc.cap_mem32 | jc.cap_relocatable)) | (if (mem32) jc.cap_mem32 else 0);
+        m1.cpu.priv.jit.caps = base_c | jc.cap_relocatable;
+        m2.cpu.priv.jit.caps = base_c | jc.cap_relocatable;
+        m1.cpu.priv.jit.chain = true;
+        m2.cpu.priv.jit.chain = true;
+        var lim1: usize = b1.n;
+        var lim2: usize = b2.n;
+        const len1 = try emit.C.emitModule(m1.cpu, b1, null, &lim1);
+        const len2 = try emit.C.emitModule(m2.cpu, b2, null, &lim2);
+        try t.expectEqualSlices(u8, m1.cpu.priv.jit.buf[0..len1], m2.cpu.priv.jit.buf[0..len2]);
+
+        // Without cap_relocatable, baked cpu address differs (when below 2 GiB).
+        if (@intFromPtr(m1.cpu) + @max(jc.tlb_r_off, jc.tlb_w_off) + 8 < (1 << 31) and
+            @intFromPtr(m2.cpu) + @max(jc.tlb_r_off, jc.tlb_w_off) + 8 < (1 << 31))
+        {
+            m1.cpu.priv.jit.caps = base_c;
+            m2.cpu.priv.jit.caps = base_c;
+            lim1 = b1.n;
+            lim2 = b2.n;
+            const nlen1 = try emit.C.emitModule(m1.cpu, b1, null, &lim1);
+            const nlen2 = try emit.C.emitModule(m2.cpu, b2, null, &lim2);
+            try t.expect(!std.mem.eql(u8, m1.cpu.priv.jit.buf[0..nlen1], m2.cpu.priv.jit.buf[0..nlen2]));
+        }
+    }
+}
+
+test "a64 jit: cap_no_branch_hint omits metadata.code.branch_hint and executes identically" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const words = [_]u32{
+        0xf940_0282, // ldr x2, [x20]
+        0x8b02_0021, // add x1, x1, x2
+        0xf900_0681, // str x1, [x20, #8]
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ff81, // b.ne loop
+        svc,
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    var ref = try Machine.init(t.allocator);
+    defer ref.deinit();
+    for ([_]*Machine{ &m, &ref }) |x| {
+        x.code(0x10000, &words);
+        x.mapData(0x40000, 1);
+        std.mem.writeInt(u64, x.at(0x40000)[0..8], 0x55, .little);
+    }
+
+    const st = &m.cpu.priv.jit;
+    const host_caps = st.caps;
+
+    // Without cap_no_branch_hint, the custom section is present.
+    st.caps = host_caps & ~jc.cap_no_branch_hint;
+    st.max_bytes = 0;
+    const blk = try m.cpu.lookupIn(tier.Blocks, 0x10000);
+    var lim: usize = blk.n;
+    const with_len = try emit.C.emitModule(m.cpu, blk, null, &lim);
+    try t.expect(std.mem.indexOf(u8, st.buf[0..with_len], "metadata.code.branch_hint") != null);
+
+    // With cap_no_branch_hint, the custom section is omitted and execution matches ref.
+    m.cpu.resetCache();
+    st.caps = host_caps | jc.cap_no_branch_hint;
+    st.max_bytes = 0;
+    m.regs.pc = 0x10000;
+    m.regs.x[0] = 16;
+    m.regs.x[1] = 3;
+    m.regs.x[20] = 0x40000;
+    ref.regs.pc = 0x10000;
+    ref.regs.x[0] = 16;
+    ref.regs.x[1] = 3;
+    ref.regs.x[20] = 0x40000;
+
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(500));
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(500));
+    try t.expect(st.compiles > 0);
+    try t.expectEqual(@as(u64, 0), st.fails);
+    const em: *const emit.Emit = @ptrCast(&m.cpu.priv.emit);
+    try t.expectEqual(@as(usize, 0), em.nhints);
+    try t.expectEqual(@as(usize, 0), em.hint_len);
+    try t.expect(std.mem.indexOf(u8, st.buf[0..st.max_bytes], "metadata.code.branch_hint") == null);
+    try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+    try t.expectEqualSlices(u8, ref.at(0x40000)[0..16], m.at(0x40000)[0..16]);
+}
+
+test "a64 jit: cap_fast_jit lowers threshold, caps regions, compacts locals, and runs without optional features" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const saved_table = jc.table_ok;
+    const saved_simd = jc.simd_ok;
+    const saved_fma = jc.fma_ok;
+    defer {
+        jc.table_ok = saved_table;
+        jc.simd_ok = saved_simd;
+        jc.fma_ok = saved_fma;
+    }
+
+    // 7-instruction loop: load, umulh (soft path without cap_wide_mul), add,
+    // fadd (scalar fallback without cap_simd/cap_fma), store, subs, b.ne.
+    const words = [_]u32{
+        0xf940_0283, // ldr x3, [x20]
+        0x9bc3_7c24, // umulh x4, x1, x3
+        0x8b04_0021, // add x1, x1, x4
+        0x1e61_2800, // fadd d0, d0, d1
+        0xf900_0681, // str x1, [x20, #8]
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ff41, // b.ne loop
+        svc,
+    };
+
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    var ref = try Machine.init(t.allocator);
+    defer ref.deinit();
+    for ([_]*Machine{ &m, &ref }) |x| {
+        x.code(0x10000, &words);
+        x.mapData(0x40000, 1);
+        std.mem.writeInt(u64, x.at(0x40000)[0..8], 0x9e37_79b9_7f4a_7c15, .little);
+    }
+
+    const st = &m.cpu.priv.jit;
+    const fast_caps = (st.caps & jc.cap_mem32) | jc.cap_available | jc.cap_table | jc.cap_fast_jit | jc.cap_no_branch_hint;
+    const base_default: u32 = @import("kwemu_options").jit_threshold;
+    const expected_fast: u32 = @max(@as(u32, 1), base_default >> 2);
+
+    jc.applyCaps(m.cpu, fast_caps);
+    try t.expectEqual(expected_fast, st.threshold);
+    try t.expect(st.threshold < base_default);
+    try t.expectEqual(jc.fast_jit_max_members, st.region_max);
+    try t.expect(st.region_max < jc.max_members);
+    try t.expect(!jc.simd_ok);
+    try t.expect(!jc.fma_ok);
+    jc.costShift(st, 2);
+    try t.expectEqual(expected_fast << 1, st.threshold);
+    jc.applyCaps(m.cpu, fast_caps);
+
+    // Compact locals check: cap_fast_jit declares strictly fewer i64 & i32 locals.
+    const blk = try m.cpu.lookupIn(tier.Blocks, 0x10000);
+    var lim: usize = blk.n;
+    st.caps = fast_caps & ~jc.cap_fast_jit;
+    _ = try emit.C.emitModule(m.cpu, blk, null, &lim);
+    const em: *const emit.Emit = @ptrCast(&m.cpu.priv.emit);
+    const norm_i64 = em.x.lm.n_i64;
+    const norm_i32 = em.x.lm.n_i32;
+
+    lim = blk.n;
+    st.caps = fast_caps;
+    _ = try emit.C.emitModule(m.cpu, blk, null, &lim);
+    try t.expect(em.x.lm.n_i64 < norm_i64);
+    try t.expect(em.x.lm.n_i32 < norm_i32);
+    try t.expectEqual(@as(u16, 0), em.x.lm.n_v128);
+
+    // Execute below lowered threshold: stays interpreted (0 compiles).
+    m.cpu.resetCache();
+    jc.applyCaps(m.cpu, fast_caps);
+    st.max_bytes = 0;
+    const init_d0: u128 = @as(u64, @bitCast(@as(f64, 1.5)));
+    const init_d1: u128 = @as(u64, @bitCast(@as(f64, 0.25)));
+    for ([_]*Machine{ &m, &ref }) |x| {
+        x.regs.pc = 0x10000;
+        x.regs.x[0] = 1000; // 7,000 insns < 32,768
+        x.regs.x[1] = 0xdead_beef_cafe_babe;
+        x.regs.x[20] = 0x40000;
+        x.regs.v[0] = init_d0;
+        x.regs.v[1] = init_d1;
+    }
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100_000));
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(100_000));
+    try t.expectEqual(@as(u64, 0), st.compiles);
+    try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+
+    // Cross lowered threshold (32,768) while staying well below default (131,072):
+    // must compile and execute cleanly without SIMD/FMA/tail/wide_mul/branch-hints.
+    for ([_]*Machine{ &m, &ref }) |x| {
+        x.regs.pc = 0x10000;
+        x.regs.x[0] = 5000; // +35,000 insns => 42,000 total (> 32,768, < 131,072)
+    }
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200_000));
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(200_000));
+    try t.expect(st.compiles > 0);
+    try t.expect(st.entries > 0);
+    try t.expectEqual(@as(u64, 0), st.fails);
+    try t.expect(!em.simd and !em.wide_mul and !em.tail and em.fast_jit and em.no_branch_hint);
+    try t.expectEqual(@as(u16, 0), em.x.lm.n_v128);
+    try t.expect(std.mem.indexOf(u8, st.buf[0..st.max_bytes], "metadata.code.branch_hint") == null);
+    try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+    try t.expectEqualSlices(u8, ref.at(0x40000)[0..16], m.at(0x40000)[0..16]);
 }

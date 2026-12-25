@@ -1,0 +1,104 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "e2e_sqlite",
+      "elf": "zig-out/guest/e2e/e2e_sqlite.elf",
+      "category": "e2e",
+      "lang": "c",
+      "opt": "-O2",
+      "verify_args": ["1"],
+      "bench_args": ["5"],
+      "expected_status": 0,
+      "tags": ["e2e", "database", "btree", "branch", "mem", "alloc", "large-code"]
+    },
+    {
+      "name": "e2e_quickjs",
+      "elf": "zig-out/guest/e2e/e2e_quickjs.elf",
+      "category": "e2e",
+      "lang": "c",
+      "opt": "-O2",
+      "verify_args": ["1"],
+      "bench_args": ["4"],
+      "expected_status": 0,
+      "tags": ["e2e", "interpreter", "gc", "indirect", "fp", "regex", "large-code"]
+    },
+    {
+      "name": "e2e_zstd",
+      "elf": "zig-out/guest/e2e/e2e_zstd.elf",
+      "category": "e2e",
+      "lang": "c",
+      "opt": "-O2",
+      "verify_args": ["1"],
+      "bench_args": ["5"],
+      "expected_status": 0,
+      "tags": ["e2e", "compression", "bitmanip", "mem", "branch", "large-code"]
+    },
+    {
+      "name": "e2e_compiler_vm",
+      "elf": "zig-out/guest/e2e/e2e_compiler_vm.elf",
+      "category": "e2e",
+      "lang": "c",
+      "opt": "-O2",
+      "verify_args": ["1"],
+      "bench_args": ["12"],
+      "expected_status": 0,
+      "tags": ["e2e", "compiler", "vm", "dispatch", "indirect", "branch"]
+    },
+    {
+      "name": "e2e_http_crypto_pipeline",
+      "elf": "zig-out/guest/e2e/e2e_http_crypto_pipeline.elf",
+      "category": "e2e",
+      "lang": "c",
+      "opt": "-O2",
+      "verify_args": ["1"],
+      "bench_args": ["10"],
+      "expected_status": 0,
+      "tags": ["e2e", "http", "crypto", "compression", "parser", "mem"]
+    },
+    {
+      "name": "e2e_graphics_png",
+      "elf": "zig-out/guest/e2e/e2e_graphics_png.elf",
+      "category": "e2e",
+      "lang": "c",
+      "opt": "-O3",
+      "verify_args": ["1"],
+      "bench_args": ["36"],
+      "expected_status": 0,
+      "tags": ["e2e", "graphics", "raytrace", "fp", "simd", "compression"]
+    },
+    {
+      "name": "e2e_kv_engine",
+      "elf": "zig-out/guest/e2e/e2e_kv_engine.elf",
+      "category": "e2e",
+      "lang": "c",
+      "opt": "-O2",
+      "verify_args": ["1"],
+      "bench_args": ["8"],
+      "expected_status": 0,
+      "tags": ["e2e", "storage", "lsm", "bloom", "mem", "alloc"]
+    },
+    {
+      "name": "e2e_transformer",
+      "elf": "zig-out/guest/e2e/e2e_transformer.elf",
+      "category": "e2e",
+      "lang": "c",
+      "opt": "-O3",
+      "verify_args": ["1"],
+      "bench_args": ["8"],
+      "expected_status": 0,
+      "tags": ["e2e", "ml", "transformer", "fp", "quant", "simd"]
+    },
+    {
+      "name": "e2e_chess",
+      "elf": "zig-out/guest/e2e/e2e_chess.elf",
+      "category": "e2e",
+      "lang": "c",
+      "opt": "-O2",
+      "verify_args": ["1"],
+      "bench_args": ["3"],
+      "expected_status": 0,
+      "tags": ["e2e", "search", "bitboard", "branch", "bitmanip", "mem"]
+    }
+  ]
+}

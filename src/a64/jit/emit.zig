@@ -660,18 +660,20 @@ pub fn locals(e: *Emit, region: bool) void {
     } else {
         has_self_loop = e.x.is_self_loop;
     }
-    _ = region;
+    const n_ir64: u8 = if (e.fast_jit) 8 else cm.n_ir64;
+    const n_ir32: u8 = if (e.fast_jit) 8 else cm.n_ir32;
     e.x.lm.build(use, .{
         .mem32 = e.mem32,
         .simd = e.simd,
         .need_flags = use.flags_read or use.flags_write,
         .need_tpidr = use.tpidr_read or use.tpidr_write,
         .has_self_loop = has_self_loop,
+        .need_hoist = region or has_self_loop,
         .fp_level = e.x.fp_level,
         .fp_has_vec = e.x.fp_has_vec,
         .d_only = e.x.d_only,
-        .n_ir64 = cm.n_ir64,
-        .n_ir32 = cm.n_ir32,
+        .n_ir64 = n_ir64,
+        .n_ir32 = n_ir32,
     });
     e.x.lm.emitDecl(e);
 }
@@ -787,8 +789,8 @@ const a64_off = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "a64");
 pub fn poll(e: *Emit) void {
     e.irqWord();
     if (!tier.multi_cpu) return;
-    if (builtin.is_test) {
-        // Unit tests redirect `a64.epoch_ptr` after compilation to inject a fake epoch.
+    if (builtin.is_test or e.relocatable) {
+        // Unit tests redirect `a64.epoch_ptr`, and relocatable modules avoid baking static addresses.
         e.ptrCpu();
         e.mem(W.i64_load, 3, a64_off + @offsetOf(state.Priv, "epoch_ptr"));
         e.addr();

@@ -3,24 +3,23 @@
 Freestanding AArch64 (ARMv8.0-A EL0) software CPU emulator written in Zig, with
 an ISA-neutral Sv48 MMU, decoded-op tier, and dynamic WebAssembly JIT compiler
 targeting **Wasmtime** (Winch FastJIT, Cranelift JIT, and AOT `.cwasm`) as well
-as standard WebAssembly engines.
+as standard WebAssembly engines (such as Node.js / V8).
 
 ## Origin & Attribution
 
-`kwemu` is extracted from [**unkernel**](https://github.com/pithings/unkernel)
+`kwemu` is extracted from and builds directly upon [**unkernel**](https://github.com/pithings/unkernel)
 (mirror: [nanocell-labs/unkernel](https://github.com/nanocell-labs/unkernel)),
-originally authored by **Pooya Parsa** (`<pooya@pi0.io>`).
+originally created and authored by **Pooya Parsa** (`<pooya@pi0.io>`).
 
-All original copyright notices and SPDX license headers from `unkernel` are
-preserved intact:
+All original copyright notices, provenance, and SPDX license headers from
+`unkernel` are preserved intact and honored across both upstream licenses:
 
 - **Emulator core, AArch64 front end, C ABI header, and C test guests**
   (`src/`, `include/`, `build.zig`, `test/guest/`):
   Licensed under **GPL-2.0-or-later** — Copyright (C) 2026 Pooya Parsa `<pooya@pi0.io>`
   and contributors. See [LICENSE](LICENSE).
-- **JavaScript test runners & host tooling** (`test/a64-test.mjs`,
-  `test/a64-coverage.mjs`, `test/a64-simd-fuzz.mjs`, etc., as marked by
-  `SPDX-License-Identifier: MIT`):
+- **JavaScript test runners, scientific analysis/benchmark tooling, and Wasmtime host**
+  (`test/*.mjs`, `tools/`, `host/wasmtime/`, as marked by `SPDX-License-Identifier: MIT`):
   Licensed under **MIT** — Copyright (C) 2026 Pooya Parsa `<pooya@pi0.io>`
   and contributors. See [LICENSE-MIT](LICENSE-MIT).
 
@@ -38,7 +37,10 @@ preserved intact:
   3. **WebAssembly JIT** (`src/emu/jitcore.zig`, `src/a64/jit/`): Flat SSA
      micro-op IR + linear optimizer (`ir.zig`, `opt.zig`, `lower.zig`, `locals.zig`)
      compiling hot decoded blocks and multi-block regions to Wasm modules at run
-     time via host imports (`unkernel.kw_host_jit_{caps,compile,free}`).
+     time via host imports (`unkernel.kw_host_jit_{caps,compile,free}`). Supports
+     capability-negotiated emission for single-pass FastJIT (`cap_fast_jit`),
+     position-independent AOT caching (`cap_relocatable`), and optional branch
+     hint omission (`cap_no_branch_hint`).
 - **ISA-neutral core** (`src/emu/`, `src/cpu/`): Sv48 page-table walker, direct-mapped
   data TLBs, 2-way exec TLB, block cache with self-modifying code tracking,
   exact softfloat (`src/cpu/fpu.zig`), and native/wasm64 test harnesses.
@@ -46,12 +48,101 @@ preserved intact:
   allocator and no global mutable state (except the SMP code epoch); all state
   lives in caller-owned `struct kw_cpu` and `struct kw_regs`.
 
+## Wasmtime Host Backends (`host/wasmtime/`)
+
+The Rust CLI `host/wasmtime/target/release/kwemu-wasmtime` hosts
+`kwemu-harness-jit.wasm` (and memory32-lowered builds) across all three Wasmtime
+compilation strategies:
+
+1. **`winch` (FastJIT)**: Single-pass baseline compiler (`Strategy::Winch`) with
+   live per-feature capability probing on the host CPU and `cap_fast_jit`
+   lowering for minimal compile latency.
+2. **`cranelift` (JIT)**: Optimizing JIT (`Strategy::Cranelift`, configurable
+   `--opt-level speed|speed_and_size|none`) with full SIMD, fused FMA, tail
+   calls, wide arithmetic, region v2, and inter-module chaining support.
+3. **`aot` (AOT `.cwasm`)**: Precompiled harness modules (`precompile`) plus a
+   content-addressed SHA-256 `.cwasm` disk cache (`--aot-cache <dir>`) powered by
+   position-independent `cap_relocatable` JIT modules for cold/warm AOT
+   benchmarking and near-instant warm startup.
+
+```sh
+cd host/wasmtime && cargo build --release
+./host/wasmtime/target/release/kwemu-wasmtime probe --backend winch --json
+./host/wasmtime/target/release/kwemu-wasmtime probe --backend cranelift --json
+./host/wasmtime/target/release/kwemu-wasmtime run --backend cranelift --json -- \
+  zig-out/guest/a64/bench.elf 2000000 3 27
+```
+
+## Diverse AArch64 Guest Corpus (`test/guest/corpus/`)
+
+Beyond the core ISA unit guests in `test/guest/a64/`, `test/guest/corpus/`
+provides a diverse multi-language corpus of static AArch64 ELF binaries (C at
+`-O0`/`-O2`/`-O3`/`-Os`, C++ with STL/vtables/exceptions, Zig with `std` &
+`@Vector` SIMD, and inline AArch64 assembly) indexed by
+`test/guest/corpus/manifest.json`:
+
+- **Parsers & text**: JSON streaming parser, Thompson NFA/backtracking regex, UTF-8/Base64
+- **Compression & encoding**: LZ77/LZSS, canonical Huffman, BWT + MTF + RLE
+- **Crypto & hashing**: ChaCha20-Poly1305, BLAKE2s/SipHash/xxHash64/CRC32C, big-integer RSA
+- **Algorithms & data structures**: multi-sort suite, Dijkstra/BFS/Tarjan SCC/Union-Find, RB-tree & Robin Hood hash map
+- **Interpreters & dispatch**: computed-goto/switch bytecode VM, Brainfuck interpreter, S-expression Lisp with GC
+- **Floating-point & graphics**: radix-2 FFT, blocked DGEMM/SGEMM/LU, raytracer, symplectic N-body & Mandelbrot
+- **SIMD / NEON & quantized ML**: 2D image convolution/Sobel, quantized int8 GEMV/GEMM (`sdot`), vectorized scans
+- **Adversarial JIT / MMU / ABI**: 64+ page code footprint, page-straddling unaligned memory ops, self-modifying code (`DC CVAU` + `IC IVAU` + `ISB`), mixed W32/X64 bitfields (`-O0` and `-O2`), C++ STL/EH, Zig `std` + SIMD
+
+```sh
+./test/guest/corpus/build.sh    # compiles all corpus ELFs into zig-out/guest/corpus/
+./test/guest/e2e/build.sh       # compiles real-world E2E ELFs (SQLite3, QuickJS, Zstd, ...) into zig-out/guest/e2e/
+```
+
+## Real-World E2E AArch64 Suite (`test/guest/e2e/`)
+
+9 large multi-subsystem end-to-end static AArch64 ELFs indexed by
+`test/guest/e2e/manifest.json` (real **SQLite3**, **QuickJS**, **Zstandard 1.6.0**,
+mini-C compiler+VM, HTTP+crypto pipeline, raytracer+rasterizer+PNG codec,
+LSM-tree KV engine, llama2.c-style **Transformer** forward pass, and bitboard
+**Chess** alpha-beta search) for full-application verification and benchmarking.
+
+## Scientific Tooling (`tools/`)
+
+Zero-dependency Node 24 ESM scripts (MIT licensed) for codegen auditing,
+multi-backend differential verification, statistical benchmarking, and A/B
+regression analysis:
+
+- **`tools/wasm-audit.mjs`** — Wasm JIT codegen inspector: decodes every dumped
+  `.wasm` module (`--dir <dir>`), reports module/code size distributions,
+  per-type local counts (`i32`/`i64`/`f32`/`f64`/`v128`), top-25 opcode
+  histograms & category breakdowns, `metadata.code.branch_hint` audits, and
+  Winch-aarch64 / Cranelift / V8 compatibility checks via `wasm-tools validate`.
+- **`tools/verify-matrix.mjs`** — Multi-backend differential verifier: runs the
+  corpus manifest and core guests across `native`, `lockstep`, `node-v8`,
+  `wasmtime-winch`, `wasmtime-cranelift`, and `wasmtime-aot` (both cold and warm
+  cache), asserting bit-for-bit `exit_status`, `stdout_sha256`, and `instret`
+  parity against `native`.
+- **`tools/bench-suite.mjs`** — Statistical benchmark runner: runs warmup +
+  timed rounds with **interleaved randomized backend ordering** to cancel
+  thermal/scheduler drift, verifies output correctness on every run, captures
+  full execution/compile/instantiate/AOT timing breakdowns, and outputs JSON +
+  Markdown with median, mean, min/max, IQR, CV% (MAD/median), geometric mean
+  MIPS, and speedups vs `native` and `wasmtime-cranelift`.
+- **`tools/bench-diff.mjs`** — Scientific A/B regression comparator: compares
+  two `bench-suite.mjs` JSON reports using Mann-Whitney U tests + IQR overlap +
+  noise-floor filtering to classify `WIN`, `REG`, and `~` (noise), plus
+  compile-time and JIT bytecode-size deltas.
+
+```sh
+node tools/verify-matrix.mjs --parallel 4 --json bench/verify.json
+node tools/bench-suite.mjs --warmup 1 --rounds 5 --out bench/baseline.json --md bench/baseline.md
+node tools/bench-diff.mjs bench/baseline.json bench/after.json
+node tools/wasm-audit.mjs --dir /tmp/jit-dump --md bench/wasm-audit-baseline.md --json bench/wasm-audit-baseline.json
+```
+
 ## Prerequisites
 
 - **Zig 0.16.0**
 - **Rust / Cargo** (for the Wasmtime host runner: Winch FastJIT, Cranelift JIT, AOT)
 - **Node.js >= 24.20** (for JS harnesses, scientific Wasm audit & benchmark tooling)
-- Optional: **wasm-tools** (`cargo install wasm-tools`) for Wasm bytecode inspection
+- Optional: **wasm-tools** (`cargo install wasm-tools`) for Wasm bytecode validation
 - Optional: **Binaryen `wasm-opt` >= 134** with `--table64-lowering` (`WASM_OPT=`)
 - Optional: **qemu-aarch64** (`QEMU_AARCH64=`) for differential comparison
 
@@ -70,7 +161,8 @@ Outputs in `zig-out/`:
 - `include/kw_emu.h` — C ABI header
 - `bin/kwemu-harness`, `bin/kwemu-harness.wasm`, `bin/kwemu-harness-jit.wasm` — test harnesses
 - `bin/kwemu-a64-classify` — instruction coverage classifier
-- `guest/a64/*.elf` — static aarch64-linux-musl test and benchmark guests
+- `guest/a64/*.elf` — static aarch64-linux-musl core test and benchmark guests
+- `guest/corpus/*.elf` — diverse corpus ELFs (built via `test/guest/corpus/build.sh`)
 
 ## Testing and benchmarking
 
@@ -94,4 +186,4 @@ Detailed internal design docs live under `.agents/`:
 ## License
 
 - Zig and C sources (`src/`, `include/`, `build.zig`, `test/guest/`): **GPL-2.0-or-later** ([LICENSE](LICENSE))
-- MIT-licensed scripts & tooling (`test/*.mjs`, `tools/*.mjs`, `host/wasmtime/`): **MIT** ([LICENSE-MIT](LICENSE-MIT))
+- MIT-licensed scripts, tools & host (`test/*.mjs`, `tools/`, `host/wasmtime/`): **MIT** ([LICENSE-MIT](LICENSE-MIT))

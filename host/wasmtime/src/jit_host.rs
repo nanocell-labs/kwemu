@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 nanocell-labs
+//! Wasmtime implementation of kwemu's `unkernel` JIT host ABI:
+//! - `unkernel.kw_host_jit_caps() -> i32`
+//! - `unkernel.kw_host_jit_compile(ptr: i64, len: i64, slot: i32, flags: i32) -> i32`
+//! - `unkernel.kw_host_jit_free(slot: i32)`
+//!
+//! Supports Cranelift JIT, Winch FastJIT, and content-addressed AOT `.cwasm`
+//! disk caching (`<cache_dir>/<engine_fingerprint>/<sha256>.cwasm`).
+
+use crate::engine::atomic_write;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
+use wasmtime::error::Context;
+use wasmtime::{
+    Caller, Extern, Instance, Linker, Memory, Module, Ref, Result, StoreLimits, StoreLimitsBuilder,
+    Table, TypedFunc, bail,
+};
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct JitStats {
+    pub compiles: u64,
+    pub frees: u64,
+    pub failures: u64,
+    pub bytes: u64,
+    pub aot_cache_hits: u64,
+    pub aot_cache_misses: u64,
+    pub installed_end: u64,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TimingStats {
+    pub harness_load_ns: u64,
+    pub harness_instantiate_ns: u64,
+    pub guest_run_ns: u64,
+    pub jit_compile_ns: u64,
+    pub jit_instantiate_ns: u64,
+    pub jit_first_call_ns: u64,
+    pub jit_serialize_ns: u64,
+    pub jit_deserialize_ns: u64,
+}
+
+pub struct JitConfig {
+    pub caps: u32,
+    pub strict: bool,
+    pub aot_cache_dir: Option<PathBuf>,
+    pub dump_jit_dir: Option<PathBuf>,
+}
+
+pub struct HostState {
+    pub start_time: Instant,
+    pub quiet_guest: bool,
+    pub guest_stdout: Vec<u8>,
+    pub guest_stderr: Vec<u8>,
+
+    // Attached harness exports (populated right after harness instantiation).
+    pub memory: Option<Memory>,
+    pub table: Option<Table>,
+    pub compile_hook: Option<TypedFunc<(), ()>>,
+    pub compile_refuse: Option<TypedFunc<(), i32>>,
+
+    // JIT host state.
+    pub jit_cfg: JitConfig,
+    pub saved_slots: HashMap<u32, Ref>,
+    pub jit_stats: JitStats,
+    pub timing: TimingStats,
+    pub total_branch_hints: u64,
+    pub limits: StoreLimits,
+}
+
+impl HostState {
+    pub fn new(jit_cfg: JitConfig, quiet_guest: bool) -> Self {
+        Self {
+            start_time: Instant::now(),
+            quiet_guest,
+            guest_stdout: Vec::new(),
+            guest_stderr: Vec::new(),
+            memory: None,
+            table: None,
+            compile_hook: None,
+            compile_refuse: None,
+            jit_cfg,
+            saved_slots: HashMap::new(),
+            jit_stats: JitStats::default(),
+            timing: TimingStats::default(),
+            total_branch_hints: 0,
+            limits: StoreLimitsBuilder::new()
+                .instances(usize::MAX)
+                .tables(usize::MAX)
+                .memories(usize::MAX)
+                .build(),
+        }
+    }
+
+    pub fn push_error(&mut self, msg: String) {
+        if self.jit_stats.errors.len() < 20 {
+            self.jit_stats.errors.push(msg);
+        }
+    }
+}
+
+/// Register `env` and `unkernel` host imports on the given `Linker`.
+pub fn register_host_imports(linker: &mut Linker<HostState>, has_unkernel: bool) -> Result<()> {
+    linker.func_wrap(
+        "env",
+        "host_write",
+        |mut caller: Caller<'_, HostState>, fd: i32, ptr: i64, len: i64| {
+            let Some(memory) = caller.data().memory else {
+                return;
+            };
+            let start = ptr as usize;
+            let n = len as usize;
+            let bytes = {
+                let data = memory.data(&caller);
+                let Some(slice) = data.get(start..start.saturating_add(n)) else {
+                    return;
+                };
+                slice.to_vec()
+            };
+            let quiet = caller.data().quiet_guest;
+            if fd == 2 {
+                caller.data_mut().guest_stderr.extend_from_slice(&bytes);
+                if !quiet {
+                    let _ = std::io::stderr().write_all(&bytes);
+                }
+            } else {
+                caller.data_mut().guest_stdout.extend_from_slice(&bytes);
+                if !quiet {
+                    let _ = std::io::stdout().write_all(&bytes);
+                }
+            }
+        },
+    )?;
+
+    linker.func_wrap(
+        "env",
+        "host_now_ns",
+        |caller: Caller<'_, HostState>| -> f64 {
+            caller.data().start_time.elapsed().as_nanos() as f64
+        },
+    )?;
+
+    if has_unkernel {
+        linker.func_wrap(
+            "unkernel",
+            "kw_host_jit_caps",
+            |caller: Caller<'_, HostState>| -> i32 { caller.data().jit_cfg.caps as i32 },
+        )?;
+
+        linker.func_wrap(
+            "unkernel",
+            "kw_host_jit_compile",
+            |mut caller: Caller<'_, HostState>,
+             ptr: i64,
+             len: i64,
+             slot: i32,
+             flags: i32|
+             -> i32 { handle_jit_compile(&mut caller, ptr, len, slot as u32, flags as u32) },
+        )?;
+
+        linker.func_wrap(
+            "unkernel",
+            "kw_host_jit_free",
+            |mut caller: Caller<'_, HostState>, slot: i32| {
+                handle_jit_free(&mut caller, slot as u32);
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+fn handle_jit_compile(
+    caller: &mut Caller<'_, HostState>,
+    ptr: i64,
+    len: i64,
+    slot: u32,
+    flags: u32,
+) -> i32 {
+    // Honor unit test compile refusal hook if present.
+    if let Some(refuse_fn) = caller.data().compile_refuse.clone() {
+        match refuse_fn.call(&mut *caller, ()) {
+            Ok(r) if r != 0 => return -1,
+            Ok(_) => {}
+            Err(e) => {
+                caller
+                    .data_mut()
+                    .push_error(format!("compile_refuse trap: {e}"));
+                return -1;
+            }
+        }
+    }
+
+    let (memory, table) = match (caller.data().memory, caller.data().table) {
+        (Some(m), Some(t)) => (m, t),
+        _ => {
+            caller.data_mut().jit_stats.failures += 1;
+            caller
+                .data_mut()
+                .push_error("missing memory or __indirect_function_table export".into());
+            return -1;
+        }
+    };
+
+    let bytes = {
+        let start = ptr as usize;
+        let end = match start.checked_add(len as usize) {
+            Some(e) => e,
+            None => {
+                caller.data_mut().jit_stats.failures += 1;
+                caller
+                    .data_mut()
+                    .push_error(format!("pointer overflow for slot {slot}"));
+                return -1;
+            }
+        };
+        let data = memory.data(&*caller);
+        match data.get(start..end) {
+            Some(slice) => slice.to_vec(),
+            None => {
+                caller.data_mut().jit_stats.failures += 1;
+                caller.data_mut().push_error(format!(
+                    "module slice out of bounds (slot {slot}, ptr={ptr}, len={len})"
+                ));
+                return -1;
+            }
+        }
+    };
+
+    if let Some(dump_dir) = caller.data().jit_cfg.dump_jit_dir.clone() {
+        let idx = caller.data().jit_stats.compiles;
+        let _ = std::fs::create_dir_all(&dump_dir);
+        let path = dump_dir.join(format!("{idx:04}.wasm"));
+        let _ = std::fs::write(path, &bytes);
+    }
+
+    // Validate & count branch hints if present.
+    match count_branch_hints(&bytes) {
+        Ok(h) => caller.data_mut().total_branch_hints += h,
+        Err(e) => {
+            caller.data_mut().jit_stats.failures += 1;
+            caller.data_mut().push_error(format!(
+                "branch hint validation failed (slot {slot}): {e}"
+            ));
+            return -1;
+        }
+    }
+
+    let engine = caller.engine().clone();
+    let cache_dir = caller.data().jit_cfg.aot_cache_dir.clone();
+
+    let module = match compile_or_load_module(&engine, &bytes, cache_dir.as_deref(), caller) {
+        Ok(m) => m,
+        Err(e) => {
+            caller.data_mut().jit_stats.failures += 1;
+            caller.data_mut().push_error(format!(
+                "compile failed (slot {slot}, {} bytes): {e:#}",
+                bytes.len()
+            ));
+            return -1;
+        }
+    };
+
+    // Match imports dynamically (`env.memory`, optional `env.table`).
+    let mut imports = Vec::with_capacity(2);
+    for imp in module.imports() {
+        match (imp.module(), imp.name()) {
+            ("env", "memory") => imports.push(Extern::Memory(memory)),
+            ("env", "table") => imports.push(Extern::Table(table)),
+            (m, n) => {
+                caller.data_mut().jit_stats.failures += 1;
+                caller.data_mut().push_error(format!(
+                    "unexpected JIT module import {m}.{n} (slot {slot})"
+                ));
+                return -1;
+            }
+        }
+    }
+
+    let t_inst = Instant::now();
+    let inst = match Instance::new(&mut *caller, &module, &imports) {
+        Ok(i) => i,
+        Err(e) => {
+            caller.data_mut().jit_stats.failures += 1;
+            caller.data_mut().push_error(format!(
+                "instantiate failed (slot {slot}, {} bytes): {e:#}",
+                bytes.len()
+            ));
+            return -1;
+        }
+    };
+    caller.data_mut().timing.jit_instantiate_ns += t_inst.elapsed().as_nanos() as u64;
+
+    let Some(f_func) = inst.get_func(&mut *caller, "f") else {
+        caller.data_mut().jit_stats.failures += 1;
+        caller
+            .data_mut()
+            .push_error(format!("missing export 'f' (slot {slot})"));
+        return -1;
+    };
+
+    if caller.data().saved_slots.contains_key(&slot) {
+        if caller.data().jit_cfg.strict {
+            caller
+                .data_mut()
+                .push_error(format!("compile into installed slot {slot}"));
+        }
+    } else {
+        match table.get(&mut *caller, slot as u64) {
+            Some(old) => {
+                caller.data_mut().saved_slots.insert(slot, old);
+            }
+            None => {
+                caller.data_mut().jit_stats.failures += 1;
+                caller
+                    .data_mut()
+                    .push_error(format!("table slot {slot} out of bounds"));
+                return -1;
+            }
+        }
+    }
+
+    if let Err(e) = table.set(&mut *caller, slot as u64, Ref::Func(Some(f_func))) {
+        caller.data_mut().jit_stats.failures += 1;
+        caller
+            .data_mut()
+            .push_error(format!("table.set failed (slot {slot}): {e}"));
+        return -1;
+    }
+
+    // flags bit 0 (`compile_warm`): verify f(0, 0, 0, 0) == 0 and measure first-call latency.
+    if flags & 1 == 0 {
+        caller
+            .data_mut()
+            .push_error(format!("compile without flags bit 0 (slot {slot})"));
+    } else {
+        let t_call = Instant::now();
+        match f_func.typed::<(i64, i64, i64, i64), i64>(&*caller) {
+            Ok(typed_f) => match typed_f.call(&mut *caller, (0, 0, 0, 0)) {
+                Ok(0) => {}
+                Ok(other) => {
+                    caller.data_mut().push_error(format!(
+                        "f(0, 0, 0, 0) returned {other}, expected 0 (slot {slot})"
+                    ));
+                }
+                Err(e) => {
+                    caller
+                        .data_mut()
+                        .push_error(format!("f(0, 0, 0, 0) trapped (slot {slot}): {e}"));
+                }
+            },
+            Err(e) => {
+                caller
+                    .data_mut()
+                    .push_error(format!("f signature mismatch (slot {slot}): {e}"));
+            }
+        }
+        caller.data_mut().timing.jit_first_call_ns += t_call.elapsed().as_nanos() as u64;
+    }
+
+    caller.data_mut().jit_stats.compiles += 1;
+    caller.data_mut().jit_stats.bytes += bytes.len() as u64;
+
+    if let Some(hook) = caller.data().compile_hook.clone() {
+        if let Err(e) = hook.call(&mut *caller, ()) {
+            caller
+                .data_mut()
+                .push_error(format!("compile_hook trap: {e}"));
+        }
+    }
+
+    0
+}
+
+fn compile_or_load_module(
+    engine: &wasmtime::Engine,
+    wasm_bytes: &[u8],
+    cache_dir: Option<&std::path::Path>,
+    caller: &mut Caller<'_, HostState>,
+) -> Result<Module> {
+    if let Some(dir) = cache_dir {
+        let hash = hex::encode(Sha256::digest(wasm_bytes));
+        let cwasm_path = dir.join(format!("{hash}.cwasm"));
+        if cwasm_path.exists() {
+            let t0 = Instant::now();
+            if let Ok(cached_bytes) = std::fs::read(&cwasm_path) {
+                // SAFETY: `.cwasm` files in our engine-fingerprinted cache directory
+                // are produced by this exact Wasmtime engine via `Module::serialize`
+                // and written atomically.
+                match unsafe { Module::deserialize(engine, &cached_bytes) } {
+                    Ok(module) => {
+                        let dt = t0.elapsed().as_nanos() as u64;
+                        caller.data_mut().timing.jit_deserialize_ns += dt;
+                        caller.data_mut().jit_stats.aot_cache_hits += 1;
+                        return Ok(module);
+                    }
+                    Err(_) => {
+                        // Corrupted or incompatible cache entry; fall through and recompile.
+                    }
+                }
+            }
+        }
+
+        let t_comp = Instant::now();
+        let module = Module::new(engine, wasm_bytes)?;
+        caller.data_mut().timing.jit_compile_ns += t_comp.elapsed().as_nanos() as u64;
+        caller.data_mut().jit_stats.aot_cache_misses += 1;
+
+        let t_ser = Instant::now();
+        let serialized = module
+            .serialize()
+            .context("Module::serialize failed for AOT cache")?;
+        atomic_write(&cwasm_path, &serialized)?;
+        caller.data_mut().timing.jit_serialize_ns += t_ser.elapsed().as_nanos() as u64;
+        Ok(module)
+    } else {
+        let t_comp = Instant::now();
+        let module = Module::new(engine, wasm_bytes)?;
+        caller.data_mut().timing.jit_compile_ns += t_comp.elapsed().as_nanos() as u64;
+        Ok(module)
+    }
+}
+
+fn handle_jit_free(caller: &mut Caller<'_, HostState>, slot: u32) {
+    let Some(saved) = caller.data_mut().saved_slots.remove(&slot) else {
+        caller
+            .data_mut()
+            .push_error(format!("free of slot {slot} that is not installed"));
+        return;
+    };
+    if let Some(table) = caller.data().table {
+        if let Err(e) = table.set(&mut *caller, slot as u64, saved) {
+            caller
+                .data_mut()
+                .push_error(format!("table.set on free failed (slot {slot}): {e}"));
+        }
+    }
+    caller.data_mut().jit_stats.frees += 1;
+}
+
+/// Validates and counts entries in a `metadata.code.branch_hint` custom section
+/// using the exact rules from `test/kwemu-jit-host.mjs`'s `branchHints()`.
+pub fn count_branch_hints(bytes: &[u8]) -> Result<u64> {
+    if bytes.len() < 8 {
+        bail!("module shorter than 8 bytes");
+    }
+    let mut at = 8usize;
+    let read_uleb = |at: &mut usize| -> Result<usize> {
+        let mut val = 0usize;
+        let mut shift = 0u32;
+        loop {
+            let b = *bytes.get(*at).context("unexpected EOF in uleb128")?;
+            *at += 1;
+            val |= ((b & 0x7f) as usize) << shift;
+            if b & 0x80 == 0 {
+                return Ok(val);
+            }
+            shift += 7;
+            if shift > 35 {
+                bail!("uleb128 overflow");
+            }
+        }
+    };
+
+    let mut hints: Option<Vec<usize>> = None;
+    let mut saw_code = false;
+
+    while at < bytes.len() {
+        let id = bytes[at];
+        at += 1;
+        let size = read_uleb(&mut at)?;
+        let end = at.checked_add(size).context("section size overflow")?;
+        if end > bytes.len() {
+            bail!("section extends past EOF");
+        }
+        if id == 0 {
+            let name_len = read_uleb(&mut at)?;
+            let name = bytes
+                .get(at..at + name_len)
+                .context("custom section name out of bounds")?;
+            at += name_len;
+            if name == b"metadata.code.branch_hint" {
+                if hints.is_some() || saw_code {
+                    bail!("duplicate branch hint section or placed after code section");
+                }
+                let nfuncs = read_uleb(&mut at)?;
+                let func_idx = read_uleb(&mut at)?;
+                if nfuncs != 1 || func_idx != 0 {
+                    bail!("branch hints for functions other than function 0");
+                }
+                let nhints = read_uleb(&mut at)?;
+                let mut list = Vec::with_capacity(nhints);
+                for _ in 0..nhints {
+                    let off = read_uleb(&mut at)?;
+                    let hlen = read_uleb(&mut at)?;
+                    let hval = *bytes.get(at).context("EOF in branch hint value")?;
+                    at += 1;
+                    if hlen != 1 || hval != 0 {
+                        bail!("branch hint at {off} is not unlikely (0)");
+                    }
+                    list.push(off);
+                }
+                if list.is_empty() || at != end {
+                    bail!("branch hint section empty or trailing bytes");
+                }
+                hints = Some(list);
+            }
+        } else if id == 10 {
+            saw_code = true;
+            let _nfuncs = read_uleb(&mut at)?;
+            let body_size = read_uleb(&mut at)?;
+            let body_start = at;
+            let ngroups = read_uleb(&mut at)?;
+            for _ in 0..ngroups {
+                let _count = read_uleb(&mut at)?;
+                at += 1; // valtype
+            }
+            let mut last = (at - body_start) as isize - 1;
+            if let Some(ref list) = hints {
+                for &off in list {
+                    if (off as isize) <= last
+                        || off >= body_size
+                        || bytes.get(body_start + off) != Some(&0x04)
+                    {
+                        bail!("branch hint at {off} is out of order or not at an `if` (0x04)");
+                    }
+                    last = off as isize;
+                }
+            }
+        }
+        at = end;
+    }
+
+    if hints.is_some() && !saw_code {
+        bail!("branch hint section without a code section");
+    }
+    Ok(hints.map_or(0, |v| v.len() as u64))
+}

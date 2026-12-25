@@ -952,6 +952,8 @@ const LowerState = struct {
     failed: bool = false,
 
     fn init(e: *Emit, ir: *IrBuf, b: *const Block, ops: []const Op, pcs: *const [66]u64, self_loop: bool, first_write_ir: u16) LowerState {
+        const n64: u5 = if (e.fast_jit) 8 else cm.n_ir64;
+        const n32: u5 = if (e.fast_jit) 8 else cm.n_ir32;
         var s: LowerState = .{
             .e = e,
             .ir = ir,
@@ -960,6 +962,8 @@ const LowerState = struct {
             .pcs = pcs,
             .self_loop = self_loop,
             .first_write_ir = first_write_ir,
+            .free_i64 = @intCast((@as(u32, 1) << n64) - 1),
+            .free_i32 = @intCast((@as(u32, 1) << n32) - 1),
         };
         for (0..ir.len) |i| {
             s.rem_uses[i] = ir.uses[i];
