@@ -230,74 +230,176 @@ fn handle_jit_compile(
         }
     };
 
-    let bytes = {
-        let start = ptr as usize;
-        let end = match start.checked_add(len as usize) {
-            Some(e) => e,
-            None => {
-                caller.data_mut().jit_stats.failures += 1;
-                caller
-                    .data_mut()
-                    .push_error(format!("pointer overflow for slot {slot}"));
-                return -1;
+    let start = ptr as usize;
+    let byte_len = len as usize;
+    let Some(end) = start.checked_add(byte_len) else {
+        caller.data_mut().jit_stats.failures += 1;
+        caller
+            .data_mut()
+            .push_error(format!("pointer overflow for slot {slot}"));
+        return -1;
+    };
+
+    // Fast-path AOT cache lookup: hash directly from Wasm linear memory with
+    // zero Vec allocation or copy when strict/dump/winch-to-aot don't need bytes.
+    let need_bytes_upfront = caller.data().jit_cfg.strict
+        || caller.data().jit_cfg.dump_jit_dir.is_some()
+        || caller.data().jit_cfg.winch_to_aot_dir.is_some();
+
+    let engine = caller.engine().clone();
+    let cache_dir = caller.data().jit_cfg.aot_cache_dir.clone();
+
+    let (module, was_cache_hit, compile_ns) = if !need_bytes_upfront {
+        if let Some(ref dir) = cache_dir {
+            let hash = {
+                let data = memory.data(&*caller);
+                let Some(slice) = data.get(start..end) else {
+                    caller.data_mut().jit_stats.failures += 1;
+                    caller.data_mut().push_error(format!(
+                        "module slice out of bounds (slot {slot}, ptr={ptr}, len={len})"
+                    ));
+                    return -1;
+                };
+                hex::encode(Sha256::digest(slice))
+            };
+            let cwasm_path = dir.join(format!("{hash}.cwasm"));
+            let use_mmap = caller.data().jit_cfg.mmap_cache;
+            let t_deser = Instant::now();
+            let loaded = if use_mmap {
+                // SAFETY: `.cwasm` files in our engine-fingerprinted cache directory
+                // are produced by this exact Wasmtime engine and written atomically.
+                unsafe { Module::deserialize_file(&engine, &cwasm_path) }.ok()
+            } else if cwasm_path.exists() {
+                std::fs::read(&cwasm_path)
+                    .ok()
+                    .and_then(|b| unsafe { Module::deserialize(&engine, &b) }.ok())
+            } else {
+                None
+            };
+            if let Some(m) = loaded {
+                let dt = t_deser.elapsed().as_nanos() as u64;
+                caller.data_mut().timing.jit_deserialize_ns += dt;
+                caller.data_mut().jit_stats.aot_cache_hits += 1;
+                (m, true, 0u64)
+            } else {
+                let bytes = {
+                    let data = memory.data(&*caller);
+                    match data.get(start..end) {
+                        Some(slice) => slice.to_vec(),
+                        None => {
+                            caller.data_mut().jit_stats.failures += 1;
+                            caller.data_mut().push_error(format!(
+                                "module slice out of bounds (slot {slot}, ptr={ptr}, len={len})"
+                            ));
+                            return -1;
+                        }
+                    }
+                };
+                match compile_miss_module(&engine, &bytes, Some((dir.as_path(), &hash)), caller) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        caller.data_mut().jit_stats.failures += 1;
+                        caller.data_mut().push_error(format!(
+                            "compile failed (slot {slot}, {byte_len} bytes): {e:#}"
+                        ));
+                        return -1;
+                    }
+                }
+            }
+        } else {
+            let bytes = {
+                let data = memory.data(&*caller);
+                match data.get(start..end) {
+                    Some(slice) => slice.to_vec(),
+                    None => {
+                        caller.data_mut().jit_stats.failures += 1;
+                        caller.data_mut().push_error(format!(
+                            "module slice out of bounds (slot {slot}, ptr={ptr}, len={len})"
+                        ));
+                        return -1;
+                    }
+                }
+            };
+            match compile_miss_module(&engine, &bytes, None, caller) {
+                Ok(m) => m,
+                Err(e) => {
+                    caller.data_mut().jit_stats.failures += 1;
+                    caller.data_mut().push_error(format!(
+                        "compile failed (slot {slot}, {byte_len} bytes): {e:#}"
+                    ));
+                    return -1;
+                }
+            }
+        }
+    } else {
+        let bytes = {
+            let data = memory.data(&*caller);
+            match data.get(start..end) {
+                Some(slice) => slice.to_vec(),
+                None => {
+                    caller.data_mut().jit_stats.failures += 1;
+                    caller.data_mut().push_error(format!(
+                        "module slice out of bounds (slot {slot}, ptr={ptr}, len={len})"
+                    ));
+                    return -1;
+                }
             }
         };
-        let data = memory.data(&*caller);
-        match data.get(start..end) {
-            Some(slice) => slice.to_vec(),
-            None => {
+
+        if let Some(dump_dir) = caller.data().jit_cfg.dump_jit_dir.clone() {
+            let idx = caller.data().jit_stats.compiles;
+            let _ = std::fs::create_dir_all(&dump_dir);
+            let path = dump_dir.join(format!("{idx:04}.wasm"));
+            let _ = std::fs::write(path, &bytes);
+        }
+
+        // Validate & count branch hints in strict mode (unit tests).
+        if caller.data().jit_cfg.strict {
+            match count_branch_hints(&bytes) {
+                Ok(h) => caller.data_mut().total_branch_hints += h,
+                Err(e) => {
+                    caller.data_mut().jit_stats.failures += 1;
+                    caller.data_mut().push_error(format!(
+                        "branch hint validation failed (slot {slot}): {e}"
+                    ));
+                    return -1;
+                }
+            }
+        }
+
+        match compile_or_load_module(&engine, &bytes, cache_dir.as_deref(), caller) {
+            Ok(m) => m,
+            Err(e) => {
                 caller.data_mut().jit_stats.failures += 1;
                 caller.data_mut().push_error(format!(
-                    "module slice out of bounds (slot {slot}, ptr={ptr}, len={len})"
+                    "compile failed (slot {slot}, {byte_len} bytes): {e:#}"
                 ));
                 return -1;
             }
         }
     };
 
-    if let Some(dump_dir) = caller.data().jit_cfg.dump_jit_dir.clone() {
-        let idx = caller.data().jit_stats.compiles;
-        let _ = std::fs::create_dir_all(&dump_dir);
-        let path = dump_dir.join(format!("{idx:04}.wasm"));
-        let _ = std::fs::write(path, &bytes);
-    }
-
-    // Validate & count branch hints in strict mode (unit tests).
-    if caller.data().jit_cfg.strict {
-        match count_branch_hints(&bytes) {
-            Ok(h) => caller.data_mut().total_branch_hints += h,
-            Err(e) => {
-                caller.data_mut().jit_stats.failures += 1;
-                caller.data_mut().push_error(format!(
-                    "branch hint validation failed (slot {slot}): {e}"
-                ));
-                return -1;
-            }
-        }
-    }
-
-    let engine = caller.engine().clone();
-    let cache_dir = caller.data().jit_cfg.aot_cache_dir.clone();
-
-    let (module, was_cache_hit, compile_ns) =
-        match compile_or_load_module(&engine, &bytes, cache_dir.as_deref(), caller) {
-            Ok(m) => m,
-            Err(e) => {
-                caller.data_mut().jit_stats.failures += 1;
-                caller.data_mut().push_error(format!(
-                    "compile failed (slot {slot}, {} bytes): {e:#}",
-                    bytes.len()
-                ));
-                return -1;
-            }
-        };
-
-    // Match imports dynamically (`env.memory`, optional `env.table`).
-    let mut imports = Vec::with_capacity(2);
+    // Match imports dynamically (`env.memory`, optional `env.table`) on the stack
+    // with zero heap allocation.
+    let mut imports_buf: [Extern; 2] = [Extern::Memory(memory), Extern::Memory(memory)];
+    let mut n_imports = 0usize;
     for imp in module.imports() {
+        if n_imports >= imports_buf.len() {
+            caller.data_mut().jit_stats.failures += 1;
+            caller.data_mut().push_error(format!(
+                "too many JIT module imports (slot {slot})"
+            ));
+            return -1;
+        }
         match (imp.module(), imp.name()) {
-            ("env", "memory") => imports.push(Extern::Memory(memory)),
-            ("env", "table") => imports.push(Extern::Table(table)),
+            ("env", "memory") => {
+                imports_buf[n_imports] = Extern::Memory(memory);
+                n_imports += 1;
+            }
+            ("env", "table") => {
+                imports_buf[n_imports] = Extern::Table(table);
+                n_imports += 1;
+            }
             (m, n) => {
                 caller.data_mut().jit_stats.failures += 1;
                 caller.data_mut().push_error(format!(
@@ -309,13 +411,12 @@ fn handle_jit_compile(
     }
 
     let t_inst = Instant::now();
-    let inst = match Instance::new(&mut *caller, &module, &imports) {
+    let inst = match Instance::new(&mut *caller, &module, &imports_buf[..n_imports]) {
         Ok(i) => i,
         Err(e) => {
             caller.data_mut().jit_stats.failures += 1;
             caller.data_mut().push_error(format!(
-                "instantiate failed (slot {slot}, {} bytes): {e:#}",
-                bytes.len()
+                "instantiate failed (slot {slot}, {byte_len} bytes): {e:#}"
             ));
             return -1;
         }
@@ -359,38 +460,41 @@ fn handle_jit_compile(
         return -1;
     }
 
-    // flags bit 0 (`compile_warm`): verify f(0, 0, 0, 0) == 0 and measure first-call latency.
-    if flags & 1 == 0 {
-        caller
-            .data_mut()
-            .push_error(format!("compile without flags bit 0 (slot {slot})"));
-    } else {
-        let t_call = Instant::now();
-        match f_func.typed::<(i64, i64, i64, i64), i64>(&*caller) {
-            Ok(typed_f) => match typed_f.call(&mut *caller, (0, 0, 0, 0)) {
-                Ok(0) => {}
-                Ok(other) => {
-                    caller.data_mut().push_error(format!(
-                        "f(0, 0, 0, 0) returned {other}, expected 0 (slot {slot})"
-                    ));
-                }
+    // flags bit 0 (`compile_warm`): Wasmtime compiles eagerly before `Instance::new`,
+    // so only run the `f(0, 0, 0, 0) == 0` contract check in strict (unit test) mode.
+    if caller.data().jit_cfg.strict {
+        if flags & 1 == 0 {
+            caller
+                .data_mut()
+                .push_error(format!("compile without flags bit 0 (slot {slot})"));
+        } else {
+            let t_call = Instant::now();
+            match f_func.typed::<(i64, i64, i64, i64), i64>(&*caller) {
+                Ok(typed_f) => match typed_f.call(&mut *caller, (0, 0, 0, 0)) {
+                    Ok(0) => {}
+                    Ok(other) => {
+                        caller.data_mut().push_error(format!(
+                            "f(0, 0, 0, 0) returned {other}, expected 0 (slot {slot})"
+                        ));
+                    }
+                    Err(e) => {
+                        caller
+                            .data_mut()
+                            .push_error(format!("f(0, 0, 0, 0) trapped (slot {slot}): {e}"));
+                    }
+                },
                 Err(e) => {
                     caller
                         .data_mut()
-                        .push_error(format!("f(0, 0, 0, 0) trapped (slot {slot}): {e}"));
+                        .push_error(format!("f signature mismatch (slot {slot}): {e}"));
                 }
-            },
-            Err(e) => {
-                caller
-                    .data_mut()
-                    .push_error(format!("f signature mismatch (slot {slot}): {e}"));
             }
+            caller.data_mut().timing.jit_first_call_ns += t_call.elapsed().as_nanos() as u64;
         }
-        caller.data_mut().timing.jit_first_call_ns += t_call.elapsed().as_nanos() as u64;
     }
 
     caller.data_mut().jit_stats.compiles += 1;
-    caller.data_mut().jit_stats.bytes += bytes.len() as u64;
+    caller.data_mut().jit_stats.bytes += byte_len as u64;
 
     if let Some(hook) = caller.data().compile_hook.clone() {
         if let Err(e) = hook.call(&mut *caller, ()) {
@@ -407,7 +511,7 @@ fn handle_jit_compile(
         if was_cache_hit {
             return 1;
         }
-        let us_per_kib = (compile_ns as f64 / 1000.0) / ((bytes.len().max(1) as f64) / 1024.0);
+        let us_per_kib = (compile_ns as f64 / 1000.0) / ((byte_len.max(1) as f64) / 1024.0);
         if us_per_kib > 180.0 {
             return 2;
         }
@@ -415,6 +519,45 @@ fn handle_jit_compile(
     }
 
     0
+}
+
+fn compile_miss_module(
+    engine: &wasmtime::Engine,
+    wasm_bytes: &[u8],
+    cache_target: Option<(&std::path::Path, &str)>,
+    caller: &mut Caller<'_, HostState>,
+) -> Result<(Module, bool, u64)> {
+    let t_comp = Instant::now();
+    let module = Module::new(engine, wasm_bytes)?;
+    let comp_ns = t_comp.elapsed().as_nanos() as u64;
+    caller.data_mut().timing.jit_compile_ns += comp_ns;
+
+    if let Some((dir, hash)) = cache_target {
+        caller.data_mut().jit_stats.aot_cache_misses += 1;
+        let cwasm_path = dir.join(format!("{hash}.cwasm"));
+        let use_wasm_opt = caller.data().jit_cfg.aot_wasm_opt;
+        let is_mem32 = caller.data().jit_cfg.is_mem32;
+        if let Some(ref mut pool) = caller.data_mut().bg_pool {
+            if use_wasm_opt {
+                pool.enqueue_compile(
+                    wasm_bytes.to_vec(),
+                    Some(module.clone()),
+                    cwasm_path,
+                    is_mem32,
+                );
+            } else {
+                pool.enqueue_serialize(module.clone(), cwasm_path);
+            }
+        } else {
+            let t_ser = Instant::now();
+            let serialized = module
+                .serialize()
+                .context("Module::serialize failed for AOT cache")?;
+            atomic_write(&cwasm_path, &serialized)?;
+            caller.data_mut().timing.jit_serialize_ns += t_ser.elapsed().as_nanos() as u64;
+        }
+    }
+    Ok((module, false, comp_ns))
 }
 
 fn compile_or_load_module(

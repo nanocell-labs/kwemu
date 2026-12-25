@@ -10,7 +10,10 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use wasmtime::error::Context;
-use wasmtime::{Config, Engine, Inlining, OptLevel, RegallocAlgorithm, Result, Strategy, bail};
+use wasmtime::{
+    Config, Engine, Inlining, InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig,
+    RegallocAlgorithm, Result, Strategy, bail,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -137,6 +140,8 @@ pub struct EngineTuning {
     pub unwind_info: bool,
     pub spectre_mitigations: bool,
     pub pauth: bool,
+    pub parallel_compilation: bool,
+    pub pooling: bool,
 }
 
 pub fn effective_compiler(backend: BackendKind, aot_compiler: CompilerKind) -> CompilerKind {
@@ -156,6 +161,19 @@ pub fn build_engine(compiler: CompilerKind, tuning: EngineTuning) -> Result<Engi
     config.native_unwind_info(tuning.unwind_info);
     if !tuning.unwind_info {
         config.wasm_backtrace_max_frames(None);
+    }
+    config.parallel_compilation(tuning.parallel_compilation);
+    if tuning.pooling {
+        let mut pool = PoolingAllocationConfig::new();
+        pool.total_core_instances(8192)
+            .max_core_instance_size(1024 * 1024)
+            .total_memories(4)
+            .max_memories_per_module(1)
+            .max_memory_size(1 << 30)
+            .total_tables(4)
+            .max_tables_per_module(1)
+            .table_elements(16384);
+        config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
     }
     match compiler {
         CompilerKind::Winch => {

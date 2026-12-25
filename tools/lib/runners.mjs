@@ -117,6 +117,10 @@ function buildRecord(raw) {
     us_per_kib: usPerKib,
     aot_cache_hits: jit.aot_cache_hits ?? 0,
     aot_cache_misses: jit.aot_cache_misses ?? 0,
+    bg_aot_queued: jit.bg_aot_queued ?? 0,
+    bg_aot_compiled: jit.bg_aot_compiled ?? 0,
+    bg_aot_cpu_ms: jit.bg_aot_cpu_ms ?? 0,
+    bg_aot_drain_wait_ms: jit.bg_aot_drain_wait_ms ?? 0,
     jit_errors: jit.errors ?? [],
   };
 }
@@ -139,8 +143,10 @@ export const WASMTIME_PRESETS = {
   "wasmtime-aot-chain-warm": { wtBackend: "aot", presetFlags: ["--chain"], isAotWarm: true },
   "wasmtime-aot-mem32-cold": { wtBackend: "aot", presetFlags: ["--mem32"], isAotCold: true },
   "wasmtime-aot-mem32-warm": { wtBackend: "aot", presetFlags: ["--mem32"], isAotWarm: true },
+  "wasmtime-winch-to-aot": { wtBackend: "winch", presetFlags: [], isWinchToAot: true },
+  "wasmtime-aot-warm-wc": { wtBackend: "aot", presetFlags: ["--aot-profile", "winch-compat"], isAotWarm: true, isWinchCompat: true },
   "wasmtime-aot-winch-compat-cold": { wtBackend: "aot", presetFlags: ["--aot-profile", "winch-compat"], isAotCold: true },
-  "wasmtime-aot-winch-compat-warm": { wtBackend: "aot", presetFlags: ["--aot-profile", "winch-compat"], isAotWarm: true },
+  "wasmtime-aot-winch-compat-warm": { wtBackend: "aot", presetFlags: ["--aot-profile", "winch-compat"], isAotWarm: true, isWinchCompat: true },
 };
 
 /** Check which backends are currently built and available on disk. */
@@ -246,7 +252,7 @@ export async function runBackend({
     const wtBackend = preset.wtBackend;
 
     let cacheDir = aotCacheDir;
-    if (preset.isAotCold && cacheDir) {
+    if ((preset.isAotCold || preset.isWinchToAot) && cacheDir) {
       rmSync(cacheDir, { recursive: true, force: true });
       mkdirSync(cacheDir, { recursive: true });
     } else if (cacheDir) {
@@ -263,7 +269,8 @@ export async function runBackend({
       "--quiet-guest",
       ...preset.presetFlags,
     ];
-    if (cacheDir && wtBackend === "aot") cmdArgs.push("--aot-cache", cacheDir);
+    if (cacheDir && preset.isWinchToAot) cmdArgs.push("--winch-to-aot", cacheDir);
+    else if (cacheDir && wtBackend === "aot") cmdArgs.push("--aot-cache", cacheDir);
     if (dumpJitDir) cmdArgs.push("--dump-jit", dumpJitDir);
     cmdArgs.push(...extraFlags, "--", elfAbs, ...args);
 

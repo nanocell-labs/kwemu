@@ -4827,3 +4827,68 @@ test "a64 jit: 16 live i32 IR temps and local.tee forwarding match reference" {
         try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
     }
 }
+
+test "a64 jit: op_wmask sinking across loads/stores and const-b NZCV packing match reference" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // Exercises:
+    //  - get_x(x1) & coalesced x5 surviving across `ldr x2, [x20]` + `str x2, [x20, #8]`
+    //  - clobbered get_x(x2) NOT sinking past `ldr x2, [x20]`
+    //  - 64-bit & 32-bit ADDS/SUBS with k=0, k=1, k=4095, k=minInt/maxInt boundaries
+    const words = [_]u32{
+        0x9100_0425, // add x5, x1, #1        (coalesced into x5, read after ldr/str)
+        0x8b02_0026, // add x6, x1, x2        (reads x2 BEFORE ldr overwrites x2!)
+        0xf940_0282, // ldr x2, [x20]         (clobbers x2 only)
+        0xf900_0682, // str x2, [x20, #8]     (clobbers no X regs)
+        0x8b05_0047, // add x7, x2, x5        (uses post-ldr x2 + pre-ldr x5)
+        0x8b06_0028, // add x8, x1, x6        (uses pre-ldr x1 + x6)
+        // 64-bit SUBS/ADDS constant-b NZCV packing (MRS NZCV forces pack_nzcv!)
+        0xf100_0409, // subs x9, x0, #1
+        0xd53b_420a, // mrs x10, nzcv
+        0xb100_040b, // adds x11, x0, #1
+        0xd53b_420c, // mrs x12, nzcv
+        0xf100_000d, // subs x13, x0, #0
+        0xd53b_420e, // mrs x14, nzcv
+        // 32-bit SUBS/ADDS constant-b NZCV packing
+        0x7100_040f, // subs w15, w0, #1
+        0xd53b_4210, // mrs x16, nzcv
+        0x3100_0411, // adds w17, w0, #1
+        0xd53b_4212, // mrs x18, nzcv
+        0x7100_0013, // subs w19, w0, #0
+        0xd53b_4214, // mrs x21, nzcv
+        svc,
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    var ref = try Machine.init(t.allocator);
+    defer ref.deinit();
+    for ([_]*Machine{ &m, &ref }) |x| {
+        x.code(0x10000, &words);
+        x.mapData(0x40000, 1);
+        std.mem.writeInt(u64, x.at(0x40000)[0..8], 0xdead_beef_cafe_babe, .little);
+    }
+    const edge_vals = [_]u64{
+        0,
+        1,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        0x7fff_ffff_ffff_ffff,
+        0x8000_0000_0000_0000,
+        0xffff_ffff_ffff_ffff,
+    };
+    for (edge_vals) |x0| {
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.regs.pc = 0x10000;
+            x.regs.x[0] = x0;
+            x.regs.x[1] = 0x1122_3344_5566_7788;
+            x.regs.x[2] = 0x0000_0000_0000_0042;
+            x.regs.x[20] = 0x40000;
+            x.regs.nzcv = 0;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(200));
+        try t.expectEqual(@as(u64, 0), jitStats(&m).fails);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+        try t.expectEqualSlices(u8, ref.at(0x40000)[0..16], m.at(0x40000)[0..16]);
+    }
+}

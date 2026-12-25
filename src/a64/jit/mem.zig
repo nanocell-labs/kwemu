@@ -213,8 +213,8 @@ pub fn usage(o: Op) Use {
 
 // ---- addresses ----------------------------------------------------------------
 
-/// l_va = slot b + off (b = XZR: a literal's absolute address).
-fn vaImm(e: *Emit, b: u8, off: u64) void {
+/// Push slot b + off onto the stack (b = XZR: a literal's absolute address).
+fn vaImmPush(e: *Emit, b: u8, off: u64) void {
     if (b == ops.zr) {
         e.k64(off);
     } else {
@@ -224,11 +224,16 @@ fn vaImm(e: *Emit, b: u8, off: u64) void {
             e.op(W.i64_add);
         }
     }
+}
+
+/// l_va = slot b + off (b = XZR: a literal's absolute address).
+fn vaImm(e: *Emit, b: u8, off: u64) void {
+    vaImmPush(e, b, off);
     e.set(cm.l_va);
 }
 
-/// l_va = slot b + op2(slot c), op2(v) = ((v << s1) >>a s2) & mask.
-fn vaReg(e: *Emit, b: u8, c: u8, s1: u8, s2: u8, mask: u64) void {
+/// Push slot b + op2(slot c) onto the stack, op2(v) = ((v << s1) >>a s2) & mask.
+fn vaRegPush(e: *Emit, b: u8, c: u8, s1: u8, s2: u8, mask: u64) void {
     cm.get(e, b);
     cm.get(e, c);
     if (s1 & 63 != 0) {
@@ -244,6 +249,11 @@ fn vaReg(e: *Emit, b: u8, c: u8, s1: u8, s2: u8, mask: u64) void {
         e.op(W.i64_and);
     }
     e.op(W.i64_add);
+}
+
+/// l_va = slot b + op2(slot c), op2(v) = ((v << s1) >>a s2) & mask.
+fn vaReg(e: *Emit, b: u8, c: u8, s1: u8, s2: u8, mask: u64) void {
+    vaRegPush(e, b, c, s1, s2, mask);
     e.set(cm.l_va);
 }
 
@@ -324,11 +334,10 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             return .{ .off = 0, .base = lHost(e) };
         },
         .iv_use => {
-            // In the loop head's page window: va + the group's addend.
-            normalVa(e, o, p, is_reg, wb, pre);
+            // In the loop head's page window: va + the group's addend directly on stack.
+            normalVaPush(e, o, p, is_reg, wb, pre);
             // On a memory32 kernel an i32 sum of the low halves, as in the
             // core's `tlbHost`.
-            e.get(cm.l_va);
             e.addr();
             e.get(lIvAdd(e, p.slot));
             if (!e.hasPtrs()) e.addr();
@@ -404,18 +413,23 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
     }
 }
 
-/// l_va of an access without a plan (`.normal`, `.iv_use`).
-fn normalVa(e: *Emit, o: Op, p: Plan, is_reg: bool, wb: bool, pre: u8) void {
+/// Push va of an access without a plan onto the stack (`.iv_use`).
+fn normalVaPush(e: *Emit, o: Op, p: Plan, is_reg: bool, wb: bool, pre: u8) void {
     if (is_reg) {
-        if (o.h == .ldr_v) vaReg(e, o.b, o.c, o.f, o.g, o.imm) else vaReg(e, o.b, o.c, o.e, o.f, o.imm);
+        if (o.h == .ldr_v) vaRegPush(e, o.b, o.c, o.f, o.g, o.imm) else vaRegPush(e, o.b, o.c, o.e, o.f, o.imm);
     } else if (p.is_const) {
         e.k64(@bitCast(e.x.mem.head_lo[p.cluster]));
-        e.set(cm.l_va);
     } else if (wb) {
-        vaIndex(e, o, pre);
+        vaImmPush(e, o.b, if (pre != 0) o.imm else 0);
     } else {
-        vaImm(e, o.b, o.imm);
+        vaImmPush(e, o.b, o.imm);
     }
+}
+
+/// l_va of an access without a plan (`.normal`).
+fn normalVa(e: *Emit, o: Op, p: Plan, is_reg: bool, wb: bool, pre: u8) void {
+    normalVaPush(e, o, p, is_reg, wb, pre);
+    e.set(cm.l_va);
 }
 
 /// With SIMD: a v128 load or store at the address operand on the stack.
@@ -449,6 +463,9 @@ fn storeSlot(e: *Emit, slot: u8, size: u64, off: u64) void {
     if (size == 8 and cm.isV(slot) and ((slot - ops.v0_slot) & 1) == 0 and cm.isDOnly(e, vreg(slot))) {
         e.get(cm.vloc(vreg(slot)));
         e.mem(0x39, 0, off); // f64.store
+    } else if (size == 4 and cm.isV(slot) and ((slot - ops.v0_slot) & 1) == 0 and cm.isSOnly(e, vreg(slot))) {
+        e.get(cm.vloc(vreg(slot)));
+        e.mem(0x38, 0, off); // f32.store
     } else if (e.simd and cm.isV(slot) and ((slot - ops.v0_slot) & 1) == 0 and (size == 4 or size == 8)) {
         cm.getV(e, vreg(slot));
         vmem(e, if (size == 8) cm.S.v128_store64_lane else cm.S.v128_store32_lane, off);
@@ -533,6 +550,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const a = emitAddr(e, o, at, r_off, n, o.e == 2, o.e == 1, o.f);
             if (n == 8 and cm.isDOnly(e, vreg(o.a))) {
                 e.mem(0x2b, 0, a.off); // f64.load
+                if (o.e == 1) writeback(e, o);
+                e.set(cm.vloc(vreg(o.a)));
+            } else if (n == 4 and cm.isSOnly(e, vreg(o.a))) {
+                e.mem(0x2a, 0, a.off); // f32.load
                 if (o.e == 1) writeback(e, o);
                 e.set(cm.vloc(vreg(o.a)));
             } else if (e.simd and (n == 4 or n == 8)) {
@@ -764,6 +785,28 @@ fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16) void {
             }
             return;
         },
+        .adds_i => {
+            if (o.a < 32) {
+                if (o.d == 0 and o.f != 0 and o.b < 32) {
+                    const sv = syms[o.b];
+                    const delta_u = o.imm +% @as(u64, o.e & 1);
+                    const delta: i64 = @bitCast(delta_u);
+                    if (sv.kind == .constant) {
+                        syms[o.a] = .{ .kind = .constant, .val = sv.val +% delta_u };
+                        return;
+                    } else if (sv.kind == .reg_off and inSymRange(delta)) {
+                        const noff = sv.off + delta;
+                        if (inSymRange(noff)) {
+                            syms[o.a] = .{ .kind = .reg_off, .root = sv.root, .off = noff };
+                            return;
+                        }
+                    }
+                }
+                syms[o.a] = .{ .kind = .reg_off, .root = next_id.*, .off = 0 };
+                next_id.* += 1;
+            }
+            return;
+        },
         else => {},
     }
     if (memDesc(o)) |mi| {
@@ -885,6 +928,8 @@ const Tmp = struct {
 /// Before anything of a module is emitted.
 pub fn beginModule(e: *Emit, cpu: *kwemu.Cpu, b: *const kwemu.Block, rg: ?*const jc.Region) void {
     e.x.mem.narrow = 0;
+    e.x.mem.n_rg_hoist = 0;
+    e.x.mem.rg_in_loop = 0;
     for (0..if (rg) |r| r.n else 1) |m| {
         const pc = if (rg) |r| r.block(m).pc else b.pc;
         if (jc.narrowChecks(cpu, pc)) e.x.mem.narrow |= @as(u16, 1) << @intCast(m);
@@ -895,19 +940,30 @@ fn narrow(e: *const Emit, m: usize) bool {
     return e.x.mem.narrow >> @intCast(m) & 1 != 0;
 }
 
-/// Region-level loop-invariant TLB hoisting planner (called once before
-/// `emitMembers` for v1 regions). Finds up to 4 region-invariant base registers
-/// (never written anywhere in the region, with no generic calls in the region)
-/// accessed inside region CFG loops, and allocates `l_hoist + 0..3` slots for them.
+/// Region-level (or v2 cluster-level) loop-invariant TLB hoisting planner
+/// (called before `locals` for v1 regions and each v2 cluster). Finds up to 4
+/// invariant base registers (never written in the region/cluster, with no generic
+/// calls) accessed inside CFG loops, and allocates `l_hoist + 0..3` slots for them.
 pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: Use) void {
     e.x.mem.n_rg_hoist = 0;
     e.x.mem.rg_in_loop = 0;
     const n_m = rg.n;
     if (n_m < 2 or n_m > jc.max_members) return;
 
-    // Step 1: Build region CFG reachability & verify no generic call exists in region.
+    var cluster_mask: u32 = 0;
+    if (e.v2) {
+        for (0..n_m) |m| {
+            if (rg.cl[m] == rg.cur_cl) cluster_mask |= @as(u32, 1) << @intCast(m);
+        }
+        if (@popCount(cluster_mask) < 2) return;
+    } else {
+        cluster_mask = (@as(u32, 1) << @intCast(n_m)) - 1;
+    }
+
+    // Step 1: Build region/cluster CFG reachability & verify no generic call exists.
     var succ: [jc.max_members]u32 = @splat(0);
     for (0..n_m) |m| {
+        if ((cluster_mask & (@as(u32, 1) << @intCast(m))) == 0) continue;
         const blk = rg.block(m);
         const all = jit.ops(cpu, blk);
         var u: usize = 0;
@@ -916,15 +972,15 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
             if (isGenericCall(e, op)) return; // conservative: skip region hoisting if any generic call
             switch (op.h) {
                 .bcond_x, .cbz_x, .tbz_x, .b, .bl, .goto => {
-                    if (rg.memberAt(op.imm)) |t| succ[m] |= @as(u32, 1) << @intCast(t);
+                    if (rg.memberAt(op.imm)) |t| succ[m] |= (@as(u32, 1) << @intCast(t)) & cluster_mask;
                 },
                 .bcond, .cbz, .tbz => {
                     for ([_]u64{ op.imm, blk.end_pc }) |pt| {
-                        if (rg.memberAt(pt)) |t| succ[m] |= @as(u32, 1) << @intCast(t);
+                        if (rg.memberAt(pt)) |t| succ[m] |= (@as(u32, 1) << @intCast(t)) & cluster_mask;
                     }
                 },
                 .br, .blr => {
-                    succ[m] |= (@as(u32, 1) << @intCast(n_m)) - 1;
+                    succ[m] |= cluster_mask;
                 },
                 else => {},
             }
@@ -1231,6 +1287,7 @@ fn ivStep(vals: *[32]Aff, o: Op) void {
         .movi => result = affConst(o.imm),
         .mov => result = if (o.imm == all_ones) affOf(vals, o.b) else Aff{},
         .add_i => result = if (o.d == 0) affAdd(affOf(vals, o.b), affConst(o.imm)) else Aff{},
+        .adds_i => result = if (o.d == 0 and o.f != 0) affAdd(affOf(vals, o.b), affConst(o.imm +% @as(u64, o.e & 1))) else Aff{},
         .add_rr => result = if (o.g == 0) affAdd(affOf(vals, o.b), affOf(vals, o.c)) else Aff{},
         .addsub_r => result = if (o.g == 0 and o.e & 63 == 0 and o.imm == all_ones) affAdd(affOf(vals, o.b), affShl(affOf(vals, o.c), o.d & 63)) else Aff{},
         else => {},

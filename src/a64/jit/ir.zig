@@ -223,6 +223,9 @@ pub const IrBuf = struct {
     uses: [max_inst]u16 = undefined,
     /// Assigned Wasm local index, `loc_tree`, or `loc_none` (populated by lowerer).
     loc: [max_inst]u16 = undefined,
+    /// Per-op X0..X30/SP write bitmask for `.legacy_op` (indexed by `inst.aux`),
+    /// enabling `safeToSink` and coalescing across non-clobbering loads/stores.
+    op_wmask: [66]u32 = undefined,
 
     pub inline fn reset(self: *IrBuf) void {
         self.len = 0;

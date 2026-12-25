@@ -163,6 +163,12 @@ pub inline fn isDOnly(e: *const Emit, n: u8) bool {
     return e.simd and (e.x.d_only & (@as(u32, 1) << @intCast(n))) != 0;
 }
 
+/// Whether V register `n` is represented as an unboxed native `f32` local
+/// in this module (`emit.zig` `s_only`: strictly disjoint from `d_only`).
+pub inline fn isSOnly(e: *const Emit, n: u8) bool {
+    return e.simd and (e.x.s_only & (@as(u32, 1) << @intCast(n))) != 0;
+}
+
 /// Push the 64-bit value of slot `slot` (XZR: 0).
 pub fn get(e: *Emit, slot: u8) void {
     if (e.simd and isV(slot)) {
@@ -171,6 +177,11 @@ pub fn get(e: *Emit, slot: u8) void {
             std.debug.assert(((slot - ops.v0_slot) & 1) == 0);
             e.get(vloc(r));
             e.op(0xbd); // i64.reinterpret_f64
+        } else if (isSOnly(e, r)) {
+            std.debug.assert(((slot - ops.v0_slot) & 1) == 0);
+            e.get(vloc(r));
+            e.op(0xbc); // i32.reinterpret_f32
+            e.op(W.i64_ext_u);
         } else {
             e.get(vloc(r));
             e.vlane(S.i64x2_extract_lane, (slot - ops.v0_slot) & 1);
@@ -185,6 +196,11 @@ pub fn set(e: *Emit, slot: u8) void {
         if (isDOnly(e, r)) {
             std.debug.assert(((slot - ops.v0_slot) & 1) == 0);
             e.op(0xbf); // f64.reinterpret_i64
+            e.set(vloc(r));
+        } else if (isSOnly(e, r)) {
+            std.debug.assert(((slot - ops.v0_slot) & 1) == 0);
+            e.op(W.i32_wrap);
+            e.op(0xbe); // f32.reinterpret_i32
             e.set(vloc(r));
         } else {
             const l = vloc(r);
@@ -204,6 +220,10 @@ pub fn setScalar(e: *Emit, lo: u8) void {
         const r = (lo - ops.v0_slot) / 2;
         if (isDOnly(e, r)) {
             e.op(0xbf); // f64.reinterpret_i64
+            e.set(vloc(r));
+        } else if (isSOnly(e, r)) {
+            e.op(W.i32_wrap);
+            e.op(0xbe); // f32.reinterpret_i32
             e.set(vloc(r));
         } else {
             e.vop(S.i64x2_splat);
@@ -225,6 +245,16 @@ pub fn getF64(e: *Emit, n: u8) void {
     } else {
         getV(e, n);
         e.vlane(S.f64x2_extract_lane, 0);
+    }
+}
+
+/// Push the scalar `f32` value of V register `n` (zero-cost when `s_only`).
+pub fn getF32(e: *Emit, n: u8) void {
+    if (isSOnly(e, n)) {
+        e.get(vloc(n));
+    } else {
+        getV(e, n);
+        e.vlane(S.f32x4_extract_lane, 0);
     }
 }
 
@@ -254,6 +284,10 @@ pub fn loadV(e: *Emit, n: u8) void {
         e.ptrX();
         e.mem(0x2b, 3, off(lo)); // f64.load
         e.set(vloc(n));
+    } else if (isSOnly(e, n)) {
+        e.ptrX();
+        e.mem(0x2a, 2, off(lo)); // f32.load
+        e.set(vloc(n));
     } else if (e.simd) {
         e.ptrX();
         e.vop(S.v128_load);
@@ -277,6 +311,22 @@ pub fn storeV(e: *Emit, n: u8) void {
         e.k32(@bitCast(@as(u32, 1) << @intCast(n)));
         e.op(W.i32_and);
         e.open(W.@"if", W.void_t);
+        e.ptrX();
+        e.k64(0);
+        e.mem(W.i64_store, 3, off(lo + 1));
+        e.close();
+    } else if (isSOnly(e, n)) {
+        e.ptrX();
+        e.get(vloc(n));
+        e.mem(0x38, 2, off(lo)); // f32.store
+        // Zero bytes 4..15 iff this scalar S register was actually written before exit.
+        e.get(l_dw);
+        e.k32(@bitCast(@as(u32, 1) << @intCast(n)));
+        e.op(W.i32_and);
+        e.open(W.@"if", W.void_t);
+        e.ptrX();
+        e.k32(0);
+        e.mem(W.i32_store, 2, off(lo) + 4);
         e.ptrX();
         e.k64(0);
         e.mem(W.i64_store, 3, off(lo + 1));

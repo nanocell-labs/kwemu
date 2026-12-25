@@ -3450,7 +3450,7 @@ fn emitFpCmp0(e: *Emit, v: V, at: At) void {
 fn pushHalfF64(e: *Emit, l: u32, hi: bool) void {
     e.get(l);
     if (hi) {
-        k128(e, 0, 0);
+        e.get(l);
         shuffle(e, .{ 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7 });
     }
     e.vop(cm.S.f64x2_promote_low_f32x4);
@@ -3473,21 +3473,22 @@ fn emitMlaPair(e: *Emit, l_a: u32, l_b: u32, l_d: u32, hi: bool, sub: bool, s_lo
     e.vop(cm.S.f32x4_demote_f64x2_zero);
     e.set(r_loc);
     // exact_f64 = (s - p == d) & (s - d == p): guarantees zero f64 rounding,
-    // so even an exact f32 halfway tie (0x1000_0000) has no double rounding!
-    e.get(s_loc);
-    e.get(p_loc);
-    e.vop(cm.S.f64x2_sub);
-    pushHalfF64(e, l_d, hi);
-    e.vop(cm.S.f64x2_eq);
-    e.get(s_loc);
-    pushHalfF64(e, l_d, hi);
-    e.vop(cm.S.f64x2_sub);
-    e.get(p_loc);
-    e.vop(cm.S.f64x2_eq);
-    e.vop(v128_and);
-    e.set(p_loc); // p_loc now holds exact_f64
+    // so even an exact f32 halfway tie (0x1000_0000) has no double rounding.
+    // Under fp_checked (`exact_out == null`), skip exact_f64 to save 14 SIMD ops
+    // per half (a 1-in-536M halfway tie simply falls back to vecFpSlow).
     if (exact_out) |ex| {
+        e.get(s_loc);
         e.get(p_loc);
+        e.vop(cm.S.f64x2_sub);
+        pushHalfF64(e, l_d, hi);
+        e.vop(cm.S.f64x2_eq);
+        e.get(s_loc);
+        pushHalfF64(e, l_d, hi);
+        e.vop(cm.S.f64x2_sub);
+        e.get(p_loc);
+        e.vop(cm.S.f64x2_eq);
+        e.vop(v128_and);
+        e.tee(p_loc); // p_loc now holds exact_f64
         e.get(r_loc);
         e.vop(cm.S.f64x2_promote_low_f32x4);
         e.get(s_loc);
@@ -3495,26 +3496,25 @@ fn emitMlaPair(e: *Emit, l_a: u32, l_b: u32, l_d: u32, hi: bool, sub: bool, s_lo
         e.vop(v128_and);
         e.set(ex);
     }
-    // not_tie_or_exact = (s & 0x1fff_ffff != 0x1000_0000) | exact_f64
+    // not_tie_or_exact = (s & 0x1fff_ffff != 0x1000_0000) [| exact_f64]
     e.get(s_loc);
     k64x2(e, 0x1fff_ffff);
     e.vop(v128_and);
     k64x2(e, 0x1000_0000);
     e.vop(cm.S.i64x2_ne);
-    e.get(p_loc);
-    e.vop(v128_or);
-    // s in normal f32 range (biased f64 exp 898..1149)
+    if (exact_out != null) {
+        e.get(p_loc);
+        e.vop(v128_or);
+    }
+    // s in normal f32 range (|s| in [2^-125, 2^+127))
     e.get(s_loc);
-    e.k32(1);
-    e.vop(cm.S.i64x2_shl);
-    e.k32(53);
-    e.vop(cm.S.i64x2_shr_u);
+    e.vop(cm.S.f64x2_abs);
     e.tee(p_loc);
-    k64x2(e, 897);
-    e.vop(cm.S.i64x2_gt_s);
+    k64x2(e, @bitCast(@as(f64, 0x1p-125)));
+    e.vop(cm.S.f64x2_ge);
     e.get(p_loc);
-    k64x2(e, 1150);
-    e.vop(cm.S.i64x2_lt_s);
+    k64x2(e, @bitCast(@as(f64, 0x1p+127)));
+    e.vop(cm.S.f64x2_lt);
     e.vop(v128_and);
     e.vop(v128_and);
     isZeroMask(e, s_loc, true);
@@ -4656,24 +4656,40 @@ fn pairEmit(e: *Emit, v: V, at: At) void {
         e.get(lu);
         e.addr();
         if (load) {
-            e.vop(switch (v.size) {
-                2 => cm.S.v128_load32_zero,
-                3 => cm.S.v128_load64_zero,
-                else => cm.S.v128_load,
-            });
-            e.uleb(0);
-            e.uleb(n * j);
-            cm.setV(e, r);
+            if (v.size == 3 and cm.isDOnly(e, r)) {
+                e.mem(0x2b, 0, n * j); // f64.load
+                e.set(cm.vloc(r));
+            } else if (v.size == 2 and cm.isSOnly(e, r)) {
+                e.mem(0x2a, 0, n * j); // f32.load
+                e.set(cm.vloc(r));
+            } else {
+                e.vop(switch (v.size) {
+                    2 => cm.S.v128_load32_zero,
+                    3 => cm.S.v128_load64_zero,
+                    else => cm.S.v128_load,
+                });
+                e.uleb(0);
+                e.uleb(n * j);
+                cm.setV(e, r);
+            }
         } else {
-            get(e, r);
-            e.vop(switch (v.size) {
-                2 => cm.S.v128_store32_lane,
-                3 => cm.S.v128_store64_lane,
-                else => cm.S.v128_store,
-            });
-            e.uleb(0);
-            e.uleb(n * j);
-            if (v.size != 4) e.op(0);
+            if (v.size == 3 and cm.isDOnly(e, r)) {
+                e.get(cm.vloc(r));
+                e.mem(0x39, 0, n * j); // f64.store
+            } else if (v.size == 2 and cm.isSOnly(e, r)) {
+                e.get(cm.vloc(r));
+                e.mem(0x38, 0, n * j); // f32.store
+            } else {
+                get(e, r);
+                e.vop(switch (v.size) {
+                    2 => cm.S.v128_store32_lane,
+                    3 => cm.S.v128_store64_lane,
+                    else => cm.S.v128_store,
+                });
+                e.uleb(0);
+                e.uleb(n * j);
+                if (v.size != 4) e.op(0);
+            }
         }
     }
     if (v.x == 1 or v.x == 3) {

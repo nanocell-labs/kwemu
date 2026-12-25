@@ -45,6 +45,7 @@ pub struct RunOptions {
     pub unwind_info: bool,
     pub spectre_mitigations: bool,
     pub pauth: bool,
+    pub pooling: bool,
     pub bg_serialize: bool,
     pub bg_threads: usize,
     pub aot_wasm_opt: bool,
@@ -288,6 +289,8 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
         unwind_info: opts.unwind_info,
         spectre_mitigations: opts.spectre_mitigations,
         pauth: opts.pauth,
+        parallel_compilation: true,
+        pooling: opts.pooling,
     };
     let engine = build_engine(compiler, tuning)?;
     let wopt_lvl = if opts.aot_wasm_opt {
@@ -332,6 +335,10 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     // Set up optional background AOT precompiler / super-optimizer pool.
     let (winch_to_aot_subdir, mut bg_pool) = if let Some(ref w2a_root) = effective_opts.winch_to_aot
     {
+        // Note: `parallel_compilation` is NOT part of `precompile_compatibility_hash`,
+        // so disabling internal rayon parallelism here prevents `bg_threads * cpus`
+        // oversubscription against the Winch foreground thread while keeping the
+        // exact same Cranelift fingerprint as `--backend aot --aot-profile winch-compat`!
         let cl_tuning = EngineTuning {
             opt_level: effective_opts.opt_level,
             regalloc: effective_opts.regalloc,
@@ -340,6 +347,8 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
             unwind_info: effective_opts.unwind_info,
             spectre_mitigations: effective_opts.spectre_mitigations,
             pauth: effective_opts.pauth,
+            parallel_compilation: false,
+            pooling: false,
         };
         let cl_engine = build_engine(CompilerKind::Cranelift, cl_tuning)?;
         let cl_fp = engine_fingerprint(&cl_engine, CompilerKind::Cranelift, cl_tuning, wopt_lvl);
@@ -356,12 +365,15 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
             wopt_bin,
             wopt_lvl.map(str::to_string),
         );
-        // Precompile the harness `.cwasm` in the background while Winch executes!
+        // Precompile the harness `.cwasm` in the background while Winch executes
+        // (skipping completely if already present on disk).
         if let Some(hbytes) = harness_wasm_bytes {
             let mode = if actual_mem32 { "m32" } else { "m64" };
             if let Ok(key) = file_stat_key(&effective_opts.wasm_path) {
                 let hdest = dir.join(format!("harness-{mode}-{key}.cwasm"));
-                pool.enqueue_compile(hbytes, None, hdest, actual_mem32);
+                if !hdest.exists() {
+                    pool.enqueue_compile(hbytes, None, hdest, actual_mem32);
+                }
             }
         }
         (Some(dir), Some(pool))
@@ -506,6 +518,8 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
         unwind_info: opts.unwind_info,
         spectre_mitigations: opts.spectre_mitigations,
         pauth: opts.pauth,
+        parallel_compilation: true,
+        pooling: opts.pooling,
     };
     let engine = build_engine(compiler, tuning)?;
     let wopt_lvl = if opts.aot_wasm_opt {

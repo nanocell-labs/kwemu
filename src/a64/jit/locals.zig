@@ -42,6 +42,7 @@ pub const Spec = struct {
     fp_level: u8,
     fp_has_vec: bool,
     d_only: u32 = 0,
+    s_only: u32 = 0,
     n_ir64: u8 = 0,
     n_ir32: u8 = 0,
     n_irf64: u8 = 0,
@@ -80,8 +81,10 @@ pub const LocalMap = struct {
         const x_live = use.read | use.write;
         const v_live = use.vread | use.vwrite;
         const v_used = v_live != 0;
+        std.debug.assert((spec.d_only & spec.s_only) == 0);
         const d_live = if (spec.simd) (v_live & spec.d_only) else 0;
-        const v_vec_live = if (spec.simd) (v_live & ~spec.d_only) else 0;
+        const s_live = if (spec.simd) (v_live & spec.s_only) else 0;
+        const v_vec_live = if (spec.simd) (v_live & ~(spec.d_only | spec.s_only)) else 0;
         const v_vec_used = v_vec_live != 0;
 
         // Params 0..3 and core locals 4..7 (always i64).
@@ -140,7 +143,7 @@ pub const LocalMap = struct {
             if (spec.has_self_loop and spec.need_iv) self.assignRange(cm.l_iv32, 6, &next);
         }
         if (spec.simd and v_vec_used and spec.need_w) self.assignRange(cm.l_w, cm.n_w, &next);
-        if (spec.simd and (d_live & use.vwrite) != 0) self.assign(cm.l_dw, &next);
+        if (spec.simd and ((d_live | s_live) & use.vwrite) != 0) self.assign(cm.l_dw, &next);
         if (spec.n_ir32 > 0) self.assignRange(cm.l_ir32, spec.n_ir32, &next);
         self.n_ir32 = spec.n_ir32;
         self.n_i32 = next - start_i32;
@@ -161,6 +164,13 @@ pub const LocalMap = struct {
 
         // ---- Group 3: f32 -------------------------------------------------
         const start_f32 = next;
+        if (s_live != 0) {
+            for (0..32) |n| {
+                if (s_live & (@as(u32, 1) << @intCast(n)) != 0) {
+                    self.assign(cm.vloc(@intCast(n)), &next);
+                }
+            }
+        }
         if (spec.n_irf32 > 0) self.assignRange(cm.l_irf32, spec.n_irf32, &next);
         self.n_f32 = next - start_f32;
 

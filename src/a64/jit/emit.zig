@@ -146,10 +146,13 @@ pub const EmitExt = struct {
     /// Current v2 cluster index being declared by `locals()` (incremented per cluster).
     v2_cluster: u8 = 0,
     /// Bitmask of V0..V31 stored as unboxed native `f64` locals instead of `v128`
-    /// (`computeScalarD`: only touched by scalar double ops / LDR D / STR D).
+    /// (`computeScalarRegs`: only touched by scalar double ops / LDR D / STR D).
     d_only: u32 = 0,
-    /// Bitmask of `d_only` registers already written in the current member prefix
-    /// (merged into `cm.l_dw` at exits/member-transfers/back-edges via `syncDw`).
+    /// Bitmask of V0..V31 stored as unboxed native `f32` locals instead of `v128`
+    /// (`computeScalarRegs`: strictly disjoint from `d_only`).
+    s_only: u32 = 0,
+    /// Bitmask of `d_only | s_only` registers already written in the current member prefix
+    /// (merged into `cm.l_dw` at exits/member-transfers/back-edges/spills via `syncDw`).
     dw_written: u32 = 0,
     lm: locals_mod.LocalMap = .{},
     ir: ir_mod.IrBuf = .{},
@@ -231,8 +234,9 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
         .branch => branch.emit(e, o, at),
         .none => if (fast) |f| gen.emit(e, f, at) else if (aok) atomic.emit(e, aa.?, at) else if (zl) |l| mem.emit(e, l, at) else if (vok) vec.emit(e, vv.?, at) else if (cok) crc.emit(e, cc.?, at) else if (e.table) generic(e, o, at) else e.handBack(at.k, at.pc),
     }
-    if (e.x.d_only != 0) {
-        const uw = usage(o).vwrite & e.x.d_only;
+    const scalar_mask = e.x.d_only | e.x.s_only;
+    if (scalar_mask != 0) {
+        const uw = usage(o).vwrite & scalar_mask;
         if (uw != 0) e.x.dw_written |= uw;
     }
 }
@@ -304,6 +308,7 @@ fn alwaysTraps(raw: u32) bool {
 /// Write back what the module's code wrote (lazy NZCV first).
 fn spill(e: *Emit, u: Use) void {
     e.site = 4;
+    syncDw(e);
     alu.sync(e);
     for (0..32) |s| {
         if (u.write & (@as(u32, 1) << @intCast(s)) != 0) store(e, W.i64_store, 3, @intCast(s), cm.local(@intCast(s)));
@@ -311,6 +316,11 @@ fn spill(e: *Emit, u: Use) void {
     for (0..32) |n| {
         if (u.vwrite & (@as(u32, 1) << @intCast(n)) != 0) cm.storeV(e, @intCast(n));
     }
+    if (e.simd and (u.vwrite & (e.x.d_only | e.x.s_only)) != 0) {
+        e.k32(0);
+        e.set(cm.l_dw);
+    }
+    e.x.dw_written = 0;
     if (u.tpidr_write) store(e, W.i64_store, 3, O.tpidr_slot, cm.local(O.tpidr_slot));
     if (u.flags_write) store(e, W.i64_store32, 2, O.nzcv_slot, cm.l_nzcv);
 }
@@ -395,69 +405,236 @@ pub fn beginModule(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*const jc.Region) 
     e.x.ir_cached = false;
     e.x.v2_cluster = 0;
     e.x.is_self_loop = rg == null and all.len > 0 and branch.selfLoop(all[all.len - 1], b);
-    e.x.d_only = computeScalarD(e, cpu, b, rg);
+    const sc = computeScalarRegs(e, cpu, b, rg, null);
+    e.x.d_only = sc.d_only;
+    e.x.s_only = sc.s_only;
     e.x.dw_written = 0;
     mem.beginModule(e, cpu, b, rg);
 }
 
-/// Find V0..V31 that are ONLY accessed as scalar `f64` (`D` registers) across
-/// the entire module: those live in native 8-byte `f64` Wasm locals instead of
-/// 16-byte `v128` locals, eliminating v128 boxing/unboxing and halving FP spills.
-fn computeScalarD(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*const jc.Region) u32 {
-    if (!e.simd) return 0;
-    var used: u32 = 0;
-    var bad: u32 = 0;
+const ScalarRegs = struct {
+    d_only: u32 = 0,
+    s_only: u32 = 0,
+};
+
+/// Gate for `s_only` and `.movi`/`vec.ldpv`/`vec.stpv` unboxed scalar paths:
+/// enabled now that `generic.zig`, `vec.zig`, and `mem.zig` wire `isSOnly` +
+/// `movi`/`ldpv`/`stpv` `isDOnly`.
+const enable_scalar_ext = true;
+
+/// Find V0..V31 that are ONLY accessed as scalar `f64` (`D`) or scalar `f32` (`S`)
+/// across the module (or current v2 cluster): those live in native `f64`/`f32`
+/// Wasm locals instead of 16-byte `v128` locals, eliminating boxing/unboxing.
+fn computeScalarRegs(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*const jc.Region, cl_filter: ?u8) ScalarRegs {
+    if (!e.simd) return .{};
+    var used_d: u32 = 0;
+    var bad_d: u32 = 0;
+    var used_s: u32 = 0;
+    var bad_s: u32 = 0;
     const n = if (rg) |r| r.n else 1;
     for (0..n) |m| {
+        if (cl_filter) |cl| if (rg.?.cl[m] != cl) continue;
         const blk = if (rg) |r| r.block(m) else b;
         const all = ops(cpu, blk);
         for (all) |o| {
             if (!supported(o)) break;
-            if (mem.isGenericCall(e, o)) return 0;
+            if (mem.isGenericCall(e, o)) continue;
             const u = usage(o);
             const vm = u.vread | u.vwrite;
             if (vm == 0) continue;
-            used |= vm;
             switch (family(o.h)) {
                 .mem => switch (o.h) {
-                    .ldr_v => if (o.d != 3) {
-                        bad |= vm;
+                    .ldr_v => {
+                        if (o.d == 3) {
+                            used_d |= vm;
+                            bad_s |= vm;
+                        } else if (enable_scalar_ext and o.d == 2) {
+                            used_s |= vm;
+                            bad_d |= vm;
+                        } else {
+                            bad_d |= vm;
+                            bad_s |= vm;
+                        }
                     },
-                    .str64_i, .str64_w, .str64_r => if (!cm.isV(o.a) or ((o.a - O.v0_slot) & 1) != 0) {
-                        bad |= vm;
+                    .str64_i, .str64_w, .str64_r => {
+                        if (cm.isV(o.a) and ((o.a - O.v0_slot) & 1) == 0) {
+                            used_d |= vm;
+                            bad_s |= vm;
+                        } else {
+                            bad_d |= vm;
+                            bad_s |= vm;
+                        }
+                    },
+                    .str32_i, .str32_w, .str32_r => {
+                        if (enable_scalar_ext and cm.isV(o.a) and ((o.a - O.v0_slot) & 1) == 0) {
+                            used_s |= vm;
+                            bad_d |= vm;
+                        } else {
+                            bad_d |= vm;
+                            bad_s |= vm;
+                        }
                     },
                     .stp64, .stp64_w => {
-                        if (cm.isV(o.a) and ((o.a - O.v0_slot) & 1) != 0) bad |= cm.vbit(o.a);
-                        if (cm.isV(o.c) and ((o.c - O.v0_slot) & 1) != 0) bad |= cm.vbit(o.c);
+                        for ([_]u8{ o.a, o.c }) |sl| {
+                            if (!cm.isV(sl)) continue;
+                            const vb = cm.vbit(sl);
+                            if (((sl - O.v0_slot) & 1) == 0) {
+                                used_d |= vb;
+                                bad_s |= vb;
+                            } else {
+                                bad_d |= vb;
+                                bad_s |= vb;
+                            }
+                        }
                     },
-                    else => bad |= vm,
+                    .stp32, .stp32_w => {
+                        for ([_]u8{ o.a, o.c }) |sl| {
+                            if (!cm.isV(sl)) continue;
+                            const vb = cm.vbit(sl);
+                            if (enable_scalar_ext and ((sl - O.v0_slot) & 1) == 0) {
+                                used_s |= vb;
+                                bad_d |= vb;
+                            } else {
+                                bad_d |= vb;
+                                bad_s |= vb;
+                            }
+                        }
+                    },
+                    else => {
+                        bad_d |= vm;
+                        bad_s |= vm;
+                    },
                 },
                 .none => {
                     if (gen.decode(o.aux())) |f| {
-                        const ok_d = switch (f.kind) {
-                            .farith, .fsqrt, .fmov1, .fimm, .fcsel, .fcmp, .fccmp, .fminmax => f.h == 1,
-                            .fmadd => f.h == 1 and jc.fma_ok,
-                            .to_x => f.h == 0 and f.shift == 0 and f.mask == ~@as(u64, 0),
-                            .from_x => f.mask == ~@as(u64, 0),
-                            .cvtf, .cvtz, .cvta, .cvtr, .frint, .fjcvtzs => f.h == 1 and !f.vr,
-                            else => false,
-                        };
-                        if (!ok_d) bad |= vm;
+                        switch (f.kind) {
+                            .farith, .fsqrt, .fmov1, .fimm, .fcsel, .fcmp, .fccmp, .fminmax, .fmadd => {
+                                if (f.h == 1) {
+                                    used_d |= vm;
+                                    bad_s |= vm;
+                                } else if (enable_scalar_ext and f.h == 0) {
+                                    used_s |= vm;
+                                    bad_d |= vm;
+                                } else {
+                                    bad_d |= vm;
+                                    bad_s |= vm;
+                                }
+                            },
+                            .fcvt => {
+                                const db = @as(u32, 1) << @intCast(f.d);
+                                const nb = @as(u32, 1) << @intCast(f.n);
+                                if (f.h == 0) {
+                                    // FCVT Dd, Sn: d is D (f64), n is S (f32)
+                                    used_d |= db;
+                                    bad_s |= db;
+                                    if (enable_scalar_ext) {
+                                        used_s |= nb;
+                                        bad_d |= nb;
+                                    } else {
+                                        bad_d |= nb;
+                                        bad_s |= nb;
+                                    }
+                                } else {
+                                    // FCVT Sd, Dn: d is S (f32), n is D (f64)
+                                    used_d |= nb;
+                                    bad_s |= nb;
+                                    if (enable_scalar_ext) {
+                                        used_s |= db;
+                                        bad_d |= db;
+                                    } else {
+                                        bad_d |= db;
+                                        bad_s |= db;
+                                    }
+                                }
+                            },
+                            .movi => {
+                                if (enable_scalar_ext and !f.q) {
+                                    used_d |= vm;
+                                    if (f.k != 0) bad_s |= vm;
+                                } else {
+                                    bad_d |= vm;
+                                    bad_s |= vm;
+                                }
+                            },
+                            .to_x => {
+                                if (f.h == 0 and f.shift == 0 and f.mask == ~@as(u64, 0)) {
+                                    used_d |= vm;
+                                    bad_s |= vm;
+                                } else if (enable_scalar_ext and f.h == 0 and f.shift == 0 and f.mask == 0xffff_ffff) {
+                                    used_s |= vm;
+                                    bad_d |= vm;
+                                } else {
+                                    bad_d |= vm;
+                                    bad_s |= vm;
+                                }
+                            },
+                            .from_x => {
+                                if (f.mask == ~@as(u64, 0)) {
+                                    used_d |= vm;
+                                    bad_s |= vm;
+                                } else if (enable_scalar_ext and f.mask == 0xffff_ffff) {
+                                    used_s |= vm;
+                                    bad_d |= vm;
+                                } else {
+                                    bad_d |= vm;
+                                    bad_s |= vm;
+                                }
+                            },
+                            .fjcvtzs => {
+                                used_d |= vm;
+                                bad_s |= vm;
+                            },
+                            .cvtf, .cvtz, .cvta, .cvtr, .frint => {
+                                if (!f.vr and f.h == 1) {
+                                    used_d |= vm;
+                                    bad_s |= vm;
+                                } else if (enable_scalar_ext and !f.vr and f.h == 0) {
+                                    used_s |= vm;
+                                    bad_d |= vm;
+                                } else {
+                                    bad_d |= vm;
+                                    bad_s |= vm;
+                                }
+                            },
+                            else => {
+                                bad_d |= vm;
+                                bad_s |= vm;
+                            },
+                        }
+                    } else if (vec.decode(o.aux())) |v| {
+                        if (enable_scalar_ext and (v.k == .ldpv or v.k == .stpv) and v.size == 3) {
+                            used_d |= vm;
+                            bad_s |= vm;
+                        } else if (enable_scalar_ext and (v.k == .ldpv or v.k == .stpv) and v.size == 2) {
+                            used_s |= vm;
+                            bad_d |= vm;
+                        } else {
+                            bad_d |= vm;
+                            bad_s |= vm;
+                        }
                     } else {
-                        bad |= vm;
+                        bad_d |= vm;
+                        bad_s |= vm;
                     }
                 },
-                else => bad |= vm,
+                else => {
+                    bad_d |= vm;
+                    bad_s |= vm;
+                },
             }
         }
     }
-    return used & ~bad;
+    const d_only = used_d & ~bad_d;
+    return .{
+        .d_only = d_only,
+        .s_only = if (enable_scalar_ext) ((used_s & ~bad_s) & ~d_only) else 0,
+    };
 }
 
-/// Merge the current member's written `d_only` registers into `cm.l_dw` so the
-/// epilogue zeros their high 64 bits in guest memory iff they were written.
+/// Merge the current member's written `d_only | s_only` registers into `cm.l_dw`
+/// so the epilogue/spill zeros their upper bits in guest memory iff they were written.
 pub fn syncDw(e: *Emit) void {
-    const w = e.x.dw_written & e.x.d_only;
+    const w = e.x.dw_written & (e.x.d_only | e.x.s_only);
     if (w == 0) return;
     if (e.use) |u| {
         if ((w & u.vwrite) == 0) return;
@@ -517,7 +694,7 @@ fn writesFpEnv(o: Op) bool {
 /// own guards either way.
 fn fpChecked(o: Op) bool {
     if (family(o.h) != .none) return false;
-    if (gen.decode(o.aux())) |f| return f.kind == .farith or f.kind == .fsqrt or (f.kind == .fmadd and jc.fma_ok);
+    if (gen.decode(o.aux())) |f| return f.kind == .farith or f.kind == .fsqrt or f.kind == .fmadd;
     if (vec.decode(o.aux())) |v| return vec.fpCheckable(v);
     return false;
 }
@@ -553,7 +730,7 @@ pub fn fpBegin(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*jc.Region) void {
             if (writesFpEnv(o)) return;
             if (family(o.h) == .none) {
                 if (gen.decode(o.aux())) |f| {
-                    if (f.kind == .farith or f.kind == .fsqrt or (f.kind == .fmadd and jc.fma_ok)) can = true;
+                    if (f.kind == .farith or f.kind == .fsqrt or f.kind == .fmadd) can = true;
                 } else if (vec.decode(o.aux())) |v| {
                     if (vec.fpCheckable(v)) {
                         can = true;
@@ -668,6 +845,7 @@ const Demand = struct {
     need_w: bool = false,
     n_q: u8 = 0,
     n_irf64: u8 = 0,
+    n_irf32: u8 = 0,
 };
 
 fn scanMemberDemand(e: *Emit, slice: []const Op, dem: *Demand) void {
@@ -707,6 +885,7 @@ fn scanMemberDemand(e: *Emit, slice: []const Op, dem: *Demand) void {
                             if (e.simd) {
                                 dem.n_q = @max(dem.n_q, 1);
                                 if (f.h == 1 and cm.isDOnly(e, f.d)) dem.n_irf64 = @max(dem.n_irf64, 1);
+                                if (f.h == 0 and cm.isSOnly(e, f.d)) dem.n_irf32 = @max(dem.n_irf32, 1);
                             }
                         },
                         .fmadd => {
@@ -715,6 +894,10 @@ fn scanMemberDemand(e: *Emit, slice: []const Op, dem: *Demand) void {
                             if (e.simd) {
                                 dem.n_q = @max(dem.n_q, 1);
                                 if (f.h == 1 and cm.isDOnly(e, f.d)) dem.n_irf64 = @max(dem.n_irf64, 1);
+                                if (f.h == 0 and cm.isSOnly(e, f.d)) dem.n_irf32 = @max(dem.n_irf32, 1);
+                            }
+                            if (!e.simd or !jc.fma_ok) {
+                                dem.n_irf64 = @max(dem.n_irf64, if (f.h == 1) @as(u8, 8) else 3);
                             }
                         },
                         .fcvt, .fminmax => {
@@ -768,6 +951,10 @@ pub fn locals(e: *Emit, region: bool) void {
         const cl_filter: ?u8 = if (e.v2) blk: {
             const cl = e.x.v2_cluster;
             e.x.v2_cluster += 1;
+            const sc = computeScalarRegs(e, c_cpu, rg.block(0), rg, cl);
+            e.x.d_only = sc.d_only;
+            e.x.s_only = sc.s_only;
+            e.x.dw_written = 0;
             break :blk cl;
         } else null;
         for (0..rg.n) |m| {
@@ -801,7 +988,7 @@ pub fn locals(e: *Emit, region: bool) void {
     const need_flags = use.flags_read or use.flags_write;
     const need_alu = need_flags and (dem.need_alu or (use.flags_write and (dem.has_self_loop or region or dem.has_mem)));
     const need_iv = e.simd and dem.has_self_loop and dem.has_mem;
-    const need_hoist = dem.has_mem and ((!e.v2 and region) or dem.has_self_loop);
+    const need_hoist = dem.has_mem and ((region and e.x.mem.n_rg_hoist > 0) or dem.has_self_loop);
 
     e.x.lm.build(use, .{
         .mem32 = e.mem32,
@@ -821,9 +1008,11 @@ pub fn locals(e: *Emit, region: bool) void {
         .fp_level = e.x.fp_level,
         .fp_has_vec = e.x.fp_has_vec,
         .d_only = e.x.d_only,
+        .s_only = e.x.s_only,
         .n_ir64 = ir_dem.n64,
         .n_ir32 = ir_dem.n32,
         .n_irf64 = dem.n_irf64,
+        .n_irf32 = dem.n_irf32,
     });
     e.x.lm.emitDecl(e);
 }

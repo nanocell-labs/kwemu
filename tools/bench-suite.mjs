@@ -155,6 +155,10 @@ function summarizeBackendRuns(runs) {
   const jitBytes = summarize(runs.map((r) => r.jit_bytes));
   const aotHits = summarize(runs.map((r) => r.aot_cache_hits));
   const aotMisses = summarize(runs.map((r) => r.aot_cache_misses));
+  const bgQueued = summarize(runs.map((r) => r.bg_aot_queued ?? 0));
+  const bgCompiled = summarize(runs.map((r) => r.bg_aot_compiled ?? 0));
+  const bgCpuMs = summarize(runs.map((r) => r.bg_aot_cpu_ms ?? 0));
+  const bgDrainMs = summarize(runs.map((r) => r.bg_aot_drain_wait_ms ?? 0));
   const last = runs[runs.length - 1] ?? {};
 
   return {
@@ -175,6 +179,10 @@ function summarizeBackendRuns(runs) {
     jit_bytes: jitBytes.median,
     aot_cache_hits: aotHits.median,
     aot_cache_misses: aotMisses.median,
+    bg_aot_queued: bgQueued.median,
+    bg_aot_compiled: bgCompiled.median,
+    bg_aot_cpu_ms: bgCpuMs,
+    bg_aot_drain_wait_ms: bgDrainMs,
     raw: runs,
   };
 }
@@ -254,9 +262,11 @@ function renderMarkdown(report) {
       for (const b of jitBackends) {
         const s = bm.backends[b];
         if (!s) continue;
-        const aotCol = b.startsWith("wasmtime-aot")
-          ? `${Math.round(s.aot_cache_hits)}/${Math.round(s.aot_cache_misses)}`
-          : "-";
+        const aotCol = b === "wasmtime-winch-to-aot"
+          ? `bg:${Math.round(s.bg_aot_compiled ?? 0)}/${Math.round(s.bg_aot_queued ?? 0)} (${fmt(s.bg_aot_drain_wait_ms?.median ?? 0, 1)}ms)`
+          : b.includes("aot")
+            ? `${Math.round(s.aot_cache_hits)}/${Math.round(s.aot_cache_misses)}`
+            : "-";
         lines.push(
           `| ${bm.name} | \`${b}\` | ${fmt(s.exec_ms.median, 1)} | ${fmt(s.compile_ms.median, 2)} | ${fmt(s.instantiate_ms.median, 2)} | ${fmt(s.first_call_ms.median, 2)} | ${fmt(s.serialize_ms.median, 2)} | ${fmt(s.deserialize_ms.median, 2)} | ${Math.round(s.jit_compiles)} | ${fmtBytes(s.jit_bytes)} | ${fmt(s.us_per_kib.median, 1)} | ${aotCol} |`,
         );
@@ -318,6 +328,16 @@ async function main() {
       const slug = tc.name.replace(/[^a-zA-Z0-9_-]/g, "_");
       const coldCacheDir = join(aotRoot, `${slug}_cold`);
       const warmCacheDir = join(aotRoot, `${slug}_warm`);
+      const wcColdCacheDir = join(aotRoot, `${slug}_wc_cold`);
+      const wcWarmCacheDir = join(aotRoot, `${slug}_wc_warm`);
+
+      const cacheDirFor = (b) => {
+        if (b === "wasmtime-winch-to-aot") return wcColdCacheDir;
+        if (b === "wasmtime-aot-warm-wc" || b === "wasmtime-aot-winch-compat-warm") return wcWarmCacheDir;
+        if (b.includes("aot") && b.endsWith("-cold")) return coldCacheDir;
+        if (b.includes("aot") && b.endsWith("-warm")) return warmCacheDir;
+        return null;
+      };
 
       // Establish reference oracle (native if available, else first backend)
       let refInstret = null;
@@ -337,10 +357,28 @@ async function main() {
         refSha256 = ref.stdout_sha256;
       }
 
+      // Pre-populate warm winch-compat AOT cache via `--winch-to-aot` so every
+      // `wasmtime-aot-warm-wc` round tests genuine Winch->AOT handoff (100% cache hits).
+      if (backends.includes("wasmtime-aot-warm-wc") || backends.includes("wasmtime-aot-winch-compat-warm")) {
+        const preWc = await runBackend({
+          backend: "wasmtime-winch-to-aot",
+          elf: tc.elf,
+          args: tc.args,
+          paths: DEFAULT_PATHS,
+          aotCacheDir: wcWarmCacheDir,
+          extraFlags: opts.wasmtimeFlags,
+          timeoutMs: opts.timeoutMs,
+        });
+        if (!preWc.ok || preWc.exit_status !== tc.expected_status) {
+          throw new Error(`winch-to-aot pre-populate failed on ${tc.name}: ${preWc.error}`);
+        }
+      }
+
       // If wasmtime-aot-warm is in backends, make sure warmCacheDir is populated before timed rounds
-      if (backends.includes("wasmtime-aot-warm") && opts.warmup === 0) {
+      if (backends.some((b) => b.includes("aot") && b.endsWith("-warm")) && opts.warmup === 0) {
+        const warmB = backends.find((b) => b.includes("aot") && b.endsWith("-warm"));
         const pre = await runBackend({
-          backend: "wasmtime-aot-warm",
+          backend: warmB,
           elf: tc.elf,
           args: tc.args,
           paths: DEFAULT_PATHS,
@@ -380,12 +418,7 @@ async function main() {
       // Warmup rounds (randomized order)
       for (let w = 0; w < opts.warmup; w++) {
         for (const b of shuffled(backends, rng)) {
-          const cacheDir =
-            b.includes("aot") && b.endsWith("-cold")
-              ? coldCacheDir
-              : b.includes("aot") && b.endsWith("-warm")
-                ? warmCacheDir
-                : null;
+          const cacheDir = cacheDirFor(b);
           const rec = await runBackend({
             backend: b,
             elf: tc.elf,
@@ -406,12 +439,7 @@ async function main() {
         const order = shuffled(backends, rng);
         roundOrders.push(order);
         for (const b of order) {
-          const cacheDir =
-            b.includes("aot") && b.endsWith("-cold")
-              ? coldCacheDir
-              : b.includes("aot") && b.endsWith("-warm")
-                ? warmCacheDir
-                : null;
+          const cacheDir = cacheDirFor(b);
           const rec = await runBackend({
             backend: b,
             elf: tc.elf,
@@ -437,6 +465,10 @@ async function main() {
             us_per_kib: rec.us_per_kib,
             aot_cache_hits: rec.aot_cache_hits,
             aot_cache_misses: rec.aot_cache_misses,
+            bg_aot_queued: rec.bg_aot_queued,
+            bg_aot_compiled: rec.bg_aot_compiled,
+            bg_aot_cpu_ms: rec.bg_aot_cpu_ms,
+            bg_aot_drain_wait_ms: rec.bg_aot_drain_wait_ms,
             stdout_sha256: rec.stdout_sha256,
             caps: rec.caps,
             mem32: rec.mem32,

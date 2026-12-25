@@ -83,11 +83,15 @@ struct CommonJitArgs {
     #[arg(long)]
     no_pauth: bool,
 
+    /// Use Wasmtime's PoolingAllocationConfig for module instances
+    #[arg(long)]
+    pooling: bool,
+
     /// Serialize AOT .cwasm cache misses synchronously instead of on a background thread
     #[arg(long)]
     sync_serialize: bool,
 
-    /// Number of background worker threads for `--winch-to-aot` and `--aot-wasm-opt` (default: min(cpus, 8))
+    /// Number of background worker threads for `--winch-to-aot` and `--aot-wasm-opt` (default: clamp(cpus-2, 1..=6))
     #[arg(long)]
     bg_threads: Option<usize>,
 
@@ -363,7 +367,7 @@ fn common_to_run_options(
     let default_chain = !is_unit;
     let default_v2 = !is_unit && is_cranelift && c.aot_profile == AotProfileArg::Full;
     let default_bg_threads = std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
+        .map(|n| n.get().saturating_sub(2).clamp(1, 6))
         .unwrap_or(4);
 
     RunOptions {
@@ -376,6 +380,7 @@ fn common_to_run_options(
         unwind_info: c.unwind_info,
         spectre_mitigations: c.spectre,
         pauth: !c.no_pauth,
+        pooling: c.pooling,
         bg_serialize: !c.sync_serialize,
         bg_threads: c.bg_threads.unwrap_or(default_bg_threads).max(1),
         aot_wasm_opt: c.aot_wasm_opt,
@@ -429,6 +434,8 @@ fn cmd_probe(args: ProbeArgs) -> Result<()> {
         unwind_info: false,
         spectre_mitigations: false,
         pauth: true,
+        parallel_compilation: true,
+        pooling: false,
     };
     let engine = build_engine(compiler, tuning)?;
     let fp = engine_fingerprint(&engine, compiler, tuning, None);
@@ -503,6 +510,8 @@ fn cmd_precompile(args: PrecompileArgs) -> Result<()> {
             unwind_info: false,
             spectre_mitigations: false,
             pauth: true,
+            parallel_compilation: true,
+            pooling: false,
         },
     )?;
     let wasm_bytes = std::fs::read(&args.wasm)

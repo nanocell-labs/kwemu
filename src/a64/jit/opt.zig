@@ -1245,8 +1245,20 @@ fn backward(buf: *IrBuf) void {
                 const m = buf.insts[j];
                 if (m.fl.dead or !m.fl.side_fx) continue;
                 if (m.op == .legacy_op) {
-                    ok = false;
-                    break;
+                    if (m.fl.clobber_all) {
+                        ok = false;
+                        break;
+                    }
+                    const clobbers_s = if (s < 32)
+                        (buf.op_wmask[m.aux] & (@as(u32, 1) << @intCast(s))) != 0
+                    else if (s == O.tpidr_slot)
+                        m.fl.signed
+                    else
+                        true;
+                    if (clobbers_s) {
+                        ok = false;
+                        break;
+                    }
                 }
                 if (m.op == .set_x and m.aux == s and j < end_v) {
                     ok = false;
@@ -1277,7 +1289,21 @@ fn safeToSink(buf: *const IrBuf, def: usize, use: usize) bool {
                 if (inst.op == .get_nzcv) return false;
             },
             .side_exit => {}, // fall-through path does not clobber architectural locals
-            else => return false, // legacy_op, term_*: never sink across
+            .legacy_op => {
+                if (mid.fl.clobber_all) return false;
+                if (inst.op == .get_x) {
+                    if (inst.aux < 32) {
+                        if ((buf.op_wmask[mid.aux] & (@as(u32, 1) << @intCast(inst.aux))) != 0) return false;
+                    } else if (inst.aux == O.tpidr_slot) {
+                        if (mid.fl.signed) return false;
+                    } else {
+                        return false;
+                    }
+                } else if (inst.op == .get_nzcv) {
+                    if (mid.fl.sub) return false;
+                }
+            },
+            else => return false, // term_*: never sink across
         }
     }
     return true;

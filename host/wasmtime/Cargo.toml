@@ -25,6 +25,7 @@ wasmtime = { version = "52.0.1", default-features = false, features = [
     "winch",
     "cache",
     "parallel-compilation",
+    "pooling-allocator",
 ] }
 
 [profile.release]
