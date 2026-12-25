@@ -160,6 +160,7 @@ fn simulateIrLocals(ir: *const IrBuf, cap64: u8, cap32: u8) IrDemand {
         if (inst.ty == .void) {
             switch (inst.op) {
                 .set_x => {
+                    if (inst.fl.sub) continue;
                     if (!ir.insts[inst.a].fl.tree and sim_loc[inst.a] == cm.local(inst.aux)) {
                         simReleaseVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, inst.a);
                     } else {
@@ -171,6 +172,24 @@ fn simulateIrLocals(ir: *const IrBuf, cap64: u8, cap32: u8) IrDemand {
                 .side_exit => {
                     const always = if (ir.constVal(inst.a)) |kc| @as(u32, @truncate(kc)) != 0 else false;
                     if (!always) simPushVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, inst.a) else simReleaseVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, inst.a);
+                    var first_sub: usize = i;
+                    while (first_sub > 0) {
+                        const prev = ir.insts[first_sub - 1];
+                        if (prev.fl.dead or prev.op == .nop) {
+                            first_sub -= 1;
+                            continue;
+                        }
+                        if (prev.op == .set_x and prev.fl.sub) {
+                            first_sub -= 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    for (first_sub..i) |j| {
+                        const si = ir.insts[j];
+                        if (si.fl.dead or si.op == .nop) continue;
+                        simPushVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, si.a);
+                    }
                     simReleaseVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, inst.b);
                 },
                 .term_cond, .term_indirect => {
@@ -757,6 +776,31 @@ const LiftState = struct {
                 const inc = o.imm & (1 << 16) != 0;
                 const inv = o.imm & (1 << 17) != 0;
                 const w32 = o.imm & (1 << 18) != 0;
+                // Direct `CSET` (`CSINC Rd, RZR, RZR, !cond`) and `CINC` (`CSINC Rd, Rn, Rn, !cond`):
+                // eliminates `select` + constants and lets downstream `CBZ`/`CBNZ` fold directly!
+                if (inc and !inv and o.b == o.c) {
+                    const inv_mask: u16 = ~mask;
+                    const cnd_inv = if (inv_mask == 0)
+                        self.ir.k32(0)
+                    else if (inv_mask == 0xffff)
+                        self.ir.k32(1)
+                    else
+                        self.ir.append(.{ .op = .test_cond, .ty = .i32, .a = self.getFlags(), .aux16 = inv_mask });
+                    if (o.b == O.zr) {
+                        if (w32) {
+                            self.setW(o.a, cnd_inv);
+                        } else {
+                            self.setX(o.a, self.ir.un(.zext32, .i64, cnd_inv));
+                        }
+                        return;
+                    }
+                    if (w32) {
+                        self.setW(o.a, self.ir.bin(.add32, .i32, self.getW(o.b), cnd_inv));
+                    } else {
+                        self.setX(o.a, self.ir.bin(.add64, .i64, self.getX(o.b), self.ir.un(.zext32, .i64, cnd_inv)));
+                    }
+                    return;
+                }
                 const cnd = self.ir.append(.{ .op = .test_cond, .ty = .i32, .a = self.getFlags(), .aux16 = mask });
                 if (w32) {
                     const t32 = self.getW(o.b);
@@ -1113,7 +1157,38 @@ const LiftState = struct {
             },
             .bcond_x, .cbz_x, .tbz_x => {
                 const cnd = self.branchCond(o);
-                self.flushRegs();
+                // Any dirty X register that is unconditionally overwritten by pure
+                // ALU/BITS/BL ops before the next legacy_op/branch/side_exit on the
+                // hot fall-through path only needs its store inside the cold side-exit arm!
+                var overwritten: u64 = 0;
+                if (self.dirty_x != 0) {
+                    for (self.ops[k + 1 ..]) |nxt| {
+                        const fam = jit.family(nxt.h);
+                        if (fam == .alu) {
+                            if (nxt.h == .adc and nxt.g & 2 != 0) break;
+                            overwritten |= jit.usage(nxt).write;
+                        } else if (fam == .bits) {
+                            overwritten |= jit.usage(nxt).write;
+                        } else if (fam == .branch and (nxt.h == .b_f or nxt.h == .bl_f)) {
+                            overwritten |= jit.usage(nxt).write;
+                        } else {
+                            if (fam == .branch and nxt.h == .bl) overwritten |= @as(u64, 1) << 30;
+                            break;
+                        }
+                    }
+                }
+                self.flushRegsMask(~overwritten);
+                var defer_mask = self.dirty_x & overwritten;
+                while (defer_mask != 0) : (defer_mask &= defer_mask - 1) {
+                    const s: u8 = @intCast(@ctz(defer_mask));
+                    _ = self.ir.append(.{
+                        .op = .set_x,
+                        .ty = .void,
+                        .fl = .{ .side_fx = true, .sub = true },
+                        .aux = s,
+                        .a = self.reg_val[s],
+                    });
+                }
                 const live_f = if (self.flags_dirty) self.cur_flags else no_val;
                 _ = self.ir.append(.{
                     .op = .side_exit,
@@ -1419,6 +1494,7 @@ const LowerState = struct {
             if (ni.fl.dead or ni.op == .nop or ni.fl.tree) continue;
             if (ni.ty == .void) {
                 if (ni.op == .set_x) {
+                    if (ni.fl.sub) return false;
                     // Coalesced `set_x` emits 0 Wasm bytes: skip past it to the real next consumer!
                     if (ni.a == target and loc_i == cm.local(ni.aux)) continue;
                     if (ni.a != no_val and !self.ir.insts[ni.a].fl.tree and self.ir.loc[ni.a] == cm.local(ni.aux)) continue;
@@ -1499,6 +1575,7 @@ const LowerState = struct {
                 jit.reloadIfStale(self.e);
             }
             if (inst.ty == .void) {
+                if (inst.op == .set_x and inst.fl.sub) continue;
                 const noop_set = inst.op == .set_x and !self.ir.insts[inst.a].fl.tree and self.ir.loc[inst.a] == cm.local(inst.aux);
                 self.emitStmt(@intCast(i));
                 if (!noop_set) std.debug.assert(self.top_val == no_val);
@@ -1596,10 +1673,32 @@ const LowerState = struct {
                 const target = self.ir.immOf(inst);
                 const always = if (self.ir.constVal(inst.a)) |kc| @as(u32, @truncate(kc)) != 0 else false;
                 if (!always) {
-                    self.pushVal(inst.a);
+                    self.pushCond(inst.a);
                     e.open(W.@"if", W.void_t);
                 } else {
                     self.releaseVal(inst.a);
+                }
+                // Emit any deferred cold-only register flushes (`set_x` with `fl.sub = true`)
+                // inside the cold side-exit arm so the hot fall-through stays copy-free!
+                var first_sub: usize = v;
+                while (first_sub > 0) {
+                    const prev = self.ir.insts[first_sub - 1];
+                    if (prev.fl.dead or prev.op == .nop) {
+                        first_sub -= 1;
+                        continue;
+                    }
+                    if (prev.op == .set_x and prev.fl.sub) {
+                        first_sub -= 1;
+                        continue;
+                    }
+                    break;
+                }
+                for (first_sub..v) |j| {
+                    const si = self.ir.insts[j];
+                    if (si.fl.dead or si.op == .nop) continue;
+                    std.debug.assert(si.op == .set_x and si.fl.sub);
+                    self.pushVal(si.a);
+                    cm.set(e, si.aux);
                 }
                 if (e.rg) |rg| {
                     if (rg.memberAt(target)) |t| {
@@ -1639,7 +1738,7 @@ const LowerState = struct {
             .term_cond => {
                 const target = self.ir.immOf(inst);
                 if (inst.fl.sub) { // self_loop
-                    self.pushVal(inst.a);
+                    self.pushCond(inst.a);
                     if (inst.b != no_val and self.packed_flags_val != inst.b and !e.x.alu.head_dead and !e.x.alu.loop_lazy and !self.isSingleDeadTarget(self.b.end_pc)) {
                         self.syncFlagsForExit(inst.b);
                         self.packed_flags_val = inst.b;
@@ -1667,7 +1766,7 @@ const LowerState = struct {
                         self.syncFlagsForExit(inst.b);
                         e.k64(target);
                         e.k64(self.b.end_pc);
-                        self.pushVal(inst.a);
+                        self.pushCond(inst.a);
                         e.op(W.select);
                         e.set(cm.l_npc);
                         e.k64(jc.code_done);
@@ -1690,7 +1789,7 @@ const LowerState = struct {
                             self.syncFlagsForTarget(inst.b, t_taken.?);
                             e.toMember(rg, t_taken.?);
                         } else {
-                            self.pushVal(inst.a);
+                            self.pushCond(inst.a);
                             if (pack_once) {
                                 self.syncFlagsForExit(inst.b);
                                 self.packed_flags_val = inst.b;
@@ -1703,7 +1802,7 @@ const LowerState = struct {
                             e.toMember(rg, t_fall.?);
                         }
                     } else if (t_taken) |t| {
-                        self.pushVal(inst.a);
+                        self.pushCond(inst.a);
                         if (inst.b != no_val and self.packed_flags_val != inst.b and !self.isSingleDeadTarget(target)) {
                             self.syncFlagsForExit(inst.b);
                             self.packed_flags_val = inst.b;
@@ -1732,7 +1831,7 @@ const LowerState = struct {
                     self.syncFlagsForExit(inst.b);
                     e.k64(target);
                     e.k64(self.b.end_pc);
-                    self.pushVal(inst.a);
+                    self.pushCond(inst.a);
                     e.op(W.select);
                     e.set(cm.l_npc);
                     e.k64(jc.code_done);
@@ -1761,6 +1860,21 @@ const LowerState = struct {
             },
             else => unreachable,
         }
+    }
+
+    /// Push condition `v` for Wasm `if` / `select` (only tests `i32 != 0`, so
+    /// 32-bit `NE`/`HI(0)` `test_cond` drops redundant `i32.const 0; i32.ne`!).
+    fn pushCond(self: *LowerState, v: Val) void {
+        if (v != self.top_val) {
+            const inst = self.ir.insts[v];
+            if (inst.fl.tree and inst.op == .test_cond) {
+                self.emitTestCond(inst.a, inst.aux16, true);
+                self.releaseVal(inst.a);
+                self.releaseVal(v);
+                return;
+            }
+        }
+        self.pushVal(v);
     }
 
     /// Push the logical negation of boolean/i32 condition `v` for Wasm `if`
@@ -1812,7 +1926,7 @@ const LowerState = struct {
                         return;
                     },
                     .test_cond => {
-                        self.emitTestCond(inst.a, ~inst.aux16);
+                        self.emitTestCond(inst.a, ~inst.aux16, true);
                         self.releaseVal(inst.a);
                         self.releaseVal(v);
                         return;
@@ -2173,7 +2287,7 @@ const LowerState = struct {
             .sel32 => {
                 self.pushVal(inst.a);
                 self.pushVal(inst.b);
-                self.pushVal(inst.c);
+                self.pushCond(inst.c);
                 e.op(W.select);
             },
 
@@ -2299,7 +2413,7 @@ const LowerState = struct {
             .sel64 => {
                 self.pushVal(inst.a);
                 self.pushVal(inst.b);
-                self.pushVal(inst.c);
+                self.pushCond(inst.c);
                 e.op(W.select);
             },
 
@@ -2332,7 +2446,7 @@ const LowerState = struct {
 
             // ---- Lazy flags consumers -------------------------------------
             .test_cond => {
-                self.emitTestCond(inst.a, inst.aux16);
+                self.emitTestCond(inst.a, inst.aux16, false);
                 self.releaseVal(inst.a);
             },
             .pack_nzcv => {
@@ -2473,13 +2587,13 @@ const LowerState = struct {
 
     // ---- First-class lazy flag lowering (native i32 for W, i64 for X!) ------
 
-    fn emitTestCond(self: *LowerState, fv: Val, mask: u16) void {
+    fn emitTestCond(self: *LowerState, fv: Val, mask: u16, truthy_only: bool) void {
         const e = self.e;
         if (mask == 0xffff) return e.k32(1);
         if (mask == 0) return e.k32(0);
         const f = self.ir.insts[fv];
         if (f.op == .flags_ccmp) {
-            self.emitTestCond(f.b, mask);
+            self.emitTestCond(f.b, mask, truthy_only);
             e.k32(@intCast((mask >> @intCast(f.aux)) & 1));
             self.peekVal(f.a);
             e.op(W.select);
@@ -2491,7 +2605,7 @@ const LowerState = struct {
         if (f.op == .flags_exact) return self.emitTestMask(fv, mask);
         const pos = cc & 1 == 0;
         if (f.fl.w32) {
-            self.emitInner32(f, cc, pos);
+            self.emitInner32(f, cc, pos, truthy_only);
         } else {
             self.emitInner64(f, cc, pos);
         }
@@ -2514,7 +2628,7 @@ const LowerState = struct {
         e.op(W.i32_and);
     }
 
-    fn emitInner32(self: *LowerState, f: Inst, cc: u4, pos: bool) void {
+    fn emitInner32(self: *LowerState, f: Inst, cc: u4, pos: bool, truthy_only: bool) void {
         const e = self.e;
         const kb = if (f.op != .flags_logic) self.ir.constVal(f.b) else null;
         const b_zero = kb != null and @as(u32, @truncate(kb.?)) == 0;
@@ -2619,6 +2733,8 @@ const LowerState = struct {
                     if (b_zero and (cc == 0 or cc == 9)) {
                         self.peekVal(f.a);
                         e.op(W.i32_eqz);
+                    } else if (truthy_only and b_zero and (cc == 1 or cc == 8)) {
+                        self.peekVal(f.a);
                     } else {
                         self.peekVal(f.a);
                         self.peekVal(f.b);
@@ -2644,8 +2760,10 @@ const LowerState = struct {
                         e.op(W.i32_add);
                     }
                     if (!pos) {
-                        e.k32(0);
-                        e.op(0x47); // i32.ne
+                        if (!truthy_only) {
+                            e.k32(0);
+                            e.op(0x47); // i32.ne
+                        }
                     } else e.op(W.i32_eqz);
                 },
                 2 => { // MI / PL
@@ -2712,8 +2830,10 @@ const LowerState = struct {
                 0 => {
                     self.peekVal(f.a);
                     if (!pos) {
-                        e.k32(0);
-                        e.op(0x47);
+                        if (!truthy_only) {
+                            e.k32(0);
+                            e.op(0x47);
+                        }
                     } else e.op(W.i32_eqz);
                 },
                 1, 3, 4 => e.k32(if (pos) 0 else 1),

@@ -5103,3 +5103,59 @@ test "a64 jit: v5 LSL/ASR/UBFIZ/SBFX W32+X64, early-pack-once flags, and zero-wr
         try t.expectEqualSlices(u8, ref.at(0x40000)[0..24], m.at(0x40000)[0..24]);
     }
 }
+
+test "a64 jit: v6 CSET/CINC folding and deferred cold-arm side_exit register flushes match reference" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // Exercises:
+    //  - CSET W/X + CSET->CBZ/CBNZ folding + CINC W/X
+    //  - Deferred cold-arm side_exit `set_x(fl.sub)` when overwritten on fall-through
+    //  - Swap hazard (`mov x1, x0; add x0, x0, #1; cbz x2, exit; mov x0, #99; mov x1, #88`)
+    //    verified on BOTH taken side-exit AND fall-through paths!
+    const words = [_]u32{
+        0xaa00_03e1, // 0x10000: mov   x1, x0            (dirty x1 = old x0)
+        0x9100_0400, // 0x10004: add   x0, x0, #1        (dirty x0 = old x0 + 1; swap hazard with x1!)
+        0xd280_0145, // 0x10008: movz  x5, #10           (dirty x5 = 10, overwritten on fall-through)
+        0xb400_0142, // 0x1000c: cbz   x2, +40 -> 0x10034 (side_exit when fused!)
+        0xd280_0c60, // 0x10010: movz  x0, #99           (overwrites x0 on fall-through)
+        0xd280_0b01, // 0x10014: movz  x1, #88           (overwrites x1 on fall-through)
+        0xd280_0285, // 0x10018: movz  x5, #20           (overwrites x5 on fall-through)
+        0x6b04_007f, // 0x1001c: cmp   w3, w4
+        0x1a9f_17e6, // 0x10020: cset  w6, eq            (CSINC w6, wzr, wzr, ne)
+        0x9a9f_07e7, // 0x10024: cset  x7, ne            (CSINC x7, xzr, xzr, eq)
+        0x1a83_a468, // 0x10028: cinc  w8, w3, lt        (CSINC w8, w3, w3, ge)
+        0x9a83_b469, // 0x1002c: cinc  x9, x3, ge        (CSINC x9, x3, x3, lt)
+        0x3400_0046, // 0x10030: cbz   w6, +8 -> 0x10038 (folds CSET+CBZ!)
+        0x9100_04a5, // 0x10034: add   x5, x5, #1
+        svc, //         0x10038: svc
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    var ref = try Machine.init(t.allocator);
+    defer ref.deinit();
+    for ([_]*Machine{ &m, &ref }) |x| {
+        x.code(0x10000, &words);
+        if (jc.enabled) x.cpu.priv.jit.grow_threshold = 1;
+    }
+    const cases = [_]struct { x0: u64, x2: u64, x3: u64, x4: u64 }{
+        .{ .x0 = 41, .x2 = 1, .x3 = 5, .x4 = 5 }, // fall-through, eq
+        .{ .x0 = 41, .x2 = 1, .x3 = 3, .x4 = 7 }, // fall-through, lt
+        .{ .x0 = 41, .x2 = 1, .x3 = 9, .x4 = 2 }, // fall-through, gt
+        .{ .x0 = 41, .x2 = 0, .x3 = 5, .x4 = 5 }, // taken side-exit: x0 MUST be 42, x1 MUST be 41, x5 MUST be 11!
+    };
+    for (cases) |tc| {
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.regs.pc = 0x10000;
+            x.regs.x[0] = tc.x0;
+            x.regs.x[1] = 0xdead;
+            x.regs.x[2] = tc.x2;
+            x.regs.x[3] = tc.x3;
+            x.regs.x[4] = tc.x4;
+            x.regs.x[5] = 0xbeef;
+            x.regs.nzcv = 0;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(200));
+        try t.expectEqual(@as(u64, 0), jitStats(&m).fails);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+    }
+}

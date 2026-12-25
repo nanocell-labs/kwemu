@@ -138,6 +138,10 @@ pub struct EngineTuning {
     pub inlining: InliningArg,
     pub enable_branch_hinting: bool,
     pub unwind_info: bool,
+    pub address_map: bool,
+    pub table_lazy_init: bool,
+    pub guard_before_memory: bool,
+    pub func_align_log2: u8,
     pub spectre_mitigations: bool,
     pub pauth: bool,
     pub parallel_compilation: bool,
@@ -162,6 +166,8 @@ pub fn build_engine(compiler: CompilerKind, tuning: EngineTuning) -> Result<Engi
     if !tuning.unwind_info {
         config.wasm_backtrace_max_frames(None);
     }
+    config.generate_address_map(tuning.address_map);
+    config.guard_before_linear_memory(tuning.guard_before_memory);
     config.parallel_compilation(tuning.parallel_compilation);
     if tuning.pooling {
         let mut pool = PoolingAllocationConfig::new();
@@ -190,6 +196,7 @@ pub fn build_engine(compiler: CompilerKind, tuning: EngineTuning) -> Result<Engi
         }
         CompilerKind::Cranelift => {
             config.strategy(Strategy::Cranelift);
+            config.table_lazy_init(tuning.table_lazy_init);
             config.cranelift_opt_level(tuning.opt_level.to_wasmtime());
             config.cranelift_regalloc_algorithm(tuning.regalloc.to_wasmtime());
             config.compiler_inlining(tuning.inlining.to_wasmtime());
@@ -199,6 +206,15 @@ pub fn build_engine(compiler: CompilerKind, tuning: EngineTuning) -> Result<Engi
             config.wasm_tail_call(true);
             config.wasm_wide_arithmetic(true);
             config.wasm_branch_hinting(tuning.enable_branch_hinting);
+            if tuning.func_align_log2 > 0 {
+                // SAFETY: Valid Cranelift numeric setting (`log2_min_function_alignment`).
+                unsafe {
+                    config.cranelift_flag_set(
+                        "log2_min_function_alignment",
+                        &tuning.func_align_log2.to_string(),
+                    );
+                }
+            }
             if !tuning.spectre_mitigations {
                 // SAFETY: Valid Cranelift boolean settings that omit speculative
                 // `csel` barriers on bounds-checked table/heap accesses.

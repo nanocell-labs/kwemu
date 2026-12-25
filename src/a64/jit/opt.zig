@@ -1254,6 +1254,30 @@ fn forward(buf: *IrBuf) void {
                     buf.zmask[i] = 1;
                     continue;
                 }
+                // eqz32(sub32(x, k)) -> cmp32(eq, x, k); eqz32(add32(x, k)) -> cmp32(eq, x, -k)
+                if (src.op == .sub32 and buf.constVal(src.b) != null) {
+                    inst.op = .cmp32;
+                    inst.aux = @intFromEnum(Cmp.eq);
+                    inst.a = src.a;
+                    inst.b = src.b;
+                    buf.uses[inst.a] +|= 1;
+                    buf.uses[inst.b] +|= 1;
+                    buf.zmask[i] = 1;
+                    continue;
+                }
+                if (src.op == .add32 and buf.uses[inst.a] == 1 and canMutateConst(buf, src.b)) {
+                    if (buf.constVal(src.b)) |kv| {
+                        buf.insts[inst.a].op = .nop;
+                        setK32(buf, src.b, 0 -% @as(u32, @truncate(kv)));
+                        inst.op = .cmp32;
+                        inst.aux = @intFromEnum(Cmp.eq);
+                        inst.a = src.a;
+                        inst.b = src.b;
+                        buf.uses[inst.a] +|= 1;
+                        buf.zmask[i] = 1;
+                        continue;
+                    }
+                }
                 // eqz32(eqz32(x)) -> x when x is already boolean (0 or 1)!
                 if (src.op == .eqz32 and (buf.zmask[src.a] & ~@as(u64, 1)) == 0) {
                     alias[i] = src.a;
@@ -1296,8 +1320,33 @@ fn forward(buf: *IrBuf) void {
                 if (src.op == .zext32 or src.op == .sext32) {
                     inst.op = .eqz32;
                     inst.a = src.a;
+                    buf.uses[inst.a] +|= 1;
                     buf.zmask[i] = 1;
                     continue;
+                }
+                // eqz64(sub64(x, k)) -> cmp64(eq, x, k); eqz64(add64(x, k)) -> cmp64(eq, x, -k)
+                if (src.op == .sub64 and buf.constVal(src.b) != null) {
+                    inst.op = .cmp64;
+                    inst.aux = @intFromEnum(Cmp.eq);
+                    inst.a = src.a;
+                    inst.b = src.b;
+                    buf.uses[inst.a] +|= 1;
+                    buf.uses[inst.b] +|= 1;
+                    buf.zmask[i] = 1;
+                    continue;
+                }
+                if (src.op == .add64 and buf.uses[inst.a] == 1 and canMutateConst(buf, src.b)) {
+                    if (buf.constVal(src.b)) |kv| {
+                        buf.insts[inst.a].op = .nop;
+                        setK64(buf, src.b, 0 -% kv);
+                        inst.op = .cmp64;
+                        inst.aux = @intFromEnum(Cmp.eq);
+                        inst.a = src.a;
+                        inst.b = src.b;
+                        buf.uses[inst.a] +|= 1;
+                        buf.zmask[i] = 1;
+                        continue;
+                    }
                 }
                 buf.zmask[i] = 1;
                 continue;
@@ -1321,6 +1370,28 @@ fn forward(buf: *IrBuf) void {
                     inst.aux = 0;
                     buf.zmask[i] = 1;
                     continue;
+                }
+                // cmp32(eq/ne, add32/sub32(x, k1), k2) -> cmp32(eq/ne, x, k2 -/+ k1)
+                if ((cc32 == .eq or cc32 == .ne) and kb != null and canMutateConst(buf, inst.b)) {
+                    const sa = buf.insts[inst.a];
+                    if (sa.op == .add32 or sa.op == .sub32) {
+                        if (buf.constVal(sa.b)) |k1| {
+                            const k2u: u32 = @truncate(kb.?);
+                            const k1u: u32 = @truncate(k1);
+                            const nk: u32 = if (sa.op == .add32) k2u -% k1u else k2u +% k1u;
+                            inst.a = sa.a;
+                            buf.uses[inst.a] +|= 1;
+                            if (nk == 0 and cc32 == .eq) {
+                                inst.op = .eqz32;
+                                inst.b = no_val;
+                                inst.aux = 0;
+                            } else {
+                                setK32(buf, inst.b, nk);
+                            }
+                            buf.zmask[i] = 1;
+                            continue;
+                        }
+                    }
                 }
                 // cmp32(cc, wrap32(ax), wrap32(bx)) -> cmp64(cc, ax, bx) when both already zero-extended!
                 {
@@ -1362,6 +1433,25 @@ fn forward(buf: *IrBuf) void {
                     inst.aux = 0;
                     buf.zmask[i] = 1;
                     continue;
+                }
+                // cmp64(eq/ne, add64/sub64(x, k1), k2) -> cmp64(eq/ne, x, k2 -/+ k1)
+                if ((cc == .eq or cc == .ne) and kb != null and canMutateConst(buf, inst.b)) {
+                    if (sa.op == .add64 or sa.op == .sub64) {
+                        if (buf.constVal(sa.b)) |k1| {
+                            const nk = if (sa.op == .add64) kb.? -% k1 else kb.? +% k1;
+                            inst.a = sa.a;
+                            buf.uses[inst.a] +|= 1;
+                            if (nk == 0 and cc == .eq) {
+                                inst.op = .eqz64;
+                                inst.b = no_val;
+                                inst.aux = 0;
+                            } else {
+                                setK64(buf, inst.b, nk);
+                            }
+                            buf.zmask[i] = 1;
+                            continue;
+                        }
+                    }
                 }
                 // cmp64(eq/ne/unsigned, zext32(a), zext32(b) or k64<=u32_mask) -> cmp32
                 const sb = buf.insts[inst.b];
@@ -1422,6 +1512,37 @@ fn forward(buf: *IrBuf) void {
                     buf.zmask[i] = buf.zmask[pick] & u32_mask;
                     continue;
                 }
+                // sel32(a, b, eqz32(x)) -> sel32(b, a, x) (drops i32.eqz!)
+                if (buf.insts[inst.c].op == .eqz32) {
+                    const tmp = inst.a;
+                    inst.a = inst.b;
+                    inst.b = tmp;
+                    inst.c = buf.insts[inst.c].a;
+                    buf.uses[inst.c] +|= 1;
+                }
+                // sel32(1, 0, c) -> c, sel32(0, 1, c) -> eqz32(c) when c is boolean (0/1)
+                if ((buf.zmask[inst.c] & ~@as(u64, 1)) == 0) {
+                    const cka = buf.constVal(inst.a);
+                    const ckb = buf.constVal(inst.b);
+                    if (cka != null and ckb != null) {
+                        const va: u32 = @truncate(cka.?);
+                        const vb: u32 = @truncate(ckb.?);
+                        if (va == 1 and vb == 0) {
+                            alias[i] = inst.c;
+                            inst.op = .nop;
+                            buf.zmask[i] = 1;
+                            continue;
+                        }
+                        if (va == 0 and vb == 1) {
+                            inst.op = .eqz32;
+                            inst.a = inst.c;
+                            inst.b = no_val;
+                            inst.c = no_val;
+                            buf.zmask[i] = 1;
+                            continue;
+                        }
+                    }
+                }
                 buf.zmask[i] = (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask;
                 continue;
             },
@@ -1438,6 +1559,27 @@ fn forward(buf: *IrBuf) void {
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[pick];
                     continue;
+                }
+                // sel64(a, b, eqz32(x)) -> sel64(b, a, x) (drops i32.eqz!)
+                if (buf.insts[inst.c].op == .eqz32) {
+                    const tmp = inst.a;
+                    inst.a = inst.b;
+                    inst.b = tmp;
+                    inst.c = buf.insts[inst.c].a;
+                    buf.uses[inst.c] +|= 1;
+                }
+                // sel64(1, 0, c) -> zext32(c) when c is boolean (0/1)
+                if ((buf.zmask[inst.c] & ~@as(u64, 1)) == 0) {
+                    const cka = buf.constVal(inst.a);
+                    const ckb = buf.constVal(inst.b);
+                    if (cka != null and ckb != null and cka.? == 1 and ckb.? == 0) {
+                        inst.op = .zext32;
+                        inst.a = inst.c;
+                        inst.b = no_val;
+                        inst.c = no_val;
+                        buf.zmask[i] = 1;
+                        continue;
+                    }
                 }
                 buf.zmask[i] = buf.zmask[inst.a] | buf.zmask[inst.b];
                 continue;
@@ -1466,10 +1608,22 @@ fn forward(buf: *IrBuf) void {
             .side_exit => {
                 if (ka) |kc| {
                     if (@as(u32, @truncate(kc)) == 0) {
-                        // Never taken: eliminate side exit completely!
+                        // Never taken: eliminate side exit and any deferred cold set_x(fl.sub) right before it!
                         inst.op = .nop;
                         inst.fl.side_fx = false;
                         inst.fl.dead = true;
+                        var p: usize = i;
+                        while (p > 0) {
+                            p -= 1;
+                            if (buf.insts[p].op == .nop or buf.insts[p].fl.dead) continue;
+                            if (buf.insts[p].op == .set_x and buf.insts[p].fl.sub) {
+                                buf.insts[p].op = .nop;
+                                buf.insts[p].fl.side_fx = false;
+                                buf.insts[p].fl.dead = true;
+                                continue;
+                            }
+                            break;
+                        }
                         continue;
                     }
                     // Always taken: everything after this side exit is unreachable!
@@ -1683,13 +1837,13 @@ fn backward(buf: *IrBuf) void {
     var slot_busy_until: [36]Val = @splat(0);
     for (0..n) |set_idx| {
         const si = buf.insts[set_idx];
-        if (si.fl.dead or si.op != .set_x) continue;
+        if (si.fl.dead or si.op != .set_x or si.fl.sub) continue;
         const s = si.aux;
         if (s >= 32 and s != O.tpidr_slot) continue;
         const v = si.a;
         if (v == no_val or buf.loc[v] != ir_mod.loc_none) continue;
         const vi = buf.insts[v];
-        if (vi.fl.dead or vi.fl.tree or vi.fl.side_fx or vi.ty != .i64 or vi.op == .get_x or vi.op == .k64) continue;
+        if (vi.fl.dead or vi.fl.tree or vi.fl.side_fx or vi.ty != .i64 or vi.op == .k64 or (vi.op == .get_x and vi.aux == s)) continue;
         if (v < slot_busy_until[s]) continue;
         const end_v = eff_end[v];
 
@@ -2113,4 +2267,43 @@ test "a64 jit ir opt: v5 eqz32/cmp32 zero-wrap, shl(and) mask drop, and dead sel
     try std.testing.expectEqual(x4, buf.insts[sh].a);
     try std.testing.expect(buf.insts[m].fl.dead);
     try std.testing.expect(buf.insts[self_set].fl.dead);
+}
+
+test "a64 jit ir opt: v6 eqz(add/sub), cmp(add/sub, k), sel(1/0, c), and sel(eqz)" {
+    var buf: IrBuf = .{};
+    buf.reset();
+    const x0 = buf.getX(0);
+    const w0 = buf.un(.wrap32, .i32, x0);
+
+    // 1. eqz32(sub32(w0, 5)) -> cmp32(eq, w0, 5)
+    const sub1 = buf.bin(.sub32, .i32, w0, buf.k32(5));
+    const ez1 = buf.un(.eqz32, .i32, sub1);
+    _ = buf.setX(1, buf.un(.zext32, .i64, ez1));
+
+    // 2. cmp64(eq, add64(x0, 10), 10) -> eqz64(x0)
+    const add1 = buf.bin(.add64, .i64, x0, buf.k64(10));
+    const cmp1 = buf.cmp64(.eq, add1, buf.k64(10));
+    const zx2 = buf.un(.zext32, .i64, cmp1);
+    _ = buf.setX(2, zx2);
+
+    // 3. sel32(a, b, eqz32(w0)) -> sel32(b, a, w0)
+    const ka = buf.k32(11);
+    const kb = buf.k32(22);
+    const ez_c = buf.un(.eqz32, .i32, w0);
+    const sel1 = buf.tri(.sel32, .i32, ka, kb, ez_c);
+    _ = buf.setX(3, buf.un(.zext32, .i64, sel1));
+
+    // 4. sel64(1, 0, cmp1) -> zext32(cmp1) (and GVN-merged with zx2!)
+    const sel2 = buf.tri(.sel64, .i64, buf.k64(1), buf.k64(0), cmp1);
+    const set4 = buf.setX(4, sel2);
+
+    run(&buf);
+    try std.testing.expectEqual(Op.cmp32, buf.insts[ez1].op);
+    try std.testing.expect(buf.insts[sub1].fl.dead);
+    try std.testing.expectEqual(Op.eqz64, buf.insts[cmp1].op);
+    try std.testing.expect(buf.insts[add1].fl.dead);
+    try std.testing.expectEqual(w0, buf.insts[sel1].c);
+    try std.testing.expect(buf.insts[ez_c].fl.dead);
+    try std.testing.expectEqual(Op.nop, buf.insts[sel2].op);
+    try std.testing.expectEqual(zx2, buf.insts[set4].a);
 }

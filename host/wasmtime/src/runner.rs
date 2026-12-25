@@ -3,10 +3,10 @@
 //! Harness loader and runners for guest ELFs (`kwh_buf` / `kwh_run`) and
 //! kwemu Wasm unit-test modules (`run_tests`).
 
-use crate::bg_aot::{AotPrefetcher, BgAotPool};
+use crate::bg_aot::{AotPrefetcher, BgAotPool, BgQos};
 use crate::caps::{
-    CAP_CHAIN, CAP_EAGER, CAP_FAST_JIT, CAP_FMA, CAP_NO_BRANCH_HINT, CAP_RELOCATABLE, CAP_SIMD,
-    CAP_TAIL, CAP_V2, CAP_WIDE_MUL, ProbedCaps,
+    CAP_CHAIN, CAP_EAGER, CAP_FAST_JIT, CAP_FMA, CAP_NO_BRANCH_HINT, CAP_RELOCATABLE, CAP_SDOT,
+    CAP_SIMD, CAP_TAIL, CAP_V2, CAP_WIDE_MUL, ProbedCaps,
 };
 use crate::engine::{
     AotProfileArg, BackendKind, CompilerKind, EngineTuning, InliningArg, OptLevelArg, RegallocArg,
@@ -43,11 +43,18 @@ pub struct RunOptions {
     pub regalloc: RegallocArg,
     pub inlining: InliningArg,
     pub unwind_info: bool,
+    pub address_map: bool,
+    pub table_lazy_init: bool,
+    pub guard_before_memory: bool,
+    pub func_align_log2: u8,
     pub spectre_mitigations: bool,
     pub pauth: bool,
     pub pooling: bool,
     pub bg_serialize: bool,
     pub bg_threads: usize,
+    pub harness_threads: Option<usize>,
+    pub bg_qos: BgQos,
+    pub harness_qos: BgQos,
     pub aot_wasm_opt: bool,
     pub aot_wasm_opt_level: String,
     pub winch_to_aot: Option<PathBuf>,
@@ -70,6 +77,7 @@ pub struct RunOptions {
     pub no_fast_jit: bool,
     pub no_simd: bool,
     pub no_fma: bool,
+    pub no_sdot: bool,
     pub no_tail: bool,
     pub no_wide_mul: bool,
     pub no_branch_hint: bool,
@@ -129,7 +137,7 @@ pub fn compute_caps(opts: &RunOptions, probed: &ProbedCaps, actual_mem32: bool) 
         // Match the exact capability mask Winch emits on aarch64 so `--backend aot
         // --aot-profile winch-compat` achieves 100% cache hits on `.cwasm` files
         // precompiled in the background by `--backend winch --winch-to-aot <dir>`.
-        caps &= !(CAP_FMA | CAP_TAIL | CAP_V2 | CAP_WIDE_MUL);
+        caps &= !(CAP_FMA | CAP_SDOT | CAP_TAIL | CAP_V2 | CAP_WIDE_MUL);
         caps |= CAP_FAST_JIT | CAP_NO_BRANCH_HINT;
     }
 
@@ -141,7 +149,7 @@ pub fn compute_caps(opts: &RunOptions, probed: &ProbedCaps, actual_mem32: bool) 
             JitModePreset::Eager => caps |= CAP_EAGER,
             JitModePreset::V2 => caps |= CAP_V2,
             JitModePreset::Chain => caps |= CAP_CHAIN,
-            JitModePreset::Nosimd => caps &= !(CAP_SIMD | CAP_FMA),
+            JitModePreset::Nosimd => caps &= !(CAP_SIMD | CAP_FMA | CAP_SDOT),
             JitModePreset::Nofma => caps &= !CAP_FMA,
             JitModePreset::Relocatable => caps |= CAP_RELOCATABLE,
         }
@@ -173,10 +181,13 @@ pub fn compute_caps(opts: &RunOptions, probed: &ProbedCaps, actual_mem32: bool) 
         caps &= !CAP_FAST_JIT;
     }
     if opts.no_simd {
-        caps &= !(CAP_SIMD | CAP_FMA);
+        caps &= !(CAP_SIMD | CAP_FMA | CAP_SDOT);
     }
     if opts.no_fma {
         caps &= !CAP_FMA;
+    }
+    if opts.no_sdot {
+        caps &= !CAP_SDOT;
     }
     if opts.no_tail {
         caps &= !CAP_TAIL;
@@ -289,6 +300,10 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
         inlining: opts.inlining,
         enable_branch_hinting: enable_bh,
         unwind_info: opts.unwind_info,
+        address_map: opts.address_map,
+        table_lazy_init: opts.table_lazy_init,
+        guard_before_memory: opts.guard_before_memory,
+        func_align_log2: opts.func_align_log2,
         spectre_mitigations: opts.spectre_mitigations,
         pauth: opts.pauth,
         parallel_compilation: true,
@@ -358,6 +373,10 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
                 inlining: effective_opts.inlining,
                 enable_branch_hinting: !effective_opts.no_branch_hint,
                 unwind_info: effective_opts.unwind_info,
+                address_map: effective_opts.address_map,
+                table_lazy_init: effective_opts.table_lazy_init,
+                guard_before_memory: effective_opts.guard_before_memory,
+                func_align_log2: effective_opts.func_align_log2,
                 spectre_mitigations: effective_opts.spectre_mitigations,
                 pauth: effective_opts.pauth,
                 parallel_compilation: false,
@@ -378,6 +397,7 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
                 Some(cl_engine),
                 wopt_bin,
                 wopt_lvl.map(str::to_string),
+                effective_opts.bg_qos,
             );
             // Precompile the 1.4 MiB harness `.wasm` using a dedicated
             // `parallel_compilation: true` Cranelift engine (~4x faster: ~125ms vs ~550ms!)
@@ -390,7 +410,13 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
                         let mut par_tuning = cl_tuning;
                         par_tuning.parallel_compilation = true;
                         let par_engine = build_engine(CompilerKind::Cranelift, par_tuning)?;
-                        pool.spawn_parallel_harness(par_engine, hbytes, hdest);
+                        pool.spawn_parallel_harness(
+                            par_engine,
+                            hbytes,
+                            hdest,
+                            effective_opts.harness_threads,
+                            effective_opts.harness_qos,
+                        );
                     }
                 }
             }
@@ -416,7 +442,13 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
                 } else {
                     (1, None, None, None)
                 };
-                Some(BgAotPool::spawn(threads, comp_eng, wopt_bin, wopt_s))
+                Some(BgAotPool::spawn(
+                    threads,
+                    comp_eng,
+                    wopt_bin,
+                    wopt_s,
+                    effective_opts.bg_qos,
+                ))
             } else {
                 None
             };
@@ -541,6 +573,10 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
         inlining: opts.inlining,
         enable_branch_hinting: enable_bh,
         unwind_info: opts.unwind_info,
+        address_map: opts.address_map,
+        table_lazy_init: opts.table_lazy_init,
+        guard_before_memory: opts.guard_before_memory,
+        func_align_log2: opts.func_align_log2,
         spectre_mitigations: opts.spectre_mitigations,
         pauth: opts.pauth,
         parallel_compilation: true,
@@ -585,7 +621,7 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
     };
 
     let bg_pool = if cache_subdir.is_some() && effective_opts.bg_serialize {
-        Some(BgAotPool::spawn(1, None, None, None))
+        Some(BgAotPool::spawn(1, None, None, None, effective_opts.bg_qos))
     } else {
         None
     };

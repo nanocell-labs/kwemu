@@ -27,6 +27,11 @@ pub const CAP_WIDE_MUL: u32 = 1 << 10; // 1024
 pub const CAP_RELOCATABLE: u32 = 1 << 11; // 2048
 pub const CAP_FAST_JIT: u32 = 1 << 12; // 4096
 pub const CAP_NO_BRANCH_HINT: u32 = 1 << 13; // 8192
+pub const CAP_SDOT: u32 = 1 << 14; // 16384
+
+/// Bump whenever `ProbedCaps` fields or probe semantics change so stale cached
+/// probe files under temp dir automatically re-probe.
+const CAPS_CACHE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureProbe {
@@ -62,6 +67,7 @@ pub struct ProbedCaps {
     pub table64: FeatureProbe,
     pub simd: FeatureProbe,
     pub fma: FeatureProbe,
+    pub sdot: FeatureProbe,
     pub tail: FeatureProbe,
     pub wide_mul: FeatureProbe,
     pub branch_hint_accepted: FeatureProbe,
@@ -71,11 +77,12 @@ pub struct ProbedCaps {
 impl ProbedCaps {
     /// Load cached `ProbedCaps` for this exact `(engine_fingerprint, is_winch)`
     /// or run the live probes once and cache atomically under temp dir.
-    /// Avoids recompiling 7 probe Wasm modules on every warm CLI invocation.
+    /// Avoids recompiling probe Wasm modules on every warm CLI invocation.
     pub fn probe_cached(engine: &Engine, fp: &str, is_winch: bool) -> Self {
         let dir = std::env::temp_dir().join("kwemu-wasmtime-probe");
         let path = dir.join(format!(
-            "{}-{}-{}.json",
+            "v{}-{}-{}-{}.json",
+            CAPS_CACHE_VERSION,
             env!("KWEMU_WASMTIME_DEP_VERSION"),
             fp,
             if is_winch { "w" } else { "c" }
@@ -101,6 +108,11 @@ impl ProbedCaps {
         } else {
             FeatureProbe::fail("requires fixed-width SIMD")
         };
+        let sdot = if simd.supported && !is_winch {
+            probe_sdot(engine)
+        } else {
+            FeatureProbe::fail("requires Cranelift relaxed-SIMD")
+        };
         let tail = probe_tail(engine);
         let wide_mul = probe_wide_mul(engine);
         let branch_hint_accepted = probe_branch_hint(engine);
@@ -113,6 +125,7 @@ impl ProbedCaps {
             table64,
             simd,
             fma,
+            sdot,
             tail,
             wide_mul,
             branch_hint_accepted,
@@ -132,6 +145,9 @@ impl ProbedCaps {
         }
         if self.simd.supported && self.fma.supported {
             caps |= CAP_FMA;
+        }
+        if !is_winch && self.simd.supported && self.sdot.supported {
+            caps |= CAP_SDOT;
         }
         if self.tail.supported {
             caps |= CAP_TAIL;
@@ -169,6 +185,7 @@ pub fn cap_names(caps: u32) -> Vec<&'static str> {
         (CAP_RELOCATABLE, "relocatable"),
         (CAP_FAST_JIT, "fast_jit"),
         (CAP_NO_BRANCH_HINT, "no_branch_hint"),
+        (CAP_SDOT, "sdot"),
     ];
     table
         .iter()
@@ -415,6 +432,115 @@ fn probe_fma(engine: &Engine) -> FeatureProbe {
         FeatureProbe::ok()
     } else {
         FeatureProbe::fail("relaxed_madd/nmadd is not fused on this host")
+    }
+}
+
+/// Strict runtime value probe for `i32x4.relaxed_dot_i8x16_i7x16_add_s` (`0xfd 0x113`).
+/// Verifies that the host lowers it to exact full signed `i8 * i8` dot-product
+/// accumulation (aarch64 `sdot`, NOT x86 unsigned-by-signed `pmaddubsw` or i16-saturating):
+/// - lane 0: `(-128)*(-128)*4 + 1 == 65537` (catches unsigned-`a`/`b` AND i16 saturation)
+/// - lane 1: `(-1)*(-2) + 127*(-3) + (-128)*5 + 3*(-7) + 100 == -940` (mixed signs)
+/// - lane 2: `(-128)*127*4 + 0 == -65024` (negative `a`, positive `b`)
+/// - lane 3: `127*(-128)*4 + (-500) == -65524` (positive `a`, negative `b`)
+fn build_sdot_probe() -> Vec<u8> {
+    let a_bytes: [u8; 16] = [
+        (-128i8) as u8, (-128i8) as u8, (-128i8) as u8, (-128i8) as u8,
+        (-1i8) as u8, 127u8, (-128i8) as u8, 3u8,
+        (-128i8) as u8, (-128i8) as u8, (-128i8) as u8, (-128i8) as u8,
+        127u8, 127u8, 127u8, 127u8,
+    ];
+    let b_bytes: [u8; 16] = [
+        (-128i8) as u8, (-128i8) as u8, (-128i8) as u8, (-128i8) as u8,
+        (-2i8) as u8, (-3i8) as u8, 5u8, (-7i8) as u8,
+        127u8, 127u8, 127u8, 127u8,
+        (-128i8) as u8, (-128i8) as u8, (-128i8) as u8, (-128i8) as u8,
+    ];
+    let mut c_bytes = [0u8; 16];
+    c_bytes[0..4].copy_from_slice(&1i32.to_le_bytes());
+    c_bytes[4..8].copy_from_slice(&100i32.to_le_bytes());
+    c_bytes[8..12].copy_from_slice(&0i32.to_le_bytes());
+    c_bytes[12..16].copy_from_slice(&(-500i32).to_le_bytes());
+
+    let mut body: Vec<u8> = Vec::new();
+    // 1 local of type v128 (0x7b) to hold the result vector.
+    body.extend_from_slice(&[0x01, 0x01, 0x7b]);
+    // v128.const a; v128.const b; v128.const c
+    body.extend_from_slice(&[0xfd, 0x0c]);
+    body.extend_from_slice(&a_bytes);
+    body.extend_from_slice(&[0xfd, 0x0c]);
+    body.extend_from_slice(&b_bytes);
+    body.extend_from_slice(&[0xfd, 0x0c]);
+    body.extend_from_slice(&c_bytes);
+    // i32x4.relaxed_dot_i8x16_i7x16_add_s = 0xfd 0x113 (ULEB128: 0x93, 0x02)
+    body.extend_from_slice(&[0xfd, 0x93, 0x02]);
+    body.extend_from_slice(&[0x21, 0x00]); // local.set 0
+    // Check all 4 lanes via `i32x4.extract_lane` (0xfd 0x1b <lane>)
+    let expected: [i32; 4] = [65537, -940, -65024, -65524];
+    for (lane, &want) in expected.iter().enumerate() {
+        body.extend_from_slice(&[0x20, 0x00, 0xfd, 0x1b, lane as u8]);
+        body.push(0x41); // i32.const
+        push_sleb_i32(&mut body, want);
+        body.push(0x46); // i32.eq
+        if lane > 0 {
+            body.push(0x71); // i32.and
+        }
+    }
+    body.push(0x0b); // end
+
+    let mut wasm = vec![
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        // type 0: () -> i32
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        // func 0: type 0
+        0x03, 0x02, 0x01, 0x00,
+        // export "f" func 0
+        0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00,
+    ];
+    let mut code = Vec::new();
+    code.push(0x01); // 1 function
+    push_uleb(&mut code, body.len() as u32);
+    code.extend_from_slice(&body);
+    wasm.push(0x0a);
+    push_uleb(&mut wasm, code.len() as u32);
+    wasm.extend_from_slice(&code);
+    wasm
+}
+
+fn probe_sdot(engine: &Engine) -> FeatureProbe {
+    let bytes = build_sdot_probe();
+    let module = match Module::new(engine, &bytes) {
+        Ok(m) => m,
+        Err(e) => return FeatureProbe::fail_err(&e),
+    };
+    let mut store = Store::new(engine, ());
+    let inst = match Instance::new(&mut store, &module, &[]) {
+        Ok(i) => i,
+        Err(e) => return FeatureProbe::fail_err(&e),
+    };
+    let f = match inst.get_typed_func::<(), i32>(&mut store, "f") {
+        Ok(f) => f,
+        Err(e) => return FeatureProbe::fail_err(&e),
+    };
+    match f.call(&mut store, ()) {
+        Ok(1) => FeatureProbe::ok(),
+        Ok(other) => FeatureProbe::fail(format!(
+            "relaxed_dot_i8x16_i7x16_add_s is not exact signed i8*i8 on this host (returned {other})"
+        )),
+        Err(e) => FeatureProbe::fail_err(&e),
+    }
+}
+
+fn push_sleb_i32(out: &mut Vec<u8>, mut v: i32) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        let done = (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0);
+        if done {
+            out.push(byte);
+            break;
+        } else {
+            out.push(byte | 0x80);
+        }
     }
 }
 

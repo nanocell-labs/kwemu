@@ -12,6 +12,8 @@
 //!   worker threads while Winch executes the guest with zero stall.
 
 use crate::engine::atomic_write;
+use clap::ValueEnum;
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -21,6 +23,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use wasmtime::{Engine, Module};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BgQos {
+    /// macOS `QOS_CLASS_UTILITY (0x11)` — can run on P-cores or E-cores.
+    Utility,
+    /// macOS `QOS_CLASS_BACKGROUND (0x09)` — strictly E-cores on Apple Silicon,
+    /// zero P-core L2 cache contention with foreground execution.
+    Background,
+}
 
 /// Hint macOS QoS scheduler to keep the foreground guest execution thread on an
 /// uncontended P-core (`QOS_CLASS_USER_INTERACTIVE = 0x21`).
@@ -36,18 +47,24 @@ pub fn set_thread_qos_foreground() {
     }
 }
 
-/// Hint macOS QoS scheduler to run background AOT precompilation / prefetch
-/// threads at `QOS_CLASS_UTILITY = 0x11` so they never preempt the foreground
-/// Winch / guest execution thread on P-cores.
-pub fn set_thread_qos_background() {
+/// Hint macOS QoS scheduler for background AOT precompilation / prefetch threads.
+pub fn set_thread_qos_background(qos: BgQos) {
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {
             fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
         }
+        let class = match qos {
+            BgQos::Utility => 0x11,
+            BgQos::Background => 0x09,
+        };
         unsafe {
-            let _ = pthread_set_qos_class_self_np(0x11, 0);
+            let _ = pthread_set_qos_class_self_np(class, 0);
         }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = qos;
     }
 }
 
@@ -61,6 +78,14 @@ pub enum BgJob {
         fallback_module: Option<Module>,
         dest: PathBuf,
         is_mem32: bool,
+    },
+    /// Raw Wasm bytes whose SHA-256 hash, dedup, `dest.exists()` check, and
+    /// `.idx` hash recording all happen off the foreground thread (`--winch-to-aot`).
+    CompileWasmRaw {
+        wasm_bytes: Vec<u8>,
+        dir: PathBuf,
+        is_mem32: bool,
+        seq: u64,
     },
     /// Small metadata file write (e.g. `guest-*.idx` prefetch manifest).
     WriteFile { bytes: Vec<u8>, dest: PathBuf },
@@ -113,6 +138,8 @@ pub struct BgAotPool {
     handles: Vec<JoinHandle<()>>,
     harness_handle: Option<JoinHandle<()>>,
     seen_dests: HashSet<PathBuf>,
+    worker_recorded_hashes: Arc<Mutex<Vec<(u64, String)>>>,
+    draining: Arc<AtomicBool>,
     queued: u64,
     next_seq: u64,
     compiled: Arc<AtomicU64>,
@@ -127,6 +154,7 @@ impl BgAotPool {
         compile_engine: Option<Engine>,
         wasm_opt_path: Option<PathBuf>,
         wasm_opt_level: Option<String>,
+        qos: BgQos,
     ) -> Self {
         let threads = num_threads.max(1);
         let queue = Arc::new((
@@ -136,6 +164,9 @@ impl BgAotPool {
             }),
             Condvar::new(),
         ));
+        let worker_seen_hashes = Arc::new(Mutex::new(HashSet::new()));
+        let worker_recorded_hashes = Arc::new(Mutex::new(Vec::new()));
+        let draining = Arc::new(AtomicBool::new(false));
         let compiled = Arc::new(AtomicU64::new(0));
         let cpu_ns = Arc::new(AtomicU64::new(0));
 
@@ -145,11 +176,15 @@ impl BgAotPool {
             let engine = compile_engine.clone();
             let wasm_opt = wasm_opt_path.clone();
             let opt_level = wasm_opt_level.clone();
+            let seen_hashes = Arc::clone(&worker_seen_hashes);
+            let recorded_hashes = Arc::clone(&worker_recorded_hashes);
+            let draining = Arc::clone(&draining);
             let compiled = Arc::clone(&compiled);
             let cpu_ns = Arc::clone(&cpu_ns);
 
             handles.push(thread::spawn(move || {
-                set_thread_qos_background();
+                set_thread_qos_background(qos);
+                let mut promoted = false;
                 loop {
                     let job = {
                         let (lock, cvar) = &*queue;
@@ -168,6 +203,13 @@ impl BgAotPool {
                             None => break,
                         }
                     };
+                    // Once guest execution finishes (`drain()`), promote background
+                    // threads to foreground QoS so any remaining tail jobs burst
+                    // onto now-idle P-cores immediately.
+                    if !promoted && draining.load(Ordering::Acquire) {
+                        set_thread_qos_foreground();
+                        promoted = true;
+                    }
 
                     let t0 = Instant::now();
                     let ok = match job {
@@ -189,38 +231,42 @@ impl BgAotPool {
                             fallback_module,
                             dest,
                             is_mem32,
+                        } => compile_wasm_job(
+                            engine.as_ref(),
+                            wasm_opt.as_deref(),
+                            opt_level.as_deref(),
+                            &wasm_bytes,
+                            fallback_module,
+                            &dest,
+                            is_mem32,
+                        ),
+                        BgJob::CompileWasmRaw {
+                            wasm_bytes,
+                            dir,
+                            is_mem32,
+                            seq,
                         } => {
-                            if dest.exists() {
+                            let hash = hex::encode(Sha256::digest(&wasm_bytes));
+                            let is_new = seen_hashes
+                                .lock()
+                                .map(|mut s| s.insert(hash.clone()))
+                                .unwrap_or(false);
+                            if !is_new {
                                 false
-                            } else if let Some(ref eng) = engine {
-                                let opt_bytes = match (&wasm_opt, &opt_level) {
-                                    (Some(tool), Some(lvl)) => {
-                                        run_wasm_opt(tool, lvl, &wasm_bytes, is_mem32)
-                                    }
-                                    _ => None,
-                                };
-                                let input = opt_bytes.as_deref().unwrap_or(&wasm_bytes);
-                                match eng.precompile_module(input) {
-                                    Ok(cwasm) => atomic_write(&dest, &cwasm).is_ok(),
-                                    Err(_) => {
-                                        if let Some(m) = fallback_module {
-                                            m.serialize()
-                                                .ok()
-                                                .and_then(|b| atomic_write(&dest, &b).ok())
-                                                .is_some()
-                                        } else if opt_bytes.is_some() {
-                                            // Retry without wasm-opt if wasm-opt output failed Cranelift.
-                                            eng.precompile_module(&wasm_bytes)
-                                                .ok()
-                                                .and_then(|b| atomic_write(&dest, &b).ok())
-                                                .is_some()
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                }
                             } else {
-                                false
+                                if let Ok(mut rec) = recorded_hashes.lock() {
+                                    rec.push((seq, hash.clone()));
+                                }
+                                let dest = dir.join(format!("{hash}.cwasm"));
+                                compile_wasm_job(
+                                    engine.as_ref(),
+                                    wasm_opt.as_deref(),
+                                    opt_level.as_deref(),
+                                    &wasm_bytes,
+                                    None,
+                                    &dest,
+                                    is_mem32,
+                                )
                             }
                         }
                     };
@@ -238,6 +284,8 @@ impl BgAotPool {
             handles,
             harness_handle: None,
             seen_dests: HashSet::new(),
+            worker_recorded_hashes,
+            draining,
             queued: 0,
             next_seq: 0,
             compiled,
@@ -264,14 +312,17 @@ impl BgAotPool {
     }
 
     /// Precompile the 1.4 MiB harness `.wasm` on a dedicated bounded rayon pool
-    /// (`clamp(cpus - 2, 2..=4)` threads at `QOS_CLASS_UTILITY`) so short `<500ms`
-    /// `--winch-to-aot` runs finish harness precompilation rapidly with minimal
-    /// foreground Winch contention.
+    /// at `QOS_CLASS_UTILITY` so short `<600ms` `--winch-to-aot` runs finish
+    /// harness precompilation in ~150ms without long tail drain, while guest
+    /// JIT workers stay on `QOS_CLASS_BACKGROUND` (Apple Silicon E-cores) to
+    /// protect foreground Winch throughput.
     pub fn spawn_parallel_harness(
         &mut self,
         harness_engine: Engine,
         wasm_bytes: Vec<u8>,
         dest: PathBuf,
+        harness_threads_override: Option<usize>,
+        harness_qos: BgQos,
     ) {
         if !self.seen_dests.insert(dest.clone()) || dest.exists() {
             return;
@@ -279,15 +330,19 @@ impl BgAotPool {
         self.queued += 1;
         let compiled = Arc::clone(&self.compiled);
         let cpu_ns = Arc::clone(&self.cpu_ns);
-        let harness_threads = thread::available_parallelism()
-            .map(|n| n.get().saturating_sub(2).clamp(2, 4))
-            .unwrap_or(2);
+        let harness_threads = harness_threads_override
+            .unwrap_or_else(|| {
+                thread::available_parallelism()
+                    .map(|n| n.get().saturating_sub(2).clamp(2, 3))
+                    .unwrap_or(2)
+            })
+            .max(1);
         self.harness_handle = Some(thread::spawn(move || {
-            set_thread_qos_background();
+            set_thread_qos_background(harness_qos);
             let t0 = Instant::now();
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(harness_threads)
-                .start_handler(|_| set_thread_qos_background())
+                .start_handler(move |_| set_thread_qos_background(harness_qos))
                 .build();
             let res = match pool {
                 Ok(p) => p.install(|| harness_engine.precompile_module(&wasm_bytes)),
@@ -339,12 +394,42 @@ impl BgAotPool {
         }
     }
 
+    /// Zero-overhead foreground enqueue for `--winch-to-aot`: skips SHA-256,
+    /// `stat()`, and `PathBuf` formatting on the Winch thread and lets the
+    /// background Cranelift workers hash, dedup, record, and compile.
+    pub fn enqueue_compile_raw(&mut self, wasm_bytes: Vec<u8>, dir: PathBuf, is_mem32: bool) {
+        let prio = wasm_bytes.len();
+        let seq = self.next_seq;
+        if self.push_job(
+            prio,
+            BgJob::CompileWasmRaw {
+                wasm_bytes,
+                dir,
+                is_mem32,
+                seq,
+            },
+        ) {
+            self.queued += 1;
+        }
+    }
+
+    /// Return execution-ordered hashes recorded by `CompileWasmRaw` workers
+    /// (call after `drain()`).
+    pub fn take_worker_recorded_hashes(&self) -> Vec<String> {
+        let Ok(mut rec) = self.worker_recorded_hashes.lock() else {
+            return Vec::new();
+        };
+        rec.sort_by_key(|(seq, _)| *seq);
+        rec.drain(..).map(|(_, h)| h).collect()
+    }
+
     /// Close the queue and wait for all worker threads to finish committing
     /// `.cwasm` files to disk. Returns summary telemetry including how long
     /// the caller actually had to wait after guest execution finished.
     pub fn drain(&mut self) -> BgAotSummary {
         if !self.drained {
             self.drained = true;
+            self.draining.store(true, Ordering::Release);
             let t0 = Instant::now();
             {
                 let (lock, cvar) = &*self.queue;
@@ -415,7 +500,7 @@ impl AotPrefetcher {
             let map = Arc::clone(&map);
             let stop = Arc::clone(&stop);
             handles.push(thread::spawn(move || {
-                set_thread_qos_background();
+                set_thread_qos_background(BgQos::Utility);
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         break;
@@ -455,6 +540,47 @@ impl AotPrefetcher {
 impl Drop for AotPrefetcher {
     fn drop(&mut self) {
         self.stop_and_join();
+    }
+}
+
+fn compile_wasm_job(
+    engine: Option<&Engine>,
+    wasm_opt: Option<&Path>,
+    opt_level: Option<&str>,
+    wasm_bytes: &[u8],
+    fallback_module: Option<Module>,
+    dest: &Path,
+    is_mem32: bool,
+) -> bool {
+    if dest.exists() {
+        return false;
+    }
+    let Some(eng) = engine else {
+        return false;
+    };
+    let opt_bytes = match (wasm_opt, opt_level) {
+        (Some(tool), Some(lvl)) => run_wasm_opt(tool, lvl, wasm_bytes, is_mem32),
+        _ => None,
+    };
+    let input = opt_bytes.as_deref().unwrap_or(wasm_bytes);
+    match eng.precompile_module(input) {
+        Ok(cwasm) => atomic_write(dest, &cwasm).is_ok(),
+        Err(_) => {
+            if let Some(m) = fallback_module {
+                m.serialize()
+                    .ok()
+                    .and_then(|b| atomic_write(dest, &b).ok())
+                    .is_some()
+            } else if opt_bytes.is_some() {
+                // Retry without wasm-opt if wasm-opt output failed Cranelift.
+                eng.precompile_module(wasm_bytes)
+                    .ok()
+                    .and_then(|b| atomic_write(dest, &b).ok())
+                    .is_some()
+            } else {
+                false
+            }
+        }
     }
 }
 

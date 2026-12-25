@@ -547,10 +547,19 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         .stp32, .stp64, .stp32_w, .stp64_w => {
             const wb = o.h == .stp32_w or o.h == .stp64_w;
             const a = emitAddr(e, o, at, w_off, 2 * size, false, wb, o.e);
-            if (a.base == lHost(e)) keepHost(e);
-            storeSlot(e, o.a, size, a.off);
-            hostOf(e, a.base);
-            storeSlot(e, o.c, size, a.off + size);
+            if (o.a == ops.zr and o.c == ops.zr and size == 4) {
+                e.k64(0);
+                e.mem(W.i64_store, 0, a.off);
+            } else if (o.a == ops.zr and o.c == ops.zr and size == 8 and e.simd) {
+                e.vop(cm.S.v128_const);
+                e.ops(&([_]u8{0} ** 16));
+                vmem(e, cm.S.v128_store, a.off);
+            } else {
+                if (a.base == lHost(e)) keepHost(e);
+                storeSlot(e, o.a, size, a.off);
+                hostOf(e, a.base);
+                storeSlot(e, o.c, size, a.off + size);
+            }
             if (wb) writeback(e, o);
         },
         .ldr_v => {

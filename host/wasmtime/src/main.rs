@@ -9,6 +9,7 @@ mod engine;
 mod jit_host;
 mod runner;
 
+use bg_aot::BgQos;
 use caps::{ProbedCaps, cap_names};
 use clap::{Args, Parser, Subcommand};
 use engine::{
@@ -75,6 +76,26 @@ struct CommonJitArgs {
     #[arg(long)]
     unwind_info: bool,
 
+    /// Disable Wasmtime native-PC-to-wasm-PC address map tables (`generate_address_map=false`)
+    #[arg(long)]
+    no_address_map: bool,
+
+    /// Keep Wasmtime address map tables enabled
+    #[arg(long)]
+    address_map: bool,
+
+    /// Keep Wasmtime lazy table initialization (`table_lazy_init=true`; eager by default on Cranelift/AOT)
+    #[arg(long)]
+    table_lazy_init: bool,
+
+    /// Disable guard region before linear memory (`guard_before_linear_memory=false`)
+    #[arg(long)]
+    no_guard_before: bool,
+
+    /// Minimum Cranelift function alignment log2 (`log2_min_function_alignment`, 0=default)
+    #[arg(long, default_value_t = 0)]
+    func_align: u8,
+
     /// Keep Cranelift heap/table Spectre mitigations enabled (off by default for throughput)
     #[arg(long)]
     spectre: bool,
@@ -91,9 +112,21 @@ struct CommonJitArgs {
     #[arg(long)]
     sync_serialize: bool,
 
-    /// Number of background worker threads for `--winch-to-aot` and `--aot-wasm-opt` (default: clamp(cpus-2, 1..=6))
+    /// Number of background worker threads for `--winch-to-aot` and `--aot-wasm-opt` (default: clamp(cpus-2, 1..=4))
     #[arg(long)]
     bg_threads: Option<usize>,
+
+    /// Override parallel rayon thread count for harness precompilation in `--winch-to-aot` (default: clamp(cpus-2, 2..=3))
+    #[arg(long)]
+    harness_threads: Option<usize>,
+
+    /// macOS QoS class for background guest-module AOT threads (`background` keeps them on E-cores)
+    #[arg(long, value_enum, default_value_t = BgQos::Background)]
+    bg_qos: BgQos,
+
+    /// macOS QoS class for background harness precompile rayon pool (`utility` finishes ~150ms)
+    #[arg(long, value_enum, default_value_t = BgQos::Utility)]
+    harness_qos: BgQos,
 
     /// Background super-optimizer: run `wasm-opt -O3` on JIT modules before Cranelift AOT caching
     #[arg(long)]
@@ -182,6 +215,10 @@ struct CommonJitArgs {
     /// Disable fused FMA emission (clears cap_fma)
     #[arg(long)]
     no_fma: bool,
+
+    /// Disable hardware SDOT relaxed-dot emission (clears cap_sdot)
+    #[arg(long)]
+    no_sdot: bool,
 
     /// Disable tail calls (clears cap_tail)
     #[arg(long)]
@@ -371,7 +408,7 @@ fn common_to_run_options(
     let default_chain = !is_unit;
     let default_v2 = !is_unit && is_cranelift && c.aot_profile == AotProfileArg::Full;
     let default_bg_threads = std::thread::available_parallelism()
-        .map(|n| n.get().saturating_sub(2).clamp(1, 6))
+        .map(|n| n.get().saturating_sub(2).clamp(1, 4))
         .unwrap_or(4);
 
     RunOptions {
@@ -382,11 +419,20 @@ fn common_to_run_options(
         regalloc: c.regalloc,
         inlining: c.inlining,
         unwind_info: c.unwind_info,
+        address_map: (c.address_map || !c.no_address_map),
+        // Eager table init eliminates per-call_indirect lazy-init mask + branch on Cranelift/AOT
+        // (+2.5% AOT-warm & +2.8% Cranelift JIT geomean, -3.8% compile time). Winch always stays lazy.
+        table_lazy_init: c.table_lazy_init,
+        guard_before_memory: !c.no_guard_before,
+        func_align_log2: c.func_align,
         spectre_mitigations: c.spectre,
         pauth: !c.no_pauth,
         pooling: c.pooling,
         bg_serialize: !c.sync_serialize,
         bg_threads: c.bg_threads.unwrap_or(default_bg_threads).max(1),
+        harness_threads: c.harness_threads,
+        bg_qos: c.bg_qos,
+        harness_qos: c.harness_qos,
         aot_wasm_opt: c.aot_wasm_opt,
         aot_wasm_opt_level: c.aot_wasm_opt_level.clone(),
         winch_to_aot: c.winch_to_aot.clone(),
@@ -409,6 +455,7 @@ fn common_to_run_options(
         no_fast_jit: c.no_fast_jit,
         no_simd: c.no_simd,
         no_fma: c.no_fma,
+        no_sdot: c.no_sdot,
         no_tail: c.no_tail,
         no_wide_mul: c.no_wide_mul,
         no_branch_hint: c.no_branch_hint,
@@ -437,6 +484,10 @@ fn cmd_probe(args: ProbeArgs) -> Result<()> {
         inlining: InliningArg::No,
         enable_branch_hinting: compiler == CompilerKind::Cranelift,
         unwind_info: false,
+        address_map: true,
+        table_lazy_init: false,
+        guard_before_memory: true,
+        func_align_log2: 0,
         spectre_mitigations: false,
         pauth: true,
         parallel_compilation: true,
@@ -495,6 +546,7 @@ fn cmd_probe(args: ProbeArgs) -> Result<()> {
         fmt_probe("table64", &report.probes.table64);
         fmt_probe("simd (v128)", &report.probes.simd);
         fmt_probe("fma (relaxed_madd)", &report.probes.fma);
+        fmt_probe("sdot (relaxed_dot)", &report.probes.sdot);
         fmt_probe("tail_call", &report.probes.tail);
         fmt_probe("wide_mul", &report.probes.wide_mul);
         fmt_probe("branch_hint_accepted", &report.probes.branch_hint_accepted);
@@ -513,6 +565,10 @@ fn cmd_precompile(args: PrecompileArgs) -> Result<()> {
             inlining: InliningArg::No,
             enable_branch_hinting: args.backend == CompilerKind::Cranelift && !args.no_branch_hint,
             unwind_info: false,
+            address_map: true,
+            table_lazy_init: true,
+            guard_before_memory: true,
+            func_align_log2: 0,
             spectre_mitigations: false,
             pauth: true,
             parallel_compilation: true,

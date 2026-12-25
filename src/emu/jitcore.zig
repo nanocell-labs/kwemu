@@ -170,6 +170,10 @@ pub const cap_relocatable: u32 = 2048;
 pub const cap_fast_jit: u32 = 4096;
 /// Omit the `metadata.code.branch_hint` custom section from emitted modules.
 pub const cap_no_branch_hint: u32 = 8192;
+/// The engine's `i32x4.relaxed_dot_i8x16_i7x16_add_s` (`0xfd 0x113`) computes
+/// exact full signed `i8 * i8` (verified by a host runtime probe; never set
+/// on Winch / `winch-compat`).
+pub const cap_sdot: u32 = 16384;
 /// Modest region limit for `cap_fast_jit` single-pass backends.
 pub const fast_jit_max_members: u32 = 15;
 /// Exits that stay in compiled code (`chainOut`) cost little, so a region
@@ -193,6 +197,8 @@ pub var simd_ok: bool = false;
 /// The host's relaxed multiply-adds are fused (cap_fma, with cap_simd); set
 /// like `table_ok`.
 pub var fma_ok: bool = false;
+/// The host's `relaxed_dot_i8x16_i7x16_add_s` is exact full signed i8*i8 (cap_sdot, with cap_simd).
+pub var sdot_ok: bool = false;
 /// FP guard hoisting (the ISA's `fpBegin`/`fpEntry`; A64: emit.zig): a
 /// module is compiled a level lower after this many failed checks within
 /// 2^fp_window_shift retired instructions (of the CPU, not of the module:
@@ -381,10 +387,12 @@ pub const State = if (enabled) extern struct {
     /// KiB of the region's module, after which that block joins the region
     /// (`noteHot`; -Dkwemu-jit-grow, tests change it).
     grow_threshold: u32,
-    /// Pool entry of the module that runs (or ran last): set by `enter` and
+    /// Pool entry of the module that runs (or ran last), with bit 15
+    /// (`slot_closed_bit`) set if its region is closed: set by `enter` and
     /// by `chainOut`. The v1 loop in `enter` reads it to call the next module,
     /// and `noteExit` uses it to identify the last one.
-    cur_slot: u32,
+    cur_slot: u16,
+    _pad_cur_slot: u16,
     /// Dirty set count in `xfer` (0 = empty, <= xfer_log_cap = listed in `xfer_log`, > = full clear).
     xfer_log_n: u32,
     /// cap_chain is usable: compiled code looks up the next module.
@@ -595,6 +603,7 @@ pub fn applyCaps(cpu: *Cpu, caps: u32) void {
     table_ok = st.caps & cap_available != 0 and st.caps & cap_table != 0;
     simd_ok = st.caps & cap_available != 0 and st.caps & cap_simd != 0;
     fma_ok = simd_ok and st.caps & cap_fma != 0;
+    sdot_ok = simd_ok and st.caps & cap_sdot != 0;
     st.threshold = if (st.caps & cap_available == 0)
         never
     else if (st.caps & cap_eager != 0)
@@ -967,8 +976,10 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     const st = &cpu.priv.jit;
     const tidx: u64 = tableSlot(slot);
     const boff: u64 = @intFromPtr(b) - @intFromPtr(cpu);
+    const closed_bit: u64 = if (pool(cpu)[slot].page & page_closed != 0) slot_closed_bit else 0;
+    const slot_tag: u64 = slot | closed_bit;
     if (tidx < (1 << 16) and boff < (1 << 24) and b.ninsn < 256) {
-        const info = boff | (@as(u64, b.ninsn) << 24) | (@as(u64, slot) << 32) | (tidx << 48);
+        const info = boff | (@as(u64, b.ninsn) << 24) | (slot_tag << 32) | (tidx << 48);
         const xs = xferSet(b.pc);
         const set = &st.xfer[xs];
         const epc = emptyXferPc(xs);
@@ -993,7 +1004,7 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     }
     st.entries += 1;
     st.cur = @intFromPtr(b);
-    st.cur_slot = slot;
+    st.cur_slot = @intCast(slot_tag);
     const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&st.zero);
     var next = slot;
     var budget = jl;
@@ -1001,7 +1012,7 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
         const result = stubs[next](@intFromPtr(x), @intFromPtr(cpu), irqp, budget);
         if (result & 0xff != code_chain) return result;
 
-        next = st.cur_slot;
+        next = st.cur_slot & cur_slot_mask;
         budget = result >> 8;
     }
 }
@@ -1009,7 +1020,7 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
 /// Pool entry of the module whose code returned from `enter` (the entered
 /// one, or the last one chained to): the region an exit left (`noteExit`).
 pub inline fn lastSlot(cpu: *Cpu) u32 {
-    return cpu.priv.jit.cur_slot;
+    return cpu.priv.jit.cur_slot & cur_slot_mask;
 }
 
 /// `enter` returned "handed back" (the interpreter finishes the pass).
@@ -1626,6 +1637,11 @@ pub const Region = struct {
 /// PoolEntry.page flag: the region takes no further members (it did not fit,
 /// or it is a self-loop's module of its own).
 const page_closed: u64 = 1 << 63;
+/// Bit 15 of `State.cur_slot` and `Xfer.info[32..47]`: this slot is closed
+/// (`page_closed`), letting `chainOut` skip growth checks without loading
+/// `PoolEntry`.
+const slot_closed_bit: u32 = 0x8000;
+const cur_slot_mask: u32 = 0x7fff;
 
 /// `st` of member m of the region in pool entry i (without ref_bit).
 inline fn memberSt(i: usize, m: usize) u32 {
@@ -1709,6 +1725,8 @@ pub fn Jit(comptime I: type) type {
             table: bool = false,
             /// The engine compiles SIMD (cap_simd).
             simd: bool = false,
+            /// Host `relaxed_dot_i8x16_i7x16_add_s` computes exact signed i8*i8 (cap_sdot & cap_simd).
+            sdot: bool = false,
             wide_mul: bool = false,
             /// Emit position-independent Wasm (cap_relocatable): never bake
             /// `@intFromPtr(cpu)` into load/store offsets or constants.
@@ -1758,14 +1776,20 @@ pub fn Jit(comptime I: type) type {
             nhints: usize = 0,
             /// Bytes of the module's branch hint section.
             hint_len: usize = 0,
+            /// Offsets of reserved 5-byte SLEB `i64.const (max(1, size >> 10) << chain_grow_shift)`
+            /// immediates in `chainOut` (`can_grow`), patched once code size is known.
+            kb_patch: [max_members]usize = @splat(0),
+            n_kb_patch: u8 = 0,
 
             fn init(st: *State, region: ?*Region) Emit {
+                const has_simd = st.caps & cap_simd != 0;
                 return .{
                     .buf = &st.buf,
                     .mem32 = st.caps & cap_mem32 != 0,
                     .shared = st.caps & cap_shared != 0,
                     .table = st.caps & cap_table != 0,
-                    .simd = st.caps & cap_simd != 0,
+                    .simd = has_simd,
+                    .sdot = has_simd and st.caps & cap_sdot != 0,
                     .wide_mul = st.caps & cap_wide_mul != 0,
                     .relocatable = st.caps & cap_relocatable != 0,
                     .fast_jit = st.caps & cap_fast_jit != 0,
@@ -2760,136 +2784,72 @@ pub fn Jit(comptime I: type) type {
                 // Open regions count exit-growth hits on targets of another slot.
                 // Keep `l_cur` intact (used by `regionExit` if we fall through to `run`).
                 if (can_grow) {
-                    // Compute target block address once into I.l_e (reused for `hits` and `cur`).
-                    e.get(l_cpu);
-                    e.get(lt);
-                    e.k64(0xffffff);
-                    e.op(W.i64_and);
-                    e.op(W.i64_add);
-                    e.set(I.l_e);
                     const own = l_next;
                     const h = l_g;
                     const hits_off = @offsetOf(Block, "jx") + @offsetOf(BlockState, "hits");
+                    // Compute target block address once (native i32 in I.lE32() on hasPtrs(),
+                    // else i64 in I.l_e; reused for `hits` and `cur`).
+                    if (e.hasPtrs()) {
+                        e.ptrCpu();
+                        e.get(lt);
+                        e.op(W.i32_wrap);
+                        e.k32(0xffffff);
+                        e.op(W.i32_and);
+                        e.op(W.i32_add);
+                        e.set(I.lE32());
+                    } else {
+                        e.get(l_cpu);
+                        e.get(lt);
+                        e.k64(0xffffff);
+                        e.op(W.i64_and);
+                        e.op(W.i64_add);
+                        e.set(I.l_e);
+                    }
+                    // `cur_slot` holds slot | (closed ? 0x8000 : 0): a single open +
+                    // cross-slot check avoids loading `lay.pool`, `PoolEntry.page`,
+                    // and `PoolEntry.size` on every chained exit.
                     e.ptrCpu();
-                    e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "cur_slot"));
-                    e.set(own);
+                    e.mem(W.i64_load16_u, 1, jit_off + @offsetOf(State, "cur_slot"));
+                    e.tee(own);
+                    e.k64(slot_closed_bit);
+                    e.op(W.i64_lt_u);
                     e.get(lt);
                     e.k64(32);
                     e.op(W.i64_shr_u);
-                    e.k64(0xffff);
+                    e.k64(cur_slot_mask);
                     e.op(W.i64_and);
                     e.get(own);
                     e.op(W.i64_ne);
+                    e.op(W.i32_and);
                     e.open(W.@"if", W.void_t);
-                    // Compute cpu + own * @sizeOf(PoolEntry) (+ lay.pool if relocatable) once.
-                    const pool_off: u64 = if (e.relocatable) 0 else e.cpu().priv.lay.pool;
-                    if (e.hasPtrs()) {
-                        const pe = I.lE32();
-                        e.ptrCpu();
-                        e.get(own);
-                        e.op(W.i32_wrap);
-                        e.k32(@sizeOf(PoolEntry));
-                        e.op(0x6c); // i32.mul
-                        e.op(W.i32_add);
-                        if (e.relocatable) {
-                            e.ptrCpu();
-                            e.mem(W.i32_load, 2, priv_off + @offsetOf(@FieldType(Cpu, "priv"), "lay") + @offsetOf(kwemu.Layout, "pool"));
-                            e.op(W.i32_add);
-                        }
-                        e.tee(pe);
-                        e.mem(W.i64_load, 3, pool_off + @offsetOf(PoolEntry, "page"));
-                        e.k64(page_closed);
-                        e.op(W.i64_and);
-                        e.op(W.i64_eqz);
-                        e.open(W.@"if", W.void_t);
+                    if (e.hasPtrs()) e.get(I.lE32()) else {
                         e.get(I.l_e);
                         e.addr();
-                        e.mem(W.i64_load32_u, 2, hits_off);
-                        e.k64(1);
-                        e.op(W.i64_add);
-                        e.set(h);
-                        e.get(h);
-                        e.ptrCpu();
-                        e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "grow_threshold"));
-                        // max(1, size >> 10)
-                        e.get(pe);
-                        e.mem(W.i64_load16_u, 1, pool_off + @offsetOf(PoolEntry, "size"));
-                        e.k64(10);
-                        e.op(W.i64_shr_u);
-                        e.set(own);
-                        e.k64(1);
-                        e.get(own);
-                        e.get(own);
-                        e.op(W.i64_eqz);
-                        e.op(W.select);
-                        e.op(W.i64_mul);
-                        if (chain_grow_shift != 0) {
-                            e.k64(chain_grow_shift);
-                            e.op(W.i64_shl);
-                        }
-                        e.op(W.i64_ge_u);
-                        e.hintUnlikely();
-                        e.op(W.br_if);
-                        e.uleb(2); // leave
-                        e.get(I.l_e);
-                        e.addr();
-                        e.get(h);
-                        e.mem(W.i64_store32, 2, hits_off);
-                        e.close();
-                    } else {
-                        e.get(l_cpu);
-                        e.get(own);
-                        e.k64(@sizeOf(PoolEntry));
-                        e.op(W.i64_mul);
-                        e.op(W.i64_add);
-                        if (e.relocatable) {
-                            e.ptrCpu();
-                            e.mem(W.i64_load32_u, 2, priv_off + @offsetOf(@FieldType(Cpu, "priv"), "lay") + @offsetOf(kwemu.Layout, "pool"));
-                            e.op(W.i64_add);
-                        }
-                        e.tee(own);
-                        e.addr();
-                        e.mem(W.i64_load, 3, pool_off + @offsetOf(PoolEntry, "page"));
-                        e.k64(page_closed);
-                        e.op(W.i64_and);
-                        e.op(W.i64_eqz);
-                        e.open(W.@"if", W.void_t);
-                        e.get(I.l_e);
-                        e.addr();
-                        e.mem(W.i64_load32_u, 2, hits_off);
-                        e.k64(1);
-                        e.op(W.i64_add);
-                        e.set(h);
-                        e.get(h);
-                        e.ptrCpu();
-                        e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "grow_threshold"));
-                        // max(1, size >> 10)
-                        e.get(own);
-                        e.addr();
-                        e.mem(W.i64_load16_u, 1, pool_off + @offsetOf(PoolEntry, "size"));
-                        e.k64(10);
-                        e.op(W.i64_shr_u);
-                        e.set(own);
-                        e.k64(1);
-                        e.get(own);
-                        e.get(own);
-                        e.op(W.i64_eqz);
-                        e.op(W.select); // size >> 10 == 0 ? 1 : size >> 10
-                        e.op(W.i64_mul);
-                        if (chain_grow_shift != 0) {
-                            e.k64(chain_grow_shift);
-                            e.op(W.i64_shl);
-                        }
-                        e.op(W.i64_ge_u);
-                        e.hintUnlikely();
-                        e.op(W.br_if);
-                        e.uleb(2); // leave
-                        e.get(I.l_e);
-                        e.addr();
-                        e.get(h);
-                        e.mem(W.i64_store32, 2, hits_off);
-                        e.close();
                     }
+                    e.mem(W.i64_load32_u, 2, hits_off);
+                    e.k64(1);
+                    e.op(W.i64_add);
+                    e.tee(h);
+                    e.ptrCpu();
+                    e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "grow_threshold"));
+                    e.op(W.i64_const);
+                    const kp = e.reserve();
+                    if (e.n_kb_patch < max_members) {
+                        e.kb_patch[e.n_kb_patch] = kp;
+                        e.n_kb_patch += 1;
+                    }
+                    if (e.ok) Emit.patchSleb32(e.buf, kp, 1 << chain_grow_shift);
+                    e.op(W.i64_mul);
+                    e.op(W.i64_ge_u);
+                    e.hintUnlikely();
+                    e.op(W.br_if);
+                    e.uleb(1); // leave
+                    if (e.hasPtrs()) e.get(I.lE32()) else {
+                        e.get(I.l_e);
+                        e.addr();
+                    }
+                    e.get(h);
+                    e.mem(W.i64_store32, 2, hits_off);
                     e.close();
                 }
                 // the budget covers it, nothing stops it (single merged branch)
@@ -2908,7 +2868,12 @@ pub fn Jit(comptime I: type) type {
                 e.set(l_jl);
                 e.ptrCpu();
                 if (can_grow) {
-                    e.get(I.l_e);
+                    if (e.hasPtrs()) {
+                        e.get(I.lE32());
+                        e.op(W.i64_ext_u);
+                    } else {
+                        e.get(I.l_e);
+                    }
                 } else {
                     e.get(l_cpu);
                     e.get(lt);
@@ -2921,9 +2886,7 @@ pub fn Jit(comptime I: type) type {
                 e.get(lt);
                 e.k64(32);
                 e.op(W.i64_shr_u);
-                e.k64(0xffff);
-                e.op(W.i64_and);
-                e.mem(W.i64_store32, 2, jit_off + @offsetOf(State, "cur_slot"));
+                e.mem(W.i64_store16, 1, jit_off + @offsetOf(State, "cur_slot"));
                 e.statCx(Cx.chained);
                 if (e.tail) {
                     e.tailCallSlot(lt);
@@ -3092,6 +3055,7 @@ pub fn Jit(comptime I: type) type {
                                     continue;
                                 }
                                 pool(cpu)[g].page |= page_closed;
+                                clearXfer(cpu);
                                 return;
                             }
                             if (rg.n > 1) {
@@ -3148,6 +3112,7 @@ pub fn Jit(comptime I: type) type {
             if (r < 0) {
                 if (grow) |g| {
                     pool(cpu)[g].page |= page_closed;
+                    clearXfer(cpu);
                 } else if (hot) {
                     b.jx.st = never;
                 }
@@ -3257,6 +3222,7 @@ pub fn Jit(comptime I: type) type {
             }
             if (rg.n == 0 or rg.n >= limit) {
                 pool(cpu)[s].page |= page_closed; // full: stop counting its exits
+                clearXfer(cpu);
                 return false;
             }
             const orig_n = rg.n;
@@ -3651,6 +3617,10 @@ pub fn Jit(comptime I: type) type {
             I.emitHelpers(e);
             e.patch(code_sec);
             if (!e.ok) return error.Overflow;
+            if (e.n_kb_patch != 0) {
+                const kb: i32 = @intCast(@max(@as(usize, 1), e.pos >> 10) << chain_grow_shift);
+                for (e.kb_patch[0..e.n_kb_patch]) |kp| Emit.patchSleb32(e.buf, kp, kb);
+            }
             const moved = e.hintSection(code_at);
             // `install` patches the members' op numbers in afterwards.
             if (rg) |r| for (r.op_patch[0..r.n]) |*at| {
@@ -3962,6 +3932,10 @@ pub fn Jit(comptime I: type) type {
             }
             e.patch(code_sec);
             if (!e.ok) return error.Overflow;
+            if (e.n_kb_patch != 0) {
+                const kb: i32 = @intCast(@max(@as(usize, 1), e.pos >> 10) << chain_grow_shift);
+                for (e.kb_patch[0..e.n_kb_patch]) |kp| Emit.patchSleb32(e.buf, kp, kb);
+            }
             const moved = e.hintSectionMulti(code_at, fn_hint_end[0 .. 1 + nc]);
             for (rg.op_patch[0..rg.n]) |*at| {
                 at.* += moved;
@@ -4257,18 +4231,50 @@ pub fn Jit(comptime I: type) type {
             }
             e.open(W.loop, W.void_t);
             rg.top = e.nest;
-            for (0..2 * k) |_| e.open(W.block, W.void_t);
-            e.get(l_next);
-            e.op(W.i32_wrap);
-            e.op(W.br_table);
-            e.uleb(2 * k);
-            for (0..2 * k) |i| e.uleb(i);
-            e.uleb(2 * k - 1);
-            for (list) |m| {
+            if (k == 2) {
+                // 2-member cluster: member 0's checked entry (l_next == 0) is the
+                // sole back-edge target. Replace br_table with a fast fallthrough
+                // + cold 3-way first-entry dispatch so Cranelift threads back-edges
+                // directly without emitting a jump table.
+                for (0..3) |_| e.open(W.block, W.void_t);
+                e.get(l_next);
+                e.k64(0);
+                e.op(W.i64_ne);
+                e.hintUnlikely();
+                e.open(W.@"if", W.void_t);
+                e.get(l_next);
+                e.k64(1);
+                e.op(W.i64_eq);
+                e.op(W.br_if);
+                e.uleb(1);
+                e.get(l_next);
+                e.k64(2);
+                e.op(W.i64_eq);
+                e.op(W.br_if);
+                e.uleb(2);
+                e.op(W.br);
+                e.uleb(3);
                 e.close();
-                checkedEntry(e, rg, m, false);
-                e.close();
-                emitMember(e, cpu, rg, m);
+                for (list, 0..) |m, pi| {
+                    if (pi > 0) e.close();
+                    checkedEntry(e, rg, m, false);
+                    e.close();
+                    emitMember(e, cpu, rg, m);
+                }
+            } else {
+                for (0..2 * k) |_| e.open(W.block, W.void_t);
+                e.get(l_next);
+                e.op(W.i32_wrap);
+                e.op(W.br_table);
+                e.uleb(2 * k);
+                for (0..2 * k) |i| e.uleb(i);
+                e.uleb(2 * k - 1);
+                for (list) |m| {
+                    e.close();
+                    checkedEntry(e, rg, m, false);
+                    e.close();
+                    emitMember(e, cpu, rg, m);
+                }
             }
             e.close();
         }
@@ -4420,6 +4426,7 @@ comptime {
     // occupies byte 2 of `BlockState.st` (little-endian Wasm linear memory).
     std.debug.assert(blocks_off > 0);
     std.debug.assert(member_shift == 16);
+    std.debug.assert(npool_max <= cur_slot_mask);
     // TLB index (va >> 8) & dtlb_mask assumes 16-byte entries, a power-of-two
     // count, and read and write TLBs of the same length. On a memory32 kernel
     // `tlbTag` takes it from the low half of va, so the mask ends below bit 24.

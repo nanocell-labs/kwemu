@@ -1860,36 +1860,47 @@ fn shrLanes(e: *Emit, l: u32, k: u8, wide: bool) void {
 /// take i32x4.dot_i16x8_s (giving adjacent 2-byte partial sums), then add
 /// even and odd 32-bit lanes via uzp1.4s / uzp2.4s shuffles. By-element
 /// broadcasts and extends Vm's 4-byte lane once into lq + 2.
+const i32x4_relaxed_dot_i8x16_i7x16_add_s: u16 = 0x113;
+
 fn dot(e: *Emit, v: V) void {
-    const ext_lo: u16 = if (v.x == 1) op_ext[0][2] else op_ext[0][0];
-    const ext_hi: u16 = if (v.x == 1) op_ext[0][3] else op_ext[0][1];
+    // Hardware SDOT (1 Wasm op -> 1 aarch64 `sdot` insn!) when host probed exact
+    // signed i8*i8 semantics (`cap_sdot`, never Winch/V8/x86).
+    if (v.x == 0 and @hasField(Emit, "sdot") and e.sdot) {
+        get(e, v.n);
+        if (v.bc) {
+            get(e, v.m);
+            get(e, v.m);
+            shuffle(e, v.bidx);
+        } else {
+            get(e, v.m);
+        }
+        get(e, v.d);
+        vop(e, i32x4_relaxed_dot_i8x16_i7x16_add_s);
+        cm.setVq(e, v.d, v.q);
+        return;
+    }
+    // Fallback (!e.sdot: Winch/V8/x86) & UDOT:
+    // i16x8.extmul_{low,high}_i8x16_{s,u} + i32x4.extadd_pairwise_i16x8_{s,u}
+    // (smull/umull + saddlp/uaddlp = 4 aarch64 insns vs 10 for extend + dot_i16x8_s!).
+    const extmul_lo: u16 = if (v.x == 1) op_extmul[0][2] else op_extmul[0][0];
+    const extmul_hi: u16 = if (v.x == 1) op_extmul[0][3] else op_extmul[0][1];
+    const extadd_p: u16 = op_extadd[1][v.x];
     if (v.bc) {
         get(e, v.m);
         get(e, v.m);
         shuffle(e, v.bidx);
-        vop(e, ext_lo);
         e.set(lq + 2);
     }
     get(e, v.n);
-    vop(e, ext_lo);
-    if (v.bc) {
-        e.get(lq + 2);
-    } else {
-        get(e, v.m);
-        vop(e, ext_lo);
-    }
-    vop(e, i32x4_dot_i16x8_s);
+    if (v.bc) e.get(lq + 2) else get(e, v.m);
+    vop(e, extmul_lo);
+    vop(e, extadd_p);
     e.set(lq);
     if (v.q) {
         get(e, v.n);
-        vop(e, ext_hi);
-        if (v.bc) {
-            e.get(lq + 2);
-        } else {
-            get(e, v.m);
-            vop(e, ext_hi);
-        }
-        vop(e, i32x4_dot_i16x8_s);
+        if (v.bc) e.get(lq + 2) else get(e, v.m);
+        vop(e, extmul_hi);
+        vop(e, extadd_p);
         e.set(lq + 1);
     }
     const hi_loc: u32 = if (v.q) lq + 1 else lq;
@@ -3776,22 +3787,21 @@ fn emitFpMlaD(e: *Emit, v: V, at: At) void {
     e.vop(cm.S.f64x2_max);
     k64x2(e, @bitCast(@as(f64, 0x1p+438)));
     e.vop(cm.S.f64x2_lt);
-    k64x2(e, @bitCast(@as(f64, 0x1p-443)));
-    e.set(lq + 4);
-    k128(e, 0, 0);
-    e.set(lq + 5);
-    const n_chk: usize = if (is_sq) 1 else 2;
-    for (0..n_chk) |i| {
-        const aloc = lq + 1 + @as(u32, @intCast(i));
-        e.get(aloc);
-        e.get(lq + 4);
-        e.vop(cm.S.f64x2_ge);
-        e.get(aloc);
-        e.get(lq + 5);
-        e.vop(cm.S.f64x2_eq);
-        e.vop(v128_or);
-        e.vop(v128_and);
+    if (is_sq) {
+        e.get(lq + 1);
+    } else {
+        e.get(lq + 1);
+        e.get(lq + 2);
+        e.vop(cm.S.f64x2_min);
+        e.tee(lq + 1);
     }
+    k64x2(e, @bitCast(@as(f64, 0x1p-443)));
+    e.vop(cm.S.f64x2_ge);
+    e.get(lq + 1);
+    k128(e, 0, 0);
+    e.vop(cm.S.f64x2_eq);
+    e.vop(v128_or);
+    e.vop(v128_and);
     if (isSc(v)) { // lane 0 only
         k128(e, 0, ~@as(u64, 0));
         e.vop(v128_or);
@@ -4937,7 +4947,12 @@ pub const Seg = struct {
     xsave: u32 = 0,
     /// Factors tested since they were written, whole or by lane.
     tested: [32]u8 = @splat(0),
+    /// Cached by-element broadcast in `l_seg_bc` (when `vsave` leaves a spare slot).
+    bc_on: bool = false,
+    bc_reg: u8 = 0xff,
+    bc_bidx: [16]u8 = @splat(0),
 };
+const l_seg_bc: u32 = cm.l_seg + cm.n_seg - 1;
 
 fn segCheckable(v: V) bool {
     return fpCheckable(v) and (v.size == 2 or v.size == 3) and (v.k == .fp_mla or v.x <= 2);
@@ -4954,7 +4969,7 @@ fn segClass(o: anytype) SegOp {
             return .{ .ok = !u.flags_read and !u.flags_write and !u.tpidr_read and !u.tpidr_write, .use = u };
         },
         .mem => switch (o.h) {
-            .ldr_q_i, .ldr_q_w, .ldr_q_r, .ldp_q, .ldp_q_w => return .{ .ok = true, .use = jit.usage(o) },
+            .ldr_q_i, .ldr_q_w, .ldr_q_r, .ldp_q, .ldp_q_w, .ldr_v, .ldr64_i, .ldr32_i => return .{ .ok = true, .use = jit.usage(o) },
             else => return .{ .ok = false },
         },
         .none => {
@@ -4989,6 +5004,7 @@ pub fn segBefore(e: *Emit, at: At) void {
     for (m[at.k..], at.k..) |o, k| {
         const c1 = segClass(o);
         if (!c1.ok) break;
+        if ((c1.use.vwrite & (e.x.d_only | e.x.s_only)) != 0) break;
         if (c1.fp) |fv| {
             if (seg_size) |sz| {
                 if (fv.size != sz) break;
@@ -5016,6 +5032,8 @@ pub fn segBefore(e: *Emit, at: At) void {
     s.vsave = vsave;
     s.xsave = xsave;
     s.tested = @splat(0);
+    s.bc_on = @popCount(vsave) < cm.n_seg - 2;
+    s.bc_reg = 0xff;
     s.on = true;
     segCopy(e, false);
     if (e.x.fp_level == 1) {
@@ -5061,8 +5079,10 @@ pub fn segAfter(e: *Emit, at: At) void {
     if (!s.on) return;
     const o = segClass(e.x.member[at.k]);
     var w = o.use.vwrite;
+    if (s.bc_reg < 32 and (w & (@as(u32, 1) << @intCast(s.bc_reg))) != 0) s.bc_reg = 0xff;
     while (w != 0) : (w &= w - 1) s.tested[@ctz(w)] = 0;
     if (at.k + 1 < s.end) return;
+    s.bc_reg = 0xff;
     if (s.dbl) {
         if (e.x.fp_level == 2) {
             e.get(cm.l_seg + 1);
@@ -5134,15 +5154,23 @@ fn segFactor(e: *Emit, r: u8, k: usize, now: u8) void {
     lanes &= ~s.tested[r];
     s.tested[r] |= lanes;
     e.get(cm.l_seg);
-    cm.getV(e, r);
     if (s.dbl) {
         if (lanes != 3) {
-            cm.getV(e, r);
             const b: u8 = @as(u8, @ctz(lanes)) * 8;
-            shuffle(e, .{ b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7 });
-            e.tee(lq);
-            e.get(lq);
-        } else cm.getV(e, r);
+            if (s.bc_on and s.bc_reg == r and s.bc_bidx[0] == b) {
+                e.get(l_seg_bc);
+                e.get(l_seg_bc);
+            } else {
+                cm.getV(e, r);
+                cm.getV(e, r);
+                shuffle(e, .{ b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7 });
+                e.tee(lq);
+                e.get(lq);
+            }
+        } else {
+            cm.getV(e, r);
+            cm.getV(e, r);
+        }
         e.vop(cm.S.i64x2_add);
         k64x2(e, ~@as(u64, 0));
         e.vop(cm.S.i64x2_add);
@@ -5151,16 +5179,25 @@ fn segFactor(e: *Emit, r: u8, k: usize, now: u8) void {
         return;
     }
     if (lanes != 15) {
-        cm.getV(e, r);
         var ix: [16]u8 = undefined;
         for (0..4) |i| {
             const l: u8 = if (lanes >> @intCast(i) & 1 != 0) @intCast(i) else @ctz(lanes);
             for (0..4) |j| ix[4 * i + j] = @intCast(4 * l + j);
         }
-        shuffle(e, ix);
-        e.tee(lq);
-        e.get(lq);
-    } else cm.getV(e, r);
+        if (s.bc_on and s.bc_reg == r and std.mem.eql(u8, &s.bc_bidx, &ix)) {
+            e.get(l_seg_bc);
+            e.get(l_seg_bc);
+        } else {
+            cm.getV(e, r);
+            cm.getV(e, r);
+            shuffle(e, ix);
+            e.tee(lq);
+            e.get(lq);
+        }
+    } else {
+        cm.getV(e, r);
+        cm.getV(e, r);
+    }
     e.vop(cm.S.i32x4_add);
     k32x4(e, 0xffff_ffff);
     e.vop(cm.S.i32x4_add);
@@ -5179,12 +5216,24 @@ fn segOp(e: *Emit, v: V, at: At) void {
     const s = &e.x.vec.seg;
     const d = v.d & 31;
     const full: u8 = if (s.dbl) 3 else 15;
+    // Cache by-element broadcast in `l_seg_bc` BEFORE `segFactor` so both
+    // `segFactor` and all subsequent FMLA/FMULs reuse the single shuffle!
+    const use_bc_cache = v.bc and s.bc_on;
+    if (use_bc_cache) {
+        const mr = v.m & 31;
+        if (s.bc_reg != mr or !std.mem.eql(u8, &s.bc_bidx, &v.bidx)) {
+            getM(e, v);
+            e.set(l_seg_bc);
+            s.bc_reg = mr;
+            s.bc_bidx = v.bidx;
+        }
+    }
     if (e.x.fp_level == 1 and (v.k == .fp_mla or v.x == 2)) {
         segFactor(e, v.n & 31, at.k, full);
         segFactor(e, v.m & 31, at.k, if (v.bc) laneOf(v) else full);
     }
     get(e, v.n);
-    getM(e, v);
+    if (use_bc_cache) e.get(l_seg_bc) else getM(e, v);
     if (v.k == .fp_mla) {
         get(e, v.d);
         e.vop(if (s.dbl)
