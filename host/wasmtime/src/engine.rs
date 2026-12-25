@@ -10,7 +10,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use wasmtime::error::Context;
-use wasmtime::{Config, Engine, OptLevel, Result, Strategy, bail};
+use wasmtime::{Config, Engine, Inlining, OptLevel, RegallocAlgorithm, Result, Strategy, bail};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -72,6 +72,73 @@ impl OptLevelArg {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RegallocArg {
+    Backtracking,
+    SinglePass,
+}
+
+impl RegallocArg {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RegallocArg::Backtracking => "backtracking",
+            RegallocArg::SinglePass => "single-pass",
+        }
+    }
+
+    pub fn to_wasmtime(self) -> RegallocAlgorithm {
+        match self {
+            RegallocArg::Backtracking => RegallocAlgorithm::Backtracking,
+            RegallocArg::SinglePass => RegallocAlgorithm::SinglePass,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InliningArg {
+    No,
+    Intrinsics,
+    Yes,
+}
+
+impl InliningArg {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            InliningArg::No => "no",
+            InliningArg::Intrinsics => "intrinsics",
+            InliningArg::Yes => "yes",
+        }
+    }
+
+    pub fn to_wasmtime(self) -> Inlining {
+        match self {
+            InliningArg::No => Inlining::No,
+            InliningArg::Intrinsics => Inlining::Intrinsics,
+            InliningArg::Yes => Inlining::Yes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AotProfileArg {
+    Full,
+    WinchCompat,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EngineTuning {
+    pub opt_level: OptLevelArg,
+    pub regalloc: RegallocArg,
+    pub inlining: InliningArg,
+    pub enable_branch_hinting: bool,
+    pub unwind_info: bool,
+    pub spectre_mitigations: bool,
+    pub pauth: bool,
+}
+
 pub fn effective_compiler(backend: BackendKind, aot_compiler: CompilerKind) -> CompilerKind {
     match backend {
         BackendKind::Winch => CompilerKind::Winch,
@@ -80,13 +147,16 @@ pub fn effective_compiler(backend: BackendKind, aot_compiler: CompilerKind) -> C
     }
 }
 
-/// Build a Wasmtime `Engine` configured for the chosen compiler backend.
-pub fn build_engine(
-    compiler: CompilerKind,
-    opt_level: OptLevelArg,
-    enable_branch_hinting: bool,
-) -> Result<Engine> {
+/// Build a Wasmtime `Engine` configured for the chosen compiler backend and tuning.
+pub fn build_engine(compiler: CompilerKind, tuning: EngineTuning) -> Result<Engine> {
     let mut config = Config::new();
+    // Disable native `.eh_frame` registration & Wasm backtrace tables unless
+    // explicitly requested: avoids per-module macOS libunwind registration
+    // overhead across hundreds of JIT-compiled modules.
+    config.native_unwind_info(tuning.unwind_info);
+    if !tuning.unwind_info {
+        config.wasm_backtrace_max_frames(None);
+    }
     match compiler {
         CompilerKind::Winch => {
             config.strategy(Strategy::Winch);
@@ -102,13 +172,30 @@ pub fn build_engine(
         }
         CompilerKind::Cranelift => {
             config.strategy(Strategy::Cranelift);
-            config.cranelift_opt_level(opt_level.to_wasmtime());
+            config.cranelift_opt_level(tuning.opt_level.to_wasmtime());
+            config.cranelift_regalloc_algorithm(tuning.regalloc.to_wasmtime());
+            config.compiler_inlining(tuning.inlining.to_wasmtime());
             config.wasm_memory64(true);
             config.wasm_simd(true);
             config.wasm_relaxed_simd(true);
             config.wasm_tail_call(true);
             config.wasm_wide_arithmetic(true);
-            config.wasm_branch_hinting(enable_branch_hinting);
+            config.wasm_branch_hinting(tuning.enable_branch_hinting);
+            if !tuning.spectre_mitigations {
+                // SAFETY: Valid Cranelift boolean settings that omit speculative
+                // `csel` barriers on bounds-checked table/heap accesses.
+                unsafe {
+                    config.cranelift_flag_set("enable_heap_access_spectre_mitigation", "false");
+                    config.cranelift_flag_set("enable_table_access_spectre_mitigation", "false");
+                }
+            }
+            if !tuning.pauth {
+                // SAFETY: Valid Cranelift aarch64 setting omitting return-address signing.
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    config.cranelift_flag_set("sign_return_address", "false");
+                }
+            }
         }
     }
     Engine::new(&config).context("failed to initialize Wasmtime engine")
@@ -140,17 +227,29 @@ impl Hasher for Sha256Hasher {
 pub fn engine_fingerprint(
     engine: &Engine,
     compiler: CompilerKind,
-    opt_level: OptLevelArg,
+    tuning: EngineTuning,
+    wasm_opt_level: Option<&str>,
 ) -> String {
     let mut h = Sha256Hasher::new();
     engine.precompile_compatibility_hash().hash(&mut h);
+    if let Some(lvl) = wasm_opt_level {
+        h.write(b"wasm-opt:");
+        h.write(lvl.as_bytes());
+    }
     let digest = h.finish_hex();
+    let suffix = match wasm_opt_level {
+        Some(lvl) => format!("-wopt{}", lvl.trim_start_matches('-')),
+        None => String::new(),
+    };
     format!(
-        "{}-{}-{}-{}-{}",
+        "{}-{}-{}-{}-{}-{}{}-{}",
         compiler.as_str(),
-        opt_level.as_str(),
+        tuning.opt_level.as_str(),
+        tuning.regalloc.as_str(),
+        tuning.inlining.as_str(),
         std::env::consts::ARCH,
         std::env::consts::OS,
+        suffix,
         &digest[..16]
     )
 }
@@ -186,30 +285,43 @@ pub fn find_wasm_opt(explicit: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+/// Compute a fast metadata key `(canonical_path_hash, len, mtime_ns)` for a
+/// harness file so warm runs avoid re-reading and SHA-256-hashing multi-MiB
+/// `.wasm` files on every invocation.
+pub fn file_stat_key(path: &Path) -> Result<String> {
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0u128, |d| d.as_nanos());
+    let mut h = Sha256::new();
+    h.update(canon.to_string_lossy().as_bytes());
+    h.update(meta.len().to_le_bytes());
+    h.update(mtime_ns.to_le_bytes());
+    Ok(hex::encode(h.finalize())[..24].to_string())
+}
+
 /// Lower a memory64/table64 `.wasm` module to memory32/table32 via `wasm-opt`.
-/// Caches the lowered file next to a temp directory keyed by SHA-256 so
-/// repeated invocations avoid re-running `wasm-opt`.
+/// Caches the lowered file in a temp directory keyed by fast file metadata so
+/// repeated invocations avoid re-running `wasm-opt` or hashing the input.
 pub fn lower_to_mem32(wasm_path: &Path, wasm_opt_override: Option<&Path>) -> Result<Vec<u8>> {
-    let input_bytes =
-        std::fs::read(wasm_path).with_context(|| format!("failed to read {}", wasm_path.display()))?;
-    let hash = hex::encode(Sha256::digest(&input_bytes));
+    let key = file_stat_key(wasm_path)?;
     let cache_dir = std::env::temp_dir().join("kwemu-wasmtime-mem32");
     std::fs::create_dir_all(&cache_dir)?;
-    let cached_path = cache_dir.join(format!("{}.wasm", &hash[..24]));
-    if cached_path.exists() {
-        if let Ok(bytes) = std::fs::read(&cached_path) {
-            return Ok(bytes);
-        }
+    let cached_path = cache_dir.join(format!("{key}.wasm"));
+    if let Ok(bytes) = std::fs::read(&cached_path) {
+        return Ok(bytes);
     }
 
     let wasm_opt = find_wasm_opt(wasm_opt_override)
         .context("wasm-opt not found (required for --mem32; install binaryen or pass --wasm-opt)")?;
 
-    let tmp_out = cache_dir.join(format!(
-        "{}.{}.tmp.wasm",
-        &hash[..24],
-        std::process::id()
-    ));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_out = cache_dir.join(format!("{key}.{}.{seq}.tmp.wasm", std::process::id()));
     let output = Command::new(&wasm_opt)
         .args([
             "-g",

@@ -124,10 +124,11 @@ function fmaBody(t, op) {
 const decoder = new TextDecoder();
 
 /**
- * The number of hints in a module's `metadata.code.branch_hint` section (0 without one). kwemu hints the data-TLB miss
- * arms of function 0 as unlikely: the one section must lie before the code section, and every hint must be an `if`
- * behind an `i64.ne` in that function's code, in ascending order. An engine drops a malformed section silently, so this
- * throws instead.
+ * The number of hints in a module's `metadata.code.branch_hint` section (0 without one). Validates the Wasm 3.0
+ * branch-hinting section across one or more functions: the single section must lie before the code section, function
+ * indices must be strictly ascending, hint values must be 0 (unlikely) or 1 (likely), and every offset must point to an
+ * `if` (0x04) or `br_if` (0x0d) in ascending order within that function's body. An engine drops a malformed section
+ * silently, so this throws instead.
  */
 export function branchHints(bytes) {
   let at = 8;
@@ -140,41 +141,68 @@ export function branchHints(bytes) {
     } while (byte & 0x80);
     return value;
   };
-  let hints, code = false;
+  let hintsByFunc = null, totalHints = 0, code = false;
   while (at < bytes.length) {
     const id = bytes[at++], size = uleb(), end = at + size;
     if (id === 0) {
       const nameLength = uleb();
       if (decoder.decode(bytes.subarray(at, at + nameLength)) === "metadata.code.branch_hint") {
         at += nameLength;
-        if (hints || code) throw new Error("a second branch hint section, or one behind the code section");
-        if (uleb() !== 1 || uleb() !== 0) throw new Error("branch hints for functions other than function 0");
-        hints = Array.from({ length: uleb() }, () => {
-          const offset = uleb();
-          if (uleb() !== 1 || bytes[at++] !== 0) throw new Error(`the branch hint at ${offset} is not "unlikely"`);
-          return offset;
-        });
-        if (hints.length === 0 || at !== end) throw new Error("branch hint section is empty or of the wrong size");
+        if (hintsByFunc || code) throw new Error("a second branch hint section, or one behind the code section");
+        const fnCount = uleb();
+        if (fnCount === 0) throw new Error("branch hint section has zero functions");
+        hintsByFunc = new Map();
+        let prevFn = -1;
+        for (let i = 0; i < fnCount; i++) {
+          const fnIdx = uleb();
+          if (fnIdx <= prevFn) throw new Error(`branch hint function index ${fnIdx} is out of order`);
+          prevFn = fnIdx;
+          const count = uleb();
+          if (count === 0) throw new Error(`branch hint entry for function ${fnIdx} is empty`);
+          const list = Array.from({ length: count }, () => {
+            const offset = uleb();
+            const len = uleb();
+            const val = bytes[at++];
+            if (len !== 1 || (val !== 0 && val !== 1))
+              throw new Error(`the branch hint at func ${fnIdx}:${offset} is not 0 (unlikely) or 1 (likely)`);
+            return offset;
+          });
+          hintsByFunc.set(fnIdx, list);
+          totalHints += list.length;
+        }
+        if (totalHints === 0 || at !== end) throw new Error("branch hint section is empty or of the wrong size");
       }
     } else if (id === 10) {
       code = true;
-      uleb(); // the number of functions
-      const bodySize = uleb(), body = at; // hint offsets count from function 0's locals
-      for (let groups = uleb(); groups > 0; groups--) {
-        uleb(); // locals of one type
-        at++;
+      const numFuncs = uleb();
+      if (hintsByFunc) {
+        for (const fnIdx of hintsByFunc.keys()) {
+          if (fnIdx >= numFuncs) throw new Error(`branch hint function index ${fnIdx} out of bounds (${numFuncs})`);
+        }
       }
-      let last = at - body - 1;
-      for (const offset of hints ?? []) {
-        if (offset <= last || offset >= bodySize || bytes[body + offset] !== 0x04)
-          throw new Error(`the branch hint at ${offset} is out of order or not at an if`);
-        last = offset;
+      for (let fnIdx = 0; fnIdx < numFuncs; fnIdx++) {
+        const bodySize = uleb(), body = at, bodyEnd = at + bodySize;
+        const list = hintsByFunc?.get(fnIdx);
+        if (list) {
+          for (let groups = uleb(); groups > 0; groups--) {
+            uleb(); // locals of one type
+            at++;
+          }
+          let last = at - body - 1;
+          for (const offset of list) {
+            const op = bytes[body + offset];
+            if (offset <= last || offset >= bodySize || (op !== 0x04 && op !== 0x0d))
+              throw new Error(`the branch hint at func ${fnIdx}:${offset} is out of order or not at an if/br_if`);
+            last = offset;
+          }
+        }
+        at = bodyEnd;
       }
     }
     at = end;
   }
-  if (hints && !code) throw new Error("branch hint section without a code section");
-  return hints?.length ?? 0;
+  if (hintsByFunc && !code) throw new Error("branch hint section without a code section");
+  return totalHints;
 }
 
 const FMA_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 15, 2, 0x60, 3, 0x7c, 0x7c, 0x7c, 1, 0x7c, 0x60, 3, 0x7d, 0x7d, 0x7d, 1, 0x7d,

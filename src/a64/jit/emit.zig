@@ -137,6 +137,14 @@ pub const EmitExt = struct {
     fp_calls: bool = false,
     /// True if compiling a single-block self-loop module (`beginModule`).
     is_self_loop: bool = false,
+    /// Block currently being compiled (single-block module; set by `beginModule`).
+    cur_block: ?*const Block = null,
+    /// Single-block IR pre-plan cached in `e.x.ir` by `locals()` for `emitBody()`.
+    ir_cached: bool = false,
+    ir_cached_first_write: u16 = ir_mod.no_val,
+    ir_cached_ops_len: u16 = 0,
+    /// Current v2 cluster index being declared by `locals()` (incremented per cluster).
+    v2_cluster: u8 = 0,
     /// Bitmask of V0..V31 stored as unboxed native `f64` locals instead of `v128`
     /// (`computeScalarD`: only touched by scalar double ops / LDR D / STR D).
     d_only: u32 = 0,
@@ -231,6 +239,10 @@ pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bo
 
 /// A load into XZR (`generic` in the tier, ops.xzrLoad) as its load kind,
 /// whose write to XZR mem.zig drops.
+pub fn xzrLoadOp(o: Op) ?Op {
+    return xzrLoad(o);
+}
+
 fn xzrLoad(o: Op) ?Op {
     const l = O.xzrLoad(@truncate(o.aux()), o.imm) orelse return null;
     return if (mem.supported(l)) l else null;
@@ -379,6 +391,9 @@ pub fn blockUse(o: []const Op) Use {
 
 pub fn beginModule(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*const jc.Region) void {
     const all = ops(cpu, b);
+    e.x.cur_block = b;
+    e.x.ir_cached = false;
+    e.x.v2_cluster = 0;
     e.x.is_self_loop = rg == null and all.len > 0 and branch.selfLoop(all[all.len - 1], b);
     e.x.d_only = computeScalarD(e, cpu, b, rg);
     e.x.dw_written = 0;
@@ -601,6 +616,7 @@ pub fn emitFpFailTramp(e: *Emit) void {
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
     e.x.member = o;
+    e.x.ir_cached = false;
     e.x.scalar_end = 0;
     e.x.stale = false; // a member is entered with its locals current
     e.x.dw_written = 0;
@@ -640,40 +656,174 @@ pub fn helperCount(e: *Emit, use: Use) u32 {
     return 0;
 }
 
+/// Scan the function's ops to compute exact scratch & IR local demand before
+/// emitting the Wasm locals header (`locals`).
+const Demand = struct {
+    has_self_loop: bool = false,
+    has_mem: bool = false,
+    n_mem: u8 = 0,
+    n_t: u8 = 0,
+    need_alu: bool = false,
+    need_u: bool = false,
+    need_w: bool = false,
+    n_q: u8 = 0,
+    n_irf64: u8 = 0,
+};
+
+fn scanMemberDemand(e: *Emit, slice: []const Op, dem: *Demand) void {
+    var mem_ops: u16 = 0;
+    for (slice) |o| {
+        switch (family(o.h)) {
+            .mem => {
+                dem.has_mem = true;
+                mem_ops += 1;
+            },
+            .alu => {
+                if (o.h == .adc and (o.g & 2) != 0) {
+                    dem.n_t = @max(dem.n_t, 5);
+                    dem.need_alu = true;
+                } else if (usage(o).flags_write) {
+                    dem.n_t = @max(dem.n_t, 1);
+                }
+            },
+            .bits => {
+                switch (o.h) {
+                    .umulh, .smulh => dem.n_t = @max(dem.n_t, if (e.wide_mul) @as(u8, 1) else 7),
+                    .udiv, .sdiv, .rev1 => dem.n_t = @max(dem.n_t, 1),
+                    else => {},
+                }
+            },
+            .branch => {},
+            .none => {
+                if (gen.decode(o.aux())) |f| {
+                    switch (f.kind) {
+                        .to_x, .from_x, .ins64, .movi, .fmov1, .fimm, .mrs_fp, .mrs_k, .mrs_nzcv, .svc => {},
+                        .logic, .dup => if (!e.simd) {
+                            dem.n_t = @max(dem.n_t, 2);
+                        },
+                        .fcsel => {},
+                        .farith, .fsqrt => {
+                            dem.n_t = 8;
+                            if (e.simd) {
+                                dem.n_q = @max(dem.n_q, 1);
+                                if (f.h == 1 and cm.isDOnly(e, f.d)) dem.n_irf64 = @max(dem.n_irf64, 1);
+                            }
+                        },
+                        .fmadd => {
+                            dem.n_t = 8;
+                            dem.need_u = true;
+                            if (e.simd) {
+                                dem.n_q = @max(dem.n_q, 1);
+                                if (f.h == 1 and cm.isDOnly(e, f.d)) dem.n_irf64 = @max(dem.n_irf64, 1);
+                            }
+                        },
+                        .fcvt, .fminmax => {
+                            dem.n_t = 8;
+                            dem.need_u = true;
+                        },
+                        else => {
+                            dem.n_t = 8;
+                        },
+                    }
+                } else if (atomic.decode(o.aux())) |a| {
+                    if (atomic.enabled(e, a)) {
+                        dem.n_t = @max(dem.n_t, 5);
+                    } else if (e.table) {
+                        dem.n_t = @max(dem.n_t, 1);
+                    }
+                } else if (xzrLoad(o) != null) {
+                    dem.has_mem = true;
+                    mem_ops += 1;
+                } else if (vec.decode(o.aux())) |v| {
+                    if (vec.enabled(e, v)) {
+                        dem.n_t = 8;
+                        dem.need_u = true;
+                        dem.need_w = true;
+                        dem.n_q = cm.n_q;
+                    } else if (e.table) {
+                        dem.n_t = @max(dem.n_t, 1);
+                    }
+                } else if (crc.decode(o.aux())) |x| {
+                    if (crc.enabled(e, x) or e.table) dem.n_t = @max(dem.n_t, 1);
+                } else if (e.table) {
+                    dem.n_t = @max(dem.n_t, 1);
+                }
+            },
+        }
+    }
+    if (mem_ops > 0) {
+        dem.n_mem = @max(dem.n_mem, @as(u8, @intCast(@min(mem_ops, cm.n_mem))));
+    }
+}
+
 /// Build dense typed Wasm local declarations for the current function body
-/// (`locals.zig`), declaring only live X/V registers and needed type groups.
+/// (`locals.zig`), declaring only live X/V registers and exact demanded scratch/IR locals.
 pub fn locals(e: *Emit, region: bool) void {
     const use = e.use.?.*;
-    var has_self_loop = false;
+    var dem: Demand = .{};
+    var ir_dem: lower.IrDemand = .{};
+
     if (e.rg) |rg| {
-        if (!e.v2) {
-            const c_cpu = rg.cpu;
-            for (0..rg.n) |m| {
-                const blk = rg.block(m);
-                const all = ops(c_cpu, blk);
-                if (all.len > 0 and branch.selfLoop(all[all.len - 1], blk)) {
-                    has_self_loop = true;
-                    break;
-                }
+        const c_cpu = rg.cpu;
+        const cl_filter: ?u8 = if (e.v2) blk: {
+            const cl = e.x.v2_cluster;
+            e.x.v2_cluster += 1;
+            break :blk cl;
+        } else null;
+        for (0..rg.n) |m| {
+            if (cl_filter) |cl| if (rg.cl[m] != cl) continue;
+            const blk = rg.block(m);
+            const all = ops(c_cpu, blk);
+            var u: usize = 0;
+            while (u < all.len and supported(all[u])) u += 1;
+            if (u == all.len and branch.selfLoop(all[all.len - 1], blk)) {
+                dem.has_self_loop = true;
             }
+            scanMemberDemand(e, all[0..u], &dem);
         }
+        ir_dem = lower.planRegion(e, rg, cl_filter);
     } else {
-        has_self_loop = e.x.is_self_loop;
+        const blk = e.x.cur_block.?;
+        const all = ops(e.cpu(), blk);
+        const full = e.x.member.len == all.len;
+        dem.has_self_loop = full and e.x.is_self_loop;
+        scanMemberDemand(e, e.x.member, &dem);
+        ir_dem = lower.planSingle(e, blk, e.x.member, dem.has_self_loop, full);
     }
-    const n_ir64: u8 = if (e.fast_jit) 8 else cm.n_ir64;
-    const n_ir32: u8 = if (e.fast_jit) 8 else cm.n_ir32;
+
+    if (ir_dem.fallback) {
+        dem.n_t = @max(dem.n_t, 5);
+        dem.need_alu = true;
+    }
+    if (dem.has_self_loop and e.simd and dem.has_mem) {
+        dem.n_t = @max(dem.n_t, 2);
+    }
+    const need_flags = use.flags_read or use.flags_write;
+    const need_alu = need_flags and (dem.need_alu or (use.flags_write and (dem.has_self_loop or region or dem.has_mem)));
+    const need_iv = e.simd and dem.has_self_loop and dem.has_mem;
+    const need_hoist = dem.has_mem and ((!e.v2 and region) or dem.has_self_loop);
+
     e.x.lm.build(use, .{
         .mem32 = e.mem32,
         .simd = e.simd,
-        .need_flags = use.flags_read or use.flags_write,
+        .need_region = region or e.chain,
+        .need_flags = need_flags,
+        .need_alu = need_alu,
         .need_tpidr = use.tpidr_read or use.tpidr_write,
-        .has_self_loop = has_self_loop,
-        .need_hoist = region or has_self_loop,
+        .has_self_loop = dem.has_self_loop,
+        .need_iv = need_iv,
+        .need_hoist = need_hoist,
+        .n_t = dem.n_t,
+        .n_mem = dem.n_mem,
+        .need_u = dem.need_u,
+        .need_w = dem.need_w,
+        .n_q = dem.n_q,
         .fp_level = e.x.fp_level,
         .fp_has_vec = e.x.fp_has_vec,
         .d_only = e.x.d_only,
-        .n_ir64 = n_ir64,
-        .n_ir32 = n_ir32,
+        .n_ir64 = ir_dem.n64,
+        .n_ir32 = ir_dem.n32,
+        .n_irf64 = dem.n_irf64,
     });
     e.x.lm.emitDecl(e);
 }

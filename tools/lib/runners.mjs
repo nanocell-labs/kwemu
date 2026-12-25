@@ -121,6 +121,28 @@ function buildRecord(raw) {
   };
 }
 
+/** Named Phase 2 Wasmtime backend presets -> { wtBackend, presetFlags, isAotCold, isAotWarm }. */
+export const WASMTIME_PRESETS = {
+  "wasmtime-winch": { wtBackend: "winch", presetFlags: [] },
+  "wasmtime-winch-chain": { wtBackend: "winch", presetFlags: ["--chain"] },
+  "wasmtime-winch-mem32": { wtBackend: "winch", presetFlags: ["--mem32"] },
+  "wasmtime-cranelift": { wtBackend: "cranelift", presetFlags: [] },
+  "wasmtime-cranelift-chain": { wtBackend: "cranelift", presetFlags: ["--chain"] },
+  "wasmtime-cranelift-v2": { wtBackend: "cranelift", presetFlags: ["--v2", "--chain"] },
+  "wasmtime-cranelift-mem32": { wtBackend: "cranelift", presetFlags: ["--mem32"] },
+  "wasmtime-cranelift-fast": { wtBackend: "cranelift", presetFlags: ["--opt-level", "speed_and_size"] },
+  "wasmtime-cranelift-optnone": { wtBackend: "cranelift", presetFlags: ["--opt-level", "none"] },
+  "wasmtime-aot": { wtBackend: "aot", presetFlags: [] },
+  "wasmtime-aot-cold": { wtBackend: "aot", presetFlags: [], isAotCold: true },
+  "wasmtime-aot-warm": { wtBackend: "aot", presetFlags: [], isAotWarm: true },
+  "wasmtime-aot-chain-cold": { wtBackend: "aot", presetFlags: ["--chain"], isAotCold: true },
+  "wasmtime-aot-chain-warm": { wtBackend: "aot", presetFlags: ["--chain"], isAotWarm: true },
+  "wasmtime-aot-mem32-cold": { wtBackend: "aot", presetFlags: ["--mem32"], isAotCold: true },
+  "wasmtime-aot-mem32-warm": { wtBackend: "aot", presetFlags: ["--mem32"], isAotWarm: true },
+  "wasmtime-aot-winch-compat-cold": { wtBackend: "aot", presetFlags: ["--aot-profile", "winch-compat"], isAotCold: true },
+  "wasmtime-aot-winch-compat-warm": { wtBackend: "aot", presetFlags: ["--aot-profile", "winch-compat"], isAotWarm: true },
+};
+
 /** Check which backends are currently built and available on disk. */
 export function detectAvailableBackends(paths = DEFAULT_PATHS) {
   const avail = {};
@@ -131,11 +153,9 @@ export function detectAvailableBackends(paths = DEFAULT_PATHS) {
   avail.native = hasNative;
   avail.lockstep = hasNative;
   avail["node-v8"] = hasJitWasm;
-  avail["wasmtime-winch"] = hasWasmtime && hasJitWasm;
-  avail["wasmtime-cranelift"] = hasWasmtime && hasJitWasm;
-  avail["wasmtime-aot"] = hasWasmtime && hasJitWasm;
-  avail["wasmtime-aot-cold"] = hasWasmtime && hasJitWasm;
-  avail["wasmtime-aot-warm"] = hasWasmtime && hasJitWasm;
+  for (const name of Object.keys(WASMTIME_PRESETS)) {
+    avail[name] = hasWasmtime && hasJitWasm;
+  }
   return avail;
 }
 
@@ -221,22 +241,12 @@ export async function runBackend({
     return parseJsonRunnerResult(backend, r, timeoutMs);
   }
 
-  if (
-    backend === "wasmtime-winch" ||
-    backend === "wasmtime-cranelift" ||
-    backend === "wasmtime-aot" ||
-    backend === "wasmtime-aot-cold" ||
-    backend === "wasmtime-aot-warm"
-  ) {
-    const wtBackend =
-      backend === "wasmtime-winch"
-        ? "winch"
-        : backend === "wasmtime-cranelift"
-          ? "cranelift"
-          : "aot";
+  const preset = WASMTIME_PRESETS[backend];
+  if (preset) {
+    const wtBackend = preset.wtBackend;
 
     let cacheDir = aotCacheDir;
-    if (backend === "wasmtime-aot-cold" && cacheDir) {
+    if (preset.isAotCold && cacheDir) {
       rmSync(cacheDir, { recursive: true, force: true });
       mkdirSync(cacheDir, { recursive: true });
     } else if (cacheDir) {
@@ -251,6 +261,7 @@ export async function runBackend({
       paths.jitWasm,
       "--json",
       "--quiet-guest",
+      ...preset.presetFlags,
     ];
     if (cacheDir && wtBackend === "aot") cmdArgs.push("--aot-cache", cacheDir);
     if (dumpJitDir) cmdArgs.push("--dump-jit", dumpJitDir);

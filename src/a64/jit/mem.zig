@@ -381,6 +381,7 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             e.k64(bit);
             e.op(W.i64_and);
             e.op(W.i64_eqz);
+            e.hintUnlikely();
             e.open(W.@"if", W.void_t);
             if (h.is_const) {
                 e.k64(@bitCast(h.min_off));
@@ -1432,6 +1433,7 @@ pub fn loopHead(e: *Emit, b: *const kwemu.Block) void {
     e.get(l_iv_cnt);
     e.k64(2);
     e.op(W.i64_lt_u);
+    e.hintUnlikely();
     e.open(W.@"if", W.void_t);
     e.k64(1 << 40);
     e.set(l_min);

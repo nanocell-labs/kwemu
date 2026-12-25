@@ -56,6 +56,15 @@ const flush_range_max = 256;
 /// from the array length.
 const dtlb_bits = 14;
 pub const dtlb_n = 1 << dtlb_bits;
+
+/// Direct-mapped data-TLB index for virtual page `vpn` (`va >> page_shift`).
+/// Folding `(vpn >> 15) << 8` maps VA bits 27..32 onto index bits 8..13
+/// (separating stack near `0x3f_ffff_0000` and mmap near `0x3e_ffff_0000` by
+/// 8,192 slots = 32 MiB) while staying a bijection within any 64 MiB range and
+/// keeping addresses `dtlb_n * 4096` apart below 128 MiB in the same set.
+pub inline fn dtlbIdx(vpn: u64) usize {
+    return @intCast((vpn ^ ((vpn >> 15) << 8)) & (dtlb_n - 1));
+}
 /// The data-TLB fills since the last `flushAll` are logged (`DLog`), up to
 /// this many. While the log has not overflowed, every valid data-TLB entry
 /// is one of the logged ones, so `flushAll` (every context switch) visits
@@ -610,7 +619,7 @@ pub const Cpu = extern struct {
         var xhit = false;
         while (true) : (vpn += 1) {
             const i: usize = @intCast(vpn & (tlb_n - 1));
-            const d: usize = @intCast(vpn & (dtlb_n - 1));
+            const d: usize = dtlbIdx(vpn);
             if (self.priv.tlb_r[d].tag == vpn) self.priv.tlb_r[d].tag = invalid_tag;
             if (self.priv.tlb_w[d].tag & ~code_flag == vpn) {
                 self.rmapUnlink(d);
@@ -678,7 +687,7 @@ pub const Cpu = extern struct {
         const vpn = va >> page_shift;
         const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
         for (x) |e| if (e.tag == vpn) return (vpn << page_shift) +% e.add;
-        const r = self.priv.tlb_r[@intCast(vpn & (dtlb_n - 1))];
+        const r = self.priv.tlb_r[dtlbIdx(vpn)];
         if (r.tag == vpn) return (vpn << page_shift) +% r.add;
         if (va >> 48 != 0) return null;
         var table = self.pgd;
@@ -698,14 +707,14 @@ pub const Cpu = extern struct {
     /// Host address of `va` if the read TLB maps all `len` bytes from it
     /// within one page (else null: take the per-access path).
     pub inline fn readFast(self: *Cpu, va: u64, comptime len: u64) ?u64 {
-        const e = &self.priv.tlb_r[@intCast((va >> page_shift) & (dtlb_n - 1))];
+        const e = &self.priv.tlb_r[dtlbIdx(va >> page_shift)];
         return if (e.tag == (va +% (len - 1)) >> page_shift) va +% e.add else null;
     }
     /// Host address of `va` if the write TLB maps all `len` bytes from it
     /// within one page and the page holds no decoded code (else null: take
     /// the per-access path, which tracks stores into code).
     pub inline fn writeFast(self: *Cpu, va: u64, comptime len: u64) ?u64 {
-        const e = &self.priv.tlb_w[@intCast((va >> page_shift) & (dtlb_n - 1))];
+        const e = &self.priv.tlb_w[dtlbIdx(va >> page_shift)];
         return if (e.tag == (va +% (len - 1)) >> page_shift) va +% e.add else null;
     }
     pub inline fn hostRead(comptime T: type, addr: u64) T {
@@ -766,12 +775,12 @@ pub const Cpu = extern struct {
         const add = host -% (vpn << page_shift);
         switch (access) {
             .read => {
-                const d: u16 = @intCast(vpn & (dtlb_n - 1));
+                const d: u16 = @intCast(dtlbIdx(vpn));
                 self.priv.tlb_r[d] = .{ .tag = vpn, .add = add };
                 self.logFill(d);
             },
             .write => {
-                const d: u16 = @intCast(vpn & (dtlb_n - 1));
+                const d: u16 = @intCast(dtlbIdx(vpn));
                 if (self.priv.tlb_w[d].tag != invalid_tag) self.rmapUnlink(d);
                 self.priv.tlb_w[d] = .{ .tag = if (self.isMarked(host)) vpn | code_flag else vpn, .add = add };
                 self.rmapLink(d, host);
@@ -805,7 +814,7 @@ pub const Cpu = extern struct {
     /// Host address of `va` for a read (no straddle handling).
     inline fn readHost(self: *Cpu, va: u64) core.Error!u64 {
         const vpn = va >> page_shift;
-        const e = &self.priv.tlb_r[@intCast(vpn & (dtlb_n - 1))];
+        const e = &self.priv.tlb_r[dtlbIdx(vpn)];
         if (e.tag == vpn) return va +% e.add;
         return (try self.translate(va, .read)) + (va & page_mask);
     }
@@ -835,7 +844,7 @@ pub const Cpu = extern struct {
     /// page; handles stores into pages with decoded code.
     fn writeHost(self: *Cpu, va: u64, len: u64) core.Error!u64 {
         const vpn = va >> page_shift;
-        const i: usize = @intCast(vpn & (dtlb_n - 1));
+        const i: usize = dtlbIdx(vpn);
         const e = &self.priv.tlb_w[i];
         if (e.tag == vpn) return va +% e.add;
         if (e.tag != vpn | code_flag) _ = try self.translate(va, .write);
@@ -1317,7 +1326,7 @@ pub const Cpu = extern struct {
     // ---- memory interface used by the ISA's instructions ----------------------
 
     pub inline fn load(self: *Cpu, comptime T: type, va: u64) core.Error!T {
-        const e = &self.priv.tlb_r[@intCast((va >> page_shift) & (dtlb_n - 1))];
+        const e = &self.priv.tlb_r[dtlbIdx(va >> page_shift)];
         if (e.tag == (va +% (@sizeOf(T) - 1)) >> page_shift) return hostLoad(T, va +% e.add);
         return self.loadSlow(T, va);
     }
@@ -1389,7 +1398,7 @@ pub const Cpu = extern struct {
         }
         if (req & 0x100 != 0) {
             const vpn = va >> page_shift;
-            const e = &self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))];
+            const e = &self.priv.tlb_w[dtlbIdx(vpn)];
             if (e.tag != vpn) {
                 if (e.tag != vpn | code_flag) _ = self.translate(va, .write) catch return false;
                 if (e.tag != vpn) return false;
@@ -1400,7 +1409,7 @@ pub const Cpu = extern struct {
 
     /// Returns true if the store hit decoded code (the block must end).
     pub inline fn storeChk(self: *Cpu, comptime T: type, va: u64, v: T) core.Error!bool {
-        const e = &self.priv.tlb_w[@intCast((va >> page_shift) & (dtlb_n - 1))];
+        const e = &self.priv.tlb_w[dtlbIdx(va >> page_shift)];
         if (e.tag == (va +% (@sizeOf(T) - 1)) >> page_shift) {
             hostStore(T, va +% e.add, v);
             return false;
@@ -1454,7 +1463,7 @@ pub const Cpu = extern struct {
             .read => _ = try self.readHost(va),
             .write => {
                 const vpn = va >> page_shift;
-                if (self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))].tag & ~code_flag != vpn) _ = try self.translate(va, .write);
+                if (self.priv.tlb_w[dtlbIdx(vpn)].tag & ~code_flag != vpn) _ = try self.translate(va, .write);
             },
             .exec => _ = try self.execHost(va),
         }

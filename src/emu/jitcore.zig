@@ -80,7 +80,7 @@ pub const enabled = options.jit and builtin.cpu.arch == .wasm64;
 pub const npool_default: u32 = 1024;
 pub const npool_max = kwemu.Layout.of(kwemu.cpu_size_max).npool;
 /// 2-way set-associative transfer cache for chained inter-module exits (`chainOut`).
-pub const xfer_sets = 1024;
+pub const xfer_sets = 2048;
 pub const xfer_ways = 2;
 pub const xfer_n = xfer_sets * xfer_ways;
 const xfer_log_cap = 256;
@@ -169,7 +169,7 @@ pub const cap_fast_jit: u32 = 4096;
 /// Omit the `metadata.code.branch_hint` custom section from emitted modules.
 pub const cap_no_branch_hint: u32 = 8192;
 /// Modest region limit for `cap_fast_jit` single-pass backends.
-pub const fast_jit_max_members: u32 = 8;
+pub const fast_jit_max_members: u32 = 12;
 /// Exits that stay in compiled code (`chainOut`) cost little, so a region
 /// grows along them only after 2^chain_grow_shift times as many exits as
 /// along exits through `run` (each grow compiles the region again).
@@ -969,6 +969,8 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
         const info = boff | (@as(u64, b.ninsn) << 24) | (@as(u64, slot) << 32) | (tidx << 48);
         const xs = xferSet(b.pc);
         const set = &st.xfer[xs];
+        const epc = emptyXferPc(xs);
+        const was_empty = set[0].pc == epc and set[1].pc == epc;
         if (set[0].pc == b.pc) {
             set[0].info = info;
         } else {
@@ -977,12 +979,14 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
         }
         const vpn = b.pc >> 12;
         st.xfer_pages[@intCast((vpn >> 6) & 15)] |= @as(u64, 1) << @intCast(vpn & 63);
-        const n = st.xfer_log_n;
-        if (n < xfer_log_cap) {
-            st.xfer_log[n] = @intCast(xs);
-            st.xfer_log_n = n + 1;
-        } else {
-            st.xfer_log_n = xfer_log_cap + 1;
+        if (was_empty) {
+            const n = st.xfer_log_n;
+            if (n < xfer_log_cap) {
+                st.xfer_log[n] = @intCast(xs);
+                st.xfer_log_n = n + 1;
+            } else {
+                st.xfer_log_n = xfer_log_cap + 1;
+            }
         }
     }
     st.entries += 1;
@@ -1486,8 +1490,11 @@ pub const l_jl = 3;
 pub const priv_off = @offsetOf(Cpu, "priv");
 pub const tlb_r_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_r");
 pub const tlb_w_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_w");
-/// Data-TLB index mask applied to va >> 8: (entries - 1) * 16-byte entries.
-const dtlb_mask: u64 = (@typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_r")).array.len - 1) << 4;
+/// Data-TLB index mask applied to (va >> 8) ^ ((va >> 15) & dtlb_hi_mask): (entries - 1) * 16-byte entries.
+const dtlb_len = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_r")).array.len;
+const dtlb_mask: u64 = (dtlb_len - 1) << 4;
+/// Matches kwemu.dtlbIdx: ((vpn >> 15) << 8) << 4 == (va >> 15) & 0x3f000 (VA bits 27..32 -> index bits 8..13).
+const dtlb_hi_mask: u64 = dtlb_mask & ~@as(u64, 0xfff);
 
 const blocks_off = kwemu.Layout.blocks;
 const tlb_x_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_x");
@@ -1619,39 +1626,6 @@ inline fn memberSt(i: usize, m: usize) u32 {
     return compiled | (@as(u32, @intCast(m)) << member_shift) | @as(u32, @intCast(i));
 }
 
-/// Pool entry of an open region of b's page with room for another member
-/// whose live (home) members on that page are on b's host page; with
-/// chaining, one with a single live member or stale code in b's slot.
-fn findRegion(cpu: *Cpu, b: *const Block, limit: usize) ?usize {
-    const st = &cpu.priv.jit;
-    for (0..cpu.priv.lay.npool) |i| {
-        if (pool(cpu)[i].owner == 0 or pool(cpu)[i].page != b.pc >> 12) continue;
-        var n: usize = 0;
-        var live: usize = 0;
-        var same = true;
-        var stale = false;
-        for (pool(cpu)[i].members) |m| {
-            if (m == 0) continue;
-            n += 1;
-            const o = &cpu.blocks()[m - 1];
-            // b is not compiled: a member in its slot is stale code
-            stale = stale or o == b;
-            if (slotOf(o) != i + 1) continue;
-            live += 1;
-            if ((o.pc ^ b.pc) >> 12 == 0) same = same and o.host >> 12 == b.host >> 12;
-        }
-        // Chaining can enter an existing multi-block module while the
-        // newly hot block compiles separately. Avoid recompiling those
-        // live members unless the edges become hot enough to grow later,
-        // or the region holds stale code in b's slot (its members'
-        // transfers to b would fail the op check and leave to `run`,
-        // unchained, until an exit grow).
-        if (st.chain and live > 1 and !stale) continue;
-        if (same and live > 0 and n < limit) return i;
-    }
-    return null;
-}
-
 /// Whether block c is valid under the current exec-TLB fill of its page
 /// (what `lookup` checks).
 fn current(cpu: *Cpu, c: *const Block) bool {
@@ -1760,6 +1734,8 @@ pub fn Jit(comptime I: type) type {
             tail: bool = false,
             /// Shared `$fp_fail` trampoline block open at nest 2 (`emitModuleClosed`).
             fp_tramp: bool = false,
+            /// Nesting level of a single-block self-loop's `loop` block.
+            loop_nest: u32 = 0,
             /// cap_chain usable (State.chain): `chainOut` at every exit.
             chain: bool = false,
             /// Where the body of function 0 starts (its locals) while that
@@ -2053,13 +2029,34 @@ pub fn Jit(comptime I: type) type {
             /// skip it, and it is left out when the buffer has no room for it.
             /// Returns the number of bytes the code section moved by.
             fn hintSection(e: *Emit, code_at: usize) usize {
+                const ends = [1]u16{@intCast(e.nhints)};
+                return e.hintSectionMulti(code_at, &ends);
+            }
+            /// Multi-function variant of `hintSection` for both v1 (1 function)
+            /// and v2 (`1 + nc` functions). `ends[fi]` is `e.nhints` after
+            /// emitting function `fi`.
+            fn hintSectionMulti(e: *Emit, code_at: usize, ends: []const u16) usize {
                 const name = "metadata.code.branch_hint";
                 const n = e.nhints;
                 const room = buf_size - 2 * n;
                 if (e.no_branch_hint or n == 0 or e.pos > room) return 0;
-                // name, one function: index 0 and its hints (offset, size 1, value 0)
-                var payload: usize = 1 + name.len + 1 + 1 + ulebLen(n);
-                for (0..n) |i| payload += ulebLen(e.hint(i)) + 2;
+                var n_funcs: usize = 0;
+                var prev: usize = 0;
+                for (ends) |end_i| {
+                    if (end_i > prev) n_funcs += 1;
+                    prev = end_i;
+                }
+                if (n_funcs == 0) return 0;
+                var payload: usize = 1 + name.len + ulebLen(n_funcs);
+                prev = 0;
+                for (ends, 0..) |end_i, fi| {
+                    const cnt = @as(usize, end_i) - prev;
+                    if (cnt > 0) {
+                        payload += ulebLen(fi) + ulebLen(cnt);
+                        for (prev..end_i) |i| payload += ulebLen(e.hint(i)) + 2;
+                    }
+                    prev = end_i;
+                }
                 const len = 1 + ulebLen(payload) + payload;
                 if (e.pos + len > room) return 0;
                 std.mem.copyBackwards(u8, e.buf[code_at + len .. e.pos + len], e.buf[code_at..e.pos]);
@@ -2069,11 +2066,19 @@ pub fn Jit(comptime I: type) type {
                 e.uleb(payload);
                 e.op(name.len);
                 e.ops(name);
-                e.ops(&.{ 0x01, 0x00 });
-                e.uleb(n);
-                for (0..n) |i| {
-                    e.uleb(e.hint(i));
-                    e.ops(&.{ 0x01, 0x00 });
+                e.uleb(n_funcs);
+                prev = 0;
+                for (ends, 0..) |end_i, fi| {
+                    const cnt = @as(usize, end_i) - prev;
+                    if (cnt > 0) {
+                        e.uleb(fi);
+                        e.uleb(cnt);
+                        for (prev..end_i) |i| {
+                            e.uleb(e.hint(i));
+                            e.ops(&.{ 0x01, 0x00 });
+                        }
+                    }
+                    prev = end_i;
                 }
                 std.debug.assert(e.pos == code_at + len);
                 e.pos = end;
@@ -2093,9 +2098,15 @@ pub fn Jit(comptime I: type) type {
             fn tlbTag(e: *Emit, tlb_off: u64) void {
                 if (e.hasPtrs()) {
                     e.get(I.l_va);
+                    e.k64(8);
+                    e.op(W.i64_shr_u);
+                    e.get(I.l_va);
+                    e.k64(15);
+                    e.op(W.i64_shr_u);
+                    e.k64(dtlb_hi_mask);
+                    e.op(W.i64_and);
+                    e.op(W.i64_xor);
                     e.op(W.i32_wrap);
-                    e.k32(8);
-                    e.op(W.i32_shr_u);
                     e.k32(@intCast(dtlb_mask));
                     e.op(W.i32_and);
                     if (e.relocatable) {
@@ -2118,9 +2129,15 @@ pub fn Jit(comptime I: type) type {
                         e.op(W.i32_wrap);
                     }
                     e.get(I.l_va);
+                    e.k64(8);
+                    e.op(W.i64_shr_u);
+                    e.get(I.l_va);
+                    e.k64(15);
+                    e.op(W.i64_shr_u);
+                    e.k64(dtlb_hi_mask);
+                    e.op(W.i64_and);
+                    e.op(W.i64_xor);
                     e.op(W.i32_wrap);
-                    e.k32(8);
-                    e.op(W.i32_shr_u);
                     e.k32(@intCast(dtlb_mask));
                     e.op(W.i32_and);
                     if (add_cpu) e.op(W.i32_add);
@@ -2130,6 +2147,12 @@ pub fn Jit(comptime I: type) type {
                     e.get(I.l_va);
                     e.k64(8);
                     e.op(W.i64_shr_u);
+                    e.get(I.l_va);
+                    e.k64(15);
+                    e.op(W.i64_shr_u);
+                    e.k64(dtlb_hi_mask);
+                    e.op(W.i64_and);
+                    e.op(W.i64_xor);
                     e.k64(dtlb_mask);
                     e.op(W.i64_and);
                     if (add_cpu) e.op(W.i64_add);
@@ -2308,7 +2331,7 @@ pub fn Jit(comptime I: type) type {
                 e.site = 1;
                 if (@hasDecl(I, "syncHead")) I.syncHead(e) else I.sync(e);
                 e.op(W.br);
-                e.uleb(e.nest - (if (e.fp_tramp) @as(u32, 3) else 2)); // the loop
+                e.uleb(e.nest - e.loop_nest); // the loop
             }
 
             /// if (l_npc == member t's pc) toMember(t)
@@ -2500,11 +2523,11 @@ pub fn Jit(comptime I: type) type {
                 const lt = l_tg; // a region local of the core, free at the exit
                 const xfer_off = jit_off + @offsetOf(State, "xfer");
                 const xfer_mask: u64 = (xfer_sets - 1) << 5;
-                // done, but not code_syscall (`run` raises the event)
+                // done or side exit (not stop / syscall / handback)
                 e.get(I.l_code);
                 e.k64(code_done);
                 e.op(W.i64_sub);
-                e.k64(code_syscall - code_done);
+                e.k64(code_done_stop - code_done);
                 e.op(W.i64_lt_u);
                 e.open(W.@"if", W.void_t);
                 e.open(W.block, W.void_t); // leave: return to run
@@ -2515,10 +2538,10 @@ pub fn Jit(comptime I: type) type {
                     const xbase: u64 = if (e.relocatable) xfer_off else 0;
                     e.get(I.l_npc);
                     e.op(W.i32_wrap);
+                    e.tee(xe);
                     e.k32(3);
                     e.op(W.i32_shl);
-                    e.get(I.l_npc);
-                    e.op(W.i32_wrap);
+                    e.get(xe);
                     e.k32(8);
                     e.op(W.i32_shr_u);
                     e.op(W.i32_xor);
@@ -2547,6 +2570,7 @@ pub fn Jit(comptime I: type) type {
                     e.mem(W.i64_load, 3, xbase + 16);
                     e.get(I.l_npc);
                     e.op(W.i64_ne);
+                    e.hintUnlikely();
                     e.op(W.br_if);
                     e.uleb(1); // miss -> leave (return to run, populates xfer)
                     e.get(xe);
@@ -2586,6 +2610,7 @@ pub fn Jit(comptime I: type) type {
                     e.mem(W.i64_load, 3, xfer_off + 16);
                     e.get(I.l_npc);
                     e.op(W.i64_ne);
+                    e.hintUnlikely();
                     e.op(W.br_if);
                     e.uleb(1); // miss -> leave (return to run, populates xfer)
                     e.get(I.l_e);
@@ -2602,9 +2627,10 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_and);
                 e.set(I.l_va); // target ninsn
                 // Open regions count exit-growth hits on targets of another slot.
+                // Keep `l_cur` intact (used by `regionExit` if we fall through to `run`).
                 if (can_grow) {
                     const own = l_next;
-                    const h = l_cur;
+                    const h = l_g;
                     const hits_off = @offsetOf(Block, "jx") + @offsetOf(BlockState, "hits");
                     e.ptrCpu();
                     e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "cur_slot"));
@@ -2668,6 +2694,7 @@ pub fn Jit(comptime I: type) type {
                         e.op(W.i64_shl);
                     }
                     e.op(W.i64_ge_u);
+                    e.hintUnlikely();
                     e.op(W.br_if);
                     e.uleb(2); // leave
                     e.get(I.l_e);
@@ -2681,9 +2708,11 @@ pub fn Jit(comptime I: type) type {
                 e.get(l_jl);
                 e.get(I.l_va);
                 e.op(W.i64_lt_u);
+                e.hintUnlikely();
                 e.op(W.br_if);
                 e.uleb(0);
                 I.poll(e);
+                e.hintUnlikely();
                 e.op(W.br_if);
                 e.uleb(0);
                 // charge, cur, cur_slot, tail-call target table slot
@@ -3344,6 +3373,7 @@ pub fn Jit(comptime I: type) type {
                 if (self_loop) {
                     if (@hasDecl(I, "loopPreheader")) I.loopPreheader(e, b, all[0..u]);
                     e.open(W.loop, W.void_t);
+                    e.loop_nest = e.nest;
                     if (@hasDecl(I, "loopHead")) I.loopHead(e, b);
                 }
                 if (@hasDecl(I, "emitBody")) {
@@ -3366,13 +3396,13 @@ pub fn Jit(comptime I: type) type {
             }
             e.close();
 
-            // epilogue: write back, pc, return (jl << 8) | code
+            // epilogue: write back registers, chain if possible, else store pc/cur and return
             I.epilogue(e, use);
+            e.chainOut(if (rg == null) b.ninsn else null, can_grow);
             e.ptrX();
             e.get(I.l_npc);
             e.mem(W.i64_store, 3, 32 * 8);
             if (rg != null) regionExit(e);
-            e.chainOut(if (rg == null) b.ninsn else null, can_grow);
             e.get(l_jl);
             e.k64(8);
             e.op(W.i64_shl);
@@ -3410,19 +3440,24 @@ pub fn Jit(comptime I: type) type {
             const n = rg.n;
             // Edges and their transitive closure (n <= max_members bits).
             var reach: [max_members]u32 = undefined;
+            var direct: [max_members]u32 = undefined;
             for (0..n) |m| {
                 const b = rg.block(m);
                 var r: u32 = 0;
+                var d: u32 = 0;
                 const all = I.ops(cpu, b);
                 for (all) |o| {
                     if (!I.supported(o)) break;
                     const ed = I.clusterEdges(o, b);
                     if (ed.all) r |= (@as(u32, 1) << @intCast(n)) - 1;
                     for (ed.t) |t| if (t) |pc| if (rg.memberAt(pc)) |x| {
-                        r |= @as(u32, 1) << @intCast(x);
+                        const xb = @as(u32, 1) << @intCast(x);
+                        r |= xb;
+                        d |= xb;
                     };
                 }
                 reach[m] = r;
+                direct[m] = d;
             }
             for (0..n) |k| for (0..n) |i| {
                 if (reach[i] & (@as(u32, 1) << @intCast(k)) != 0) reach[i] |= reach[k];
@@ -3450,10 +3485,53 @@ pub fn Jit(comptime I: type) type {
                     nc += 1;
                 }
             }
+            // Coalesce small statically-connected DAG clusters up to 4 members
+            // each: eliminates hot cross-cluster register spill/reload transfers
+            // (`transferV2`) across straight-line/if-diamond blocks while keeping
+            // cluster functions small enough for fast parallel Cranelift regalloc.
+            const v2_cluster_max: u8 = 4;
+            while (nc > 1) {
+                var merged = false;
+                outer: for (0..n) |m| {
+                    const ca = rg.cl[m];
+                    if (size[ca] >= v2_cluster_max) continue;
+                    var dm = direct[m];
+                    while (dm != 0) {
+                        const x: usize = @ctz(dm);
+                        dm &= dm - 1;
+                        const cb = rg.cl[x];
+                        if (cb == ca or size[ca] + size[cb] > v2_cluster_max) continue;
+                        const keep: u8 = @min(ca, cb);
+                        const drop_c: u8 = @max(ca, cb);
+                        size[keep] += size[drop_c];
+                        for (0..n) |j| {
+                            if (rg.cl[j] == drop_c) {
+                                rg.cl[j] = keep;
+                            } else if (rg.cl[j] > drop_c) {
+                                rg.cl[j] -= 1;
+                            }
+                        }
+                        var ci: usize = drop_c;
+                        while (ci + 1 < nc) : (ci += 1) size[ci] = size[ci + 1];
+                        nc -= 1;
+                        merged = true;
+                        break :outer;
+                    }
+                }
+                if (!merged) break;
+            }
             if (nc == 1) return null;
+            // Recompute per-cluster positions in RPO member order.
+            var next_pos: [max_members]u8 = @splat(0);
+            for (0..n) |m| {
+                const c = rg.cl[m];
+                rg.pos[m] = next_pos[c];
+                next_pos[c] += 1;
+            }
 
             const e = newEmit(cpu, rg);
             if (@hasDecl(I, "beginModule")) I.beginModule(e, cpu, rg.block(0), rg);
+            if (@hasDecl(I, "fpBegin")) I.fpBegin(e, cpu, rg.block(0), rg);
             e.v2 = true;
 
             e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
@@ -3481,17 +3559,21 @@ pub fn Jit(comptime I: type) type {
             // without tail calls: global 0, the nesting depth of cluster calls
             if (!e.tail) e.ops(&.{ 0x06, 0x06, 0x01, 0x7f, 0x01, W.i32_const, 0x00, W.end });
             e.ops(&.{ 0x07, 0x05, 0x01, 0x01, 'f', 0x00, 0x00 });
+            const code_at = e.pos;
             e.op(0x0a);
             const code_sec = e.reserve();
             e.uleb(1 + @as(u64, nc));
+            var fn_hint_end: [max_members + 1]u16 = @splat(0);
 
             // f: the cpu == 0 call (kw_host_jit_compile) calls every cluster
             // the same way, so a lazy engine compiles all of them there.
             {
                 const body = e.reserve();
+                e.body = e.pos;
                 e.op(0x00); // no locals
                 e.get(l_cpu);
                 e.op(W.i64_eqz);
+                e.hintUnlikely();
                 e.open(W.@"if", W.void_t);
                 for (0..nc) |c| {
                     for (0..4) |_| e.k64(0);
@@ -3539,6 +3621,8 @@ pub fn Jit(comptime I: type) type {
                 }
                 e.op(W.end);
                 e.patch(body);
+                fn_hint_end[0] = @intCast(e.nhints);
+                e.body = 0;
             }
 
             var list: [max_members]u8 = undefined;
@@ -3558,10 +3642,12 @@ pub fn Jit(comptime I: type) type {
                 e.top = 0;
                 e.nest = 0;
                 const body = e.reserve();
+                e.body = e.pos;
                 e.use = &use;
                 I.locals(e, true);
                 e.get(l_cpu);
                 e.op(W.i64_eqz);
+                e.hintUnlikely();
                 e.open(W.@"if", W.void_t);
                 e.k64(0);
                 e.op(W.@"return");
@@ -3602,15 +3688,26 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_and);
                 e.set(l_jl);
                 I.prologue(e, use);
-                e.open(W.block, W.void_t); // exit
+                const has_fp_tramp = @hasDecl(I, "hasFpTramp") and I.hasFpTramp(e);
+                e.open(W.block, W.void_t); // exit (nest == 1)
+                if (has_fp_tramp) {
+                    e.open(W.block, W.void_t); // shared fp_fail_value trampoline (nest == 2)
+                    e.fp_tramp = true;
+                }
                 emitMembersOf(e, cpu, rg, list[0..k]);
+                if (has_fp_tramp) {
+                    e.brExit();
+                    e.close();
+                    e.fp_tramp = false;
+                    if (@hasDecl(I, "emitFpFailTramp")) I.emitFpFailTramp(e);
+                }
                 e.close();
                 I.epilogue(e, use);
+                e.chainOut(null, !closed);
                 e.ptrX();
                 e.get(I.l_npc);
                 e.mem(W.i64_store, 3, 32 * 8);
                 regionExit(e);
-                e.chainOut(null, !closed);
                 e.get(l_jl);
                 e.k64(8);
                 e.op(W.i64_shl);
@@ -3619,9 +3716,15 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.end);
                 I.emitHelpers(e); // patches this function's local counts
                 e.patch(body);
+                fn_hint_end[1 + c] = @intCast(e.nhints);
+                e.body = 0;
             }
             e.patch(code_sec);
             if (!e.ok) return error.Overflow;
+            const moved = e.hintSectionMulti(code_at, fn_hint_end[0 .. 1 + nc]);
+            for (rg.op_patch[0..rg.n]) |*at| {
+                at.* += moved;
+            }
             return e.pos;
         }
 
@@ -3650,7 +3753,67 @@ pub fn Jit(comptime I: type) type {
             return I.selfLoop(I.ops(cpu, b)[b.n - 1], b);
         }
 
-        /// Collect the region for b (see above).
+        /// Whether block `b` has a static control-flow edge (or non-RET indirect
+        /// jump) connecting it with any live home member of pool entry `i`.
+        fn regionConnects(cpu: *Cpu, i: usize, b: *const Block) bool {
+            const b_ops = I.ops(cpu, b);
+            for (b_ops) |op| {
+                if (I.clusterEdges(op, b).all) return true;
+            }
+            for (pool(cpu)[i].members) |m| {
+                if (m == 0) continue;
+                const o = &cpu.blocks()[m - 1];
+                if (slotOf(o) != i + 1) continue;
+                for (I.ops(cpu, o)) |op| {
+                    if (I.clusterEdges(op, o).all) return true;
+                    for (I.targets(op, o)) |t| if (t) |pc| {
+                        if (pc == b.pc) return true;
+                    };
+                }
+                for (b_ops) |op| {
+                    for (I.targets(op, b)) |t| if (t) |pc| {
+                        if (pc == o.pc) return true;
+                    };
+                }
+            }
+            return false;
+        }
+
+        /// Pool entry of an open region of b's page with room for another member
+        /// whose live (home) members on that page are on b's host page. Avoids
+        /// merging unrelated multi-block regions (which splits hot loops when
+        /// the combined region hits `limit` or overflows `buf_size`).
+        fn findRegion(cpu: *Cpu, b: *const Block, limit: usize) ?usize {
+            const st = &cpu.priv.jit;
+            for (0..cpu.priv.lay.npool) |i| {
+                if (pool(cpu)[i].owner == 0 or pool(cpu)[i].page != b.pc >> 12) continue;
+                var n: usize = 0;
+                var live: usize = 0;
+                var same = true;
+                var stale = false;
+                for (pool(cpu)[i].members) |m| {
+                    if (m == 0) continue;
+                    n += 1;
+                    const o = &cpu.blocks()[m - 1];
+                    stale = stale or o == b;
+                    if (slotOf(o) != i + 1) continue;
+                    live += 1;
+                    if ((o.pc ^ b.pc) >> 12 == 0) same = same and o.host >> 12 == b.host >> 12;
+                }
+                if (!same or live == 0 or n >= limit) continue;
+                if (live > 1 and !stale) {
+                    if (st.chain) continue;
+                    if (!regionConnects(cpu, i, b)) continue;
+                }
+                return i;
+            }
+            return null;
+        }
+
+        /// Collect the region for b (see above). Runs BFS from b first so b's
+        /// own hot loop / CFG always claims slots ahead of `pageWarm` and is
+        /// never dropped on buffer overflow; `pageWarm` runs afterwards to pull
+        /// warm jump-table targets on the same page.
         fn gatherRegion(cpu: *Cpu, b: *Block, rg: *Region) void {
             const st = &cpu.priv.jit;
             const limit = @min(st.region_max, max_members);
@@ -3664,7 +3827,6 @@ pub fn Jit(comptime I: type) type {
                 freeSlot(cpu, i, .grow);
                 st.grows += 1;
             }
-            pageWarm(cpu, b, rg, limit);
             var q: usize = 0;
             while (q < rg.n and rg.n < limit) : (q += 1) {
                 const m = rg.block(q);
@@ -3672,6 +3834,18 @@ pub fn Jit(comptime I: type) type {
                     for (I.targets(o, m)) |t| {
                         if (rg.n == limit) return;
                         if (t) |pc| if (candidate(cpu, b, pc)) |i| addMember(rg, i);
+                    }
+                }
+            }
+            if (rg.n < limit) {
+                pageWarm(cpu, b, rg, limit);
+                while (q < rg.n and rg.n < limit) : (q += 1) {
+                    const m = rg.block(q);
+                    for (I.ops(cpu, m)) |o| {
+                        for (I.targets(o, m)) |t| {
+                            if (rg.n == limit) return;
+                            if (t) |pc| if (candidate(cpu, b, pc)) |i| addMember(rg, i);
+                        }
                     }
                 }
             }

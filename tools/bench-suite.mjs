@@ -55,6 +55,7 @@ function parseCli(argv) {
     out: resolve(REPO_ROOT, "bench/baseline.json"),
     md: resolve(REPO_ROOT, "bench/baseline.md"),
     fromJson: null,
+    wasmtimeFlags: [],
     timeoutMs: 240_000,
     noFiles: false,
   };
@@ -64,7 +65,8 @@ function parseCli(argv) {
     if (a === "--manifest") {
       const list = argv[++i].split(",").map((s) => resolve(s.trim())).filter(Boolean);
       opts.manifests = [...(opts.manifests ?? []), ...list];
-    } else if (a === "--from-json") opts.fromJson = resolve(argv[++i]); else if (a === "--backends") opts.backends = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
+    } else if (a === "--from-json") opts.fromJson = resolve(argv[++i]);
+    else if (a === "--wasmtime-flags") opts.wasmtimeFlags.push(...argv[++i].split(/\s+/).filter(Boolean)); else if (a === "--backends") opts.backends = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
     else if (a === "--filter") opts.filter = argv[++i];
     else if (a === "--warmup") opts.warmup = Math.max(0, Number(argv[++i]));
     else if (a === "--rounds") opts.rounds = Math.max(1, Number(argv[++i]));
@@ -343,6 +345,7 @@ async function main() {
           args: tc.args,
           paths: DEFAULT_PATHS,
           aotCacheDir: warmCacheDir,
+          extraFlags: opts.wasmtimeFlags,
           timeoutMs: opts.timeoutMs,
         });
         if (!pre.ok || pre.exit_status !== tc.expected_status) {
@@ -378,13 +381,18 @@ async function main() {
       for (let w = 0; w < opts.warmup; w++) {
         for (const b of shuffled(backends, rng)) {
           const cacheDir =
-            b === "wasmtime-aot-cold" ? coldCacheDir : b === "wasmtime-aot-warm" ? warmCacheDir : null;
+            b.includes("aot") && b.endsWith("-cold")
+              ? coldCacheDir
+              : b.includes("aot") && b.endsWith("-warm")
+                ? warmCacheDir
+                : null;
           const rec = await runBackend({
             backend: b,
             elf: tc.elf,
             args: tc.args,
             paths: DEFAULT_PATHS,
             aotCacheDir: cacheDir,
+            extraFlags: b.startsWith("wasmtime-") ? opts.wasmtimeFlags : [],
             timeoutMs: opts.timeoutMs,
           });
           verifyRun(b, rec, `warmup-${w + 1}`);
@@ -399,13 +407,18 @@ async function main() {
         roundOrders.push(order);
         for (const b of order) {
           const cacheDir =
-            b === "wasmtime-aot-cold" ? coldCacheDir : b === "wasmtime-aot-warm" ? warmCacheDir : null;
+            b.includes("aot") && b.endsWith("-cold")
+              ? coldCacheDir
+              : b.includes("aot") && b.endsWith("-warm")
+                ? warmCacheDir
+                : null;
           const rec = await runBackend({
             backend: b,
             elf: tc.elf,
             args: tc.args,
             paths: DEFAULT_PATHS,
             aotCacheDir: cacheDir,
+            extraFlags: b.startsWith("wasmtime-") ? opts.wasmtimeFlags : [],
             timeoutMs: opts.timeoutMs,
           });
           verifyRun(b, rec, `round-${r + 1}`);

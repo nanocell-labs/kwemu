@@ -41,6 +41,7 @@ function parseCli(argv) {
     includeCore: true,
     includeCorpus: true,
     includeE2e: true,
+    wasmtimeFlags: [],
     timeoutMs: 180_000,
     useBenchArgs: false,
   };
@@ -50,7 +51,7 @@ function parseCli(argv) {
     if (a === "--manifest") {
       const list = argv[++i].split(",").map((s) => resolve(s.trim())).filter(Boolean);
       opts.manifests = [...(opts.manifests ?? []), ...list];
-    } else if (a === "--backends") opts.backends = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
+    } else if (a === "--wasmtime-flags") opts.wasmtimeFlags.push(...argv[++i].split(/\s+/).filter(Boolean)); else if (a === "--backends") opts.backends = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
     else if (a === "--filter") opts.filter = argv[++i];
     else if (a === "--parallel") opts.parallel = Math.max(1, Number(argv[++i]));
     else if (a === "--json") opts.json = resolve(argv[++i]);
@@ -269,6 +270,7 @@ async function main() {
           args: tc.args,
           paths: DEFAULT_PATHS,
           aotCacheDir: b.startsWith("wasmtime-aot") ? caseCacheDir : null,
+          extraFlags: b.startsWith("wasmtime-") ? opts.wasmtimeFlags : [],
           timeoutMs: opts.timeoutMs,
         });
 

@@ -3,13 +3,15 @@
 //! Harness loader and runners for guest ELFs (`kwh_buf` / `kwh_run`) and
 //! kwemu Wasm unit-test modules (`run_tests`).
 
+use crate::bg_aot::BgAotPool;
 use crate::caps::{
     CAP_CHAIN, CAP_EAGER, CAP_FAST_JIT, CAP_FMA, CAP_NO_BRANCH_HINT, CAP_RELOCATABLE, CAP_SIMD,
     CAP_TAIL, CAP_V2, CAP_WIDE_MUL, ProbedCaps,
 };
 use crate::engine::{
-    BackendKind, CompilerKind, OptLevelArg, atomic_write, build_engine, effective_compiler,
-    engine_fingerprint, lower_to_mem32,
+    AotProfileArg, BackendKind, CompilerKind, EngineTuning, InliningArg, OptLevelArg, RegallocArg,
+    atomic_write, build_engine, effective_compiler, engine_fingerprint, file_stat_key,
+    find_wasm_opt, lower_to_mem32,
 };
 use crate::jit_host::{HostState, JitConfig, JitStats, TimingStats, register_host_imports};
 use clap::ValueEnum;
@@ -36,7 +38,20 @@ pub enum JitModePreset {
 pub struct RunOptions {
     pub backend: BackendKind,
     pub aot_compiler: CompilerKind,
+    pub aot_profile: AotProfileArg,
     pub opt_level: OptLevelArg,
+    pub regalloc: RegallocArg,
+    pub inlining: InliningArg,
+    pub unwind_info: bool,
+    pub spectre_mitigations: bool,
+    pub pauth: bool,
+    pub bg_serialize: bool,
+    pub bg_threads: usize,
+    pub aot_wasm_opt: bool,
+    pub aot_wasm_opt_level: String,
+    pub winch_to_aot: Option<PathBuf>,
+    pub mmap_cache: bool,
+    pub adaptive_cost: bool,
     pub wasm_path: PathBuf,
     pub mem32: bool,
     pub wasm_opt: Option<PathBuf>,
@@ -45,7 +60,9 @@ pub struct RunOptions {
     pub jit_off: bool,
     pub eager: bool,
     pub v2: bool,
+    pub no_v2: bool,
     pub chain: bool,
+    pub no_chain: bool,
     pub relocatable: bool,
     pub fast_jit: bool,
     pub no_fast_jit: bool,
@@ -98,12 +115,21 @@ pub fn compute_caps(opts: &RunOptions, probed: &ProbedCaps, actual_mem32: bool) 
     }
     let compiler = effective_compiler(opts.backend, opts.aot_compiler);
     let is_winch = compiler == CompilerKind::Winch;
+    let winch_compat = opts.aot_profile == AotProfileArg::WinchCompat;
     let reloc = opts.relocatable
         || opts.backend == BackendKind::Aot
         || opts.aot_cache.is_some()
+        || opts.winch_to_aot.is_some()
         || opts.jit_mode == Some(JitModePreset::Relocatable);
 
-    let mut caps = probed.base_caps(actual_mem32, is_winch, reloc);
+    let mut caps = probed.base_caps(actual_mem32, is_winch || winch_compat, reloc);
+    if winch_compat {
+        // Match the exact capability mask Winch emits on aarch64 so `--backend aot
+        // --aot-profile winch-compat` achieves 100% cache hits on `.cwasm` files
+        // precompiled in the background by `--backend winch --winch-to-aot <dir>`.
+        caps &= !(CAP_FMA | CAP_TAIL | CAP_V2 | CAP_WIDE_MUL);
+        caps |= CAP_FAST_JIT | CAP_NO_BRANCH_HINT;
+    }
 
     // Preset modes
     if let Some(mode) = opts.jit_mode {
@@ -123,11 +149,17 @@ pub fn compute_caps(opts: &RunOptions, probed: &ProbedCaps, actual_mem32: bool) 
     if opts.eager {
         caps |= CAP_EAGER;
     }
-    if opts.v2 {
+    if opts.v2 && !winch_compat {
         caps |= CAP_V2;
+    }
+    if opts.no_v2 {
+        caps &= !CAP_V2;
     }
     if opts.chain {
         caps |= CAP_CHAIN;
+    }
+    if opts.no_chain {
+        caps &= !CAP_CHAIN;
     }
     if opts.relocatable {
         caps |= CAP_RELOCATABLE;
@@ -161,11 +193,13 @@ pub fn compute_caps(opts: &RunOptions, probed: &ProbedCaps, actual_mem32: bool) 
 }
 
 /// Load (compile or deserialize) the harness or unit-test module for the chosen backend.
+/// Also returns the harness Wasm bytes when loaded from disk (for optional
+/// background Cranelift precompilation during `--winch-to-aot`).
 fn load_harness_module(
     engine: &Engine,
     opts: &RunOptions,
     cache_subdir: Option<&Path>,
-) -> Result<(Module, bool, u64)> {
+) -> Result<(Module, bool, u64, Option<Vec<u8>>)> {
     let t0 = Instant::now();
 
     // Check if the input file is already a precompiled `.cwasm` (ELF container).
@@ -174,7 +208,35 @@ fn load_harness_module(
         let module = unsafe { Module::deserialize_file(engine, &opts.wasm_path) }
             .with_context(|| format!("failed to deserialize {}", opts.wasm_path.display()))?;
         let is_mem32 = module_is_mem32(&module);
-        return Ok((module, is_mem32, t0.elapsed().as_nanos() as u64));
+        return Ok((module, is_mem32, t0.elapsed().as_nanos() as u64, None));
+    }
+
+    // Fast AOT warm path: check precompiled harness `.cwasm` by file metadata key
+    // before reading or lowering the `.wasm` bytes.
+    if opts.backend == BackendKind::Aot {
+        if let Some(dir) = cache_subdir {
+            let mode = if opts.mem32 { "m32" } else { "m64" };
+            let key = file_stat_key(&opts.wasm_path)?;
+            let cwasm_path = dir.join(format!("harness-{mode}-{key}.cwasm"));
+            // SAFETY: Produced by this exact engine fingerprint via precompile_module + atomic_write.
+            if let Ok(m) = unsafe { Module::deserialize_file(engine, &cwasm_path) } {
+                let is_mem32 = module_is_mem32(&m);
+                return Ok((m, is_mem32, t0.elapsed().as_nanos() as u64, None));
+            }
+
+            let wasm_bytes = if opts.mem32 {
+                lower_to_mem32(&opts.wasm_path, opts.wasm_opt.as_deref())?
+            } else {
+                std::fs::read(&opts.wasm_path)
+                    .with_context(|| format!("failed to read {}", opts.wasm_path.display()))?
+            };
+            let cwasm = engine.precompile_module(&wasm_bytes)?;
+            atomic_write(&cwasm_path, &cwasm)?;
+            // SAFETY: Just produced by `engine.precompile_module`.
+            let module = unsafe { Module::deserialize(engine, &cwasm) }?;
+            let is_mem32 = module_is_mem32(&module);
+            return Ok((module, is_mem32, t0.elapsed().as_nanos() as u64, None));
+        }
     }
 
     // Obtain Wasm bytes (lowered to memory32 if requested).
@@ -186,37 +248,21 @@ fn load_harness_module(
     };
 
     let module = if opts.backend == BackendKind::Aot {
-        if let Some(dir) = cache_subdir {
-            let hash = hex::encode(Sha256::digest(&wasm_bytes));
-            let cwasm_path = dir.join(format!("harness-{hash}.cwasm"));
-            if cwasm_path.exists() {
-                // SAFETY: Produced by this exact engine fingerprint via precompile_module + atomic_write.
-                match unsafe { Module::deserialize_file(engine, &cwasm_path) } {
-                    Ok(m) => m,
-                    Err(_) => {
-                        let cwasm = engine.precompile_module(&wasm_bytes)?;
-                        atomic_write(&cwasm_path, &cwasm)?;
-                        unsafe { Module::deserialize(engine, &cwasm) }?
-                    }
-                }
-            } else {
-                let cwasm = engine.precompile_module(&wasm_bytes)?;
-                atomic_write(&cwasm_path, &cwasm)?;
-                // SAFETY: Just produced by `engine.precompile_module`.
-                unsafe { Module::deserialize(engine, &cwasm) }?
-            }
-        } else {
-            let cwasm = engine.precompile_module(&wasm_bytes)?;
-            // SAFETY: Just produced by `engine.precompile_module`.
-            unsafe { Module::deserialize(engine, &cwasm) }?
-        }
+        let cwasm = engine.precompile_module(&wasm_bytes)?;
+        // SAFETY: Just produced by `engine.precompile_module`.
+        unsafe { Module::deserialize(engine, &cwasm) }?
     } else {
         Module::new(engine, &wasm_bytes)
             .with_context(|| format!("failed to compile {}", opts.wasm_path.display()))?
     };
 
     let is_mem32 = module_is_mem32(&module);
-    Ok((module, is_mem32, t0.elapsed().as_nanos() as u64))
+    let keep_bytes = if opts.winch_to_aot.is_some() {
+        Some(wasm_bytes)
+    } else {
+        None
+    };
+    Ok((module, is_mem32, t0.elapsed().as_nanos() as u64, keep_bytes))
 }
 
 fn module_is_mem32(module: &Module) -> bool {
@@ -234,23 +280,107 @@ fn module_is_mem32(module: &Module) -> bool {
 pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> Result<RunReport> {
     let compiler = effective_compiler(opts.backend, opts.aot_compiler);
     let enable_bh = compiler == CompilerKind::Cranelift && !opts.no_branch_hint;
-    let engine = build_engine(compiler, opts.opt_level, enable_bh)?;
-    let fp = engine_fingerprint(&engine, compiler, opts.opt_level);
+    let tuning = EngineTuning {
+        opt_level: opts.opt_level,
+        regalloc: opts.regalloc,
+        inlining: opts.inlining,
+        enable_branch_hinting: enable_bh,
+        unwind_info: opts.unwind_info,
+        spectre_mitigations: opts.spectre_mitigations,
+        pauth: opts.pauth,
+    };
+    let engine = build_engine(compiler, tuning)?;
+    let wopt_lvl = if opts.aot_wasm_opt {
+        Some(opts.aot_wasm_opt_level.as_str())
+    } else {
+        None
+    };
+    let fp = engine_fingerprint(&engine, compiler, tuning, wopt_lvl);
     let cache_subdir = opts.aot_cache.as_ref().map(|d| d.join(&fp));
     if let Some(ref dir) = cache_subdir {
         std::fs::create_dir_all(dir)?;
     }
 
-    let probed = ProbedCaps::probe(&engine, compiler == CompilerKind::Winch);
+    let probed = if opts.aot_profile == AotProfileArg::WinchCompat
+        && compiler != CompilerKind::Winch
+    {
+        // Probe an actual Winch engine so `winch-compat` matches Winch's exact
+        // capabilities on this Wasmtime version (e.g. Wasmtime 51 vs 53 SIMD).
+        let winch_engine = build_engine(CompilerKind::Winch, tuning)?;
+        ProbedCaps::probe(&winch_engine, true)
+    } else {
+        ProbedCaps::probe(&engine, compiler == CompilerKind::Winch)
+    };
 
     // If Winch cannot compile memory64/table64 natively, fall back automatically to mem32 lowering.
+    // Conversely, if mem32 was requested by default but `wasm-opt` is absent on the host, gracefully
+    // fall back to native memory64 when the engine supports it.
     let mut effective_opts = opts.clone();
     if !effective_opts.mem32 && (!probed.memory64.supported || !probed.table64.supported) {
         effective_opts.mem32 = true;
+    } else if effective_opts.mem32
+        && find_wasm_opt(effective_opts.wasm_opt.as_deref()).is_none()
+        && probed.memory64.supported
+        && probed.table64.supported
+    {
+        effective_opts.mem32 = false;
     }
 
-    let (module, actual_mem32, harness_load_ns) =
+    let (module, actual_mem32, harness_load_ns, harness_wasm_bytes) =
         load_harness_module(&engine, &effective_opts, cache_subdir.as_deref())?;
+
+    // Set up optional background AOT precompiler / super-optimizer pool.
+    let (winch_to_aot_subdir, mut bg_pool) = if let Some(ref w2a_root) = effective_opts.winch_to_aot
+    {
+        let cl_tuning = EngineTuning {
+            opt_level: effective_opts.opt_level,
+            regalloc: effective_opts.regalloc,
+            inlining: effective_opts.inlining,
+            enable_branch_hinting: !effective_opts.no_branch_hint,
+            unwind_info: effective_opts.unwind_info,
+            spectre_mitigations: effective_opts.spectre_mitigations,
+            pauth: effective_opts.pauth,
+        };
+        let cl_engine = build_engine(CompilerKind::Cranelift, cl_tuning)?;
+        let cl_fp = engine_fingerprint(&cl_engine, CompilerKind::Cranelift, cl_tuning, wopt_lvl);
+        let dir = w2a_root.join(&cl_fp);
+        std::fs::create_dir_all(&dir)?;
+        let wopt_bin = if effective_opts.aot_wasm_opt {
+            find_wasm_opt(effective_opts.wasm_opt.as_deref())
+        } else {
+            None
+        };
+        let mut pool = BgAotPool::spawn(
+            effective_opts.bg_threads,
+            Some(cl_engine),
+            wopt_bin,
+            wopt_lvl.map(str::to_string),
+        );
+        // Precompile the harness `.cwasm` in the background while Winch executes!
+        if let Some(hbytes) = harness_wasm_bytes {
+            let mode = if actual_mem32 { "m32" } else { "m64" };
+            if let Ok(key) = file_stat_key(&effective_opts.wasm_path) {
+                let hdest = dir.join(format!("harness-{mode}-{key}.cwasm"));
+                pool.enqueue_compile(hbytes, None, hdest, actual_mem32);
+            }
+        }
+        (Some(dir), Some(pool))
+    } else if cache_subdir.is_some() && effective_opts.bg_serialize {
+        let (threads, comp_eng, wopt_bin, wopt_s) = if effective_opts.aot_wasm_opt {
+            (
+                effective_opts.bg_threads,
+                Some(engine.clone()),
+                find_wasm_opt(effective_opts.wasm_opt.as_deref()),
+                wopt_lvl.map(str::to_string),
+            )
+        } else {
+            (1, None, None, None)
+        };
+        (None, Some(BgAotPool::spawn(threads, comp_eng, wopt_bin, wopt_s)))
+    } else {
+        (None, None)
+    };
+    let _ = &mut bg_pool;
 
     let has_unkernel = module.imports().any(|i| i.module() == "unkernel");
     let caps = if has_unkernel {
@@ -262,11 +392,19 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     let jit_cfg = JitConfig {
         caps,
         strict: effective_opts.strict,
+        is_mem32: actual_mem32,
         aot_cache_dir: cache_subdir,
+        winch_to_aot_dir: winch_to_aot_subdir,
+        aot_wasm_opt: effective_opts.aot_wasm_opt,
+        mmap_cache: effective_opts.mmap_cache,
+        adaptive_cost: effective_opts.adaptive_cost,
         dump_jit_dir: effective_opts.dump_jit.clone(),
     };
 
-    let mut store = Store::new(&engine, HostState::new(jit_cfg, effective_opts.quiet_guest));
+    let mut store = Store::new(
+        &engine,
+        HostState::new(jit_cfg, bg_pool, effective_opts.quiet_guest),
+    );
     store.limiter(|s| &mut s.limits);
     store.data_mut().timing.harness_load_ns = harness_load_ns;
 
@@ -324,6 +462,7 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
 
     let state = store.data_mut();
     state.timing.guest_run_ns = guest_run_ns;
+    state.drain_bg_pool();
     state.jit_stats.installed_end = state.saved_slots.len() as u64;
 
     let stderr_str = String::from_utf8_lossy(&state.guest_stderr);
@@ -359,20 +498,43 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
 pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
     let compiler = effective_compiler(opts.backend, opts.aot_compiler);
     let enable_bh = compiler == CompilerKind::Cranelift && !opts.no_branch_hint;
-    let engine = build_engine(compiler, opts.opt_level, enable_bh)?;
-    let fp = engine_fingerprint(&engine, compiler, opts.opt_level);
+    let tuning = EngineTuning {
+        opt_level: opts.opt_level,
+        regalloc: opts.regalloc,
+        inlining: opts.inlining,
+        enable_branch_hinting: enable_bh,
+        unwind_info: opts.unwind_info,
+        spectre_mitigations: opts.spectre_mitigations,
+        pauth: opts.pauth,
+    };
+    let engine = build_engine(compiler, tuning)?;
+    let wopt_lvl = if opts.aot_wasm_opt {
+        Some(opts.aot_wasm_opt_level.as_str())
+    } else {
+        None
+    };
+    let fp = engine_fingerprint(&engine, compiler, tuning, wopt_lvl);
     let cache_subdir = opts.aot_cache.as_ref().map(|d| d.join(&fp));
     if let Some(ref dir) = cache_subdir {
         std::fs::create_dir_all(dir)?;
     }
 
-    let probed = ProbedCaps::probe(&engine, compiler == CompilerKind::Winch);
+    let probed = if opts.aot_profile == AotProfileArg::WinchCompat
+        && compiler != CompilerKind::Winch
+    {
+        // Probe an actual Winch engine so `winch-compat` matches Winch's exact
+        // capabilities on this Wasmtime version (e.g. Wasmtime 51 vs 53 SIMD).
+        let winch_engine = build_engine(CompilerKind::Winch, tuning)?;
+        ProbedCaps::probe(&winch_engine, true)
+    } else {
+        ProbedCaps::probe(&engine, compiler == CompilerKind::Winch)
+    };
     let mut effective_opts = opts.clone();
     if !effective_opts.mem32 && (!probed.memory64.supported || !probed.table64.supported) {
         effective_opts.mem32 = true;
     }
 
-    let (module, actual_mem32, harness_load_ns) =
+    let (module, actual_mem32, harness_load_ns, _) =
         load_harness_module(&engine, &effective_opts, cache_subdir.as_deref())?;
 
     let has_unkernel = module.imports().any(|i| i.module() == "unkernel");
@@ -382,14 +544,28 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
         0
     };
 
+    let bg_pool = if cache_subdir.is_some() && effective_opts.bg_serialize {
+        Some(BgAotPool::spawn(1, None, None, None))
+    } else {
+        None
+    };
+
     let jit_cfg = JitConfig {
         caps,
         strict: effective_opts.strict,
+        is_mem32: actual_mem32,
         aot_cache_dir: cache_subdir,
+        winch_to_aot_dir: None,
+        aot_wasm_opt: false,
+        mmap_cache: effective_opts.mmap_cache,
+        adaptive_cost: effective_opts.adaptive_cost,
         dump_jit_dir: effective_opts.dump_jit.clone(),
     };
 
-    let mut store = Store::new(&engine, HostState::new(jit_cfg, effective_opts.quiet_guest));
+    let mut store = Store::new(
+        &engine,
+        HostState::new(jit_cfg, bg_pool, effective_opts.quiet_guest),
+    );
     store.limiter(|s| &mut s.limits);
     store.data_mut().timing.harness_load_ns = harness_load_ns;
 
@@ -443,6 +619,7 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
 
     let state = store.data_mut();
     state.timing.guest_run_ns = run_ns;
+    state.drain_bg_pool();
     state.jit_stats.installed_end = state.saved_slots.len() as u64;
 
     let stdout_str = String::from_utf8_lossy(&state.guest_stdout);

@@ -342,7 +342,7 @@ pub const IrBuf = struct {
         return switch (op) {
             .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .udiv32, .sdiv32, .cmp32, .sel32,
             .add64, .sub64, .mul64, .mulhu64, .mulhs64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .udiv64, .sdiv64, .cmp64, .sel64,
-            .flags_sub, .flags_add, .flags_ccmp, .side_exit, .term_goto, .term_cond, .term_indirect => true,
+            .flags_sub, .flags_add, .flags_ccmp, .legacy_op, .side_exit, .term_goto, .term_cond, .term_indirect => true,
             else => false,
         };
     }

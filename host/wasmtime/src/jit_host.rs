@@ -8,6 +8,7 @@
 //! Supports Cranelift JIT, Winch FastJIT, and content-addressed AOT `.cwasm`
 //! disk caching (`<cache_dir>/<engine_fingerprint>/<sha256>.cwasm`).
 
+use crate::bg_aot::BgAotPool;
 use crate::engine::atomic_write;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -30,6 +31,10 @@ pub struct JitStats {
     pub aot_cache_hits: u64,
     pub aot_cache_misses: u64,
     pub installed_end: u64,
+    pub bg_aot_queued: u64,
+    pub bg_aot_compiled: u64,
+    pub bg_aot_cpu_ms: f64,
+    pub bg_aot_drain_wait_ms: f64,
     pub errors: Vec<String>,
 }
 
@@ -48,7 +53,12 @@ pub struct TimingStats {
 pub struct JitConfig {
     pub caps: u32,
     pub strict: bool,
+    pub is_mem32: bool,
     pub aot_cache_dir: Option<PathBuf>,
+    pub winch_to_aot_dir: Option<PathBuf>,
+    pub aot_wasm_opt: bool,
+    pub mmap_cache: bool,
+    pub adaptive_cost: bool,
     pub dump_jit_dir: Option<PathBuf>,
 }
 
@@ -66,6 +76,7 @@ pub struct HostState {
 
     // JIT host state.
     pub jit_cfg: JitConfig,
+    pub bg_pool: Option<BgAotPool>,
     pub saved_slots: HashMap<u32, Ref>,
     pub jit_stats: JitStats,
     pub timing: TimingStats,
@@ -74,7 +85,7 @@ pub struct HostState {
 }
 
 impl HostState {
-    pub fn new(jit_cfg: JitConfig, quiet_guest: bool) -> Self {
+    pub fn new(jit_cfg: JitConfig, bg_pool: Option<BgAotPool>, quiet_guest: bool) -> Self {
         Self {
             start_time: Instant::now(),
             quiet_guest,
@@ -85,6 +96,7 @@ impl HostState {
             compile_hook: None,
             compile_refuse: None,
             jit_cfg,
+            bg_pool,
             saved_slots: HashMap::new(),
             jit_stats: JitStats::default(),
             timing: TimingStats::default(),
@@ -94,6 +106,17 @@ impl HostState {
                 .tables(usize::MAX)
                 .memories(usize::MAX)
                 .build(),
+        }
+    }
+
+    pub fn drain_bg_pool(&mut self) {
+        if let Some(ref mut pool) = self.bg_pool {
+            let s = pool.drain();
+            self.jit_stats.bg_aot_queued = s.queued;
+            self.jit_stats.bg_aot_compiled = s.compiled;
+            self.jit_stats.bg_aot_cpu_ms = s.cpu_ns as f64 / 1e6;
+            self.jit_stats.bg_aot_drain_wait_ms = s.drain_wait_ns as f64 / 1e6;
+            self.timing.jit_serialize_ns += s.cpu_ns;
         }
     }
 
@@ -239,32 +262,35 @@ fn handle_jit_compile(
         let _ = std::fs::write(path, &bytes);
     }
 
-    // Validate & count branch hints if present.
-    match count_branch_hints(&bytes) {
-        Ok(h) => caller.data_mut().total_branch_hints += h,
-        Err(e) => {
-            caller.data_mut().jit_stats.failures += 1;
-            caller.data_mut().push_error(format!(
-                "branch hint validation failed (slot {slot}): {e}"
-            ));
-            return -1;
+    // Validate & count branch hints in strict mode (unit tests).
+    if caller.data().jit_cfg.strict {
+        match count_branch_hints(&bytes) {
+            Ok(h) => caller.data_mut().total_branch_hints += h,
+            Err(e) => {
+                caller.data_mut().jit_stats.failures += 1;
+                caller.data_mut().push_error(format!(
+                    "branch hint validation failed (slot {slot}): {e}"
+                ));
+                return -1;
+            }
         }
     }
 
     let engine = caller.engine().clone();
     let cache_dir = caller.data().jit_cfg.aot_cache_dir.clone();
 
-    let module = match compile_or_load_module(&engine, &bytes, cache_dir.as_deref(), caller) {
-        Ok(m) => m,
-        Err(e) => {
-            caller.data_mut().jit_stats.failures += 1;
-            caller.data_mut().push_error(format!(
-                "compile failed (slot {slot}, {} bytes): {e:#}",
-                bytes.len()
-            ));
-            return -1;
-        }
-    };
+    let (module, was_cache_hit, compile_ns) =
+        match compile_or_load_module(&engine, &bytes, cache_dir.as_deref(), caller) {
+            Ok(m) => m,
+            Err(e) => {
+                caller.data_mut().jit_stats.failures += 1;
+                caller.data_mut().push_error(format!(
+                    "compile failed (slot {slot}, {} bytes): {e:#}",
+                    bytes.len()
+                ));
+                return -1;
+            }
+        };
 
     // Match imports dynamically (`env.memory`, optional `env.table`).
     let mut imports = Vec::with_capacity(2);
@@ -374,6 +400,20 @@ fn handle_jit_compile(
         }
     }
 
+    // Optional adaptive costShift signal (see `src/emu/jitcore.zig`):
+    // return 2 (2x compile threshold) when JIT compiles are slow (>180 us/KiB),
+    // or 1 (reset to 1x) when fast / AOT cache hit.
+    if caller.data().jit_cfg.adaptive_cost {
+        if was_cache_hit {
+            return 1;
+        }
+        let us_per_kib = (compile_ns as f64 / 1000.0) / ((bytes.len().max(1) as f64) / 1024.0);
+        if us_per_kib > 180.0 {
+            return 2;
+        }
+        return 1;
+    }
+
     0
 }
 
@@ -382,47 +422,85 @@ fn compile_or_load_module(
     wasm_bytes: &[u8],
     cache_dir: Option<&std::path::Path>,
     caller: &mut Caller<'_, HostState>,
-) -> Result<Module> {
+) -> Result<(Module, bool, u64)> {
+    // Winch -> AOT background precompilation path: compile immediately with
+    // Winch while queueing the raw relocatable Wasm bytes onto the multi-core
+    // Cranelift background pool with zero stall on the Winch thread.
+    if let Some(winch_aot_dir) = caller.data().jit_cfg.winch_to_aot_dir.clone() {
+        let hash = hex::encode(Sha256::digest(wasm_bytes));
+        let dest = winch_aot_dir.join(format!("{hash}.cwasm"));
+        let is_mem32 = caller.data().jit_cfg.is_mem32;
+        if let Some(ref mut pool) = caller.data_mut().bg_pool {
+            pool.enqueue_compile(wasm_bytes.to_vec(), None, dest, is_mem32);
+        }
+        let t_comp = Instant::now();
+        let module = Module::new(engine, wasm_bytes)?;
+        let comp_ns = t_comp.elapsed().as_nanos() as u64;
+        caller.data_mut().timing.jit_compile_ns += comp_ns;
+        return Ok((module, false, comp_ns));
+    }
+
     if let Some(dir) = cache_dir {
         let hash = hex::encode(Sha256::digest(wasm_bytes));
         let cwasm_path = dir.join(format!("{hash}.cwasm"));
-        if cwasm_path.exists() {
-            let t0 = Instant::now();
-            if let Ok(cached_bytes) = std::fs::read(&cwasm_path) {
-                // SAFETY: `.cwasm` files in our engine-fingerprinted cache directory
-                // are produced by this exact Wasmtime engine via `Module::serialize`
-                // and written atomically.
-                match unsafe { Module::deserialize(engine, &cached_bytes) } {
-                    Ok(module) => {
-                        let dt = t0.elapsed().as_nanos() as u64;
-                        caller.data_mut().timing.jit_deserialize_ns += dt;
-                        caller.data_mut().jit_stats.aot_cache_hits += 1;
-                        return Ok(module);
-                    }
-                    Err(_) => {
-                        // Corrupted or incompatible cache entry; fall through and recompile.
-                    }
-                }
-            }
+        let use_mmap = caller.data().jit_cfg.mmap_cache;
+
+        let t_deser = Instant::now();
+        let loaded = if use_mmap {
+            // Zero-copy mmap directly from `.cwasm` on disk (skips stat, heap copy,
+            // memcpy, and icache flush).
+            // SAFETY: `.cwasm` files in our engine-fingerprinted cache directory
+            // are produced by this exact Wasmtime engine and written atomically.
+            unsafe { Module::deserialize_file(engine, &cwasm_path) }.ok()
+        } else if cwasm_path.exists() {
+            std::fs::read(&cwasm_path)
+                .ok()
+                .and_then(|bytes| unsafe { Module::deserialize(engine, &bytes) }.ok())
+        } else {
+            None
+        };
+
+        if let Some(module) = loaded {
+            let dt = t_deser.elapsed().as_nanos() as u64;
+            caller.data_mut().timing.jit_deserialize_ns += dt;
+            caller.data_mut().jit_stats.aot_cache_hits += 1;
+            return Ok((module, true, 0));
         }
 
         let t_comp = Instant::now();
         let module = Module::new(engine, wasm_bytes)?;
-        caller.data_mut().timing.jit_compile_ns += t_comp.elapsed().as_nanos() as u64;
+        let comp_ns = t_comp.elapsed().as_nanos() as u64;
+        caller.data_mut().timing.jit_compile_ns += comp_ns;
         caller.data_mut().jit_stats.aot_cache_misses += 1;
 
-        let t_ser = Instant::now();
-        let serialized = module
-            .serialize()
-            .context("Module::serialize failed for AOT cache")?;
-        atomic_write(&cwasm_path, &serialized)?;
-        caller.data_mut().timing.jit_serialize_ns += t_ser.elapsed().as_nanos() as u64;
-        Ok(module)
+        let use_wasm_opt = caller.data().jit_cfg.aot_wasm_opt;
+        let is_mem32 = caller.data().jit_cfg.is_mem32;
+        if let Some(ref mut pool) = caller.data_mut().bg_pool {
+            if use_wasm_opt {
+                pool.enqueue_compile(
+                    wasm_bytes.to_vec(),
+                    Some(module.clone()),
+                    cwasm_path,
+                    is_mem32,
+                );
+            } else {
+                pool.enqueue_serialize(module.clone(), cwasm_path);
+            }
+        } else {
+            let t_ser = Instant::now();
+            let serialized = module
+                .serialize()
+                .context("Module::serialize failed for AOT cache")?;
+            atomic_write(&cwasm_path, &serialized)?;
+            caller.data_mut().timing.jit_serialize_ns += t_ser.elapsed().as_nanos() as u64;
+        }
+        Ok((module, false, comp_ns))
     } else {
         let t_comp = Instant::now();
         let module = Module::new(engine, wasm_bytes)?;
-        caller.data_mut().timing.jit_compile_ns += t_comp.elapsed().as_nanos() as u64;
-        Ok(module)
+        let comp_ns = t_comp.elapsed().as_nanos() as u64;
+        caller.data_mut().timing.jit_compile_ns += comp_ns;
+        Ok((module, false, comp_ns))
     }
 }
 
@@ -443,8 +521,9 @@ fn handle_jit_free(caller: &mut Caller<'_, HostState>, slot: u32) {
     caller.data_mut().jit_stats.frees += 1;
 }
 
-/// Validates and counts entries in a `metadata.code.branch_hint` custom section
-/// using the exact rules from `test/kwemu-jit-host.mjs`'s `branchHints()`.
+/// Validates and counts entries in a Wasm 3.0 `metadata.code.branch_hint` custom
+/// section (multi-function, ascending funcIdx, ascending `if`/`br_if` offsets,
+/// values 0=unlikely or 1=likely), matching `test/kwemu-jit-host.mjs`.
 pub fn count_branch_hints(bytes: &[u8]) -> Result<u64> {
     if bytes.len() < 8 {
         bail!("module shorter than 8 bytes");
@@ -467,7 +546,8 @@ pub fn count_branch_hints(bytes: &[u8]) -> Result<u64> {
         }
     };
 
-    let mut hints: Option<Vec<usize>> = None;
+    let mut hints_by_func: Option<HashMap<usize, Vec<usize>>> = None;
+    let mut total_hints = 0u64;
     let mut saw_code = false;
 
     while at < bytes.len() {
@@ -485,59 +565,91 @@ pub fn count_branch_hints(bytes: &[u8]) -> Result<u64> {
                 .context("custom section name out of bounds")?;
             at += name_len;
             if name == b"metadata.code.branch_hint" {
-                if hints.is_some() || saw_code {
+                if hints_by_func.is_some() || saw_code {
                     bail!("duplicate branch hint section or placed after code section");
                 }
                 let nfuncs = read_uleb(&mut at)?;
-                let func_idx = read_uleb(&mut at)?;
-                if nfuncs != 1 || func_idx != 0 {
-                    bail!("branch hints for functions other than function 0");
+                if nfuncs == 0 {
+                    bail!("empty branch hint section");
                 }
-                let nhints = read_uleb(&mut at)?;
-                let mut list = Vec::with_capacity(nhints);
-                for _ in 0..nhints {
-                    let off = read_uleb(&mut at)?;
-                    let hlen = read_uleb(&mut at)?;
-                    let hval = *bytes.get(at).context("EOF in branch hint value")?;
-                    at += 1;
-                    if hlen != 1 || hval != 0 {
-                        bail!("branch hint at {off} is not unlikely (0)");
+                let mut map = HashMap::with_capacity(nfuncs);
+                let mut last_func: isize = -1;
+                for _ in 0..nfuncs {
+                    let func_idx = read_uleb(&mut at)?;
+                    if (func_idx as isize) <= last_func {
+                        bail!("branch hint function indices not strictly ascending");
                     }
-                    list.push(off);
+                    last_func = func_idx as isize;
+                    let nhints = read_uleb(&mut at)?;
+                    if nhints == 0 {
+                        bail!("empty hint list for function {func_idx}");
+                    }
+                    let mut list = Vec::with_capacity(nhints);
+                    for _ in 0..nhints {
+                        let off = read_uleb(&mut at)?;
+                        let hlen = read_uleb(&mut at)?;
+                        let hval = *bytes.get(at).context("EOF in branch hint value")?;
+                        at += 1;
+                        if hlen != 1 || (hval != 0 && hval != 1) {
+                            bail!("branch hint at {off} has invalid value {hval} (expected 0 or 1)");
+                        }
+                        list.push(off);
+                    }
+                    total_hints += list.len() as u64;
+                    map.insert(func_idx, list);
                 }
-                if list.is_empty() || at != end {
-                    bail!("branch hint section empty or trailing bytes");
+                if at != end {
+                    bail!("branch hint section has trailing bytes");
                 }
-                hints = Some(list);
+                hints_by_func = Some(map);
             }
         } else if id == 10 {
             saw_code = true;
-            let _nfuncs = read_uleb(&mut at)?;
-            let body_size = read_uleb(&mut at)?;
-            let body_start = at;
-            let ngroups = read_uleb(&mut at)?;
-            for _ in 0..ngroups {
-                let _count = read_uleb(&mut at)?;
-                at += 1; // valtype
-            }
-            let mut last = (at - body_start) as isize - 1;
-            if let Some(ref list) = hints {
-                for &off in list {
-                    if (off as isize) <= last
-                        || off >= body_size
-                        || bytes.get(body_start + off) != Some(&0x04)
-                    {
-                        bail!("branch hint at {off} is out of order or not at an `if` (0x04)");
+            let nfuncs = read_uleb(&mut at)?;
+            for func_idx in 0..nfuncs {
+                let body_size = read_uleb(&mut at)?;
+                let body_start = at;
+                let body_end = body_start
+                    .checked_add(body_size)
+                    .context("function body size overflow")?;
+                let mut cur = body_start;
+                let ngroups = read_uleb(&mut cur)?;
+                for _ in 0..ngroups {
+                    let _count = read_uleb(&mut cur)?;
+                    cur += 1; // valtype
+                }
+                let mut last = (cur - body_start) as isize - 1;
+                if let Some(ref map) = hints_by_func {
+                    if let Some(list) = map.get(&func_idx) {
+                        for &off in list {
+                            let op = bytes.get(body_start + off).copied();
+                            if (off as isize) <= last
+                                || off >= body_size
+                                || (op != Some(0x04) && op != Some(0x0d))
+                            {
+                                bail!(
+                                    "branch hint at func {func_idx} offset {off} is out of order or not at `if`/`br_if`"
+                                );
+                            }
+                            last = off as isize;
+                        }
                     }
-                    last = off as isize;
+                }
+                at = body_end;
+            }
+            if let Some(ref map) = hints_by_func {
+                for &func_idx in map.keys() {
+                    if func_idx >= nfuncs {
+                        bail!("branch hint refers to out-of-range function {func_idx}");
+                    }
                 }
             }
         }
         at = end;
     }
 
-    if hints.is_some() && !saw_code {
+    if hints_by_func.is_some() && !saw_code {
         bail!("branch hint section without a code section");
     }
-    Ok(hints.map_or(0, |v| v.len() as u64))
+    Ok(total_hints)
 }

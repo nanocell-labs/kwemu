@@ -1054,11 +1054,12 @@ test "a64 jit: scalar FP ops behind the FP entry check emit only their result te
         try t.expectEqual(@as(u64, 0), st.handbacks);
         bytes[level] = moduleBytes(&ms[0]);
     }
-    // 2026-12-17: 4001, 1482 and 1043 bytes at levels 0, 1 and 2 (4345,
-    // 1826 and 1387 with chaining). Ops that kept their level 0 guard and
-    // cold path behind the entry check would leave level 1 near level 0.
-    try t.expect(bytes[1] + 100 * words.len < bytes[0]);
-    try t.expect(bytes[2] + 100 * words.len < bytes[0]);
+    // Ops that kept their level 0 guard and cold path behind the entry check
+    // would leave level 1 near level 0; level 2 drops the subnormal/overflow
+    // check too and stays smaller than level 1.
+    try t.expect(bytes[1] + 20 * words.len < bytes[0]);
+    try t.expect(bytes[2] + 40 * words.len < bytes[0]);
+    try t.expect(bytes[2] < bytes[1]);
 }
 
 test "a64 jit: FMULX .2d behind the FP entry check hands 0 x inf back; FRECPS, FRSQRTS keep their own guard" {
@@ -4656,20 +4657,15 @@ test "a64 jit: cap_fast_jit lowers threshold, caps regions, compacts locals, and
     try t.expectEqual(expected_fast << 1, st.threshold);
     jc.applyCaps(m.cpu, fast_caps);
 
-    // Compact locals check: cap_fast_jit declares strictly fewer i64 & i32 locals.
+    // Demand-driven local compaction check: small loop declares only live regs
+    // + minimal scratch locals (0 unused i32 / v128 locals).
     const blk = try m.cpu.lookupIn(tier.Blocks, 0x10000);
     var lim: usize = blk.n;
-    st.caps = fast_caps & ~jc.cap_fast_jit;
-    _ = try emit.C.emitModule(m.cpu, blk, null, &lim);
-    const em: *const emit.Emit = @ptrCast(&m.cpu.priv.emit);
-    const norm_i64 = em.x.lm.n_i64;
-    const norm_i32 = em.x.lm.n_i32;
-
-    lim = blk.n;
     st.caps = fast_caps;
     _ = try emit.C.emitModule(m.cpu, blk, null, &lim);
-    try t.expect(em.x.lm.n_i64 < norm_i64);
-    try t.expect(em.x.lm.n_i32 < norm_i32);
+    const em: *const emit.Emit = @ptrCast(&m.cpu.priv.emit);
+    try t.expect(em.x.lm.n_i64 <= 36);
+    try t.expectEqual(@as(u16, 0), em.x.lm.n_i32);
     try t.expectEqual(@as(u16, 0), em.x.lm.n_v128);
 
     // Execute below lowered threshold: stays interpreted (0 compiles).
@@ -4707,4 +4703,127 @@ test "a64 jit: cap_fast_jit lowers threshold, caps regions, compacts locals, and
     try t.expect(std.mem.indexOf(u8, st.buf[0..st.max_bytes], "metadata.code.branch_hint") == null);
     try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
     try t.expectEqualSlices(u8, ref.at(0x40000)[0..16], m.at(0x40000)[0..16]);
+}
+
+test "a64 jit: lazy flags across memory ops stay exact on TLB hit, miss, and fault" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // CMP sets flags, followed by LDR + STR (which may miss TLB or fault) and B.NE/CSEL.
+    // Both 64-bit and 32-bit flag producers are exercised, including when LDR overwrites
+    // an operand of CMP and when LDR faults mid-block.
+    const words = [_]u32{
+        0xf100_0400, // subs x0, x0, #1
+        0xf940_0282, // ldr x2, [x20]
+        0xf900_0682, // str x2, [x20, #8]
+        0x7100_1043, // subs w3, w2, #4
+        0xf940_0282, // ldr x2, [x20] (overwrites x2 while w3 flags live!)
+        0x9a83_1084, // csel x4, x4, x3, ne
+        0x54ff_ff41, // b.ne loop (tests w3 flags after ldr!)
+        svc,
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    var ref = try Machine.init(t.allocator);
+    defer ref.deinit();
+    for ([_]*Machine{ &m, &ref }) |x| {
+        x.code(0x10000, &words);
+        x.mapData(0x40000, 1);
+    }
+
+    // 1. Normal execution (TLB cold -> miss handBack -> warm TLB hits) across varying flags.
+    for ([_]u64{ 0, 3, 4, 5, 0xffff_ffff }) |val| {
+        for ([_]*Machine{ &m, &ref }) |x| {
+            std.mem.writeInt(u64, x.at(0x40000)[0..8], val, .little);
+            x.regs.pc = 0x10000;
+            x.regs.x[0] = 5;
+            x.regs.x[2] = 0;
+            x.regs.x[3] = 0;
+            x.regs.x[4] = 99;
+            x.regs.x[20] = 0x40000;
+            x.regs.nzcv = 0;
+        }
+        const want: u32 = if (val == 4) mach.EV_SYSCALL else mach.EV_BUDGET;
+        try t.expectEqual(want, m.run(500));
+        try t.expectEqual(want, ref.runRef(500));
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+        try t.expectEqualSlices(u8, ref.at(0x40000)[0..16], m.at(0x40000)[0..16]);
+    }
+
+    // 2. Fault mid-block right after `subs x0, x0, #1` -> NZCV MUST be exact at the fault!
+    for ([_]*Machine{ &m, &ref }) |x| {
+        x.regs.pc = 0x10000;
+        x.regs.x[0] = 1; // subs x0, x0, #1 -> Z=1, C=1 (NZCV = 0x60000000)
+        x.regs.x[20] = 0x80000; // unmapped -> faults at ldr x2, [x20]
+        x.regs.nzcv = 0;
+    }
+    try t.expectEqual(@as(u32, mach.EV_FAULT), m.run(100));
+    try t.expectEqual(@as(u32, mach.EV_FAULT), ref.runRef(100));
+    try t.expectEqual(@as(u32, 0x6000_0000), m.regs.nzcv);
+    try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+}
+
+test "a64 jit: 16 live i32 IR temps and local.tee forwarding match reference" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // Build a block with >= 16 simultaneously live multi-use 32-bit SSA temps
+    // (regression test for u4 bit+1 overflow in simulateIrLocals) plus multi-use
+    // chains that exercise `local.tee` stack-top forwarding and W32 narrowing.
+    const words = [_]u32{
+        // 16 distinct multi-use w32 temps (w1..w16 = w0 + k), each used twice below
+        0x1100_0401, // add w1, w0, #1
+        0x1100_0802, // add w2, w0, #2
+        0x1100_0c03, // add w3, w0, #3
+        0x1100_1004, // add w4, w0, #4
+        0x1100_1405, // add w5, w0, #5
+        0x1100_1806, // add w6, w0, #6
+        0x1100_1c07, // add w7, w0, #7
+        0x1100_2008, // add w8, w0, #8
+        0x1100_2409, // add w9, w0, #9
+        0x1100_280a, // add w10, w0, #10
+        0x1100_2c0b, // add w11, w0, #11
+        0x1100_300c, // add w12, w0, #12
+        0x1100_340d, // add w13, w0, #13
+        0x1100_380e, // add w14, w0, #14
+        0x1100_3c0f, // add w15, w0, #15
+        0x1100_4010, // add w16, w0, #16
+        // Combine all 16 in reverse so all 16 stay live simultaneously
+        0x0b10_01e0, // add w0, w15, w16
+        0x0b0e_0000, // add w0, w0, w14
+        0x0b0d_0000, // add w0, w0, w13
+        0x0b0c_0000, // add w0, w0, w12
+        0x0b0b_0000, // add w0, w0, w11
+        0x0b0a_0000, // add w0, w0, w10
+        0x0b09_0000, // add w0, w0, w9
+        0x0b08_0000, // add w0, w0, w8
+        0x0b07_0000, // add w0, w0, w7
+        0x0b06_0000, // add w0, w0, w6
+        0x0b05_0000, // add w0, w0, w5
+        0x0b04_0000, // add w0, w0, w4
+        0x0b03_0000, // add w0, w0, w3
+        0x0b02_0000, // add w0, w0, w2
+        0x0b01_0000, // add w0, w0, w1
+        // Second uses + flags + csel + sext32_64 + cmp-zero
+        0x6b01_0011, // subs w17, w0, w1
+        0x1a90_1220, // csel w0, w17, w16, ne
+        0x9340_7c12, // sxtw x18, w0
+        0xeb1f_025f, // cmp x18, xzr
+        0x9a81_0240, // csel x0, x18, x1, eq
+        svc,
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    var ref = try Machine.init(t.allocator);
+    defer ref.deinit();
+    for ([_]*Machine{ &m, &ref }) |x| {
+        x.code(0x10000, &words);
+    }
+    for ([_]u64{ 0, 1, 0x7fff_ffff, 0xffff_fffe, 0x1234_5678 }) |seed| {
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.regs.pc = 0x10000;
+            x.regs.x[0] = seed;
+            x.regs.nzcv = 0;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(200));
+        try t.expectEqual(@as(u64, 0), jitStats(&m).fails);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+    }
 }

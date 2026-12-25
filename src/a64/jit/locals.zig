@@ -27,10 +27,18 @@ const f32_t: u8 = 0x7d;
 pub const Spec = struct {
     mem32: bool,
     simd: bool,
+    need_region: bool = true,
     need_flags: bool,
+    need_alu: bool = true,
     need_tpidr: bool,
     has_self_loop: bool,
+    need_iv: bool = true,
     need_hoist: bool = true,
+    n_t: u8 = cm.n_t,
+    n_mem: u8 = cm.n_mem,
+    need_u: bool = true,
+    need_w: bool = true,
+    n_q: u8 = cm.n_q,
     fp_level: u8,
     fp_has_vec: bool,
     d_only: u32 = 0,
@@ -50,6 +58,8 @@ pub const LocalMap = struct {
     n_f64: u16 = 0,
     n_f32: u16 = 0,
     n_v128: u16 = 0,
+    n_ir64: u8 = 0,
+    n_ir32: u8 = 0,
     map: [max_vloc]u16 = undefined,
 
     fn assign(self: *LocalMap, vloc: u32, next: *u16) void {
@@ -62,8 +72,8 @@ pub const LocalMap = struct {
     }
 
     /// Populate dense local indices for a function body from its `use` and
-    /// `spec`. Parameters 0..3 and core/region i64 locals 4..11 stay identity
-    /// mapped so `jitcore.zig` can address them directly.
+    /// `spec`. Parameters 0..3 and core locals 4..7 stay identity mapped;
+    /// region locals 8..11 are allocated only when `spec.need_region` holds.
     pub fn build(self: *LocalMap, use: Use, spec: Spec) void {
         for (0..max_vloc) |i| self.map[i] = invalid;
 
@@ -74,11 +84,12 @@ pub const LocalMap = struct {
         const v_vec_live = if (spec.simd) (v_live & ~spec.d_only) else 0;
         const v_vec_used = v_vec_live != 0;
 
-        // Params 0..3 and core + region locals 4..11 (always i64).
-        for (0..12) |i| self.map[i] = @intCast(i);
-        var next: u16 = 12;
+        // Params 0..3 and core locals 4..7 (always i64).
+        for (0..8) |i| self.map[i] = @intCast(i);
+        var next: u16 = 8;
 
         // ---- Group 0: i64 -------------------------------------------------
+        if (spec.need_region) self.assignRange(cm.l_region, jc.n_region_locals, &next);
         if (spec.need_flags) self.assign(cm.l_nzcv, &next);
         if (spec.need_tpidr) self.assign(cm.l_tpidr, &next);
 
@@ -96,15 +107,15 @@ pub const LocalMap = struct {
                 }
             }
         }
-        self.assignRange(cm.l_t, cm.n_t, &next);
-        if (spec.need_flags) self.assignRange(cm.l_alu, cm.n_alu, &next);
+        if (spec.n_t > 0) self.assignRange(cm.l_t, spec.n_t, &next);
+        if (spec.need_flags and spec.need_alu) self.assignRange(cm.l_alu, cm.n_alu, &next);
         if (!spec.mem32) {
-            self.assignRange(cm.l_mem, cm.n_mem, &next);
+            if (spec.n_mem > 0) self.assignRange(cm.l_mem, spec.n_mem, &next);
             if (spec.need_hoist) self.assignRange(cm.l_hoist, cm.n_hoist, &next);
         }
         if (spec.simd and v_vec_used) self.assign(cm.l_vtmp, &next);
-        if (v_used) self.assignRange(cm.l_u, cm.n_u, &next);
-        if (spec.has_self_loop) {
+        if (v_used and spec.need_u) self.assignRange(cm.l_u, cm.n_u, &next);
+        if (spec.has_self_loop and spec.need_iv) {
             if (!spec.mem32) self.assignRange(cm.l_iv, 6, &next);
             self.assign(cm.l_iv + 6, &next); // l_iv_cnt
             self.assign(cm.l_fill, &next);
@@ -114,6 +125,7 @@ pub const LocalMap = struct {
             self.assignRange(cm.l_segx, cm.n_segx, &next);
         }
         if (spec.n_ir64 > 0) self.assignRange(cm.l_ir64, spec.n_ir64, &next);
+        self.n_ir64 = spec.n_ir64;
         self.n_i64 = next - 4;
 
         // ---- Group 1: i32 -------------------------------------------------
@@ -123,13 +135,14 @@ pub const LocalMap = struct {
             self.assign(cm.l_cpu32, &next);
             self.assign(cm.l_irq32, &next);
             self.assign(cm.l_e32, &next);
-            self.assignRange(cm.l_mem32, cm.n_mem, &next);
+            if (spec.n_mem > 0) self.assignRange(cm.l_mem32, spec.n_mem, &next);
             if (spec.need_hoist) self.assignRange(cm.l_hoist32, cm.n_hoist, &next);
-            if (spec.has_self_loop) self.assignRange(cm.l_iv32, 6, &next);
+            if (spec.has_self_loop and spec.need_iv) self.assignRange(cm.l_iv32, 6, &next);
         }
-        if (spec.simd and v_vec_used) self.assignRange(cm.l_w, cm.n_w, &next);
+        if (spec.simd and v_vec_used and spec.need_w) self.assignRange(cm.l_w, cm.n_w, &next);
         if (spec.simd and (d_live & use.vwrite) != 0) self.assign(cm.l_dw, &next);
         if (spec.n_ir32 > 0) self.assignRange(cm.l_ir32, spec.n_ir32, &next);
+        self.n_ir32 = spec.n_ir32;
         self.n_i32 = next - start_i32;
 
         // ---- Group 2: f64 -------------------------------------------------
@@ -140,7 +153,7 @@ pub const LocalMap = struct {
                     self.assign(cm.vloc(@intCast(n)), &next);
                 }
             }
-            self.assignRange(cm.l_irf64, @max(spec.n_irf64, 2), &next);
+            if (spec.n_irf64 > 0) self.assignRange(cm.l_irf64, spec.n_irf64, &next);
         } else if (spec.n_irf64 > 0) {
             self.assignRange(cm.l_irf64, spec.n_irf64, &next);
         }
@@ -153,15 +166,17 @@ pub const LocalMap = struct {
 
         // ---- Group 4: v128 ------------------------------------------------
         const start_v128 = next;
-        if (spec.simd and v_vec_used) {
-            for (0..32) |n| {
-                if (v_vec_live & (@as(u32, 1) << @intCast(n)) != 0) {
-                    self.assign(cm.vloc(@intCast(n)), &next);
+        if (spec.simd) {
+            if (v_vec_used) {
+                for (0..32) |n| {
+                    if (v_vec_live & (@as(u32, 1) << @intCast(n)) != 0) {
+                        self.assign(cm.vloc(@intCast(n)), &next);
+                    }
                 }
             }
-            self.assignRange(cm.l_q, cm.n_q, &next);
-            if (spec.fp_has_vec and spec.fp_level == 1) self.assignRange(cm.l_fpk, 3, &next);
-            if (spec.fp_has_vec and spec.fp_level >= 1) self.assignRange(cm.l_seg, cm.n_seg, &next);
+            if (spec.n_q > 0) self.assignRange(cm.l_q, spec.n_q, &next);
+            if (v_vec_used and spec.fp_has_vec and spec.fp_level == 1) self.assignRange(cm.l_fpk, 3, &next);
+            if (v_vec_used and spec.fp_has_vec and spec.fp_level >= 1) self.assignRange(cm.l_seg, cm.n_seg, &next);
         }
         self.n_v128 = next - start_v128;
 

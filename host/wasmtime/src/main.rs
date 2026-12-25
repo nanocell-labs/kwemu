@@ -3,6 +3,7 @@
 //! `kwemu-wasmtime`: Wasmtime FastJIT (Winch), JIT (Cranelift), and AOT
 //! (`.cwasm`) host runner for kwemu.
 
+mod bg_aot;
 mod caps;
 mod engine;
 mod jit_host;
@@ -11,8 +12,8 @@ mod runner;
 use caps::{ProbedCaps, cap_names};
 use clap::{Args, Parser, Subcommand};
 use engine::{
-    BackendKind, CompilerKind, OptLevelArg, atomic_write, build_engine, effective_compiler,
-    engine_fingerprint,
+    AotProfileArg, BackendKind, CompilerKind, EngineTuning, InliningArg, OptLevelArg, RegallocArg,
+    atomic_write, build_engine, effective_compiler, engine_fingerprint,
 };
 use runner::{JitModePreset, RunOptions, run_guest, run_unit};
 use serde::Serialize;
@@ -54,13 +55,69 @@ struct CommonJitArgs {
     #[arg(long, value_enum, default_value_t = CompilerKind::Cranelift)]
     aot_compiler: CompilerKind,
 
+    /// Capability profile for `--backend aot` (`winch-compat` reuses `.cwasm` files built by `--winch-to-aot`)
+    #[arg(long, value_enum, default_value_t = AotProfileArg::Full)]
+    aot_profile: AotProfileArg,
+
     /// Cranelift optimization level
     #[arg(long, value_enum, default_value_t = OptLevelArg::Speed)]
     opt_level: OptLevelArg,
 
+    /// Cranelift register allocator algorithm
+    #[arg(long, value_enum, default_value_t = RegallocArg::Backtracking)]
+    regalloc: RegallocArg,
+
+    /// Cranelift Wasm function inlining mode
+    #[arg(long, value_enum, default_value_t = InliningArg::No)]
+    inlining: InliningArg,
+
+    /// Enable native unwind info and Wasm backtraces (off by default to avoid per-module registration overhead)
+    #[arg(long)]
+    unwind_info: bool,
+
+    /// Keep Cranelift heap/table Spectre mitigations enabled (off by default for throughput)
+    #[arg(long)]
+    spectre: bool,
+
+    /// Disable aarch64 return-address pointer authentication (`sign_return_address=false`)
+    #[arg(long)]
+    no_pauth: bool,
+
+    /// Serialize AOT .cwasm cache misses synchronously instead of on a background thread
+    #[arg(long)]
+    sync_serialize: bool,
+
+    /// Number of background worker threads for `--winch-to-aot` and `--aot-wasm-opt` (default: min(cpus, 8))
+    #[arg(long)]
+    bg_threads: Option<usize>,
+
+    /// Background super-optimizer: run `wasm-opt -O3` on JIT modules before Cranelift AOT caching
+    #[arg(long)]
+    aot_wasm_opt: bool,
+
+    /// Optimization flag passed to `wasm-opt` when `--aot-wasm-opt` is set
+    #[arg(long, default_value = "-O3")]
+    aot_wasm_opt_level: String,
+
+    /// Winch->AOT background precompilation: execute fast on Winch while compiling Cranelift `.cwasm` in parallel to `<dir>`
+    #[arg(long)]
+    winch_to_aot: Option<PathBuf>,
+
+    /// Read cached `.cwasm` via `fs::read` + `Module::deserialize` instead of zero-copy `Module::deserialize_file` (`mmap`)
+    #[arg(long)]
+    no_mmap_cache: bool,
+
+    /// Return adaptive costShift=2 from kw_host_jit_compile when compiles are slow (>180 us/KiB)
+    #[arg(long)]
+    adaptive_cost: bool,
+
     /// Lower memory64/table64 harness to memory32/table32 via wasm-opt
     #[arg(long)]
     mem32: bool,
+
+    /// Force 64-bit memory64/table64 (overrides any mem32 default)
+    #[arg(long)]
+    no_mem32: bool,
 
     /// Explicit path to wasm-opt binary (for --mem32)
     #[arg(long)]
@@ -86,9 +143,17 @@ struct CommonJitArgs {
     #[arg(long)]
     v2: bool,
 
+    /// Disable JIT region format v2
+    #[arg(long)]
+    no_v2: bool,
+
     /// Enable inter-module chaining (cap_chain)
     #[arg(long)]
     chain: bool,
+
+    /// Disable inter-module chaining
+    #[arg(long)]
+    no_chain: bool,
 
     /// Emit CPU-address-independent relocatable Wasm modules (cap_relocatable)
     #[arg(long)]
@@ -217,6 +282,7 @@ struct PrecompileArgs {
 struct ProbeReport {
     tool: &'static str,
     tool_version: &'static str,
+    wasmtime_version: &'static str,
     arch: &'static str,
     os: &'static str,
     backend: String,
@@ -280,20 +346,54 @@ fn write_json_out<T: Serialize>(value: &T, json_stdout: bool, json_out: Option<&
     Ok(())
 }
 
-fn common_to_run_options(c: &CommonJitArgs, wasm_path: PathBuf, default_eager: bool, strict: bool) -> RunOptions {
+fn common_to_run_options(
+    c: &CommonJitArgs,
+    wasm_path: PathBuf,
+    is_unit: bool,
+    strict: bool,
+) -> RunOptions {
+    let compiler = effective_compiler(c.backend, c.aot_compiler);
+    let is_cranelift = compiler == CompilerKind::Cranelift;
+    // Phase 2 empirically proven defaults for `run` (all overridable via `--no-*`):
+    // - `mem32`: Wasmtime 4GiB+guard virtual memory eliminates per-load/store bounds checks (+20-50%).
+    // - `chain`: tail-call (Cranelift/AOT) or v1 loop (Winch) chaining cuts inter-module exits by 89-99.9%.
+    // - `v2` (Cranelift/AOT): per-member functions slash regalloc2 compile time (-26% to -60%) & boost E2E MIPS.
+    // For `unit` tests, keep mem64 + v1 defaults unless explicitly requested so strict unit assertions stay intact.
+    let default_mem32 = !is_unit;
+    let default_chain = !is_unit;
+    let default_v2 = !is_unit && is_cranelift && c.aot_profile == AotProfileArg::Full;
+    let default_bg_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+
     RunOptions {
         backend: c.backend,
         aot_compiler: c.aot_compiler,
+        aot_profile: c.aot_profile,
         opt_level: c.opt_level,
+        regalloc: c.regalloc,
+        inlining: c.inlining,
+        unwind_info: c.unwind_info,
+        spectre_mitigations: c.spectre,
+        pauth: !c.no_pauth,
+        bg_serialize: !c.sync_serialize,
+        bg_threads: c.bg_threads.unwrap_or(default_bg_threads).max(1),
+        aot_wasm_opt: c.aot_wasm_opt,
+        aot_wasm_opt_level: c.aot_wasm_opt_level.clone(),
+        winch_to_aot: c.winch_to_aot.clone(),
+        mmap_cache: !c.no_mmap_cache,
+        adaptive_cost: c.adaptive_cost,
         wasm_path,
-        mem32: c.mem32,
+        mem32: (c.mem32 || default_mem32) && !c.no_mem32,
         wasm_opt: c.wasm_opt.clone(),
         aot_cache: c.aot_cache.clone(),
         jit_mode: c.jit_mode,
         jit_off: c.jit_off,
-        eager: c.eager || default_eager,
-        v2: c.v2,
-        chain: c.chain,
+        eager: c.eager || is_unit,
+        v2: (c.v2 || default_v2) && !c.no_v2,
+        no_v2: c.no_v2,
+        chain: (c.chain || default_chain) && !c.no_chain,
+        no_chain: c.no_chain,
         relocatable: c.relocatable,
         fast_jit: c.fast_jit,
         no_fast_jit: c.no_fast_jit,
@@ -321,8 +421,17 @@ fn main() -> Result<()> {
 
 fn cmd_probe(args: ProbeArgs) -> Result<()> {
     let compiler = effective_compiler(args.backend, args.aot_compiler);
-    let engine = build_engine(compiler, args.opt_level, compiler == CompilerKind::Cranelift)?;
-    let fp = engine_fingerprint(&engine, compiler, args.opt_level);
+    let tuning = EngineTuning {
+        opt_level: args.opt_level,
+        regalloc: RegallocArg::Backtracking,
+        inlining: InliningArg::No,
+        enable_branch_hinting: compiler == CompilerKind::Cranelift,
+        unwind_info: false,
+        spectre_mitigations: false,
+        pauth: true,
+    };
+    let engine = build_engine(compiler, tuning)?;
+    let fp = engine_fingerprint(&engine, compiler, tuning, None);
     let is_winch = compiler == CompilerKind::Winch;
     let probes = ProbedCaps::probe(&engine, is_winch);
     let default_mem32 = !probes.memory64.supported || !probes.table64.supported;
@@ -330,6 +439,7 @@ fn cmd_probe(args: ProbeArgs) -> Result<()> {
     let report = ProbeReport {
         tool: "kwemu-wasmtime",
         tool_version: env!("CARGO_PKG_VERSION"),
+        wasmtime_version: env!("KWEMU_WASMTIME_DEP_VERSION"),
         arch: std::env::consts::ARCH,
         os: std::env::consts::OS,
         backend: args.backend.as_str().to_string(),
@@ -346,8 +456,8 @@ fn cmd_probe(args: ProbeArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "kwemu-wasmtime {} ({}/{})",
-            report.tool_version, report.arch, report.os
+            "kwemu-wasmtime {} (wasmtime {}, {}/{})",
+            report.tool_version, report.wasmtime_version, report.arch, report.os
         );
         println!(
             "  backend={} compiler={} opt_level={} fingerprint={}",
@@ -385,8 +495,15 @@ fn cmd_precompile(args: PrecompileArgs) -> Result<()> {
     let t0 = Instant::now();
     let engine = build_engine(
         args.backend,
-        args.opt_level,
-        args.backend == CompilerKind::Cranelift && !args.no_branch_hint,
+        EngineTuning {
+            opt_level: args.opt_level,
+            regalloc: RegallocArg::Backtracking,
+            inlining: InliningArg::No,
+            enable_branch_hinting: args.backend == CompilerKind::Cranelift && !args.no_branch_hint,
+            unwind_info: false,
+            spectre_mitigations: false,
+            pauth: true,
+        },
     )?;
     let wasm_bytes = std::fs::read(&args.wasm)
         .with_context(|| format!("failed to read {}", args.wasm.display()))?;

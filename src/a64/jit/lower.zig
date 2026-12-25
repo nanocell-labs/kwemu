@@ -28,6 +28,9 @@ const alu = @import("alu.zig");
 const branch = @import("branch.zig");
 const mem = @import("mem.zig");
 const vec = @import("vec.zig");
+const gen = @import("generic.zig");
+const atomic = @import("atomic.zig");
+const crc = @import("crc.zig");
 const ir_mod = @import("ir.zig");
 const opt_mod = @import("opt.zig");
 const Op = O.Op;
@@ -55,6 +58,205 @@ const cond_masks: [16]u16 = blk: {
 fn condOf(mask: u16) ?u4 {
     for (cond_masks, 0..) |m, i| if (m == mask) return @intCast(i);
     return null;
+}
+
+/// Peak IR temp-local demand computed before emitting the locals header.
+pub const IrDemand = struct {
+    n64: u8 = 0,
+    n32: u8 = 0,
+    fallback: bool = false,
+};
+
+fn buildIr(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool, first_write_ir: *u16) bool {
+    const ir = &e.x.ir;
+    ir.reset();
+
+    var st = LiftState.init(ir, e, b, ops, self_loop);
+    var fw: u16 = ir_mod.no_val;
+    var cur_pc = b.pc;
+    for (ops, 0..) |o, k| {
+        if (e.x.alu.loop_lazy and k == e.x.alu.loop_lazy_first) {
+            fw = ir.len;
+        }
+        st.liftOp(o, k, cur_pc);
+        cur_pc = O.nextPc(o, cur_pc);
+        if (ir.overflow) return false;
+    }
+    st.flushRegs();
+    if (!full) {
+        st.flushFlagsExact();
+    } else if (ops.len == 0 or jit.family(ops[ops.len - 1].h) != .branch) {
+        st.flushFlagsExact();
+    }
+    if (ir.overflow) return false;
+
+    opt_mod.run(ir);
+    if (ir.overflow) return false;
+    first_write_ir.* = fw;
+    return true;
+}
+
+fn simReleaseVal(ir: *const IrBuf, rem_uses: *[ir_mod.max_inst]u16, sim_loc: *[ir_mod.max_inst]u16, free_i64: *u16, free_i32: *u16, v: Val) void {
+    if (v == no_val) return;
+    if (rem_uses[v] > 0) rem_uses[v] -= 1;
+    if (rem_uses[v] != 0) return;
+    const inst = ir.insts[v];
+    if (inst.ty == .flags) {
+        if (IrBuf.hasA(inst.op) and inst.a != no_val) simReleaseVal(ir, rem_uses, sim_loc, free_i64, free_i32, inst.a);
+        if (IrBuf.hasB(inst.op) and inst.b != no_val) simReleaseVal(ir, rem_uses, sim_loc, free_i64, free_i32, inst.b);
+        return;
+    }
+    const l = sim_loc[v];
+    if (l == ir_mod.loc_none or l == ir_mod.loc_tree) return;
+    if (l >= cm.l_ir64 and l < cm.l_ir64 + cm.n_ir64) {
+        free_i64.* |= @as(u16, 1) << @intCast(l - cm.l_ir64);
+        sim_loc[v] = ir_mod.loc_none;
+    } else if (l >= cm.l_ir32 and l < cm.l_ir32 + cm.n_ir32) {
+        free_i32.* |= @as(u16, 1) << @intCast(l - cm.l_ir32);
+        sim_loc[v] = ir_mod.loc_none;
+    }
+}
+
+fn simPushVal(ir: *const IrBuf, rem_uses: *[ir_mod.max_inst]u16, sim_loc: *[ir_mod.max_inst]u16, free_i64: *u16, free_i32: *u16, v: Val) void {
+    if (v == no_val) return;
+    const inst = ir.insts[v];
+    if (inst.fl.tree) {
+        simConsumeExpr(ir, rem_uses, sim_loc, free_i64, free_i32, v);
+    }
+    simReleaseVal(ir, rem_uses, sim_loc, free_i64, free_i32, v);
+}
+
+fn simConsumeExpr(ir: *const IrBuf, rem_uses: *[ir_mod.max_inst]u16, sim_loc: *[ir_mod.max_inst]u16, free_i64: *u16, free_i32: *u16, v: Val) void {
+    const inst = ir.insts[v];
+    if (inst.op == .test_cond or inst.op == .pack_nzcv) {
+        simReleaseVal(ir, rem_uses, sim_loc, free_i64, free_i32, inst.a);
+        return;
+    }
+    if (IrBuf.hasA(inst.op) and inst.a != no_val) simPushVal(ir, rem_uses, sim_loc, free_i64, free_i32, inst.a);
+    if (IrBuf.hasB(inst.op) and inst.b != no_val) simPushVal(ir, rem_uses, sim_loc, free_i64, free_i32, inst.b);
+    if (IrBuf.hasC(inst.op) and inst.c != no_val) simPushVal(ir, rem_uses, sim_loc, free_i64, free_i32, inst.c);
+}
+
+fn simulateIrLocals(ir: *const IrBuf, cap64: u8, cap32: u8) IrDemand {
+    var rem_uses: [ir_mod.max_inst]u16 = undefined;
+    var sim_loc: [ir_mod.max_inst]u16 = undefined;
+    const n: usize = ir.len;
+    for (0..n) |i| {
+        rem_uses[i] = ir.uses[i];
+        sim_loc[i] = ir.loc[i];
+    }
+    var free_i64: u16 = @intCast((@as(u32, 1) << @as(u5, @intCast(cap64))) - 1);
+    var free_i32: u16 = @intCast((@as(u32, 1) << @as(u5, @intCast(cap32))) - 1);
+    var max64: u8 = 0;
+    var max32: u8 = 0;
+
+    for (0..n) |i| {
+        const inst = ir.insts[i];
+        if (inst.fl.dead or inst.op == .nop) continue;
+        if (inst.fl.tree) {
+            sim_loc[i] = ir_mod.loc_tree;
+            continue;
+        }
+        if (inst.ty == .void) {
+            switch (inst.op) {
+                .set_x => {
+                    if (!ir.insts[inst.a].fl.tree and sim_loc[inst.a] == cm.local(inst.aux)) {
+                        simReleaseVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, inst.a);
+                    } else {
+                        simPushVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, inst.a);
+                    }
+                },
+                .set_nzcv => simPushVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, inst.a),
+                .legacy_op, .term_goto => simReleaseVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, inst.b),
+                .side_exit => {
+                    const always = if (ir.constVal(inst.a)) |kc| @as(u32, @truncate(kc)) != 0 else false;
+                    if (!always) simPushVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, inst.a) else simReleaseVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, inst.a);
+                    simReleaseVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, inst.b);
+                },
+                .term_cond, .term_indirect => {
+                    simPushVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, inst.a);
+                    simReleaseVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, inst.b);
+                },
+                else => {},
+            }
+        } else {
+            simConsumeExpr(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, @intCast(i));
+            if (sim_loc[i] == ir_mod.loc_none) {
+                switch (inst.ty) {
+                    .i64 => {
+                        if (free_i64 == 0) return .{ .fallback = true };
+                        const bit: u4 = @intCast(@ctz(free_i64));
+                        free_i64 &= ~(@as(u16, 1) << bit);
+                        sim_loc[i] = @intCast(cm.l_ir64 + bit);
+                        const need: u8 = @as(u8, bit) + 1;
+                        if (need > max64) max64 = need;
+                    },
+                    .i32 => {
+                        if (free_i32 == 0) return .{ .fallback = true };
+                        const bit: u4 = @intCast(@ctz(free_i32));
+                        free_i32 &= ~(@as(u16, 1) << bit);
+                        sim_loc[i] = @intCast(cm.l_ir32 + bit);
+                        const need: u8 = @as(u8, bit) + 1;
+                        if (need > max32) max32 = need;
+                    },
+                    else => unreachable,
+                }
+            }
+        }
+    }
+    return .{ .n64 = max64, .n32 = max32, .fallback = false };
+}
+
+/// Pre-plan exact IR temp demand for a single-block module and cache `e.x.ir`
+/// so `emitBody` lowers it directly without re-lifting or re-optimizing.
+pub fn planSingle(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool) IrDemand {
+    const cap64: u8 = if (e.fast_jit) 8 else cm.n_ir64;
+    const cap32: u8 = if (e.fast_jit) 8 else cm.n_ir32;
+    var fw: u16 = ir_mod.no_val;
+    if (!buildIr(e, b, ops, self_loop, full, &fw)) {
+        e.x.ir_cached = false;
+        return .{ .fallback = true };
+    }
+    const dem = simulateIrLocals(&e.x.ir, cap64, cap32);
+    if (!dem.fallback) {
+        e.x.ir_cached = true;
+        e.x.ir_cached_first_write = fw;
+        e.x.ir_cached_ops_len = @intCast(ops.len);
+    } else {
+        e.x.ir_cached = false;
+    }
+    return dem;
+}
+
+/// Pre-plan maximum IR temp demand across all members of region `rg`
+/// (or only cluster `cluster_filter` when emitting v2 per-cluster functions).
+pub fn planRegion(e: *Emit, rg: *const jc.Region, cluster_filter: ?u8) IrDemand {
+    const cap64: u8 = if (e.fast_jit) 8 else cm.n_ir64;
+    const cap32: u8 = if (e.fast_jit) 8 else cm.n_ir32;
+    var out: IrDemand = .{};
+    for (0..rg.n) |m| {
+        if (cluster_filter) |cl| if (rg.cl[m] != cl) continue;
+        const blk = rg.block(m);
+        const all = jit.ops(rg.cpu, blk);
+        var u: usize = 0;
+        while (u < all.len and jit.supported(all[u])) u += 1;
+        const full = u == all.len;
+        const self_loop = full and branch.selfLoop(all[all.len - 1], blk);
+        var fw: u16 = ir_mod.no_val;
+        if (!buildIr(e, blk, all[0..u], self_loop, full, &fw)) {
+            out.fallback = true;
+            continue;
+        }
+        const d = simulateIrLocals(&e.x.ir, cap64, cap32);
+        if (d.fallback) {
+            out.fallback = true;
+        } else {
+            out.n64 = @max(out.n64, d.n64);
+            out.n32 = @max(out.n32, d.n32);
+        }
+    }
+    e.x.ir_cached = false;
+    return out;
 }
 
 /// Entry point called by `emit.zig` (`I.emitBody`) for every single-block
@@ -92,7 +294,6 @@ pub fn emitBody(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, ful
 
 fn tryEmitIr(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool) bool {
     const ir = &e.x.ir;
-    ir.reset();
 
     var pcs: [66]u64 = undefined;
     var cur_pc = b.pc;
@@ -102,27 +303,14 @@ fn tryEmitIr(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: 
     }
     const end_pc = cur_pc;
 
-    var st = LiftState.init(ir, e, b, ops, self_loop);
     var first_write_ir: u16 = ir_mod.no_val;
-    for (ops, 0..) |o, k| {
-        if (e.x.alu.loop_lazy and k == e.x.alu.loop_lazy_first) {
-            first_write_ir = ir.len;
-        }
-        st.liftOp(o, k, pcs[k]);
-        if (ir.overflow) return false;
+    if (e.x.ir_cached and e.x.ir_cached_ops_len == ops.len) {
+        e.x.ir_cached = false;
+        first_write_ir = e.x.ir_cached_first_write;
+    } else {
+        e.x.ir_cached = false;
+        if (!buildIr(e, b, ops, self_loop, full, &first_write_ir)) return false;
     }
-    // End of prefix: flush any remaining dirty registers & flags.
-    st.flushRegs();
-    if (!full) {
-        st.flushFlagsExact();
-    } else if (ops.len == 0 or jit.family(ops[ops.len - 1].h) != .branch) {
-        st.flushFlagsExact();
-    }
-    if (ir.overflow) return false;
-
-    // Run linear optimization passes (fold, zmask/i32 narrow, DCE, treeify).
-    opt_mod.run(ir);
-    if (ir.overflow) return false;
 
     // Lower optimized Flat IR to Wasm bytecode.
     var lw = LowerState.init(e, ir, b, ops, &pcs, self_loop, first_write_ir);
@@ -245,6 +433,15 @@ const LiftState = struct {
             _ = self.ir.setX(s, self.reg_val[s]);
         }
         self.dirty_x = 0;
+    }
+
+    fn flushRegsMask(self: *LiftState, mask: u64) void {
+        var d = self.dirty_x & mask;
+        while (d != 0) : (d &= d - 1) {
+            const s: u8 = @intCast(@ctz(d));
+            _ = self.ir.setX(s, self.reg_val[s]);
+            self.dirty_x &= ~(@as(u64, 1) << @intCast(s));
+        }
     }
 
     fn flushFlagsExact(self: *LiftState) void {
@@ -883,21 +1080,52 @@ const LiftState = struct {
         }
     }
 
+    fn isPureNonExiting(e: *Emit, o: Op) bool {
+        if (jit.family(o.h) != .none) return false;
+        if (gen.decode(o.aux())) |f| {
+            return switch (f.kind) {
+                .to_x, .from_x, .ins64, .movi, .logic, .dup, .mrs_fp, .mrs_k, .fmov1, .fimm => true,
+                else => false,
+            };
+        }
+        if (atomic.decode(o.aux())) |a| {
+            return atomic.enabled(e, a) and (a.kind == .isb or a.kind == .clrex);
+        }
+        if (crc.decode(o.aux())) |x| {
+            return crc.enabled(e, x);
+        }
+        return false;
+    }
+
     fn liftLegacy(self: *LiftState, o: Op, k: usize) void {
         const is_call = mem.isGenericCall(self.e, o);
         const u = jit.usage(o);
-        // Any legacy op may read guest X registers or hand back (needing exact regs/flags).
-        self.flushRegs();
-        // Sync dirty lazy flags into l_nzcv before any legacy op that reads flags or can leave.
-        const may_leave_or_read_flags = is_call or u.flags_read or jit.family(o.h) == .mem or jit.family(o.h) == .none;
-        if (may_leave_or_read_flags and self.flags_dirty) {
-            self.flushFlagsExact();
+        const fam = jit.family(o.h);
+        const is_mem = fam == .mem or (fam == .none and !is_call and gen.decode(o.aux()) == null and atomic.decode(o.aux()) == null and jit.xzrLoadOp(o) != null);
+        const is_pure = !is_call and !is_mem and isPureNonExiting(self.e, o);
+
+        var lazy_f: Val = no_val;
+        if (is_pure) {
+            // Pure non-exiting op (CRC32, FMOV, MOVI, DUP, MRS, etc.): only flush
+            // X registers this op actually reads; keep all other SSA values & lazy flags!
+            var rmask: u64 = u.read;
+            if (u.tpidr_read) rmask |= @as(u64, 1) << O.tpidr_slot;
+            self.flushRegsMask(rmask);
+        } else if (is_mem) {
+            // Memory ops only need NZCV inside a cold TLB-miss handBack: carry lazy
+            // flags on the legacy_op so the hot TLB-hit path never packs NZCV!
+            self.flushRegs();
+            if (self.flags_dirty) lazy_f = self.cur_flags;
+        } else {
+            self.flushRegs();
+            if (self.flags_dirty) self.flushFlagsExact();
         }
         _ = self.ir.append(.{
             .op = .legacy_op,
             .ty = .void,
-            .fl = .{ .side_fx = true, .clobber_all = is_call },
+            .fl = .{ .side_fx = true, .clobber_all = is_call, .w32 = is_pure },
             .aux = @intCast(k),
+            .b = lazy_f,
         });
         if (is_call) {
             self.invalidateAll();
@@ -910,11 +1138,13 @@ const LiftState = struct {
             self.reg_val[s] = no_val;
             self.reg_val32[s] = no_val;
             self.slot_zmask[s] = u64_all;
+            self.dirty_x &= ~(@as(u64, 1) << @intCast(s));
         }
         if (u.tpidr_write) {
             self.reg_val[O.tpidr_slot] = no_val;
             self.reg_val32[O.tpidr_slot] = no_val;
             self.slot_zmask[O.tpidr_slot] = u64_all;
+            self.dirty_x &= ~(@as(u64, 1) << O.tpidr_slot);
         }
         if (u.flags_write) {
             self.cur_flags = no_val;
@@ -946,14 +1176,18 @@ const LowerState = struct {
     pcs: *const [66]u64,
     self_loop: bool,
     first_write_ir: u16,
+    alu_flags_val: Val = no_val,
+    top_val: Val = no_val,
     rem_uses: [ir_mod.max_inst]u16 = undefined,
     free_i64: u16 = 0xffff,
     free_i32: u16 = 0xffff,
     failed: bool = false,
 
     fn init(e: *Emit, ir: *IrBuf, b: *const Block, ops: []const Op, pcs: *const [66]u64, self_loop: bool, first_write_ir: u16) LowerState {
-        const n64: u5 = if (e.fast_jit) 8 else cm.n_ir64;
-        const n32: u5 = if (e.fast_jit) 8 else cm.n_ir32;
+        const cap64: u8 = if (e.fast_jit) 8 else cm.n_ir64;
+        const cap32: u8 = if (e.fast_jit) 8 else cm.n_ir32;
+        const n64: u5 = @intCast(if (e.x.lm.active) @min(cap64, e.x.lm.n_ir64) else cap64);
+        const n32: u5 = @intCast(if (e.x.lm.active) @min(cap32, e.x.lm.n_ir32) else cap32);
         var s: LowerState = .{
             .e = e,
             .ir = ir,
@@ -962,6 +1196,8 @@ const LowerState = struct {
             .pcs = pcs,
             .self_loop = self_loop,
             .first_write_ir = first_write_ir,
+            .alu_flags_val = no_val,
+            .top_val = no_val,
             .free_i64 = @intCast((@as(u32, 1) << n64) - 1),
             .free_i32 = @intCast((@as(u32, 1) << n32) - 1),
         };
@@ -1019,6 +1255,11 @@ const LowerState = struct {
     /// Push value `v` onto the Wasm operand stack (either recursively emitting
     /// a treeified pure expression or reading its allocated local).
     fn pushVal(self: *LowerState, v: Val) void {
+        if (v == self.top_val) {
+            self.top_val = no_val;
+            self.releaseVal(v);
+            return;
+        }
         const inst = self.ir.insts[v];
         if (inst.fl.tree) {
             self.emitExpr(v);
@@ -1028,6 +1269,46 @@ const LowerState = struct {
             self.e.get(l);
         }
         self.releaseVal(v);
+    }
+
+    fn leftmostIs(ir: *const IrBuf, root: Val, target: Val) bool {
+        var cur = root;
+        while (cur != no_val) {
+            if (cur == target) return true;
+            const inst = ir.insts[cur];
+            if (!inst.fl.tree) return false;
+            switch (inst.op) {
+                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .eqz32, .cmp32, .sel32, .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .eqz64, .cmp64, .sel64, .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64 => cur = inst.a,
+                else => return false,
+            }
+        }
+        return false;
+    }
+
+    fn canTeeToNext(self: *const LowerState, cur_i: usize, loc_i: u32) bool {
+        const target: Val = @intCast(cur_i);
+        const n: usize = self.ir.len;
+        var j = cur_i + 1;
+        while (j < n) : (j += 1) {
+            const ni = self.ir.insts[j];
+            if (ni.fl.dead or ni.op == .nop or ni.fl.tree) continue;
+            if (ni.ty == .void) {
+                return switch (ni.op) {
+                    .set_x => blk: {
+                        if (ni.a == target and loc_i == cm.local(ni.aux)) break :blk false;
+                        if (ni.a != no_val and !self.ir.insts[ni.a].fl.tree and self.ir.loc[ni.a] == cm.local(ni.aux)) break :blk false;
+                        break :blk leftmostIs(self.ir, ni.a, target);
+                    },
+                    .set_nzcv => leftmostIs(self.ir, ni.a, target),
+                    else => false,
+                };
+            }
+            return switch (ni.op) {
+                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .eqz32, .cmp32, .sel32, .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .eqz64, .cmp64, .sel64, .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64 => leftmostIs(self.ir, ni.a, target),
+                else => false,
+            };
+        }
+        return false;
     }
 
     /// Push value `v` WITHOUT decrementing `rem_uses` (used when lazy flags
@@ -1060,6 +1341,7 @@ const LowerState = struct {
     fn lowerAll(self: *LowerState) bool {
         // Ensure `alu.Ext` starts clean (exact in l_nzcv).
         alu.exactNow(self.e);
+        self.alu_flags_val = no_val;
         const n: usize = self.ir.len;
         for (0..n) |i| {
             if (i >= self.first_write_ir) self.e.x.alu.loop_lazy_active = false;
@@ -1075,19 +1357,29 @@ const LowerState = struct {
             }
             if (inst.ty == .void) {
                 self.emitStmt(@intCast(i));
+                std.debug.assert(self.top_val == no_val);
             } else {
                 self.emitExpr(@intCast(i));
+                std.debug.assert(self.top_val == no_val);
                 const l: u32 = if (self.ir.loc[i] != ir_mod.loc_none)
                     self.ir.loc[i]
                 else blk: {
                     const nl = self.allocLocal(inst.ty);
+                    if (self.failed) return false;
                     self.ir.loc[i] = @intCast(nl);
                     break :blk nl;
                 };
-                self.e.set(l);
+                if (self.canTeeToNext(i, l)) {
+                    self.e.tee(l);
+                    self.top_val = @intCast(i);
+                } else {
+                    self.e.set(l);
+                }
             }
             if (self.failed or !self.e.ok) return false;
         }
+        alu.exactNow(self.e);
+        self.alu_flags_val = no_val;
         return !self.failed;
     }
 
@@ -1107,15 +1399,40 @@ const LowerState = struct {
                 self.pushVal(inst.a);
                 e.set(cm.l_nzcv);
                 alu.exactNow(e);
+                self.alu_flags_val = no_val;
             },
             .legacy_op => {
                 const k: usize = inst.aux;
-                alu.exactNow(e);
-                jit.emitOp(e, self.ops[k], k, self.pcs[k], self.b, self.self_loop);
-                // Legacy ops (like `adc` or `fcmp`) may leave lazy state in `alu.Ext`;
-                // sync it to exact `l_nzcv` only if `alu.Ext` became unsynced.
-                if (!e.x.alu.synced) alu.sync(e);
-                alu.exactNow(e);
+                if (inst.b != no_val) {
+                    // Memory op with dirty lazy flags: skip TLB-check-free planned accesses,
+                    // else stage lazy flags into l_fa/l_fb/l_fr ONCE so only a cold TLB miss packs NZCV!
+                    const o = self.ops[k];
+                    const no_check = jit.family(o.h) == .mem and k < e.x.mem.plan.len and switch (e.x.mem.plan[k].mode) {
+                        .use, .hoist_use, .rg_hoist_use, .iv_use => true,
+                        else => false,
+                    };
+                    if (!no_check and self.alu_flags_val != inst.b) {
+                        if (self.loadLazyIntoAlu(inst.b, false)) {
+                            self.alu_flags_val = inst.b;
+                        } else {
+                            self.syncFlagsForExit(inst.b);
+                        }
+                    }
+                    jit.emitOp(e, o, k, self.pcs[k], self.b, self.self_loop);
+                    self.releaseVal(inst.b);
+                } else if (inst.fl.w32) {
+                    // Pure non-exiting op (does not read/write flags or call handBack).
+                    jit.emitOp(e, self.ops[k], k, self.pcs[k], self.b, self.self_loop);
+                } else {
+                    alu.exactNow(e);
+                    self.alu_flags_val = no_val;
+                    jit.emitOp(e, self.ops[k], k, self.pcs[k], self.b, self.self_loop);
+                    // Legacy ops (like `adc` or `fcmp`) may leave lazy state in `alu.Ext`;
+                    // sync it to exact `l_nzcv` only if `alu.Ext` became unsynced.
+                    if (!e.x.alu.synced) alu.sync(e);
+                    alu.exactNow(e);
+                    self.alu_flags_val = no_val;
+                }
             },
             .side_exit => {
                 const k: usize = inst.aux;
@@ -1272,7 +1589,11 @@ const LowerState = struct {
 
     /// Materialise `flags_v` into `l_nzcv` (for any exit path).
     fn syncFlagsForExit(self: *LowerState, flags_v: Val) void {
-        if (flags_v == no_val) return;
+        self.alu_flags_val = no_val;
+        if (flags_v == no_val) {
+            alu.exactNow(self.e);
+            return;
+        }
         self.emitPackNzcv(flags_v);
         self.e.set(cm.l_nzcv);
         alu.exactNow(self.e);
@@ -1284,6 +1605,7 @@ const LowerState = struct {
     /// ONLY packs NZCV on its rare stop path — ZERO packing on the hot path!
     fn syncFlagsForTarget(self: *LowerState, flags_v: Val, t: usize) void {
         const e = self.e;
+        self.alu_flags_val = no_val;
         if (flags_v == no_val) {
             alu.exactNow(e);
             return;
@@ -1298,6 +1620,7 @@ const LowerState = struct {
     /// on the hot loop-continue path and only pack on cold stop / TLB-miss arms!
     fn emitBackEdge(self: *LowerState, flags_v: Val) void {
         const e = self.e;
+        self.alu_flags_val = no_val;
         if (flags_v != no_val and (e.x.alu.head_dead or e.x.alu.loop_lazy) and self.loadLazyIntoAlu(flags_v, e.x.alu.loop_lazy)) {
             e.backEdge(self.b);
             alu.exactNow(e);
@@ -2254,17 +2577,16 @@ const LowerState = struct {
                     return;
                 }
                 if (f.fl.w32) {
+                    // Pack N and Z directly in native i32, with a single i64.extend_i32_u.
                     self.peekVal(f.a);
+                    e.k32(@bitCast(@as(u32, 0x8000_0000)));
+                    e.op(W.i32_and);
+                    self.peekVal(f.a);
+                    e.op(W.i32_eqz);
+                    e.k32(30);
+                    e.op(W.i32_shl);
+                    e.op(W.i32_or);
                     e.op(W.i64_ext_u);
-                    e.tee(cm.l_t);
-                    e.k64(0x8000_0000);
-                    e.op(W.i64_and);
-                    e.get(cm.l_t);
-                    e.op(W.i64_eqz);
-                    e.op(W.i64_ext_u);
-                    e.k64(30);
-                    e.op(W.i64_shl);
-                    e.op(W.i64_or);
                 } else {
                     self.peekVal(f.a);
                     e.tee(cm.l_t);
@@ -2308,31 +2630,32 @@ const LowerState = struct {
                 }
                 if (f.fl.w32) {
                     const b_zero = kb != null and @as(u32, @truncate(kb.?)) == 0;
-                    // Compute 32-bit R in cm.l_t (zero-extended i64)
+                    // Compute 32-bit R in cm.l_t (zero-extended i64), pack NZCV in native i32.
                     self.peekVal(f.a);
                     if (!b_zero) {
                         self.peekVal(f.b);
                         e.op(if (sub) i32_sub else W.i32_add);
                     }
                     e.op(W.i64_ext_u);
-                    e.tee(cm.l_t);
-                    // N (bit 31)
-                    e.k64(0x8000_0000);
-                    e.op(W.i64_and);
-                    // Z (bit 30)
+                    e.set(cm.l_t);
+                    // N (bit 31) in i32
+                    e.get(cm.l_t);
+                    e.op(W.i32_wrap);
+                    e.k32(@bitCast(@as(u32, 0x8000_0000)));
+                    e.op(W.i32_and);
+                    // Z (bit 30) in i32
                     e.get(cm.l_t);
                     e.op(W.i64_eqz);
-                    e.op(W.i64_ext_u);
-                    e.k64(30);
-                    e.op(W.i64_shl);
-                    e.op(W.i64_or);
+                    e.k32(30);
+                    e.op(W.i32_shl);
+                    e.op(W.i32_or);
                     if (b_zero) {
                         if (sub) {
-                            e.k64(1 << 29);
-                            e.op(W.i64_or);
+                            e.k32(1 << 29);
+                            e.op(W.i32_or);
                         }
                     } else {
-                        // C (bit 29)
+                        // C (bit 29) in i32
                         if (sub) {
                             self.peekVal(f.a);
                             self.peekVal(f.b);
@@ -2343,19 +2666,18 @@ const LowerState = struct {
                             self.peekVal(f.a);
                             e.op(0x49); // i32.lt_u
                         }
-                        e.op(W.i64_ext_u);
-                        e.k64(29);
-                        e.op(W.i64_shl);
-                        e.op(W.i64_or);
-                        // V (bit 28)
+                        e.k32(29);
+                        e.op(W.i32_shl);
+                        e.op(W.i32_or);
+                        // V (bit 28) in i32: (ovf >> 3) & (1 << 28)
                         self.emitOverflow32WithR(f, sub, cm.l_t);
-                        e.k32(31);
+                        e.k32(3);
                         e.op(W.i32_shr_u);
-                        e.op(W.i64_ext_u);
-                        e.k64(28);
-                        e.op(W.i64_shl);
-                        e.op(W.i64_or);
+                        e.k32(1 << 28);
+                        e.op(W.i32_and);
+                        e.op(W.i32_or);
                     }
+                    e.op(W.i64_ext_u);
                 } else {
                     const b_zero = kb != null and kb.? == 0;
                     self.peekVal(f.a);

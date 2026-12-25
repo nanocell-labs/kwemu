@@ -284,7 +284,7 @@ pub fn clusterEdges(o: Op, b: *const Block) Edges {
         .bcond, .cbz, .tbz => .{ .t = .{ o.imm, b.end_pc } },
         .bl => .{ .t = .{ b.end_pc, o.imm } },
         .blr => .{ .t = .{ b.end_pc, null } },
-        .br => .{ .all = true },
+        .br => .{ .all = o.d == 0 },
         else => .{},
     };
 }
@@ -295,6 +295,65 @@ pub fn isCallReturnSite(tb: *const Block) bool {
     if (tb.pc & 0xfff == 0) return true;
     const prev = kwemu.Cpu.hostRead(u32, tb.host - 4);
     return (prev & 0xfc00_0000 == 0x9400_0000) or (prev & 0xffff_fc1f == 0xd63f_0000);
+}
+
+/// Emit a balanced binary-search dispatch over `cands` (sorted by ascending pc).
+fn dispatchRange(e: *Emit, rg: *Region, cands: []const u8) void {
+    if (cands.len == 0) return;
+    if (cands.len <= 2) {
+        for (cands) |t| e.targetIf(rg, t);
+        return;
+    }
+    const mid = cands.len / 2;
+    const mid_pc = rg.block(cands[mid]).pc;
+    e.get(cm.l_npc);
+    e.k64(mid_pc);
+    e.op(W.i64_lt_u);
+    e.open(W.@"if", W.void_t);
+    dispatchRange(e, rg, cands[0..mid]);
+    e.op(W.@"else");
+    dispatchRange(e, rg, cands[mid..]);
+    e.close();
+}
+
+/// Dispatch an indirect jump (`BR`/`BLR`/`RET`) to any matching candidate
+/// member: for 3+ candidates, guard with a single unsigned range check
+/// `(l_npc - min_pc) <= (max_pc - min_pc)` so leaving jumps (`BLR`/`RET`
+/// outside the region) skip all comparisons in one branch, then binary-search.
+fn dispatchIndirect(e: *Emit, rg: *Region, ret_only: bool) void {
+    var cands: [jc.max_members]u8 = undefined;
+    var nc: usize = 0;
+    for (0..rg.n) |t| {
+        if (ret_only and !isCallReturnSite(rg.block(t))) continue;
+        cands[nc] = @intCast(t);
+        nc += 1;
+    }
+    if (nc == 0) return;
+    if (nc <= 2) {
+        for (cands[0..nc]) |t| e.targetIf(rg, t);
+        return;
+    }
+    // Insertion sort by ascending block pc (nc <= max_members = 16).
+    var i: usize = 1;
+    while (i < nc) : (i += 1) {
+        const key = cands[i];
+        const key_pc = rg.block(key).pc;
+        var j = i;
+        while (j > 0 and rg.block(cands[j - 1]).pc > key_pc) : (j -= 1) {
+            cands[j] = cands[j - 1];
+        }
+        cands[j] = key;
+    }
+    const min_pc = rg.block(cands[0]).pc;
+    const max_pc = rg.block(cands[nc - 1]).pc;
+    e.get(cm.l_npc);
+    e.k64(min_pc);
+    e.op(W.i64_sub);
+    e.k64(max_pc - min_pc);
+    e.op(W.i64_le_u);
+    e.open(W.@"if", W.void_t);
+    dispatchRange(e, rg, cands[0..nc]);
+    e.close();
 }
 
 /// After member b's terminator `last`: handle indirect jumps (comparing l_npc
@@ -309,15 +368,11 @@ pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) bool {
             return rg.memberAt(last.imm) != null and rg.memberAt(b.end_pc) != null;
         },
         .br => {
-            if (last.d != 0) {
-                for (0..rg.n) |t| if (isCallReturnSite(rg.block(t))) e.targetIf(rg, t);
-            } else {
-                for (0..rg.n) |t| e.targetIf(rg, t);
-            }
+            dispatchIndirect(e, rg, last.d != 0);
             return false;
         },
         .blr => {
-            for (0..rg.n) |t| e.targetIf(rg, t);
+            dispatchIndirect(e, rg, false);
             return false;
         },
         else => return false,

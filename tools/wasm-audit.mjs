@@ -132,7 +132,7 @@ const VALTYPES = {
 const FEATURE_PROFILES = [
   {
     id: "winch-aarch64",
-    label: "Winch-aarch64 (Wasmtime 53: mem64+simd, no relaxed-simd/tail/wide-mul/threads)",
+    label: "Winch-aarch64 (Wasmtime 52+: mem64+simd, no relaxed-simd/tail/wide-mul/threads)",
     features:
       "mvp,mutable-global,sign-extension,saturating-float-to-int,bulk-memory,reference-types,multi-value,memory64,simd,-relaxed-simd,-tail-call,-wide-arithmetic,-threads",
   },
@@ -144,7 +144,7 @@ const FEATURE_PROFILES = [
   },
   {
     id: "cranelift",
-    label: "Cranelift (Wasmtime 53 full)",
+    label: "Cranelift (Wasmtime 52+ full)",
     features:
       "mvp,mutable-global,sign-extension,saturating-float-to-int,bulk-memory,reference-types,multi-value,simd,relaxed-simd,tail-call,wide-arithmetic,memory64,threads",
   },
@@ -433,16 +433,17 @@ function parseWasmModule(bytes, relPath) {
         }
         mod.perFuncLocals.push(funcLocals);
 
-        // Validate branch hints for this function if present
+        // Validate branch hints for this function if present (`if`=0x04 or `br_if`=0x0d)
         const codeStartRel = fr.pos - bodyStart;
         const hintOffsets = parsedHints?.get(fi);
         if (hintOffsets) {
           let prev = codeStartRel - 1;
           for (const off of hintOffsets) {
-            if (off <= prev || off >= bodySize || bytes[bodyStart + off] !== 0x04) {
+            const targetOp = bytes[bodyStart + off];
+            if (off <= prev || off >= bodySize || (targetOp !== 0x04 && targetOp !== 0x0d)) {
               mod.branchHints.valid = false;
               mod.branchHints.errors.push(
-                `fn=${fi} hint offset ${off} out of order or opcode=0x${(bytes[bodyStart + off] ?? 0).toString(16)} != if(0x04)`,
+                `fn=${fi} hint offset ${off} out of order or opcode=0x${(targetOp ?? 0).toString(16)} != if(0x04)/br_if(0x0d)`,
               );
             }
             prev = off;
