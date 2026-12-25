@@ -344,12 +344,8 @@ fn andMask(e: *Emit, m: u64) void {
 
 /// Push FP operand r (single: its low 32 bits as f32; double: lo as f64).
 fn fp(e: *Emit, r: u8, double: bool) void {
-    if (double and cm.isDOnly(e, r)) {
-        e.get(cm.vloc(r));
-        return;
-    }
-    if (!double and cm.isSOnly(e, r)) {
-        e.get(cm.vloc(r));
+    if (e.simd) {
+        if (double) cm.getF64(e, r) else cm.getF32(e, r);
         return;
     }
     cm.get(e, vlo(r));
@@ -422,13 +418,14 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
                 e.set(cm.vloc(f.d));
                 return;
             }
-            e.k64(f.k);
-            if (e.simd and f.q) {
-                e.vop(cm.S.i64x2_splat);
+            if (e.simd) {
+                k128(e, f.k, if (f.q) f.k else 0);
                 cm.setV(e, f.d);
-            } else if (e.simd or !f.q) {
+            } else if (!f.q) {
+                e.k64(f.k);
                 cm.setScalar(e, vlo(f.d));
             } else {
+                e.k64(f.k);
                 cm.set(e, vlo(f.d));
                 e.k64(f.k);
                 cm.set(e, vlo(f.d) + 1);
@@ -613,6 +610,27 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
                 e.set(cm.vloc(f.d));
                 return;
             }
+            if (e.simd) {
+                const dbl_m = f.h == 1;
+                if (dbl_m and cm.isDOnly(e, f.n)) {
+                    e.get(cm.vloc(f.n));
+                    e.vop(0x14); // f64x2.splat
+                } else if (!dbl_m and cm.isSOnly(e, f.n)) {
+                    e.get(cm.vloc(f.n));
+                    e.vop(0x13); // f32x4.splat
+                } else {
+                    cm.getV(e, f.n);
+                }
+                switch (f.op) {
+                    1 => e.vop(if (dbl_m) cm.S.f64x2_abs else cm.S.f32x4_abs),
+                    2 => e.vop(if (dbl_m) cm.S.f64x2_neg else cm.S.f32x4_neg),
+                    else => {},
+                }
+                k128(e, if (dbl_m) ~@as(u64, 0) else 0xffff_ffff, 0);
+                e.vop(cm.S.v128_and);
+                cm.setV(e, f.d);
+                return;
+            }
             const sign: u64 = if (f.h == 1) 1 << 63 else 1 << 31;
             cm.get(e, vlo(f.n));
             if (f.h == 0) andMask(e, 0xffff_ffff);
@@ -637,6 +655,11 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
                 e.set(cm.vloc(f.d));
                 return;
             }
+            if (e.simd) {
+                k128(e, f.k, 0);
+                cm.setV(e, f.d);
+                return;
+            }
             e.k64(f.k);
             cm.setScalar(e, vlo(f.d));
         },
@@ -655,6 +678,17 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
                 alu.cond(e, @intCast(f.k));
                 e.op(W.select);
                 e.set(cm.vloc(f.d));
+                return;
+            }
+            if (e.simd) {
+                const dbl_c = f.h == 1;
+                k128(e, 0, 0);
+                if (dbl_c) cm.getF64(e, f.n) else cm.getF32(e, f.n);
+                if (dbl_c) cm.getF64(e, f.m) else cm.getF32(e, f.m);
+                alu.cond(e, @intCast(f.k));
+                e.op(W.select);
+                e.vlane(if (dbl_c) cm.S.f64x2_replace_lane else cm.S.f32x4_replace_lane, 0);
+                cm.setV(e, f.d);
                 return;
             }
             const m: u64 = if (f.h == 1) ~@as(u64, 0) else 0xffff_ffff;
@@ -1973,7 +2007,8 @@ fn fmaSoft(e: *Emit, f: Fast, at: At) void {
         e.op(Fo.f64_promote);
         if (neg_a) e.op(Fo.f64_neg);
         e.set(fl + 2);
-        // Check all 3 operands in normal f32 range [2^-125, 2^+127) or +-0.0.
+        // Check upper bound on all 3 (< 2^127, rejects NaN/Inf) and lower bound or zero on factors n, m.
+        // (Subnormal addend a' is exact in f64; output inRange(t0) rejects tiny results.)
         e.get(fl);
         e.op(Fo.f64_abs);
         e.get(fl + 1);
@@ -1984,7 +2019,7 @@ fn fmaSoft(e: *Emit, f: Fast, at: At) void {
         e.op(Fo.f64_max);
         e.kf(0x1p+127);
         e.op(Fo.f64_lt);
-        for (0..3) |i| {
+        for (0..2) |i| {
             const loc = fl + @as(u32, @intCast(i));
             e.get(loc);
             e.op(Fo.f64_abs);
@@ -2110,32 +2145,42 @@ fn fmaSoft(e: *Emit, f: Fast, at: At) void {
         return;
     }
 
-    // Double precision: Dekker TwoProd + 3x Knuth TwoSum entirely in fl+0..7!
-    if (e.simd) cm.getF64(e, f.n) else fp(e, f.n, true);
-    if (neg_p) e.op(Fo.f64_neg);
-    e.set(fl);
-    if (e.simd) cm.getF64(e, f.m) else fp(e, f.m, true);
-    e.set(fl + 1);
-    if (e.simd) cm.getF64(e, f.a) else fp(e, f.a, true);
-    if (neg_a) e.op(Fo.f64_neg);
-    e.set(fl + 2);
-    // Input range check in pure f64: |v| in [2^-443, 2^+438) or +-0.0 (biased exp 580..1460).
-    e.get(fl);
+    // Double precision: Dekker TwoProd + Knuth TwoSum + single-add + FastTwoSum in fl+0..7!
+    // Read d_only inputs directly when not negated to avoid redundant f64 copies.
+    const ln_f: u32 = if (!neg_p and cm.isDOnly(e, f.n)) cm.vloc(f.n) else blk: {
+        if (e.simd) cm.getF64(e, f.n) else fp(e, f.n, true);
+        if (neg_p) e.op(Fo.f64_neg);
+        e.set(fl);
+        break :blk fl;
+    };
+    const lm_f: u32 = if (cm.isDOnly(e, f.m)) cm.vloc(f.m) else blk: {
+        if (e.simd) cm.getF64(e, f.m) else fp(e, f.m, true);
+        e.set(fl + 1);
+        break :blk fl + 1;
+    };
+    const la_f: u32 = if (!neg_a and cm.isDOnly(e, f.a)) cm.vloc(f.a) else blk: {
+        if (e.simd) cm.getF64(e, f.a) else fp(e, f.a, true);
+        if (neg_a) e.op(Fo.f64_neg);
+        e.set(fl + 2);
+        break :blk fl + 2;
+    };
+    // Input range check: max(|n|, |m|, |a|) < 2^+438 (rejects NaN/Inf/huge) and
+    // factors n, m in [2^-443, 2^+438) or +-0.0 (Knuth TwoSum handles subnormal a').
+    e.get(ln_f);
     e.op(Fo.f64_abs);
     e.tee(fl + 3);
-    e.get(fl + 1);
+    e.get(lm_f);
     e.op(Fo.f64_abs);
     e.tee(fl + 4);
     e.op(Fo.f64_max);
-    e.get(fl + 2);
+    e.get(la_f);
     e.op(Fo.f64_abs);
-    e.tee(fl + 5);
     e.op(Fo.f64_max);
     e.kf(0x1p+438);
     e.op(Fo.f64_lt);
     e.kf(0x1p-443);
     e.set(fl + 6);
-    for (0..3) |i| {
+    for (0..2) |i| {
         const aloc = fl + 3 + @as(u32, @intCast(i));
         e.get(aloc);
         e.get(fl + 6);
@@ -2148,11 +2193,11 @@ fn fmaSoft(e: *Emit, f: Fast, at: At) void {
     }
     if (!checked) e.op(W.i32_and);
     e.open(W.@"if", W.i32_t);
-    // Dekker TwoProd(fl+0, fl+1) -> (fl+3 = p, fl+0 = perr)
-    splitDF64(e, fl, fl + 4, fl + 5, fl + 3);
-    splitDF64(e, fl + 1, fl + 6, fl + 7, fl + 3);
-    e.get(fl);
-    e.get(fl + 1);
+    // Dekker TwoProd(ln_f, lm_f) -> (fl+3 = p, fl+0 = perr)
+    splitDF64(e, ln_f, fl + 4, fl + 5, fl + 3);
+    splitDF64(e, lm_f, fl + 6, fl + 7, fl + 3);
+    e.get(ln_f);
+    e.get(lm_f);
     e.op(Fo.f64_mul);
     e.set(fl + 3); // p
     e.get(fl + 4);
@@ -2172,23 +2217,35 @@ fn fmaSoft(e: *Emit, f: Fast, at: At) void {
     e.get(fl + 7);
     e.op(Fo.f64_mul);
     e.op(Fo.f64_add);
-    e.set(fl); // perr
-    // Knuth TwoSum chain:
-    //   s (fl+4), serr (fl+5)   = TwoSum(p=fl+3, a'=fl+2)
-    //   e_s (fl+6), eerr (fl+7) = TwoSum(serr=fl+5, perr=fl+0)
-    //   r (fl+0), rerr (fl+1)   = TwoSum(s=fl+4, e_s=fl+6)  (preserves s=fl+4!)
-    twoSumF64(e, fl + 3, fl + 2, fl + 4, fl + 5, fl + 1);
-    twoSumF64(e, fl + 5, fl, fl + 6, fl + 7, fl + 1);
-    twoSumF64(e, fl + 4, fl + 6, fl, fl + 1, fl + 2);
-    // Reinterpret r ONCE into t0 for exponent / half_ulp / pow2 checks.
+    e.set(fl); // perr (fl+0)
+    // Knuth TwoSum(p=fl+3, a'=la_f) -> s (fl+4), serr (fl+5) (uses fl+6 as tmp)
+    twoSumF64(e, fl + 3, la_f, fl + 4, fl + 5, fl + 6);
+    // Single-add e (fl+6) = serr (fl+5) + perr (fl+0); exact error |delta| <= 2^-53 * |e| (0 if serr==0).
+    e.get(fl + 5);
     e.get(fl);
+    e.op(Fo.f64_add);
+    e.set(fl + 6); // e
+    // Dekker FastTwoSum(s=fl+4, e=fl+6) -> r (fl+3), rerr (fl+7) (exact: s==0 or |s|>=|e| always holds!)
+    e.get(fl + 4);
+    e.get(fl + 6);
+    e.op(Fo.f64_add);
+    e.tee(fl + 3); // r
+    e.get(fl + 4);
+    e.op(Fo.f64_sub);
+    e.set(fl + 7);
+    e.get(fl + 6);
+    e.get(fl + 7);
+    e.op(Fo.f64_sub);
+    e.set(fl + 7); // rerr
+    // Reinterpret r (fl+3) ONCE into t0 for exponent / half_ulp / pow2 checks.
+    e.get(fl + 3);
     e.op(Fo.i64_reinterpret);
     e.set(t0);
     fmaRangeD(e, t0);
-    e.get(fl + 1);
-    e.op(Fo.f64_abs);
-    e.kf(2.0);
     e.get(fl + 7);
+    e.op(Fo.f64_abs);
+    e.kf(0x1p-52);
+    e.get(fl + 6);
     e.op(Fo.f64_abs);
     e.op(Fo.f64_mul);
     e.op(Fo.f64_add);
@@ -2207,26 +2264,35 @@ fn fmaSoft(e: *Emit, f: Fast, at: At) void {
     e.op(W.select);
     e.op(Fo.f64_mul);
     e.op(Fo.f64_lt);
+    // Exact cancellation residue (serr == 0 && rerr == 0 => delta == 0, exact!).
+    e.get(fl + 7);
+    e.kf(0.0);
+    e.op(Fo.f64_eq);
+    e.get(fl + 5);
+    e.kf(0.0);
+    e.op(Fo.f64_eq);
+    e.op(W.i32_and);
+    e.op(W.i32_or);
     e.op(W.i32_and);
     e.op(W.@"else");
-    // Mark fl = 1.0 so the cold exact-zero test (fl == 0.0) is guaranteed false when inputs failed.
+    // Mark fl+3 = 1.0 so the cold exact-zero test (fl+3 == 0.0) is guaranteed false when inputs failed.
     e.kf(1.0);
-    e.set(fl);
+    e.set(fl + 3);
     e.k32(0);
     e.close();
     e.op(W.i32_eqz);
     e.hintUnlikely();
     e.open(W.@"if", W.void_t);
-    // Cold path: accept exact zero (r == 0 && rerr == 0 && eerr == 0) with -0.0 restored from s;
+    // Cold path: accept exact zero (r == 0 && rerr == 0 && e == 0) with -0.0 restored from s;
     // otherwise call fpSlow.
-    e.get(fl);
+    e.get(fl + 3);
     e.kf(0.0);
     e.op(Fo.f64_eq);
-    e.get(fl + 1);
+    e.get(fl + 7);
     e.kf(0.0);
     e.op(Fo.f64_eq);
     e.op(W.i32_and);
-    e.get(fl + 7);
+    e.get(fl + 6);
     e.kf(0.0);
     e.op(Fo.f64_eq);
     e.op(W.i32_and);
@@ -2235,7 +2301,7 @@ fn fmaSoft(e: *Emit, f: Fast, at: At) void {
     fpSlow(e, f, at);
     e.op(W.@"else");
     e.kf(-0.0);
-    e.get(fl);
+    e.get(fl + 3);
     e.get(fl + 4);
     e.op(Fo.i64_reinterpret);
     e.k64(@as(u64, 1) << 63);
@@ -2244,9 +2310,9 @@ fn fmaSoft(e: *Emit, f: Fast, at: At) void {
     if (cm.isDOnly(e, f.d)) {
         e.set(cm.vloc(f.d));
     } else if (e.simd) {
-        e.set(fl);
+        e.set(fl + 3);
         k128(e, 0, 0);
-        e.get(fl);
+        e.get(fl + 3);
         e.vlane(cm.S.f64x2_replace_lane, 0);
         cm.setV(e, f.d);
     } else {
@@ -2259,26 +2325,41 @@ fn fmaSoft(e: *Emit, f: Fast, at: At) void {
     if (!checked) {
         ixcSet(e, t7);
         e.op(W.i32_eqz);
-        e.get(fl + 1);
-        e.kf(0.0);
-        e.op(Fo.f64_ne);
+        e.hintUnlikely();
+        e.open(W.@"if", W.void_t);
+        // Inexact iff rerr != 0 OR (e != 0 && (e - serr != perr || e - perr != serr)).
         e.get(fl + 7);
         e.kf(0.0);
         e.op(Fo.f64_ne);
+        e.get(fl + 6);
+        e.kf(0.0);
+        e.op(Fo.f64_ne);
+        e.get(fl + 6);
+        e.get(fl + 5);
+        e.op(Fo.f64_sub);
+        e.get(fl);
+        e.op(Fo.f64_ne);
+        e.get(fl + 6);
+        e.get(fl);
+        e.op(Fo.f64_sub);
+        e.get(fl + 5);
+        e.op(Fo.f64_ne);
         e.op(W.i32_or);
         e.op(W.i32_and);
+        e.op(W.i32_or);
         orIxcIf(e);
+        e.close();
     }
     if (cm.isDOnly(e, f.d)) {
-        e.get(fl);
+        e.get(fl + 3);
         e.set(cm.vloc(f.d));
     } else if (e.simd) {
         k128(e, 0, 0);
-        e.get(fl);
+        e.get(fl + 3);
         e.vlane(cm.S.f64x2_replace_lane, 0);
         cm.setV(e, f.d);
     } else {
-        e.get(fl);
+        e.get(fl + 3);
         e.op(Fo.i64_reinterpret);
         cm.setScalar(e, vlo(f.d));
     }
@@ -2487,7 +2568,9 @@ fn fmaWrite(e: *Emit, f: Fast, dbl: bool) void {
         e.set(cm.vloc(f.d));
     } else if (dbl) {
         e.get(cm.l_q);
-        cm.setV64(e, f.d);
+        k128(e, ~@as(u64, 0), 0);
+        e.vop(cm.S.v128_and);
+        cm.setV(e, f.d);
     } else {
         e.get(cm.l_q);
         k128(e, 0xffff_ffff, 0);

@@ -4987,3 +4987,61 @@ test "a64 jit: v2 intra-cluster single_dead lazy flags and cbnz/tbnz inversion m
         try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
     }
 }
+
+test "a64 jit: v4 post-load 8/16/32 zmask, tbz/tbnz sign bits, and alu.sync native i32 flags match reference" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // Exercises:
+    //  - LDRB/LDRH/LDR W post-load zmask -> UXTB/UXTH/SXTW/MOV W/CMP W elimination
+    //  - TBZ/TBNZ bit 31 and bit 63 sign-bit lowering + CBNZ X
+    //  - Cold TLB-miss handBack calling `alu.sync` (native i32 materialise + constOverflowBool)
+    const words = [_]u32{
+        0x3940_0280, // 0x10000: ldrb w0, [x20]         (zmask = 0xff)
+        0x5300_1c01, // 0x10004: uxtb w1, w0            (eliminated!)
+        0x9340_7c02, // 0x10008: sxtw x2, w0            (eliminated!)
+        0x7940_0683, // 0x1000c: ldrh w3, [x20, #2]     (zmask = 0xffff)
+        0x5300_3c64, // 0x10010: uxth w4, w3            (eliminated!)
+        0xb940_0685, // 0x10014: ldr  w5, [x20, #4]     (zmask = 0xffffffff)
+        0x2a05_03e6, // 0x10018: mov  w6, w5            (zext32(wrap32) eliminated!)
+        0x7100_04a7, // 0x1001c: subs w7, w5, #1        (lazy flags across ldr below -> alu.sync on miss/fault!)
+        0xf940_0688, // 0x10020: ldr  x8, [x20, #8]
+        0x9a86_60e9, // 0x10024: csel x9, x7, x6, vs    (tests V from subs w5, #1)
+        0xf100_050a, // 0x10028: subs x10, x8, #1       (64-bit const overflow across ldr!)
+        0xf940_028b, // 0x1002c: ldr  x11, [x20]
+        0x37f8_0065, // 0x10030: tbnz w5, #31, +12 -> 0x1003c
+        0xb6f8_0048, // 0x10034: tbz  x8, #63, +8  -> 0x1003c
+        0x9100_054a, // 0x10038: add  x10, x10, #1
+        0xb500_004c, // 0x1003c: cbnz x12, +8 -> 0x10044
+        0x9100_0529, // 0x10040: add  x9, x9, #1
+        svc, //         0x10044: svc
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    var ref = try Machine.init(t.allocator);
+    defer ref.deinit();
+    for ([_]*Machine{ &m, &ref }) |x| {
+        x.code(0x10000, &words);
+        x.mapData(0x40000, 1);
+    }
+    const cases = [_]struct { w5: u32, x8: u64, x12: u64 }{
+        .{ .w5 = 0x8000_0000, .x8 = 0x8000_0000_0000_0000, .x12 = 0 },
+        .{ .w5 = 0x7fff_ffff, .x8 = 0x7fff_ffff_ffff_ffff, .x12 = 1 },
+        .{ .w5 = 0, .x8 = 0, .x12 = 0 },
+        .{ .w5 = 0xffff_ffff, .x8 = 0xffff_ffff_ffff_ffff, .x12 = 42 },
+    };
+    for (cases) |tc| {
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.at(0x40000)[0] = 0xab;
+            std.mem.writeInt(u16, x.at(0x40000)[2..4], 0xcdef, .little);
+            std.mem.writeInt(u32, x.at(0x40000)[4..8], tc.w5, .little);
+            std.mem.writeInt(u64, x.at(0x40000)[8..16], tc.x8, .little);
+            x.regs.pc = 0x10000;
+            x.regs.x[12] = tc.x12;
+            x.regs.x[20] = 0x40000;
+            x.regs.nzcv = 0;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(200));
+        try t.expectEqual(@as(u64, 0), jitStats(&m).fails);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+    }
+}

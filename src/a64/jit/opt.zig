@@ -236,7 +236,12 @@ fn forward(buf: *IrBuf) void {
 
         switch (inst.op) {
             .get_x => {
-                buf.zmask[i] = if (inst.fl.w32) u32_mask else u64_all;
+                buf.zmask[i] = switch (inst.aux16) {
+                    8 => 0xff,
+                    16 => 0xffff,
+                    32 => u32_mask,
+                    else => if (inst.fl.w32) u32_mask else u64_all,
+                };
                 continue;
             },
             .k32 => {
@@ -335,6 +340,14 @@ fn forward(buf: *IrBuf) void {
                 if (ka) |v| {
                     setK64(buf, i, v & u32_mask);
                 } else {
+                    const src = buf.insts[inst.a];
+                    // zext32(wrap32(x)) -> x when x is already zero-extended <= 32 bits!
+                    if (src.op == .wrap32 and buf.zmask[src.a] <= u32_mask) {
+                        alias[i] = src.a;
+                        inst.op = .nop;
+                        buf.zmask[i] = buf.zmask[src.a];
+                        continue;
+                    }
                     buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
                 }
             },
@@ -342,11 +355,27 @@ fn forward(buf: *IrBuf) void {
                 if (ka) |v| {
                     const s: i32 = @bitCast(@as(u32, @truncate(v)));
                     setK64(buf, i, @bitCast(@as(i64, s)));
-                } else if (buf.zmask[inst.a] & 0x8000_0000 == 0) {
-                    inst.op = .zext32;
-                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
                 } else {
-                    buf.zmask[i] = u64_all;
+                    const src = buf.insts[inst.a];
+                    if (src.op == .wrap32) {
+                        if (buf.zmask[src.a] <= 0x7fff_ffff) {
+                            alias[i] = src.a;
+                            inst.op = .nop;
+                            buf.zmask[i] = buf.zmask[src.a];
+                            continue;
+                        }
+                        inst.op = .sext32_64;
+                        inst.a = src.a;
+                        buf.uses[inst.a] +|= 1;
+                        buf.zmask[i] = u64_all;
+                        continue;
+                    }
+                    if (buf.zmask[inst.a] & 0x8000_0000 == 0) {
+                        inst.op = .zext32;
+                        buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                    } else {
+                        buf.zmask[i] = u64_all;
+                    }
                 }
             },
             .sext8_64 => {
@@ -1573,7 +1602,9 @@ fn backward(buf: *IrBuf) void {
                 inst.fl.tree = true;
             }
         } else if (!inst.fl.side_fx and buf.uses[i] == 1) {
-            const allow = !forbid_expr_tree[i];
+            const wrap_get_ok = inst.op == .wrap32 and buf.insts[inst.a].op == .get_x and
+                safeToSink(buf, inst.a, if (buf.uses[inst.a] == 1) eff_end[i] else n - 1);
+            const allow = !forbid_expr_tree[i] or wrap_get_ok;
             if (allow and safeToSink(buf, i, eff_end[i])) {
                 inst.fl.tree = true;
             }
@@ -1963,4 +1994,37 @@ test "a64 jit ir opt: v3 chained const folds, shift-mask, mul->shl, cmp32, wrap3
     try std.testing.expectEqual(Op.add32, buf.insts[wr].op);
     try std.testing.expectEqual(Op.ctz64, buf.insts[cz].op);
     try std.testing.expect(buf.insts[rb].fl.dead);
+}
+
+test "a64 jit ir opt: v4 post-load narrow zmask, zext32/sext32(wrap32), and flags wrap32 treeification" {
+    var buf: IrBuf = .{};
+    buf.reset();
+    // Simulate post-LDRB (8-bit zero-extended) get_x(0)
+    const x0 = buf.getX(0);
+    buf.insts[x0].fl.w32 = true;
+    buf.insts[x0].aux16 = 8;
+    // 1. and64(x0, 0xff) -> eliminated!
+    const m8 = buf.bin(.and64, .i64, x0, buf.k64(0xff));
+    _ = buf.setX(1, m8);
+    // 2. zext32(wrap32(x0)) -> eliminated!
+    const w0 = buf.un(.wrap32, .i32, x0);
+    const zx = buf.un(.zext32, .i64, w0);
+    _ = buf.setX(2, zx);
+    // 3. sext32(wrap32(x0)) -> eliminated (bit 31 known 0)!
+    const w0b = buf.un(.wrap32, .i32, x0);
+    const sx = buf.un(.sext32, .i64, w0b);
+    _ = buf.setX(3, sx);
+    // 4. wrap32(get_x(4)) feeding flags_sub -> treeified into flags (no i32 temp local)!
+    const x4 = buf.getX(4);
+    const w4 = buf.un(.wrap32, .i32, x4);
+    const fl = buf.append(.{ .op = .flags_sub, .ty = .flags, .fl = .{ .w32 = true }, .a = w4, .b = buf.k32(7) });
+    const c_eq = buf.append(.{ .op = .test_cond, .ty = .i32, .a = fl, .aux16 = O.condMask(0) });
+    _ = buf.append(.{ .op = .term_cond, .ty = .void, .fl = .{ .side_fx = true }, .a = c_eq, .b = fl, .aux16 = buf.addImm(0x2000) });
+
+    run(&buf);
+    try std.testing.expectEqual(Op.nop, buf.insts[m8].op);
+    try std.testing.expectEqual(Op.nop, buf.insts[zx].op);
+    try std.testing.expectEqual(Op.nop, buf.insts[sx].op);
+    try std.testing.expect(buf.insts[w4].fl.tree);
+    try std.testing.expect(buf.insts[x4].fl.tree);
 }

@@ -371,13 +371,16 @@ const LiftState = struct {
         if (isTrackedX(slot)) {
             if (self.reg_val[slot] != no_val) return self.reg_val[slot];
             const v = self.ir.getX(slot);
-            if (self.slot_zmask[slot] != u64_all) {
-                // Communicate known-zero mask to forward pass via an `and64` only
-                // if needed? Better: store directly into `ir.zmask`? Wait: `opt.forward`
-                // resets `zmask[i] = u64_all` for `get_x`, unless `get_x` carries `fl.w32`!
-                if (self.slot_zmask[slot] == u32_mask) {
-                    self.ir.insts[v].fl.w32 = true;
-                }
+            const zm = self.slot_zmask[slot];
+            if (zm <= 0xff) {
+                self.ir.insts[v].fl.w32 = true;
+                self.ir.insts[v].aux16 = 8;
+            } else if (zm <= 0xffff) {
+                self.ir.insts[v].fl.w32 = true;
+                self.ir.insts[v].aux16 = 16;
+            } else if (zm <= u32_mask) {
+                self.ir.insts[v].fl.w32 = true;
+                self.ir.insts[v].aux16 = 32;
             }
             self.reg_val[slot] = v;
             return v;
@@ -1041,18 +1044,33 @@ const LiftState = struct {
                     // Wasm `if` / `select` test `i32 != 0` directly: skip double `i32.eqz` on CBNZ W!
                     break :blk if (o.d != 0) w else self.ir.un(.eqz32, .i32, w);
                 }
-                const z = self.ir.un(.eqz64, .i32, self.getX(o.a));
-                break :blk if (o.d != 0) self.ir.un(.eqz32, .i32, z) else z;
+                const x = self.getX(o.a);
+                break :blk if (o.d != 0)
+                    self.ir.cmp64(.ne, x, self.ir.k64(0))
+                else
+                    self.ir.un(.eqz64, .i32, x);
             },
             .tbz, .tbz_x => blk: {
-                const bit = @as(u64, 1) << @intCast(o.d & 63);
-                if ((o.d & 63) < 32) {
+                const bit_i: u6 = @intCast(o.d & 63);
+                if (bit_i == 31) {
+                    // Sign-bit test of W register: `w <s 0` / `w >=s 0` (3 B vs 7-8 B!).
+                    break :blk self.ir.cmp32(if (o.e != 0) .lt_s else .ge_s, self.getW(o.a), self.ir.k32(0));
+                }
+                if (bit_i == 63) {
+                    // Sign-bit test of X register: `x <s 0` / `x >=s 0` (3 B vs 12-13 B!).
+                    break :blk self.ir.cmp64(if (o.e != 0) .lt_s else .ge_s, self.getX(o.a), self.ir.k64(0));
+                }
+                const bit = @as(u64, 1) << bit_i;
+                if (bit_i < 32) {
                     const masked = self.ir.bin(.and32, .i32, self.getW(o.a), self.ir.k32(@bitCast(@as(u32, @truncate(bit)))));
                     // Skip double `i32.eqz` on TBNZ (bit < 32)!
                     break :blk if (o.e != 0) masked else self.ir.un(.eqz32, .i32, masked);
                 }
-                const z = self.ir.un(.eqz64, .i32, self.ir.bin(.and64, .i64, self.getX(o.a), self.ir.k64(bit)));
-                break :blk if (o.e != 0) self.ir.un(.eqz32, .i32, z) else z;
+                const masked64 = self.ir.bin(.and64, .i64, self.getX(o.a), self.ir.k64(bit));
+                break :blk if (o.e != 0)
+                    self.ir.cmp64(.ne, masked64, self.ir.k64(0))
+                else
+                    self.ir.un(.eqz64, .i32, masked64);
             },
             else => unreachable,
         };
@@ -1205,18 +1223,40 @@ const LiftState = struct {
             self.cur_flags = no_val;
             self.flags_dirty = false;
         }
-        // Preserve known-u32 zmask on unsigned 8/16/32-bit integer loads (e.g. SHA-256 LDR W)!
+        // Propagate exact post-load zero-extension masks (8/16/32-bit) and CRC32 W-results!
         switch (o.h) {
-            .ldr8_i, .ldr8_w, .ldr8_r, .ldr16_i, .ldr16_w, .ldr16_r, .ldr32_i, .ldr32_w, .ldr32_r => {
-                if ((o.d == 0 or o.g & 1 != 0) and o.a < 32) self.slot_zmask[o.a] = u32_mask;
-            },
-            .ldp32, .ldp32_w => {
+            .ldr8_i, .ldr8_w, .ldr8_r => if (o.a < 32) {
                 if (o.d == 0) {
-                    if (o.a < 32) self.slot_zmask[o.a] = u32_mask;
-                    if (o.c < 32) self.slot_zmask[o.c] = u32_mask;
+                    self.slot_zmask[o.a] = 0xff;
+                } else if (o.g & 1 != 0) {
+                    self.slot_zmask[o.a] = u32_mask;
                 }
             },
-            else => {},
+            .ldr16_i, .ldr16_w, .ldr16_r => if (o.a < 32) {
+                if (o.d == 0) {
+                    self.slot_zmask[o.a] = 0xffff;
+                } else if (o.g & 1 != 0) {
+                    self.slot_zmask[o.a] = u32_mask;
+                }
+            },
+            .ldr32_i, .ldr32_w, .ldr32_r => if (o.a < 32) {
+                if (o.d == 0 or o.g & 1 != 0) self.slot_zmask[o.a] = u32_mask;
+            },
+            .ldp32, .ldp32_w => if (o.d == 0) {
+                if (o.a < 32) self.slot_zmask[o.a] = u32_mask;
+                if (o.c < 32) self.slot_zmask[o.c] = u32_mask;
+            },
+            else => {
+                if (fam == .none and !is_call) {
+                    if (crc.decode(o.aux())) |x| if (crc.enabled(self.e, x)) {
+                        var cw = u.write;
+                        while (cw != 0) : (cw &= cw - 1) {
+                            const s: u8 = @intCast(@ctz(cw));
+                            if (s < 32) self.slot_zmask[s] = u32_mask;
+                        }
+                    };
+                }
+            },
         }
     }
 };
@@ -1399,6 +1439,10 @@ const LowerState = struct {
             .k64 => self.e.k64(self.ir.immOf(inst)),
             .get_x => cm.get(self.e, inst.aux),
             .get_nzcv => self.e.get(cm.l_nzcv),
+            .wrap32 => {
+                self.peekVal(inst.a);
+                self.e.op(W.i32_wrap);
+            },
             else => {
                 // Only constants & get_x are treeified into multi-read consumers.
                 self.emitExpr(v);
@@ -1670,16 +1714,36 @@ const LowerState = struct {
                         return;
                     },
                     .cmp32 => {
+                        const inv = @as(Cmp, @enumFromInt(inst.aux)).invert();
+                        if (inv == .eq) {
+                            if (self.ir.constVal(inst.b)) |kb| if (@as(u32, @truncate(kb)) == 0) {
+                                self.pushVal(inst.a);
+                                e.op(W.i32_eqz);
+                                self.releaseVal(inst.b);
+                                self.releaseVal(v);
+                                return;
+                            };
+                        }
                         self.pushVal(inst.a);
                         self.pushVal(inst.b);
-                        e.op(cmpOp32(@as(Cmp, @enumFromInt(inst.aux)).invert()));
+                        e.op(cmpOp32(inv));
                         self.releaseVal(v);
                         return;
                     },
                     .cmp64 => {
+                        const inv = @as(Cmp, @enumFromInt(inst.aux)).invert();
+                        if (inv == .eq) {
+                            if (self.ir.constVal(inst.b)) |kb| if (kb == 0) {
+                                self.pushVal(inst.a);
+                                e.op(W.i64_eqz);
+                                self.releaseVal(inst.b);
+                                self.releaseVal(v);
+                                return;
+                            };
+                        }
                         self.pushVal(inst.a);
                         self.pushVal(inst.b);
-                        e.op(cmpOp64(@as(Cmp, @enumFromInt(inst.aux)).invert()));
+                        e.op(cmpOp64(inv));
                         self.releaseVal(v);
                         return;
                     },
@@ -1740,6 +1804,21 @@ const LowerState = struct {
         e.backEdge(self.b);
     }
 
+    /// Push `(@as(u64, v_u32) << 32)`, bypassing redundant `wrap32` + `i64.extend_i32_u`
+    /// when `v` is a treeified `wrap32(x)` (since `<< 32` discards upper 32 bits).
+    fn peekShl32(self: *LowerState, v: Val) void {
+        const e = self.e;
+        const inst = self.ir.insts[v];
+        if (inst.fl.tree and inst.op == .wrap32) {
+            self.peekVal(inst.a);
+        } else {
+            self.peekVal(v);
+            e.op(W.i64_ext_u);
+        }
+        e.k64(32);
+        e.op(W.i64_shl);
+    }
+
     /// Populate `alu.Ext` (`l_fa`/`l_fb`/`l_fr` + `e.x.alu`) from an IR `flags`
     /// node so `jitcore.zig`'s `sync`/`syncHead`/`syncToMember` can defer
     /// materialisation to rare stop / fault arms. Returns false if `flags_v` is
@@ -1756,10 +1835,7 @@ const LowerState = struct {
                 const kb = self.ir.constVal(f.b);
                 if (self.ir.constVal(f.a) != null and kb != null) return false;
                 if (f.fl.w32) {
-                    self.peekVal(f.a);
-                    e.op(W.i64_ext_u);
-                    e.k64(32);
-                    e.op(W.i64_shl);
+                    self.peekShl32(f.a);
                     e.tee(l_fa);
                     if (kb) |k| {
                         const k64: u64 = (@as(u64, @as(u32, @truncate(k))) << 32);
@@ -1767,16 +1843,15 @@ const LowerState = struct {
                             e.k64(k64);
                             e.set(l_fb);
                         }
-                        e.k64(if (sub) 0 -% k64 else k64);
-                        e.op(W.i64_add);
+                        if (k64 != 0) {
+                            e.k64(if (sub) 0 -% k64 else k64);
+                            e.op(W.i64_add);
+                        }
                         e.set(l_fr);
                         e.x.alu.kind = if (sub) .sub else .add;
                         e.x.alu.bk = if (force_fb) null else k64;
                     } else {
-                        self.peekVal(f.b);
-                        e.op(W.i64_ext_u);
-                        e.k64(32);
-                        e.op(W.i64_shl);
+                        self.peekShl32(f.b);
                         e.tee(l_fb);
                         e.op(if (sub) W.i64_sub else W.i64_add);
                         e.set(l_fr);
@@ -1791,8 +1866,10 @@ const LowerState = struct {
                             e.k64(k);
                             e.set(l_fb);
                         }
-                        e.k64(if (sub) 0 -% k else k);
-                        e.op(W.i64_add);
+                        if (k != 0) {
+                            e.k64(if (sub) 0 -% k else k);
+                            e.op(W.i64_add);
+                        }
                         e.set(l_fr);
                         e.x.alu.kind = if (sub) .sub else .add;
                         e.x.alu.bk = if (force_fb) null else k;
@@ -1810,11 +1887,10 @@ const LowerState = struct {
                 return true;
             },
             .flags_logic => {
-                self.peekVal(f.a);
                 if (f.fl.w32) {
-                    e.op(W.i64_ext_u);
-                    e.k64(32);
-                    e.op(W.i64_shl);
+                    self.peekShl32(f.a);
+                } else {
+                    self.peekVal(f.a);
                 }
                 e.set(l_fr);
                 e.x.alu.kind = .logic;

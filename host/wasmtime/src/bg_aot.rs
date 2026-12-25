@@ -21,6 +21,35 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use wasmtime::{Engine, Module};
 
+/// Hint macOS QoS scheduler to keep the foreground guest execution thread on an
+/// uncontended P-core (`QOS_CLASS_USER_INTERACTIVE = 0x21`).
+pub fn set_thread_qos_foreground() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(0x21, 0);
+        }
+    }
+}
+
+/// Hint macOS QoS scheduler to run background AOT precompilation / prefetch
+/// threads at `QOS_CLASS_UTILITY = 0x11` so they never preempt the foreground
+/// Winch / guest execution thread on P-cores.
+pub fn set_thread_qos_background() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(0x11, 0);
+        }
+    }
+}
+
 pub enum BgJob {
     /// Already-compiled `Module` ready for fast `serialize()` + atomic write.
     SerializeModule { module: Module, dest: PathBuf },
@@ -32,6 +61,8 @@ pub enum BgJob {
         dest: PathBuf,
         is_mem32: bool,
     },
+    /// Small metadata file write (e.g. `guest-*.idx` prefetch manifest).
+    WriteFile { bytes: Vec<u8>, dest: PathBuf },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -77,6 +108,7 @@ impl BgAotPool {
             let cpu_ns = Arc::clone(&cpu_ns);
 
             handles.push(thread::spawn(move || {
+                set_thread_qos_background();
                 loop {
                     let job = {
                         let guard = match rx.lock() {
@@ -91,6 +123,10 @@ impl BgAotPool {
 
                     let t0 = Instant::now();
                     let ok = match job {
+                        BgJob::WriteFile { bytes, dest } => {
+                            let _ = atomic_write(&dest, &bytes);
+                            false
+                        }
                         BgJob::SerializeModule { module, dest } => {
                             if dest.exists() {
                                 false
@@ -162,25 +198,49 @@ impl BgAotPool {
         }
     }
 
-    /// Precompile the 1.4 MiB harness `.wasm` on a dedicated `parallel_compilation(true)`
-    /// Cranelift engine in the background so short `<500ms` `--winch-to-aot` runs finish
-    /// harness precompilation ~4x faster (~125ms instead of ~550ms) with near-zero drain wait.
-    pub fn spawn_parallel_harness(&mut self, harness_engine: Engine, wasm_bytes: Vec<u8>, dest: PathBuf) {
+    /// Precompile the 1.4 MiB harness `.wasm` on a dedicated bounded rayon pool
+    /// (`clamp(cpus - 2, 2..=4)` threads at `QOS_CLASS_UTILITY`) so short `<500ms`
+    /// `--winch-to-aot` runs finish harness precompilation rapidly with minimal
+    /// foreground Winch contention.
+    pub fn spawn_parallel_harness(
+        &mut self,
+        harness_engine: Engine,
+        wasm_bytes: Vec<u8>,
+        dest: PathBuf,
+    ) {
         if !self.seen_dests.insert(dest.clone()) || dest.exists() {
             return;
         }
         self.queued += 1;
         let compiled = Arc::clone(&self.compiled);
         let cpu_ns = Arc::clone(&self.cpu_ns);
+        let harness_threads = thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(2).clamp(2, 4))
+            .unwrap_or(2);
         self.harness_handle = Some(thread::spawn(move || {
+            set_thread_qos_background();
             let t0 = Instant::now();
-            if let Ok(cwasm) = harness_engine.precompile_module(&wasm_bytes) {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(harness_threads)
+                .start_handler(|_| set_thread_qos_background())
+                .build();
+            let res = match pool {
+                Ok(p) => p.install(|| harness_engine.precompile_module(&wasm_bytes)),
+                Err(_) => harness_engine.precompile_module(&wasm_bytes),
+            };
+            if let Ok(cwasm) = res {
                 if atomic_write(&dest, &cwasm).is_ok() {
                     compiled.fetch_add(1, Ordering::Relaxed);
                     cpu_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             }
         }));
+    }
+
+    pub fn enqueue_write(&mut self, bytes: Vec<u8>, dest: PathBuf) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(BgJob::WriteFile { bytes, dest });
+        }
     }
 
     pub fn enqueue_serialize(&mut self, module: Module, dest: PathBuf) {
@@ -289,6 +349,7 @@ impl AotPrefetcher {
             let map = Arc::clone(&map);
             let stop = Arc::clone(&stop);
             handles.push(thread::spawn(move || {
+                set_thread_qos_background();
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         break;

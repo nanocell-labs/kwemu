@@ -1,0 +1,848 @@
+{
+  "version": 1,
+  "timestamp": "2026-12-25T21:46:50.893Z",
+  "dir": "/tmp/kwemu-v4-cl",
+  "modules": {
+    "count": 367,
+    "total_bytes": 3554181,
+    "size_bytes": {
+      "n": 367,
+      "min": 651,
+      "p25": 1674,
+      "median": 5373,
+      "p75": 17148.5,
+      "p95": 28015.3,
+      "max": 32579,
+      "mean": 9684.41689373297,
+      "iqr": 15474.5,
+      "mad": 4358,
+      "cv_pct": 81.10924995347106
+    }
+  },
+  "functions": {
+    "count": 1265,
+    "code_section_bytes": 3415114,
+    "code_bytes_per_module": {
+      "n": 367,
+      "min": 523,
+      "p25": 1524,
+      "median": 5038,
+      "p75": 16489,
+      "p95": 27249.3,
+      "max": 32501,
+      "mean": 9305.487738419619,
+      "iqr": 14965,
+      "mad": 4188,
+      "cv_pct": 83.12822548630409
+    }
+  },
+  "memory": {
+    "memory64_modules": 0,
+    "memory32_modules": 367,
+    "shared_modules": 0
+  },
+  "locals": {
+    "totals": {
+      "i32": 14466,
+      "i64": 32721,
+      "f32": 546,
+      "f64": 282,
+      "v128": 2855,
+      "other": 0
+    },
+    "per_function": {
+      "i32": {
+        "n": 1265,
+        "min": 0,
+        "p25": 7,
+        "median": 11,
+        "p75": 15,
+        "p95": 28,
+        "max": 40,
+        "mean": 11.435573122529645,
+        "iqr": 8,
+        "mad": 4,
+        "cv_pct": 36.36363636363637
+      },
+      "i64": {
+        "n": 1265,
+        "min": 0,
+        "p25": 19,
+        "median": 27,
+        "p75": 36,
+        "p95": 47,
+        "max": 64,
+        "mean": 25.866403162055335,
+        "iqr": 17,
+        "mad": 9,
+        "cv_pct": 33.33333333333333
+      },
+      "f32": {
+        "n": 1265,
+        "min": 0,
+        "p25": 0,
+        "median": 0,
+        "p75": 0,
+        "p95": 3,
+        "max": 31,
+        "mean": 0.4316205533596838,
+        "iqr": 0,
+        "mad": 0,
+        "cv_pct": 0
+      },
+      "f64": {
+        "n": 1265,
+        "min": 0,
+        "p25": 0,
+        "median": 0,
+        "p75": 0,
+        "p95": 1,
+        "max": 13,
+        "mean": 0.22292490118577074,
+        "iqr": 0,
+        "mad": 0,
+        "cv_pct": 0
+      },
+      "v128": {
+        "n": 1265,
+        "min": 0,
+        "p25": 0,
+        "median": 0,
+        "p75": 1,
+        "p95": 13,
+        "max": 65,
+        "mean": 2.2569169960474307,
+        "iqr": 1,
+        "mad": 0,
+        "cv_pct": 0
+      },
+      "other": {
+        "n": 1265,
+        "min": 0,
+        "p25": 0,
+        "median": 0,
+        "p75": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "iqr": 0,
+        "mad": 0,
+        "cv_pct": 0
+      }
+    }
+  },
+  "opcodes": {
+    "total": 1655955,
+    "unique": 232,
+    "categories": {
+      "loads": 71061,
+      "stores": 32235,
+      "i32_alu": 333815,
+      "i64_alu": 443600,
+      "fp_scalar": 5570,
+      "branches": 160802,
+      "calls": 2236,
+      "tail_calls": 4880,
+      "locals": 591688,
+      "simd_v128": 9918,
+      "relaxed_simd": 107,
+      "wide_mul": 43,
+      "atomics": 0,
+      "other": 0
+    },
+    "top25": [
+      {
+        "opcode": "local.get",
+        "count": 376549,
+        "share_pct": 22.739084093468723
+      },
+      {
+        "opcode": "i64.const",
+        "count": 211808,
+        "share_pct": 12.790685737233199
+      },
+      {
+        "opcode": "local.set",
+        "count": 174769,
+        "share_pct": 10.553970367552258
+      },
+      {
+        "opcode": "i32.const",
+        "count": 111852,
+        "share_pct": 6.754531373135139
+      },
+      {
+        "opcode": "end",
+        "count": 58232,
+        "share_pct": 3.5165206784000773
+      },
+      {
+        "opcode": "i32.or",
+        "count": 45103,
+        "share_pct": 2.7236851242938362
+      },
+      {
+        "opcode": "i32.shl",
+        "count": 44296,
+        "share_pct": 2.6749519159639
+      },
+      {
+        "opcode": "i64.load",
+        "count": 43957,
+        "share_pct": 2.6544803451784618
+      },
+      {
+        "opcode": "if",
+        "count": 43503,
+        "share_pct": 2.627064141235722
+      },
+      {
+        "opcode": "i32.wrap_i64",
+        "count": 42110,
+        "share_pct": 2.542943497860751
+      },
+      {
+        "opcode": "local.tee",
+        "count": 39213,
+        "share_pct": 2.3679991304111523
+      },
+      {
+        "opcode": "i64.add",
+        "count": 33919,
+        "share_pct": 2.048304452717616
+      },
+      {
+        "opcode": "i64.shr_u",
+        "count": 33224,
+        "share_pct": 2.0063347132017477
+      },
+      {
+        "opcode": "br",
+        "count": 32907,
+        "share_pct": 1.9871916809333585
+      },
+      {
+        "opcode": "i32.and",
+        "count": 26721,
+        "share_pct": 1.6136308051849235
+      },
+      {
+        "opcode": "i32.add",
+        "count": 25955,
+        "share_pct": 1.567373509545851
+      },
+      {
+        "opcode": "i64.and",
+        "count": 24232,
+        "share_pct": 1.4633247884151441
+      },
+      {
+        "opcode": "i64.store",
+        "count": 20468,
+        "share_pct": 1.2360239257709298
+      },
+      {
+        "opcode": "i64.ne",
+        "count": 19142,
+        "share_pct": 1.1559492860615175
+      },
+      {
+        "opcode": "i64.extend_i32_u",
+        "count": 18853,
+        "share_pct": 1.1384971209966455
+      },
+      {
+        "opcode": "i32.load",
+        "count": 16606,
+        "share_pct": 1.0028050279144058
+      },
+      {
+        "opcode": "i64.xor",
+        "count": 15524,
+        "share_pct": 0.9374650881213559
+      },
+      {
+        "opcode": "i64.eqz",
+        "count": 14991,
+        "share_pct": 0.9052782231401216
+      },
+      {
+        "opcode": "i64.lt_s",
+        "count": 14321,
+        "share_pct": 0.8648181864845361
+      },
+      {
+        "opcode": "i64.sub",
+        "count": 10921,
+        "share_pct": 0.6594985974860428
+      }
+    ],
+    "histogram": {
+      "local.get": 376549,
+      "i64.const": 211808,
+      "local.set": 174769,
+      "i32.const": 111852,
+      "end": 58232,
+      "i32.or": 45103,
+      "i32.shl": 44296,
+      "i64.load": 43957,
+      "if": 43503,
+      "i32.wrap_i64": 42110,
+      "local.tee": 39213,
+      "i64.add": 33919,
+      "i64.shr_u": 33224,
+      "br": 32907,
+      "i32.and": 26721,
+      "i32.add": 25955,
+      "i64.and": 24232,
+      "i64.store": 20468,
+      "i64.ne": 19142,
+      "i64.extend_i32_u": 18853,
+      "i32.load": 16606,
+      "i64.xor": 15524,
+      "i64.eqz": 14991,
+      "i64.lt_s": 14321,
+      "i64.sub": 10921,
+      "block": 10318,
+      "i64.shl": 9715,
+      "i64.ge_u": 8665,
+      "i64.or": 7942,
+      "i64.lt_u": 7742,
+      "i64.eq": 7069,
+      "i32.shr_u": 7015,
+      "i32.eqz": 6598,
+      "else": 5056,
+      "i32.sub": 4727,
+      "i32.store": 4709,
+      "i32.xor": 4502,
+      "i32.ge_u": 4466,
+      "return_call": 3806,
+      "i64.load32_u": 3685,
+      "br_if": 3570,
+      "i64.store32": 3441,
+      "i32.ne": 3427,
+      "i32.lt_s": 3295,
+      "loop": 3146,
+      "v128.load": 2266,
+      "v128.store": 1848,
+      "select": 1797,
+      "i64.shr_s": 1675,
+      "i64.load8_u": 1558,
+      "v128.const": 1348,
+      "call_indirect": 1338,
+      "return": 1265,
+      "drop": 1157,
+      "return_call_indirect": 1074,
+      "br_table": 1008,
+      "i64.load16_u": 991,
+      "f64.const": 957,
+      "i8x16.shuffle": 930,
+      "call": 898,
+      "i32x4.add": 876,
+      "i64.mul": 843,
+      "i64.le_u": 836,
+      "f32.const": 737,
+      "i32.eq": 700,
+      "i64x2.extract_lane": 697,
+      "i32.lt_u": 665,
+      "f32.load": 646,
+      "f64.eq": 636,
+      "f32x4.extract_lane": 621,
+      "f32.eq": 593,
+      "v128.and": 584,
+      "i64.store8": 572,
+      "i32.gt_s": 562,
+      "i32.reinterpret_f32": 507,
+      "i64.gt_s": 494,
+      "i64x2.replace_lane": 448,
+      "i32.mul": 441,
+      "f64.load": 438,
+      "f64.reinterpret_i64": 426,
+      "f32.store": 398,
+      "i64.reinterpret_f64": 381,
+      "f64.ne": 352,
+      "i64.extend32_s": 342,
+      "i32.gt_u": 331,
+      "i64.store16": 328,
+      "f64.store": 303,
+      "f32.ne": 302,
+      "f64.sub": 301,
+      "i16x8.add": 265,
+      "f64x2.extract_lane": 260,
+      "v128.load64_zero": 248,
+      "i64x2.splat": 243,
+      "f64.mul": 238,
+      "i64.gt_u": 237,
+      "simd.0xba": 198,
+      "i32.load8_u": 191,
+      "simd.0x87": 188,
+      "simd.0x88": 188,
+      "i32.ge_s": 180,
+      "i64.ctz": 177,
+      "i64.ge_s": 173,
+      "v128.or": 173,
+      "i32.le_s": 172,
+      "f64.add": 166,
+      "f32x4.splat": 162,
+      "i64.extend_i32_s": 153,
+      "i64.load32_s": 152,
+      "f32.reinterpret_i32": 146,
+      "v128.load32_zero": 142,
+      "i64.load8_s": 139,
+      "i32.le_u": 128,
+      "simd.0x89": 125,
+      "f32.mul": 116,
+      "i32x4.extract_lane": 115,
+      "f32x4.mul": 112,
+      "simd.0xa7": 112,
+      "simd.0xa8": 112,
+      "f32x4.relaxed_madd": 107,
+      "simd.0xb9": 93,
+      "v128.store64_lane": 91,
+      "simd.0x46": 91,
+      "f32x4.add": 85,
+      "simd.0xa3": 83,
+      "simd.0xb7": 81,
+      "v128.store32_lane": 77,
+      "f64x2.replace_lane": 77,
+      "simd.0x41": 77,
+      "f32.lt": 76,
+      "f32.sub": 74,
+      "simd.0x62": 66,
+      "simd.0x7d": 66,
+      "simd.0x7f": 66,
+      "f32.add": 66,
+      "simd.0x9d": 66,
+      "simd.0x9c": 66,
+      "simd.0x43": 64,
+      "f64x2.mul": 62,
+      "simd.0x37": 62,
+      "f32x4.replace_lane": 61,
+      "i64.rotr": 58,
+      "f64.promote_f32": 58,
+      "simd.0x8b": 57,
+      "f64.lt": 52,
+      "v128.bitselect": 52,
+      "i64.clz": 51,
+      "simd.0xe0": 49,
+      "f64.trunc": 45,
+      "i64x2.add": 44,
+      "simd.0xfa": 44,
+      "i64.mul_wide_u": 43,
+      "f64.gt": 41,
+      "i64.trunc_f64_s": 41,
+      "i16x8.mul": 41,
+      "simd.0x79": 40,
+      "simd.0xab": 39,
+      "simd.0xa9": 37,
+      "f32.div": 37,
+      "i64.load16_s": 36,
+      "simd.0xaa": 36,
+      "v128.andnot": 35,
+      "f32.abs": 32,
+      "simd.0xa4": 32,
+      "simd.0xf8": 32,
+      "simd.0xb8": 32,
+      "simd.0xb6": 32,
+      "i64.extend16_s": 30,
+      "simd.0x3a": 30,
+      "i64.le_s": 29,
+      "f64x2.add": 29,
+      "i32.div_u": 28,
+      "f32.convert_i64_s": 28,
+      "i32x4.sub": 25,
+      "simd.0x77": 24,
+      "f64.convert_i32_s": 21,
+      "simd.0x23": 21,
+      "i32x4.mul": 21,
+      "v128.any_true": 20,
+      "simd.0xad": 20,
+      "f32.demote_f64": 19,
+      "f64x2.sub": 18,
+      "i32.clz": 18,
+      "i32.shr_s": 13,
+      "simd.0xec": 13,
+      "f32.convert_i64_u": 13,
+      "simd.0x8a": 12,
+      "simd.0x49": 12,
+      "simd.0xc4": 12,
+      "simd.0x8d": 11,
+      "simd.0x47": 10,
+      "f64.convert_i64_s": 10,
+      "f32x4.sub": 9,
+      "i64.extend8_s": 8,
+      "v128.xor": 8,
+      "i16x8.sub": 8,
+      "simd.0x80": 8,
+      "i8x16.swizzle": 8,
+      "f64.neg": 6,
+      "f64.div": 6,
+      "simd.0xcb": 6,
+      "simd.0xe1": 6,
+      "v128.load32_lane": 6,
+      "simd.0xd6": 5,
+      "f64.convert_i64_u": 5,
+      "simd.0x4c": 5,
+      "simd.0xfb": 5,
+      "simd.0x6b": 5,
+      "simd.0x3c": 5,
+      "simd.0x81": 4,
+      "simd.0x97": 4,
+      "i8x16.sub": 4,
+      "f64.copysign": 4,
+      "simd.0xcd": 3,
+      "simd.0xd9": 3,
+      "simd.0xd8": 3,
+      "simd.0xc3": 3,
+      "i64.div_s": 3,
+      "f32.convert_i32_s": 3,
+      "simd.0x9e": 3,
+      "simd.0x6d": 2,
+      "i32x4.replace_lane": 2,
+      "i64x2.sub": 2,
+      "f32.sqrt": 2,
+      "i32.rotr": 2,
+      "i8x16.replace_lane": 1,
+      "i32.ctz": 1,
+      "i64.div_u": 1,
+      "simd.0xed": 1,
+      "f64x2.splat": 1,
+      "f32x4.div": 1,
+      "f64.abs": 1,
+      "f64.ge": 1
+    }
+  },
+  "features": {
+    "simd_ops": 14596,
+    "relaxed_simd_ops": 107,
+    "wide_mul_ops": 43,
+    "tail_call_ops": 4880,
+    "br_table_ops": 1008,
+    "mem32_addr_wraps": 872,
+    "total_i32_wraps": 42110,
+    "atomic_ops": 0
+  },
+  "feature_modules": {
+    "simd_ops": 136,
+    "relaxed_simd_ops": 18,
+    "wide_mul_ops": 10,
+    "tail_call_ops": 367,
+    "br_table_ops": 228,
+    "mem32_addr_wraps": 299,
+    "total_i32_wraps": 367,
+    "atomic_ops": 0
+  },
+  "branch_hints": {
+    "modules_with_hints": 363,
+    "total_hints": 24858,
+    "valid_modules": 367,
+    "invalid_modules": 0,
+    "overhead_bytes": 111584,
+    "overhead_pct": 3.139513716380792,
+    "errors": []
+  },
+  "compatibility": {
+    "wasm_tools": "/Users/bigorangeqwq/.cargo/bin/wasm-tools",
+    "profiles": [
+      {
+        "id": "winch-aarch64",
+        "label": "Winch-aarch64 (Wasmtime 52+: mem64+simd, no relaxed-simd/tail/wide-mul/threads)",
+        "features": "mvp,mutable-global,sign-extension,saturating-float-to-int,bulk-memory,reference-types,multi-value,memory64,simd,-relaxed-simd,-tail-call,-wide-arithmetic,-threads",
+        "valid": 0,
+        "invalid": 367,
+        "top_reasons": [
+          {
+            "reason": "error: func 0 failed to validate",
+            "count": 367
+          }
+        ],
+        "incompatible_modules": [
+          {
+            "path": "bytecode_vm/0000.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "bytecode_vm/0001.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "bytecode_vm/0002.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "bytecode_vm/0003.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "bytecode_vm/0004.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "bytecode_vm/0005.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "code_footprint/0000.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0000.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0001.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0002.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0003.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0004.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0005.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0006.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0007.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0008.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0009.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0010.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0011.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0012.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0013.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0014.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0015.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0016.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0017.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          }
+        ]
+      },
+      {
+        "id": "winch-aarch64-mem32",
+        "label": "Winch-aarch64 (mem32+simd, no mem64/relaxed-simd/tail/wide-mul/threads)",
+        "features": "mvp,mutable-global,sign-extension,saturating-float-to-int,bulk-memory,reference-types,multi-value,simd,-memory64,-relaxed-simd,-tail-call,-wide-arithmetic,-threads",
+        "valid": 0,
+        "invalid": 367,
+        "top_reasons": [
+          {
+            "reason": "error: func 0 failed to validate",
+            "count": 367
+          }
+        ],
+        "incompatible_modules": [
+          {
+            "path": "bytecode_vm/0000.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "bytecode_vm/0001.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "bytecode_vm/0002.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "bytecode_vm/0003.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "bytecode_vm/0004.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "bytecode_vm/0005.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "code_footprint/0000.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0000.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0001.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0002.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0003.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0004.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0005.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0006.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0007.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0008.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0009.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0010.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0011.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0012.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0013.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0014.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0015.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0016.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          },
+          {
+            "path": "e2e_chess/0017.wasm",
+            "ok": false,
+            "error": "error: func 0 failed to validate"
+          }
+        ]
+      },
+      {
+        "id": "cranelift",
+        "label": "Cranelift (Wasmtime 52+ full)",
+        "features": "mvp,mutable-global,sign-extension,saturating-float-to-int,bulk-memory,reference-types,multi-value,simd,relaxed-simd,tail-call,wide-arithmetic,memory64,threads",
+        "valid": 367,
+        "invalid": 0,
+        "top_reasons": [],
+        "incompatible_modules": []
+      },
+      {
+        "id": "v8",
+        "label": "V8 (Node 24)",
+        "features": "mvp,mutable-global,sign-extension,saturating-float-to-int,bulk-memory,reference-types,multi-value,simd,relaxed-simd,tail-call,wide-arithmetic,memory64,threads",
+        "valid": 367,
+        "invalid": 0,
+        "top_reasons": [],
+        "incompatible_modules": []
+      }
+    ]
+  },
+  "decode_errors": []
+}

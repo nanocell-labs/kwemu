@@ -280,6 +280,7 @@ fn module_is_mem32(module: &Module) -> bool {
 
 /// Run a guest AArch64 ELF through `kwemu-harness*.wasm`.
 pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> Result<RunReport> {
+    crate::bg_aot::set_thread_qos_foreground();
     let compiler = effective_compiler(opts.backend, opts.aot_compiler);
     let enable_bh = compiler == CompilerKind::Cranelift && !opts.no_branch_hint;
     let tuning = EngineTuning {

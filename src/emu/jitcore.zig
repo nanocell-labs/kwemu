@@ -1419,6 +1419,7 @@ pub const W = struct {
     pub const global_get = 0x23;
     pub const global_set = 0x24;
     pub const i32_store = 0x36;
+    pub const i32_load8_u = 0x2d;
     pub const i64_load8_s = 0x30;
     pub const i64_load8_u = 0x31;
     pub const i64_load16_s = 0x32;
@@ -2530,7 +2531,9 @@ pub fn Jit(comptime I: type) type {
                 e.open(W.@"if", W.void_t);
                 // Name the running member in cpu.jit.cur in case target's checkedEntry stops.
                 e.ptrCpu();
+                e.get(l_cpu);
                 e.get(l_cur);
+                e.op(W.i64_add);
                 e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
                 if (!e.tail) {
                     e.gget();
@@ -3382,7 +3385,31 @@ pub fn Jit(comptime I: type) type {
             if (s >= compiled) return .compiled;
             if (s == never) return .interp;
             if (s > b.ninsn) {
-                b.jx.st = s - b.ninsn;
+                // FP/AdvSIMD arithmetic blocks (containing `.generic` ops that touch
+                // V registers) run ~5x slower in the interpreter (~135-170 MIPS vs
+                // ~700 MIPS for integer/memcpy blocks). Start their countdown at
+                // 1/4 of default threshold on optimizing backends (`s > 32768`,
+                // leaving `cap_fast_jit` and integer/memcpy code untouched).
+                if (s == cpu.priv.jit.threshold and s > 32768) {
+                    const all = I.ops(cpu, b);
+                    const is_fp_slow = if (@hasField(@TypeOf(all[0].h), "generic") and @hasField(Use, "vread") and @hasField(Use, "vwrite")) blk: {
+                        for (all, 0..) |o, idx| {
+                            if (o.h == .generic) {
+                                const u = I.blockUse(all[idx .. idx + 1]);
+                                if ((u.vread | u.vwrite) != 0) break :blk true;
+                            }
+                        }
+                        break :blk false;
+                    } else false;
+                    if (is_fp_slow) {
+                        const fast_s = s >> 2;
+                        b.jx.st = if (fast_s > b.ninsn) fast_s - b.ninsn else 1;
+                    } else {
+                        b.jx.st = s - b.ninsn;
+                    }
+                } else {
+                    b.jx.st = s - b.ninsn;
+                }
                 return .interp;
             }
             if (compile(cpu, b)) return .again;
@@ -3783,7 +3810,7 @@ pub fn Jit(comptime I: type) type {
                     e.gset();
                 }
                 for (0..n) |_| e.open(W.block, W.void_t);
-                // the entered member: (cur.st >> member_shift) & 0xff
+                // the entered member: byte 2 of cur.jx.st ((st >> 16) & 0xff)
                 e.get(l_cpu);
                 e.addr();
                 if (e.mem32) {
@@ -3791,11 +3818,7 @@ pub fn Jit(comptime I: type) type {
                 } else {
                     e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
                 }
-                e.mem(W.i32_load, 2, jst_off);
-                e.k32(member_shift);
-                e.op(W.i32_shr_u);
-                e.k32(0xff);
-                e.op(W.i32_and);
+                e.mem(W.i32_load8_u, 0, jst_off + 2);
                 e.op(W.br_table);
                 e.uleb(n);
                 for (0..n) |i| e.uleb(i);
@@ -3855,12 +3878,11 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.@"return");
                 e.close();
                 if (@hasDecl(I, "initPtrs")) I.initPtrs(e);
-                // l_cur = cpu.jit.cur (entered member, or caller from `transferV2`);
+                // l_cur stays 0 until `emitMember` sets its cpu-relative block
+                // offset (`regionExit` leaves cpu.jit.cur untouched if 0, e.g.
+                // when `checkedEntry` stops immediately after `transferV2`);
                 // l_g = checked members mask (from `f`: 1 << pos, else 0);
                 // l_next = 2 * pos + unchecked (only needed when k > 1).
-                e.ptrCpu();
-                e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
-                e.set(l_cur);
                 if (k == 1) {
                     e.get(l_jl);
                     e.k64(63);
@@ -4175,17 +4197,15 @@ pub fn Jit(comptime I: type) type {
         /// a checked entry falls through into its member, and a member never falls
         /// through (every path of it ends in a branch).
         fn emitMembers(e: *Emit, cpu: *Cpu, rg: *Region) void {
-            // l_cur = cpu.jit.cur (the entered member), l_g = 1 << m (entered
-            // member is checked), l_next = 2 * m + 1. Load cur->jx.st once.
+            // l_g = 1 << m (entered member is checked), l_next = 2 * m + 1.
+            // `emitMember` sets l_cur before any checkedEntry or exit can run.
             e.ptrCpu();
-            e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
-            e.tee(l_cur);
-            e.addr();
-            e.mem(W.i64_load32_u, 2, jst_off);
-            e.k64(member_shift);
-            e.op(W.i64_shr_u);
-            e.k64(0xff);
-            e.op(W.i64_and);
+            if (e.mem32) {
+                e.mem(W.i32_load, 2, jit_off + @offsetOf(State, "cur"));
+            } else {
+                e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
+            }
+            e.mem(W.i64_load8_u, 0, jst_off + 2);
             e.tee(l_next);
             e.k64(1);
             e.get(l_next);
@@ -4246,9 +4266,7 @@ pub fn Jit(comptime I: type) type {
             rg.cur = m;
             // A member may be entered first: its own state starts afresh.
             I.beginMember(e, all[0..u]);
-            e.get(l_cpu);
             e.k64(blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block));
-            e.op(W.i64_add);
             e.set(l_cur);
             if (@hasDecl(I, "fpEntry")) I.fpEntry(e, b, all[0..u]);
             // A self-loop (a guest: its home is a module of its own) branches
@@ -4366,14 +4384,27 @@ pub fn Jit(comptime I: type) type {
 
         /// Epilogue part: name the member the code leaves from.
         fn regionExit(e: *Emit) void {
+            if (e.v2) {
+                e.get(l_cur);
+                e.k64(0);
+                e.op(W.i64_ne);
+                e.open(W.@"if", W.void_t);
+            }
             e.ptrCpu();
+            e.get(l_cpu);
             e.get(l_cur);
+            e.op(W.i64_add);
             e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
+            if (e.v2) e.close();
         }
     };
 }
 
 comptime {
+    // `l_cur == 0` is the v2 "not yet in a member body" sentinel; member index
+    // occupies byte 2 of `BlockState.st` (little-endian Wasm linear memory).
+    std.debug.assert(blocks_off > 0);
+    std.debug.assert(member_shift == 16);
     // TLB index (va >> 8) & dtlb_mask assumes 16-byte entries, a power-of-two
     // count, and read and write TLBs of the same length. On a memory32 kernel
     // `tlbTag` takes it from the low half of va, so the mask ends below bit 24.

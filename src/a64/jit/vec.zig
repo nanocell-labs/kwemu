@@ -3752,7 +3752,6 @@ fn emitFpMlaD(e: *Emit, v: V, at: At) void {
     e.vop(cm.S.f64x2_max);
     e.get(d_);
     e.vop(cm.S.f64x2_abs);
-    e.tee(lq + 3);
     e.vop(cm.S.f64x2_max);
     k64x2(e, @bitCast(@as(f64, 0x1p+438)));
     e.vop(cm.S.f64x2_lt);
@@ -3760,7 +3759,7 @@ fn emitFpMlaD(e: *Emit, v: V, at: At) void {
     e.set(lq + 4);
     k128(e, 0, 0);
     e.set(lq + 5);
-    for (0..3) |i| {
+    for (0..2) |i| {
         const aloc = lq + 1 + @as(u32, @intCast(i));
         e.get(aloc);
         e.get(lq + 4);
@@ -3815,25 +3814,38 @@ fn emitFpMlaD(e: *Emit, v: V, at: At) void {
         e.vop(cm.S.f64x2_mul);
         e.vop(cm.S.f64x2_add);
         e.set(lq + 1);
-        // s, serr = TwoSum(p, d)          -> lq + 4, lq + 5
+        // s, serr = TwoSum(p=lq+2, d)     -> lq + 4, lq + 5
         twoSumV(e, lq + 2, d_, lq + 4, lq + 5, lq + 3);
-        // e, eerr = TwoSum(serr, perr)    -> lq + 6, lq + 7
-        twoSumV(e, lq + 5, lq + 1, lq + 6, lq + 7, lq + 3);
-        // r, rerr = TwoSum(s, e)          -> lq + 2, lq + 1
-        twoSumV(e, lq + 4, lq + 6, lq + 2, lq + 1, lq + 3);
-        // exact_mask (lq + 5) = (rerr == 0) & (eerr == 0)
-        isZeroMask(e, lq + 1, true);
-        isZeroMask(e, lq + 7, true);
-        e.vop(v128_and);
-        e.set(lq + 5);
-        // r in range and |rerr| + 2|eerr| < (pow2 ? 0.49 : 0.99) * 2^(exp(r) - 53)
-        fmaRangeV(e, lq + 2);
+        // e = serr + perr (lq + 6); exact error |delta| <= 2^-53 * |e| (0 when serr == 0).
+        e.get(lq + 5);
         e.get(lq + 1);
-        e.vop(cm.S.f64x2_abs);
-        k64x2(e, @bitCast(@as(f64, 2.0)));
+        e.vop(cm.S.f64x2_add);
+        e.set(lq + 6);
+        // FastTwoSum(s=lq+4, e=lq+6)      -> r (lq + 2), rerr (lq + 7)
+        e.get(lq + 4);
+        e.get(lq + 6);
+        e.vop(cm.S.f64x2_add);
+        e.tee(lq + 2);
+        e.get(lq + 4);
+        e.vop(cm.S.f64x2_sub);
+        e.set(lq + 3);
+        e.get(lq + 6);
+        e.get(lq + 3);
+        e.vop(cm.S.f64x2_sub);
+        e.set(lq + 7);
+        // r in range and |rerr| + e_bound < (pow2 ? 0.49 : 0.99) * 2^(exp(r) - 53)
+        // where e_bound = (serr == 0) ? 0 : 2^-52 * |e| (preserves exact cancellation residue!).
+        fmaRangeV(e, lq + 2);
         e.get(lq + 7);
         e.vop(cm.S.f64x2_abs);
+        k64x2(e, @bitCast(@as(f64, 0x1p-52)));
+        e.get(lq + 6);
+        e.vop(cm.S.f64x2_abs);
         e.vop(cm.S.f64x2_mul);
+        e.get(lq + 5);
+        k128(e, 0, 0);
+        e.vop(cm.S.f64x2_eq);
+        e.vop(v128_andnot);
         e.vop(cm.S.f64x2_add);
         e.get(lq + 2);
         k64x2(e, 0x7ff0_0000_0000_0000);
@@ -3852,9 +3864,17 @@ fn emitFpMlaD(e: *Emit, v: V, at: At) void {
         e.vop(cm.S.f64x2_mul);
         e.vop(cm.S.f64x2_lt);
         e.vop(v128_and);
-        // Or exact zero: r == +-0 and exact_mask; restore -0.0 when s == -0.0
-        isZeroMask(e, lq + 2, true);
-        e.get(lq + 5);
+        // Or exact zero: r == +-0 && rerr == 0 && e == 0; restore -0.0 when s == -0.0.
+        e.get(lq + 2);
+        k128(e, 0, 0);
+        e.vop(cm.S.f64x2_eq);
+        e.get(lq + 7);
+        k128(e, 0, 0);
+        e.vop(cm.S.f64x2_eq);
+        e.vop(v128_and);
+        e.get(lq + 6);
+        k128(e, 0, 0);
+        e.vop(cm.S.f64x2_eq);
         e.vop(v128_and);
         e.vop(v128_or);
         if (isSc(v)) {
@@ -3881,20 +3901,41 @@ fn emitFpMlaD(e: *Emit, v: V, at: At) void {
     e.vop(v128_or);
     cm.setVq(e, v.d, !isSc(v));
     if (!e.x.fp_checked) {
-        // OR IXC only when IXC was clear and some active lane was inexact.
+        // OR IXC only when IXC was clear and some active lane was inexact:
+        // exact_lane = (rerr == 0) & ((e == 0) | ((e - serr == perr) & (e - perr == serr))).
         e.get(t7);
         e.k64(@as(u64, c.FPSR_IXC) << 32);
         e.op(W.i64_and);
         e.op(W.i64_eqz);
+        e.hintUnlikely();
+        e.open(W.@"if", W.void_t);
+        e.get(lq + 7);
+        k128(e, 0, 0);
+        e.vop(cm.S.f64x2_eq);
+        e.get(lq + 6);
+        k128(e, 0, 0);
+        e.vop(cm.S.f64x2_eq);
+        e.get(lq + 6);
         e.get(lq + 5);
+        e.vop(cm.S.f64x2_sub);
+        e.get(lq + 1);
+        e.vop(cm.S.f64x2_eq);
+        e.get(lq + 6);
+        e.get(lq + 1);
+        e.vop(cm.S.f64x2_sub);
+        e.get(lq + 5);
+        e.vop(cm.S.f64x2_eq);
+        e.vop(v128_and);
+        e.vop(v128_or);
+        e.vop(v128_and);
         if (isSc(v)) {
             k128(e, 0, ~@as(u64, 0));
             e.vop(v128_or);
         }
         e.vop(cm.S.i64x2_all_true);
         e.op(W.i32_eqz);
-        e.op(W.i32_and);
         orIxcV(e);
+        e.close();
     }
     e.close();
 }

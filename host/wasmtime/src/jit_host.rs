@@ -131,16 +131,9 @@ impl HostState {
         if let Some(ref mut pf) = self.prefetcher {
             pf.stop_and_join();
         }
-        if let Some(ref mut pool) = self.bg_pool {
-            let s = pool.drain();
-            self.jit_stats.bg_aot_queued = s.queued;
-            self.jit_stats.bg_aot_compiled = s.compiled;
-            self.jit_stats.bg_aot_cpu_ms = s.cpu_ns as f64 / 1e6;
-            self.jit_stats.bg_aot_drain_wait_ms = s.drain_wait_ns as f64 / 1e6;
-            self.timing.jit_serialize_ns += s.cpu_ns;
-        }
-        // Persist per-guest module manifest for next warm run's parallel prefetcher
-        // if we observed misses (or winch->aot) and have >= 4 modules.
+        // Enqueue per-guest `.idx` manifest into the background worker before
+        // draining so short cold runs avoid an extra synchronous disk write.
+        let mut sync_idx_write: Option<(PathBuf, Vec<u8>)> = None;
         if let Some(ref idx_path) = self.jit_cfg.guest_idx_path {
             if self.recorded_hashes.len() >= 4
                 && (!idx_path.exists()
@@ -152,8 +145,23 @@ impl HostState {
                     content.push_str(h);
                     content.push('\n');
                 }
-                let _ = atomic_write(idx_path, content.as_bytes());
+                if let Some(ref mut pool) = self.bg_pool {
+                    pool.enqueue_write(content.into_bytes(), idx_path.clone());
+                } else {
+                    sync_idx_write = Some((idx_path.clone(), content.into_bytes()));
+                }
             }
+        }
+        if let Some(ref mut pool) = self.bg_pool {
+            let s = pool.drain();
+            self.jit_stats.bg_aot_queued = s.queued;
+            self.jit_stats.bg_aot_compiled = s.compiled;
+            self.jit_stats.bg_aot_cpu_ms = s.cpu_ns as f64 / 1e6;
+            self.jit_stats.bg_aot_drain_wait_ms = s.drain_wait_ns as f64 / 1e6;
+            self.timing.jit_serialize_ns += s.cpu_ns;
+        }
+        if let Some((path, bytes)) = sync_idx_write {
+            let _ = atomic_write(&path, &bytes);
         }
     }
 

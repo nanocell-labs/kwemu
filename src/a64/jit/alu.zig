@@ -605,6 +605,31 @@ fn zero(e: *Emit, ne: bool) void {
     } else e.op(W.i64_eqz);
 }
 
+/// Single-compare signed overflow predicate (pushes i32 0/1) for `l_fa +/- kv`
+/// when `kv` is a non-zero constant (exact for both 64-bit and <<32 W-mode).
+fn constOverflowBool(e: *Emit, sub: bool, kv: u64) void {
+    const ks: i64 = @bitCast(kv);
+    std.debug.assert(ks != 0);
+    e.get(l_fa);
+    if (sub) {
+        if (ks > 0) {
+            e.k64(@bitCast(std.math.minInt(i64) + ks));
+            e.op(W.i64_lt_s);
+        } else {
+            e.k64(@bitCast(std.math.maxInt(i64) + ks));
+            e.op(W.i64_gt_s);
+        }
+    } else {
+        if (ks > 0) {
+            e.k64(@bitCast(std.math.maxInt(i64) - ks));
+            e.op(W.i64_gt_s);
+        } else {
+            e.k64(@bitCast(std.math.minInt(i64) - ks));
+            e.op(W.i64_lt_s);
+        }
+    }
+}
+
 /// Push an i32: condition c (0..13) holds for the lazy state's own flags
 /// (CCMP's default aside).
 fn inner(e: *Emit, c: u4) void {
@@ -622,7 +647,10 @@ fn inner(e: *Emit, c: u4) void {
                 pushB(e);
                 e.op(if (pos) W.i64_ge_u else W.i64_lt_u);
             },
-            3 => if (bk_zero) e.k32(@intFromBool(!pos)) else { // VS / VC
+            3 => if (bk_zero) e.k32(@intFromBool(!pos)) else if (e.x.alu.bk) |kv| { // VS / VC
+                constOverflowBool(e, true, kv);
+                if (!pos) e.op(W.i32_eqz);
+            } else {
                 overflow(e);
                 sign(e, pos);
             },
@@ -650,7 +678,10 @@ fn inner(e: *Emit, c: u4) void {
         .add => switch (c >> 1) {
             0 => zero(e, !pos), // EQ / NE
             1 => if (bk_zero) e.k32(@intFromBool(!pos)) else carryAdd(e, pos), // CS / CC
-            3 => if (bk_zero) e.k32(@intFromBool(!pos)) else { // VS / VC
+            3 => if (bk_zero) e.k32(@intFromBool(!pos)) else if (e.x.alu.bk) |kv| { // VS / VC
+                constOverflowBool(e, false, kv);
+                if (!pos) e.op(W.i32_eqz);
+            } else {
                 overflow(e);
                 sign(e, pos);
             },
@@ -701,12 +732,12 @@ fn inner(e: *Emit, c: u4) void {
 /// Push (mask >> (NZCV >> 28)) & 1 (an i32); `exact`: NZCV from l_nzcv,
 /// else `nzcv`. Uses no local but those (a consumer may hold l_t).
 fn testMask(e: *Emit, mask: u16, exact: bool) void {
-    e.k64(mask);
+    e.k32(mask);
     if (exact) e.get(cm.l_nzcv) else nzcv(e);
-    e.k64(28);
-    e.op(W.i64_shr_u);
-    e.op(W.i64_shr_u);
     e.op(W.i32_wrap);
+    e.k32(28);
+    e.op(W.i32_shr_u);
+    e.op(W.i32_shr_u);
     e.k32(1);
     e.op(W.i32_and);
 }
@@ -736,51 +767,55 @@ pub fn nzcv(e: *Emit) void {
     materialise(e);
 }
 
-/// Push NZCV (bits 31..28, an i64) computed from the lazy state.
+/// Push NZCV (bits 31..28, an i64) computed from the lazy state in compact
+/// native `i32` arithmetic with a single trailing `i64.extend_i32_u`.
 fn materialise(e: *Emit) void {
     const x = &e.x.alu;
     if (x.kind == .exact) return e.get(cm.l_nzcv);
     e.statInc(jc.Jx.sync_site + e.site);
     e.site = 0; // a sync no caller named is an exit
-    // N: bit 63 of R to bit 31
+    // N (bit 31) in native i32
     e.get(l_fr);
-    e.k64(32);
-    e.op(W.i64_shr_u);
-    e.k64(0x8000_0000);
-    e.op(W.i64_and);
-    // Z
+    e.k64(0);
+    e.op(W.i64_lt_s);
+    e.k32(31);
+    e.op(W.i32_shl);
+    // Z (bit 30) in native i32
     e.get(l_fr);
     e.op(W.i64_eqz);
-    e.op(W.i64_ext_u);
-    e.k64(30);
-    e.op(W.i64_shl);
-    e.op(W.i64_or);
+    e.k32(30);
+    e.op(W.i32_shl);
+    e.op(W.i32_or);
     if (x.kind != .logic) {
         if (x.bk != null and x.bk.? == 0) {
             if (x.kind == .sub) {
-                e.k64(1 << 29);
-                e.op(W.i64_or);
+                e.k32(1 << 29);
+                e.op(W.i32_or);
             }
         } else {
-            // C
+            // C (bit 29) in native i32
             if (x.kind == .sub) {
                 e.get(l_fa);
                 pushB(e);
                 e.op(W.i64_ge_u);
             } else carryAdd(e, true);
-            e.op(W.i64_ext_u);
-            e.k64(29);
-            e.op(W.i64_shl);
-            e.op(W.i64_or);
-            // V
-            overflow(e);
-            e.k64(63);
-            e.op(W.i64_shr_u);
-            e.k64(28);
-            e.op(W.i64_shl);
-            e.op(W.i64_or);
+            e.k32(29);
+            e.op(W.i32_shl);
+            e.op(W.i32_or);
+            // V (bit 28) in native i32 (1 compare when B is constant!)
+            if (x.bk) |kv| {
+                constOverflowBool(e, x.kind == .sub, kv);
+            } else {
+                overflow(e);
+                e.k64(0);
+                e.op(W.i64_lt_s);
+            }
+            e.k32(28);
+            e.op(W.i32_shl);
+            e.op(W.i32_or);
         }
     }
+    e.op(W.i64_ext_u);
     if (x.ccmp) {
         e.k64(@as(u64, x.def) << 28);
         e.get(l_fc);
