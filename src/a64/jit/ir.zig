@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+//! Flat SSA micro-op IR for the A64 -> Wasm JIT.
+//!
+//! Design goals (QEMU TCG + Dynarmic + ARMeilleure tailored to WebAssembly):
+//!  - Zero heap allocation: fixed-capacity flat arrays living in `Emit.x.ir`
+//!    inside `struct kw_cpu` (`EmitArea`). Reset is O(1) (`len = 0`, no
+//!    `memset`/`memcpy`).
+//!  - Strongly typed values (`i32`, `i64`, `f32`, `f64`, `v128`, `flags`) so
+//!    32-bit W-mode A64 code narrows cleanly to native Wasm `i32` ops and
+//!    scalar FP code stays unboxed in `f32`/`f64` instead of boxing to `v128`.
+//!  - Explicit architectural state ops (`get_x`/`set_x`, `get_d`/`set_d`,
+//!    `get_s`/`set_s`, `get_nzcv`/`set_nzcv`) separated from pure computation,
+//!    enabling SSA forwarding, dead-store elimination, constant folding,
+//!    known-zero bitmask (`zmask`) tracking, and stack treeification.
+//!  - Clean `legacy_op` barrier for complex AdvSIMD/crypto/atomic instructions
+//!    so the IR layer can be verified against the entire test suite on day one
+//!    and expanded incrementally.
+
+const std = @import("std");
+
+pub const Val = u16;
+pub const no_val: Val = 0xffff;
+pub const max_inst: usize = 512;
+pub const max_imm: usize = 160;
+
+/// Sentinel stored in `IrBuf.loc[v]` when value `v` is treeified (emitted
+/// inline onto the Wasm operand stack at its single use, needing no local).
+pub const loc_tree: u16 = 0xfffe;
+pub const loc_none: u16 = 0xffff;
+
+pub const Ty = enum(u3) {
+    void,
+    i32,
+    i64,
+    f32,
+    f64,
+    v128,
+    flags,
+};
+
+pub const Cmp = enum(u8) {
+    eq,
+    ne,
+    lt_s,
+    lt_u,
+    gt_s,
+    gt_u,
+    le_s,
+    le_u,
+    ge_s,
+    ge_u,
+
+    pub fn invert(self: Cmp) Cmp {
+        return switch (self) {
+            .eq => .ne,
+            .ne => .eq,
+            .lt_s => .ge_s,
+            .lt_u => .ge_u,
+            .gt_s => .le_s,
+            .gt_u => .le_u,
+            .le_s => .gt_s,
+            .le_u => .gt_u,
+            .ge_s => .lt_s,
+            .ge_u => .lt_u,
+        };
+    }
+};
+
+pub const InstFlags = packed struct(u8) {
+    dead: bool = false,
+    tree: bool = false,
+    side_fx: bool = false,
+    w32: bool = false,
+    signed: bool = false,
+    sub: bool = false,
+    /// Used by `legacy_op` / barriers that clobber all state (e.g. generic call).
+    clobber_all: bool = false,
+    _pad: u1 = 0,
+};
+
+pub const Op = enum(u8) {
+    nop,
+
+    // ---- Constants --------------------------------------------------------
+    /// `i32` constant: low 16 bits in `a`, high 16 bits in `b`.
+    k32,
+    /// `i64` constant: `imm64[aux16]`.
+    k64,
+
+    // ---- Explicit architectural state -------------------------------------
+    /// Read X0..X30, SP (31), or TPIDR_EL0 (35) from its Wasm local -> `i64`.
+    get_x,
+    /// Write `a: i64` to guest slot `aux` -> `void`.
+    set_x,
+    /// Read architectural NZCV (`l_nzcv`) -> `i64`.
+    get_nzcv,
+    /// Write `a: i64` to `l_nzcv` -> `void`.
+    set_nzcv,
+
+    // ---- Pure 32-bit integer ops (`i32`) ----------------------------------
+    add32,
+    sub32,
+    mul32,
+    and32,
+    or32,
+    xor32,
+    shl32,
+    shr_u32,
+    shr_s32,
+    rotr32,
+    clz32,
+    udiv32,
+    sdiv32,
+    eqz32,
+    /// `aux = @intFromEnum(Cmp)`.
+    cmp32,
+    /// `c ? a : b` (`a, b, c: i32`).
+    sel32,
+
+    // ---- Pure 64-bit integer ops (`i64`) ----------------------------------
+    add64,
+    sub64,
+    mul64,
+    mulhu64,
+    mulhs64,
+    and64,
+    or64,
+    xor64,
+    shl64,
+    shr_u64,
+    shr_s64,
+    rotr64,
+    clz64,
+    udiv64,
+    sdiv64,
+    eqz64,
+    /// `aux = @intFromEnum(Cmp)` -> `i32`.
+    cmp64,
+    /// `c ? a : b` (`a, b: i64`, `c: i32`).
+    sel64,
+
+    // ---- Width & sign conversions -----------------------------------------
+    wrap32, // i64 -> i32
+    zext32, // i32 -> i64 (unsigned)
+    sext32, // i32 -> i64 (signed)
+    sext8_64, // i64 -> i64 (i64.extend8_s)
+    sext16_64, // i64 -> i64 (i64.extend16_s)
+    sext32_64, // i64 -> i64 (i64.extend32_s)
+    /// RBIT/REV16/REV32/REV/CLS (`aux = rev1 kind 0..5`, `fl.w32`).
+    rev1,
+
+    // ---- First-class lazy NZCV flags (`flags`) ----------------------------
+    /// Lazy flags of `a - b` (`fl.w32`: 32-bit operands; else 64-bit).
+    flags_sub,
+    /// Lazy flags of `a + b` (`fl.w32`: 32-bit operands; else 64-bit).
+    flags_add,
+    /// Lazy flags of logical result `a` (`fl.w32`: 32-bit; else 64-bit).
+    flags_logic,
+    /// CCMP/CCMN: if `a: i32` != 0 then `b: flags` else `aux` (def u4).
+    flags_ccmp,
+    /// Exact NZCV word in `a: i64`.
+    flags_exact,
+    /// Evaluate A64 condition mask `aux16` on `a: flags` -> `i32`.
+    test_cond,
+    /// Pack `a: flags` into architectural NZCV word (bits 31..28) -> `i64`.
+    pack_nzcv,
+
+    // ---- Legacy / escape-hatch barrier ------------------------------------
+    /// Delegates member op index `aux` (`aux16` = pc low/index) to the
+    /// existing family emitter (`mem`, `branch`, `vec`, `atomic`, `crc`,
+    /// `generic`), acting as a precise barrier for dirty registers & flags.
+    legacy_op,
+
+    // ---- Control flow (lifted side-exits & terminators) -------------------
+    /// Conditional side exit at member op index `aux`: if `a: i32` != 0,
+    /// leave to target `imm64[aux16]`. `b` holds live `flags` (or `no_val`).
+    side_exit,
+    /// Unconditional branch / goto terminator (`aux` = op_k, target `imm64[aux16]`,
+    /// `fl.sub` = is_self_loop). `b` holds live `flags`.
+    term_goto,
+    /// Conditional terminator (`a: i32` taken, `aux` = op_k, target `imm64[aux16]`,
+    /// `fl.sub` = is_self_loop). `b` holds live `flags`.
+    term_cond,
+    /// Indirect branch terminator (`a: i64` raw target, `aux` = op_k, `fl.w32` = is_blr,
+    /// `fl.signed` = is_ret). `b` holds live `flags`.
+    term_indirect,
+};
+
+/// 12-byte compact flat IR instruction.
+pub const Inst = struct {
+    op: Op,
+    ty: Ty,
+    fl: InstFlags = .{},
+    aux: u8 = 0,
+    a: Val = no_val,
+    b: Val = no_val,
+    c: Val = no_val,
+    aux16: u16 = 0,
+
+    pub inline fn isPure(self: Inst) bool {
+        return !self.fl.side_fx and self.op != .nop;
+    }
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Inst) == 12);
+}
+
+/// Fixed-capacity flat IR buffer for one member (lives in `Emit.x.ir`).
+/// Large arrays are left `undefined` until written so `Emit.init` never emits
+/// a bulk `memset`/`memcpy` call on wasm64.
+pub const IrBuf = struct {
+    len: u16 = 0,
+    n_imm: u16 = 0,
+    overflow: bool = false,
+    insts: [max_inst]Inst = undefined,
+    imm64: [max_imm]u64 = undefined,
+    /// Known-zero bitmask per SSA value: bit i == 0 guarantees bit i of value v
+    /// is ALWAYS 0 at runtime (bit i == 1 means bit i may be 0 or 1).
+    zmask: [max_inst]u64 = undefined,
+    /// Consumer count per SSA value (populated by backward DCE pass).
+    uses: [max_inst]u16 = undefined,
+    /// Assigned Wasm local index, `loc_tree`, or `loc_none` (populated by lowerer).
+    loc: [max_inst]u16 = undefined,
+
+    pub inline fn reset(self: *IrBuf) void {
+        self.len = 0;
+        self.n_imm = 0;
+        self.overflow = false;
+    }
+
+    pub fn addImm(self: *IrBuf, v: u64) u16 {
+        // Small linear dedup keeps the constant pool tiny (typically < 16 entries).
+        for (0..self.n_imm) |i| {
+            if (self.imm64[i] == v) return @intCast(i);
+        }
+        if (self.n_imm >= max_imm) {
+            self.overflow = true;
+            return 0;
+        }
+        const idx = self.n_imm;
+        self.imm64[idx] = v;
+        self.n_imm += 1;
+        return idx;
+    }
+
+    pub inline fn immOf(self: *const IrBuf, inst: Inst) u64 {
+        return self.imm64[inst.aux16];
+    }
+
+    pub inline fn k32Val(inst: Inst) i32 {
+        const u: u32 = @as(u32, inst.a) | (@as(u32, inst.b) << 16);
+        return @bitCast(u);
+    }
+
+    pub fn append(self: *IrBuf, inst: Inst) Val {
+        if (self.len >= max_inst) {
+            self.overflow = true;
+            return 0;
+        }
+        const id = self.len;
+        self.insts[id] = inst;
+        self.len += 1;
+        return id;
+    }
+
+    pub fn k32(self: *IrBuf, v: i32) Val {
+        const u: u32 = @bitCast(v);
+        return self.append(.{
+            .op = .k32,
+            .ty = .i32,
+            .a = @truncate(u),
+            .b = @truncate(u >> 16),
+        });
+    }
+
+    pub fn k64(self: *IrBuf, v: u64) Val {
+        const idx = self.addImm(v);
+        return self.append(.{
+            .op = .k64,
+            .ty = .i64,
+            .aux16 = idx,
+        });
+    }
+
+    pub fn un(self: *IrBuf, op: Op, ty: Ty, a: Val) Val {
+        return self.append(.{ .op = op, .ty = ty, .a = a });
+    }
+
+    pub fn bin(self: *IrBuf, op: Op, ty: Ty, a: Val, b: Val) Val {
+        return self.append(.{ .op = op, .ty = ty, .a = a, .b = b });
+    }
+
+    pub fn tri(self: *IrBuf, op: Op, ty: Ty, a: Val, b: Val, c: Val) Val {
+        return self.append(.{ .op = op, .ty = ty, .a = a, .b = b, .c = c });
+    }
+
+    pub fn cmp32(self: *IrBuf, cc: Cmp, a: Val, b: Val) Val {
+        return self.append(.{ .op = .cmp32, .ty = .i32, .aux = @intFromEnum(cc), .a = a, .b = b });
+    }
+
+    pub fn cmp64(self: *IrBuf, cc: Cmp, a: Val, b: Val) Val {
+        return self.append(.{ .op = .cmp64, .ty = .i32, .aux = @intFromEnum(cc), .a = a, .b = b });
+    }
+
+    pub fn getX(self: *IrBuf, slot: u8) Val {
+        return self.append(.{ .op = .get_x, .ty = .i64, .aux = slot });
+    }
+
+    pub fn setX(self: *IrBuf, slot: u8, v: Val) Val {
+        return self.append(.{ .op = .set_x, .ty = .void, .fl = .{ .side_fx = true }, .aux = slot, .a = v });
+    }
+
+    pub fn getNzcv(self: *IrBuf) Val {
+        return self.append(.{ .op = .get_nzcv, .ty = .i64 });
+    }
+
+    pub fn setNzcv(self: *IrBuf, v: Val) Val {
+        return self.append(.{ .op = .set_nzcv, .ty = .void, .fl = .{ .side_fx = true }, .a = v });
+    }
+
+    /// Whether instruction `v` is a compile-time constant, returning its u64 value.
+    pub fn constVal(self: *const IrBuf, v: Val) ?u64 {
+        if (v == no_val or v >= self.len) return null;
+        const inst = self.insts[v];
+        return switch (inst.op) {
+            .k64 => self.immOf(inst),
+            .k32 => @as(u32, @bitCast(k32Val(inst))),
+            else => null,
+        };
+    }
+
+    /// Whether `inst` takes operand `a` as a `Val` (not encoded immediate).
+    pub fn hasA(op: Op) bool {
+        return switch (op) {
+            .nop, .k32, .k64, .get_x, .get_nzcv, .legacy_op, .term_goto => false,
+            else => true,
+        };
+    }
+    pub fn hasB(op: Op) bool {
+        return switch (op) {
+            .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .udiv32, .sdiv32, .cmp32, .sel32,
+            .add64, .sub64, .mul64, .mulhu64, .mulhs64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .udiv64, .sdiv64, .cmp64, .sel64,
+            .flags_sub, .flags_add, .flags_ccmp, .side_exit, .term_goto, .term_cond, .term_indirect => true,
+            else => false,
+        };
+    }
+    pub fn hasC(op: Op) bool {
+        return switch (op) {
+            .sel32, .sel64 => true,
+            else => false,
+        };
+    }
+};
