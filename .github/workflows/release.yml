@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (optional; defaults to current ref)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Test & Publish GitHub Release (UP + SMP libkwemu.a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install qemu-user
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-user
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Run full kwemu test suite
+        run: zig build test
+
+      - name: Build UP and SMP release artifacts
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          zig build -Dkwemu-jit=true -Dcpu=baseline -Doptimize=ReleaseFast --prefix zig-out-up
+          zig build -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline -Doptimize=ReleaseFast --prefix zig-out-smp
+          cp zig-out-up/lib/libkwemu.a dist/libkwemu-up.a
+          cp zig-out-smp/lib/libkwemu.a dist/libkwemu-smp.a
+          cp include/kw_emu.h dist/kw_emu.h
+          (cd dist && sha256sum libkwemu-up.a libkwemu-smp.a kw_emu.h > SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "kwemu $TAG" \
+              --generate-notes
+          fi
