@@ -2493,6 +2493,61 @@ fn exec_advsimd(mem0: &mut [u8], regs_ptr: usize, insn: u32) -> Result<()> {
         }
     }
 
+    // AdvSIMD DotProd vector: SDOT/UDOT Vd.{2S,4S}, Vn.{8B,16B}, Vm.{8B,16B}
+    // 0 Q U 01110 10 0 Rm 100101 Rn Rd
+    if (insn & 0x9fe0_fc00) == 0x0e80_9400 {
+        let u = ((insn >> 29) & 1) != 0;
+        let a = reg_get_v(mem0, regs_ptr, rn).to_le_bytes();
+        let b = reg_get_v(mem0, regs_ptr, rm).to_le_bytes();
+        let d = reg_get_v(mem0, regs_ptr, rd).to_le_bytes();
+        let mut out = [0u8; 16];
+        let elems = if q { 4 } else { 2 };
+        for i in 0..elems {
+            let mut acc = u32::from_le_bytes([d[i * 4], d[i * 4 + 1], d[i * 4 + 2], d[i * 4 + 3]]);
+            for k in 0..4 {
+                let prod = if u {
+                    (a[i * 4 + k] as u32).wrapping_mul(b[i * 4 + k] as u32)
+                } else {
+                    ((a[i * 4 + k] as i8 as i32).wrapping_mul(b[i * 4 + k] as i8 as i32)) as u32
+                };
+                acc = acc.wrapping_add(prod);
+            }
+            out[i * 4..i * 4 + 4].copy_from_slice(&acc.to_le_bytes());
+        }
+        reg_set_v(mem0, regs_ptr, rd, u128::from_le_bytes(out));
+        return Ok(());
+    }
+
+    // AdvSIMD DotProd by-element: SDOT/UDOT Vd.{2S,4S}, Vn.{8B,16B}, Vm.4B[index]
+    // 0 Q U 01111 10 L M Rm(3:0) 1110 H 0 Rn Rd
+    if (insn & 0x9fc0_f400) == 0x0f80_e000 {
+        let u = ((insn >> 29) & 1) != 0;
+        let l = (insn >> 21) & 1;
+        let m = (insn >> 20) & 1;
+        let h = (insn >> 11) & 1;
+        let rm_idx = ((m << 4) | ((insn >> 16) & 0xf)) as usize;
+        let lane = ((h << 1) | l) as usize;
+        let a = reg_get_v(mem0, regs_ptr, rn).to_le_bytes();
+        let b = reg_get_v(mem0, regs_ptr, rm_idx).to_le_bytes();
+        let d = reg_get_v(mem0, regs_ptr, rd).to_le_bytes();
+        let mut out = [0u8; 16];
+        let elems = if q { 4 } else { 2 };
+        for i in 0..elems {
+            let mut acc = u32::from_le_bytes([d[i * 4], d[i * 4 + 1], d[i * 4 + 2], d[i * 4 + 3]]);
+            for k in 0..4 {
+                let prod = if u {
+                    (a[i * 4 + k] as u32).wrapping_mul(b[lane * 4 + k] as u32)
+                } else {
+                    ((a[i * 4 + k] as i8 as i32).wrapping_mul(b[lane * 4 + k] as i8 as i32)) as u32
+                };
+                acc = acc.wrapping_add(prod);
+            }
+            out[i * 4..i * 4 + 4].copy_from_slice(&acc.to_le_bytes());
+        }
+        reg_set_v(mem0, regs_ptr, rd, u128::from_le_bytes(out));
+        return Ok(());
+    }
+
     bail!("unimplemented AdvSIMD insn={insn:#010x}")
 }
 

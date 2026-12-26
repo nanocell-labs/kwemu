@@ -10,12 +10,13 @@
 //!   - In-place mid-function re-entry for `env.dispatch_call`, `env.handle_svc`, `env.step_fallback`
 //!   - Full Linux AArch64 user-mode syscall shim + exact `stdout_sha256` verification
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
 use wasmtime::{
-    AsContextMut, Caller, Config, Engine, Extern, Func, Global, Instance, Memory,
+    AsContextMut, Caller, Config, Engine, Extern, Func, Global, Inlining, Instance, Memory,
     MemoryType, Module, OptLevel, Result, Store, TypedFunc, Val, bail,
 };
 
@@ -69,6 +70,9 @@ pub struct WholeElfHostState {
     pub elf_base_global: Option<Global>,
     pub stats: ExecStats,
     pub last_error: Option<String>,
+    pub host_bailout: Option<(u64, i32)>,
+    pub blr_counts: HashMap<(u64, u64), u64>,
+    pub record_blr_active: bool,
 }
 
 #[allow(dead_code)]
@@ -80,6 +84,8 @@ pub struct LoadedElfImage {
     pub brk_start: u64,
     pub init_sp: u64,
     pub ro_text_ranges: Vec<(u64, u64)>,
+    pub ro_all_ranges: Vec<(u64, u64)>,
+    pub rw_ranges: Vec<(u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -101,15 +107,202 @@ pub struct WholeElfRunResult {
     pub stats: ExecStats,
 }
 
+#[cfg(unix)]
+const PROT_NONE: i32 = 0;
+#[cfg(unix)]
+const PROT_READ: i32 = 1;
+#[cfg(unix)]
+const PROT_WRITE: i32 = 2;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn mprotect(addr: *mut std::ffi::c_void, len: usize, prot: i32) -> i32;
+    fn sysconf(name: i32) -> isize;
+}
+
+#[cfg(unix)]
+fn host_page_size() -> usize {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const SC_PAGESIZE: i32 = 29;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SC_PAGESIZE: i32 = 30;
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    const SC_PAGESIZE: i32 = 47;
+    #[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+    const SC_PAGESIZE: i32 = 28;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    )))]
+    const SC_PAGESIZE: i32 = 30;
+
+    let p = unsafe { sysconf(SC_PAGESIZE) };
+    if p >= 4096 { p as usize } else { 16384 }
+}
+
+/// Apply real OS hardware `mprotect` to `memory 1` (`guest_va`):
+///   - Null guard page `[0, os_page)` -> `PROT_NONE` (hardware SIGSEGV -> Wasm trap!)
+///   - Pure read-only ELF OS pages (overlapping ONLY non-writable segments) -> `PROT_READ`
+///   - Writable segments / heap / stack -> `PROT_READ | PROT_WRITE`
+#[cfg(unix)]
+fn apply_hw_mprotect(
+    base: *mut u8,
+    len: usize,
+    ro_ranges: &[(u64, u64)],
+    rw_ranges: &[(u64, u64)],
+) {
+    let ps = host_page_size();
+    if (base as usize) % ps != 0 || len < ps {
+        return;
+    }
+    // 1. Null guard page
+    unsafe {
+        let _ = mprotect(base as *mut std::ffi::c_void, ps, PROT_NONE);
+    }
+    // 2. Pure read-only OS pages (only if entire OS page does NOT overlap any writable segment!)
+    for &(r_start, r_end) in ro_ranges {
+        let os_lo = (r_start as usize) & !(ps - 1);
+        let os_hi = ((r_end as usize) + ps - 1) & !(ps - 1);
+        let mut cur = os_lo;
+        while cur < os_hi && cur + ps <= len {
+            let page_lo = cur as u64;
+            let page_hi = (cur + ps) as u64;
+            let overlaps_rw = rw_ranges
+                .iter()
+                .any(|&(w0, w1)| page_lo < w1 && w0 < page_hi);
+            if !overlaps_rw && cur >= ps {
+                unsafe {
+                    let _ = mprotect(base.add(cur) as *mut std::ffi::c_void, ps, PROT_READ);
+                }
+            }
+            cur += ps;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_hw_mprotect(
+    _base: *mut u8,
+    _len: usize,
+    _ro_ranges: &[(u64, u64)],
+    _rw_ranges: &[(u64, u64)],
+) {
+}
+
+/// Mark a read-only shadow memory (`memory 2`) as `PROT_READ` on Unix hosts.
+#[cfg(unix)]
+fn protect_hw_mem_ro(base: *mut u8, len: usize) {
+    let ps = host_page_size();
+    if (base as usize) % ps == 0 && len >= ps {
+        unsafe {
+            let _ = mprotect(base as *mut std::ffi::c_void, len & !(ps - 1), PROT_READ);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn protect_hw_mem_ro(_base: *mut u8, _len: usize) {}
+
+/// Restore full `PROT_READ | PROT_WRITE` on `memory 1` before resetting guest image or dropping Store.
+#[cfg(unix)]
+fn unprotect_hw_mem(base: *mut u8, len: usize) {
+    let ps = host_page_size();
+    if (base as usize) % ps != 0 || len < ps {
+        return;
+    }
+    let aligned_len = len & !(ps - 1);
+    unsafe {
+        let _ = mprotect(
+            base as *mut std::ffi::c_void,
+            aligned_len,
+            PROT_READ | PROT_WRITE,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn unprotect_hw_mem(_base: *mut u8, _len: usize) {}
+
 pub fn build_whole_elf_engine() -> Result<Engine> {
     let mut cfg = Config::new();
     cfg.cranelift_opt_level(OptLevel::Speed);
     cfg.wasm_multi_memory(true);
     cfg.wasm_simd(true);
     cfg.wasm_relaxed_simd(true);
+    cfg.relaxed_simd_deterministic(false);
     cfg.wasm_tail_call(true);
     cfg.wasm_multi_value(true);
+    cfg.wasm_bulk_memory(true);
+    cfg.wasm_wide_arithmetic(true);
+    cfg.wasm_function_references(true);
+    cfg.wasm_exceptions(true);
+    cfg.wasm_branch_hinting(true);
+    // 4 GiB static reservation + 2 GiB guard + immovable memory + CoW init ->
+    // ZERO explicit bounds checks and cached memory base pointers across calls!
+    cfg.memory_reservation(1u64 << 32);
+    cfg.memory_guard_size(1u64 << 31);
+    cfg.memory_may_move(false);
+    cfg.memory_init_cow(true);
+
+    // Wave 18 Stock Wasmtime 52.0.1 Free Wins (disable all via KW_AOT_STOCK52_KNOBS=0 for A/B)
+    let enable_stock52 = std::env::var("KW_AOT_STOCK52_KNOBS")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("no"))
+        .unwrap_or(true);
+    if enable_stock52 {
+        let inlining = match std::env::var("KW_AOT_INLINING").as_deref() {
+            Ok("no") | Ok("NO") | Ok("0") | Ok("false") => Inlining::No,
+            _ => Inlining::Yes,
+        };
+        cfg.compiler_inlining(inlining);
+        cfg.table_lazy_init(false);
+        unsafe {
+            cfg.cranelift_flag_set("enable_heap_access_spectre_mitigation", "false");
+            cfg.cranelift_flag_set("enable_table_access_spectre_mitigation", "false");
+            #[cfg(target_arch = "aarch64")]
+            cfg.cranelift_flag_set("sign_return_address", "false");
+        }
+        #[cfg(not(windows))]
+        cfg.native_unwind_info(false);
+        cfg.generate_address_map(false);
+        cfg.wasm_backtrace_max_frames(None);
+        cfg.wasm_compact_imports(true);
+        cfg.wasm_custom_page_sizes(true);
+    }
     Engine::new(&cfg)
+}
+
+fn format_blr_profile_json(blr_counts: &HashMap<(u64, u64), u64>) -> String {
+    let mut by_site: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
+    for (&(blr_pc, target_va), &count) in blr_counts {
+        if count > 0 {
+            by_site.entry(blr_pc).or_default().push((target_va, count));
+        }
+    }
+    let mut out = String::from("{\n");
+    let mut first_site = true;
+    for (blr_pc, mut targets) in by_site {
+        targets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if !first_site {
+            out.push_str(",\n");
+        }
+        first_site = false;
+        let _ = write!(out, "  \"{blr_pc}\": [");
+        for (idx, (tva, cnt)) in targets.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "[{tva}, {cnt}]");
+        }
+        out.push(']');
+    }
+    out.push_str("\n}\n");
+    out
 }
 
 /// Load an ELF64 AArch64 binary into `mem1` (with `hw_perm` in `mem0`) and build
@@ -143,6 +336,8 @@ pub fn load_elf_into_memory(
     let mut phdr_va = 0u64;
     let mut max_end = 0u64;
     let mut ro_text_ranges = Vec::new();
+    let mut ro_all_ranges = Vec::new();
+    let mut rw_ranges = Vec::new();
 
     for i in 0..phnum {
         let ph = (phoff + i * phentsize) as usize;
@@ -191,8 +386,13 @@ pub fn load_elf_into_memory(
             prot |= 4;
         }
         merge_perm(mem0, seg_start, seg_end - seg_start, prot_to_hw_perm(prot));
-        if (p_flags & 1) != 0 && (p_flags & 2) == 0 {
-            ro_text_ranges.push((seg_start, seg_end));
+        if (p_flags & 2) != 0 {
+            rw_ranges.push((seg_start, seg_end));
+        } else {
+            ro_all_ranges.push((seg_start, seg_end));
+            if (p_flags & 1) != 0 {
+                ro_text_ranges.push((seg_start, seg_end));
+            }
         }
         if seg_end > max_end {
             max_end = seg_end;
@@ -201,6 +401,7 @@ pub fn load_elf_into_memory(
 
     // Reserve & zero stack
     let stack_lo = STACK_TOP - STACK_SIZE;
+    rw_ranges.push((max_end, STACK_TOP));
     // Only zero top 256 KiB of stack (or full if needed); initial runs start zeroed.
     mem1[(STACK_TOP - 0x40000) as usize..STACK_TOP as usize].fill(0);
     mark_perm(mem0, stack_lo, STACK_SIZE, 3);
@@ -277,6 +478,8 @@ pub fn load_elf_into_memory(
         brk_start: max_end,
         init_sp: sp,
         ro_text_ranges,
+        ro_all_ranges,
+        rw_ranges,
     })
 }
 
@@ -285,8 +488,9 @@ fn invoke_lifted(
     func: &LiftedFn,
     regs_ptr: usize,
 ) -> Result<(u64, i32)> {
+    ctx.as_context_mut().data_mut().host_bailout = None;
     let mem0 = ctx.as_context().data().mem0;
-    match func {
+    let call_res: Result<(u64, i32)> = match func {
         LiftedFn::V2Reg(f) => {
             let (args, sp) = {
                 let m0 = mem0.data(ctx.as_context());
@@ -296,7 +500,7 @@ fn invoke_lifted(
                 }
                 (a, reg_get_sp(m0, regs_ptr) as i64)
             };
-            let (val_or_pc, status) = f.call(
+            f.call(
                 ctx.as_context_mut(),
                 (
                     args[0],
@@ -311,14 +515,12 @@ fn invoke_lifted(
                     regs_ptr as i32,
                     HW_PERM_BASE as i32,
                 ),
-            )?;
-            Ok((val_or_pc as u64, status))
+            )
+            .map(|(val_or_pc, status)| (val_or_pc as u64, status))
         }
-        LiftedFn::V2Mem(f) => {
-            let (val_or_pc, status) =
-                f.call(ctx.as_context_mut(), (regs_ptr as i32, HW_PERM_BASE as i32))?;
-            Ok((val_or_pc as u64, status))
-        }
+        LiftedFn::V2Mem(f) => f
+            .call(ctx.as_context_mut(), (regs_ptr as i32, HW_PERM_BASE as i32))
+            .map(|(val_or_pc, status)| (val_or_pc as u64, status)),
         LiftedFn::V1Reg(f) => {
             let (args, sp) = {
                 let m0 = mem0.data(ctx.as_context());
@@ -328,7 +530,7 @@ fn invoke_lifted(
                 }
                 (a, reg_get_sp(m0, regs_ptr) as i64)
             };
-            let res = f.call(
+            f.call(
                 ctx.as_context_mut(),
                 (
                     args[0],
@@ -343,13 +545,24 @@ fn invoke_lifted(
                     regs_ptr as i32,
                     HW_PERM_BASE as i32,
                 ),
-            )?;
-            Ok((res as u64, BAILOUT_OK))
+            )
+            .map(|res| (res as u64, BAILOUT_OK))
         }
-        LiftedFn::V1Mem(f) => {
-            f.call(ctx.as_context_mut(), (regs_ptr as i32, HW_PERM_BASE as i32))?;
-            let x0 = reg_get_x(mem0.data(ctx.as_context()), regs_ptr, 0);
-            Ok((x0, BAILOUT_OK))
+        LiftedFn::V1Mem(f) => f
+            .call(ctx.as_context_mut(), (regs_ptr as i32, HW_PERM_BASE as i32))
+            .map(|()| {
+                let x0 = reg_get_x(mem0.data(ctx.as_context()), regs_ptr, 0);
+                (x0, BAILOUT_OK)
+            }),
+    };
+    match call_res {
+        Ok(v) => Ok(v),
+        Err(err) => {
+            if let Some((pc, status)) = ctx.as_context_mut().data_mut().host_bailout.take() {
+                Ok((pc, status))
+            } else {
+                Err(err)
+            }
         }
     }
 }
@@ -577,6 +790,11 @@ pub fn run_whole_elf_aot(
     let t0 = Instant::now();
     let cwasm = engine.precompile_module(&wasm_bytes)?;
     let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if let Ok(dump_path) = std::env::var("KW_DUMP_CWASM") {
+        if !dump_path.is_empty() {
+            let _ = fs::write(&dump_path, &cwasm);
+        }
+    }
 
     let t1 = Instant::now();
     let module = unsafe { Module::deserialize(&engine, &cwasm)? };
@@ -594,6 +812,9 @@ pub fn run_whole_elf_aot(
             elf_base_global: None,
             stats: ExecStats::default(),
             last_error: None,
+            host_bailout: None,
+            blr_counts: HashMap::new(),
+            record_blr_active: false,
         },
     );
     let mem0 = Memory::new(&mut store, MemoryType::new(WHOLE_MEM0_PAGES, None)?)?;
@@ -601,11 +822,24 @@ pub fn run_whole_elf_aot(
     store.data_mut().mem0 = mem0;
     store.data_mut().mem1 = mem1;
 
+    // Optional `env.rodata` (Wasm3 Multi-Memory `memory 2`: ZERO-store immutable .rodata / .data.rel.ro!)
+    let needs_rodata = module
+        .imports()
+        .any(|imp| imp.module() == "env" && imp.name() == "rodata");
+    let mem2_opt = if needs_rodata {
+        Some(Memory::new(&mut store, MemoryType::new(WHOLE_MEM1_PAGES, None)?)?)
+    } else {
+        None
+    };
+
     let mut imports = Vec::new();
     for imp in module.imports() {
         match (imp.module(), imp.name()) {
             ("env", "memory") => imports.push(Extern::Memory(mem0)),
             ("env", "guest_va") => imports.push(Extern::Memory(mem1)),
+            ("env", "rodata") => {
+                imports.push(Extern::Memory(mem2_opt.expect("rodata memory created")));
+            }
             ("env", "dispatch_call") => {
                 let f = Func::wrap(
                     &mut store,
@@ -613,7 +847,7 @@ pub fn run_whole_elf_aot(
                      target_pc: i64,
                      regs_ptr: i32,
                      _perm_base: i32|
-                     -> i32 {
+                     -> Result<i32> {
                         let rp = regs_ptr as usize;
                         let mem0 = caller.data().mem0;
                         let (stop_pc, entry_sp) = {
@@ -621,12 +855,25 @@ pub fn run_whole_elf_aot(
                             (reg_get_x(m0, rp, 30), reg_get_sp(m0, rp))
                         };
                         reg_set_pc(mem0.data_mut(&mut caller), rp, target_pc as u64);
+                        // Non-local unwind (`longjmp` executing `br x30` to a saved mid-function return PC):
+                        // target_pc == regs.x[30] means we must unwind ALL dead Wasm frames back to the
+                        // top-level hybrid loop rather than returning into the dead caller of `longjmp`!
+                        if target_pc as u64 == stop_pc {
+                            caller.data_mut().host_bailout = Some((target_pc as u64, BAILOUT_INDIRECT));
+                            bail!("kw_host_bailout")
+                        }
                         caller.data_mut().stats.dispatch_calls += 1;
                         match run_hybrid_loop(&mut caller, rp, Some((stop_pc, entry_sp))) {
-                            Ok(rc) => rc,
+                            Ok(BAILOUT_OK) => Ok(BAILOUT_OK),
+                            Ok(rc) => {
+                                let cur_pc = reg_get_pc(mem0.data(&caller), rp);
+                                caller.data_mut().host_bailout = Some((cur_pc, rc));
+                                bail!("kw_host_bailout")
+                            }
                             Err(e) => {
                                 caller.data_mut().last_error = Some(format!("dispatch_call({target_pc:#x}): {e}"));
-                                BAILOUT_FAULT
+                                caller.data_mut().host_bailout = Some((target_pc as u64, BAILOUT_FAULT));
+                                bail!("kw_host_bailout")
                             }
                         }
                     },
@@ -640,7 +887,15 @@ pub fn run_whole_elf_aot(
                      pc: i64,
                      regs_ptr: i32,
                      _perm_base: i32|
-                     -> i32 { do_handle_svc(&mut caller, pc as u64, regs_ptr as usize) },
+                     -> Result<i32> {
+                        let rc = do_handle_svc(&mut caller, pc as u64, regs_ptr as usize);
+                        if rc == BAILOUT_OK {
+                            Ok(BAILOUT_OK)
+                        } else {
+                            caller.data_mut().host_bailout = Some(((pc as u64).wrapping_add(4), rc));
+                            bail!("kw_host_bailout")
+                        }
+                    },
                 );
                 imports.push(Extern::Func(f));
             }
@@ -651,12 +906,20 @@ pub fn run_whole_elf_aot(
                      pc: i64,
                      regs_ptr: i32,
                      _perm_base: i32|
-                     -> i32 {
-                        match do_step_fallback(&mut caller, pc as u64, regs_ptr as usize) {
-                            Ok(rc) => rc,
+                     -> Result<i32> {
+                        let rp = regs_ptr as usize;
+                        match do_step_fallback(&mut caller, pc as u64, rp) {
+                            Ok(BAILOUT_OK) => Ok(BAILOUT_OK),
+                            Ok(rc) => {
+                                let mem0 = caller.data().mem0;
+                                let cur_pc = reg_get_pc(mem0.data(&caller), rp);
+                                caller.data_mut().host_bailout = Some((cur_pc, rc));
+                                bail!("kw_host_bailout")
+                            }
                             Err(e) => {
                                 caller.data_mut().last_error = Some(format!("step_fallback({pc:#x}): {e}"));
-                                BAILOUT_FAULT
+                                caller.data_mut().host_bailout = Some((pc as u64, BAILOUT_FAULT));
+                                bail!("kw_host_bailout")
                             }
                         }
                     },
@@ -671,15 +934,30 @@ pub fn run_whole_elf_aot(
                 let f = Func::wrap(&mut store, |x: f64| x.sin());
                 imports.push(Extern::Func(f));
             }
+            ("env", "record_blr") => {
+                let f = Func::wrap(
+                    &mut store,
+                    |mut caller: Caller<'_, WholeElfHostState>, blr_pc: i64, target_va: i64| {
+                        let st = caller.data_mut();
+                        if st.record_blr_active {
+                            *st.blr_counts
+                                .entry((blr_pc as u64, target_va as u64))
+                                .or_insert(0) += 1;
+                        }
+                    },
+                );
+                imports.push(Extern::Func(f));
+            }
             (m, n) => bail!("unexpected AOT pack import {m}.{n}"),
         }
     }
 
     let instance = Instance::new(&mut store, &module, &imports)?;
 
-    // Resolve witness global & PIE base global
+    // Resolve witness global, PIE base global, and optional tail-call scratch SP global
     let witness_global = instance.get_global(&mut store, &manifest.witness_global);
     let elf_base_global = instance.get_global(&mut store, &manifest.elf_base_global);
+    let tc_sp_global = instance.get_global(&mut store, "g_tc_sp");
     store.data_mut().witness_global = witness_global;
     store.data_mut().elf_base_global = elf_base_global;
 
@@ -698,6 +976,35 @@ pub fn run_whole_elf_aot(
         mem0.data_mut(&mut store).copy_from_slice(&m0_tmp);
         l
     };
+
+    // Populate immutable `memory 2` (`env.rodata`) ONCE with all read-only (`PF_R && !PF_W`)
+    // ELF segments at their exact runtime VAs, then OS-mprotect PROT_READ!
+    if let Some(mem2) = mem2_opt {
+        let m1_copy: Vec<(usize, Vec<u8>)> = {
+            let m1 = mem1.data(&store);
+            loaded
+                .ro_all_ranges
+                .iter()
+                .filter_map(|&(s, e)| {
+                    let s_u = s as usize;
+                    let e_u = (e as usize).min(m1.len());
+                    if s_u < e_u {
+                        Some((s_u, m1[s_u..e_u].to_vec()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let (m2_ptr, m2_len) = {
+            let m2 = mem2.data_mut(&mut store);
+            for (start, bytes) in &m1_copy {
+                m2[*start..*start + bytes.len()].copy_from_slice(bytes);
+            }
+            (m2.as_mut_ptr(), m2.len())
+        };
+        protect_hw_mem_ro(m2_ptr, m2_len);
+    }
 
     if let Some(g) = elf_base_global {
         g.set(&mut store, Val::I64(loaded.pie_bias as i64))?;
@@ -725,30 +1032,64 @@ pub fn run_whole_elf_aot(
     let lifted_funcs = func_map.len();
     store.data_mut().func_map = func_map;
 
-    // Helper to reset guest memory + regs + syscall state before each timed round
+    // Helper to reset guest memory + regs + syscall state + hardware OS mprotect before each timed round
     let reset_guest = |store: &mut Store<WholeElfHostState>, first: bool| -> Result<()> {
+        let (m1_ptr, m1_len) = {
+            let m1 = mem1.data_mut(&mut *store);
+            (m1.as_mut_ptr(), m1.len())
+        };
         if !first {
+            unprotect_hw_mem(m1_ptr, m1_len);
             let mut m0_tmp = vec![0u8; (WHOLE_MEM0_PAGES as usize) * 65536];
             let m1 = mem1.data_mut(&mut *store);
             let _ = load_elf_into_memory(&elf_bytes, &full_argv, &mut m0_tmp, m1)?;
             mem0.data_mut(&mut *store).copy_from_slice(&m0_tmp);
         }
+        apply_hw_mprotect(m1_ptr, m1_len, &loaded.ro_all_ranges, &loaded.rw_ranges);
         let mut sys = SyscallState::new(loaded.brk_start, MMAP_TOP);
         sys.ro_text_ranges = loaded.ro_text_ranges.clone();
         store.data_mut().sys = sys;
         store.data_mut().stats = ExecStats::default();
+        store.data_mut().host_bailout = None;
+        store.data_mut().last_error = None;
         if let Some(g) = witness_global {
             g.set(&mut *store, Val::I32(1))?;
         }
         if let Some(g) = elf_base_global {
             g.set(&mut *store, Val::I64(loaded.pie_bias as i64))?;
         }
+        if let Some(g) = tc_sp_global {
+            g.set(&mut *store, Val::I32(0x400))?;
+        }
         Ok(())
     };
 
-    // Warmup + correctness capture (round 0)
+    let unprotect_all = |store: &mut Store<WholeElfHostState>| {
+        let m1 = mem1.data_mut(&mut *store);
+        unprotect_hw_mem(m1.as_mut_ptr(), m1.len());
+        if let Some(mem2) = mem2_opt {
+            let m2 = mem2.data_mut(&mut *store);
+            unprotect_hw_mem(m2.as_mut_ptr(), m2.len());
+        }
+    };
+
+    // Warmup + correctness capture (round 0; also captures optional BLR PGO frequencies)
+    let blr_profile_out = std::env::var("KW_PROFILE_BLR")
+        .ok()
+        .filter(|s| !s.is_empty());
     reset_guest(&mut store, true)?;
-    let _ = run_hybrid_loop(&mut store, 0, None)?;
+    store.data_mut().blr_counts.clear();
+    store.data_mut().record_blr_active = blr_profile_out.is_some();
+    let run_res = run_hybrid_loop(&mut store, 0, None);
+    store.data_mut().record_blr_active = false;
+    if let Err(e) = run_res {
+        unprotect_all(&mut store);
+        return Err(e);
+    }
+    if let Some(ref out_path) = blr_profile_out {
+        let json = format_blr_profile_json(&store.data().blr_counts);
+        fs::write(out_path, json)?;
+    }
     let exit_code = store.data().sys.exit_code.unwrap_or(-1);
     let stdout = store.data().sys.stdout.clone();
     if !store.data().sys.stderr.is_empty() {
@@ -771,14 +1112,22 @@ pub fn run_whole_elf_aot(
     for _ in 0..n_rounds {
         reset_guest(&mut store, false)?;
         let t = Instant::now();
-        let _ = run_hybrid_loop(&mut store, 0, None)?;
+        let r = run_hybrid_loop(&mut store, 0, None);
+        if let Err(e) = r {
+            unprotect_all(&mut store);
+            return Err(e);
+        }
         let dt_ms = t.elapsed().as_secs_f64() * 1000.0;
         let round_sha = sha256_hex(&store.data().sys.stdout);
         if round_sha != stdout_sha256 {
+            unprotect_all(&mut store);
             bail!("non-deterministic stdout_sha256 across rounds: {round_sha} != {stdout_sha256}");
         }
         times.push(dt_ms);
     }
+
+    // Restore RW protection before SMC check & Store drop
+    unprotect_all(&mut store);
 
     // Verify SMC witness safety: set g_seg_valid = 0 and call any lifted function -> must return BAILOUT_SMC (6) or trap!
     let mut smc_safe = false;
@@ -922,5 +1271,22 @@ mod tests {
         assert!(!exited);
         assert_eq!(reg_get_x(&regs, 0, 0), 0);
         assert!(sys.smc_invalidated);
+    }
+
+    #[test]
+    fn wave18_stock_wasmtime52_knobs_and_blr_profile_json() {
+        let engine = build_whole_elf_engine().unwrap();
+        // Minimal valid Wasm module (empty) compiles cleanly with all Wave 18 Stock 52 knobs
+        let empty_wasm = [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let cwasm = engine.precompile_module(&empty_wasm).unwrap();
+        let _module = unsafe { Module::deserialize(&engine, &cwasm).unwrap() };
+
+        let mut counts = HashMap::new();
+        counts.insert((0x1067000u64, 0x1010000u64), 10u64);
+        counts.insert((0x1067000u64, 0x1020000u64), 500u64);
+        counts.insert((0x1068000u64, 0x1030000u64), 7u64);
+        let json = format_blr_profile_json(&counts);
+        assert!(json.contains("\"17199104\": [[16908288, 500], [16842752, 10]]"));
+        assert!(json.contains("\"17203200\": [[16973824, 7]]"));
     }
 }

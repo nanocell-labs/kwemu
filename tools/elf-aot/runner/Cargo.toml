@@ -10,6 +10,8 @@ wasmtime = { version = "52.0.1", default-features = false, features = [
     "std",
     "runtime",
     "cranelift",
+    "gc",
+    "gc-null",
 ] }
 
 [profile.dev]

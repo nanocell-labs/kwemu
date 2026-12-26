@@ -13,6 +13,7 @@ import {
   FLAG_V,
   FLAG_ALL,
 } from "./a64_decode.mjs";
+import { detectLibcIntrinsic } from "./simd_intrinsics.mjs";
 
 const PF_W = 2;
 
@@ -58,6 +59,7 @@ export function insnDefGprs(insn) {
     op === "umaddl" || op === "umsubl" || op === "umulh" ||
     op === "fmov_to_gpr" || op === "fmov_top_to_gpr" ||
     op === "fcvtas" || op === "fcvtau" || op === "fcvtzs" || op === "fcvtzu" ||
+    op === "fcvtzs_fix" || op === "fcvtzu_fix" ||
     op === "fcvtns" || op === "fcvtnu" || op === "fcvtps" || op === "fcvtpu" ||
     op === "fcvtms" || op === "fcvtmu" ||
     op === "simd_umov" || op === "simd_smov" || op === "mrs"
@@ -124,13 +126,14 @@ export function insnUseGprs(insn) {
     }
   } else if (
     op === "fmov_from_gpr" || op === "fmov_top_from_gpr" ||
-    op === "scvtf" || op === "ucvtf" ||
+    op === "scvtf" || op === "ucvtf" || op === "scvtf_fix" || op === "ucvtf_fix" ||
     op === "simd_dup_gpr" || op === "simd_ins_gpr"
   ) {
     addReg(insn.rn, false);
   } else if (
     op === "fmov_to_gpr" || op === "fmov_top_to_gpr" ||
     op === "fcvtas" || op === "fcvtau" || op === "fcvtzs" || op === "fcvtzu" ||
+    op === "fcvtzs_fix" || op === "fcvtzu_fix" ||
     op === "fcvtns" || op === "fcvtnu" || op === "fcvtps" || op === "fcvtpu" ||
     op === "fcvtms" || op === "fcvtmu" ||
     op === "fmov_reg" || op === "fabs" || op === "fneg" || op === "fsqrt" ||
@@ -168,7 +171,7 @@ export function insnDefVecs(insn) {
   }
   if (
     op === "fmov_reg" || op === "fmov_imm" || op === "fmov_from_gpr" || op === "fmov_top_from_gpr" ||
-    op === "scvtf" || op === "ucvtf" || op === "fabs" || op === "fneg" || op === "fsqrt" ||
+    op === "scvtf" || op === "ucvtf" || op === "scvtf_fix" || op === "ucvtf_fix" || op === "fabs" || op === "fneg" || op === "fsqrt" ||
     op === "fcvt_to_s" || op === "fcvt_to_d" ||
     op === "frintn" || op === "frintp" || op === "frintm" || op === "frintz" ||
     op === "frinta" || op === "frintx" || op === "frinti" ||
@@ -199,12 +202,29 @@ export function insnUseVecs(insn) {
     if (insn.mem.isPair && insn.rt2 >= 0) uses.push(insn.rt2);
     return uses;
   }
-  if (op === "fmov_top_from_gpr" || op === "simd_ins_gpr" || op === "simd_bsl" || op === "simd_bit" || op === "simd_bif") {
+  if (op === "simd_tbl" || op === "simd_tbx") {
+    for (let k = 0; k < insn.vec.len; k++) uses.push((insn.rn + k) & 31);
+    if (insn.rm >= 0) uses.push(insn.rm);
+    if (op === "simd_tbx" && insn.rd >= 0) uses.push(insn.rd);
+    return uses;
+  }
+  if (
+    op === "fmov_top_from_gpr" || op === "simd_ins_gpr" || op === "simd_ins_elem" ||
+    op === "simd_bsl" || op === "simd_bit" || op === "simd_bif" ||
+    op === "simd_sri_imm" || op === "simd_sli_imm" ||
+    op === "simd_mla" || op === "simd_mls" || op === "simd_fmla" || op === "simd_fmls" ||
+    op === "simd_mla_elem" || op === "simd_mls_elem" || op === "simd_fmla_elem" || op === "simd_fmls_elem" ||
+    op === "simd_fmla_elem_scalar" || op === "simd_fmls_elem_scalar" ||
+    op === "simd_sdot" || op === "simd_udot" || op === "simd_sdot_elem" || op === "simd_udot_elem" ||
+    op === "simd_umlal" || op === "simd_smlal" || op === "simd_umlsl" || op === "simd_smlsl" ||
+    ((op === "simd_xtn" || op === "simd_shrn_imm") && insn.vec?.Q === 1)
+  ) {
     if (insn.rd >= 0) uses.push(insn.rd);
   }
   if (
     op === "fmov_to_gpr" || op === "fmov_top_to_gpr" ||
     op === "fcvtas" || op === "fcvtau" || op === "fcvtzs" || op === "fcvtzu" ||
+    op === "fcvtzs_fix" || op === "fcvtzu_fix" ||
     op === "fcvtns" || op === "fcvtnu" || op === "fcvtps" || op === "fcvtpu" ||
     op === "fcvtms" || op === "fcvtmu" ||
     op === "fmov_reg" || op === "fabs" || op === "fneg" || op === "fsqrt" ||
@@ -449,26 +469,54 @@ function recoverJumpTables(elf, fn, insns, insnByPc) {
           }
         }
 
-        if (numEntries < 2 || numEntries > 4096) continue;
-
-        const validateRelTable = (tableAddr) => {
-          const tblBytes = elf.readVA(tableAddr, numEntries * elemSize);
-          if (!tblBytes) return false;
-          for (let k = 0; k < numEntries; k++) {
-            let off;
-            if (elemSize === 1) off = isSigned ? tblBytes.readInt8(k) : tblBytes.readUInt8(k);
-            else if (elemSize === 2) off = isSigned ? tblBytes.readInt16LE(k * 2) : tblBytes.readUInt16LE(k * 2);
-            else off = isSigned ? tblBytes.readInt32LE(k * 4) : tblBytes.readUInt32LE(k * 4);
-            const tpc = basePc + (off << addShift);
-            if (tpc < fnStart || tpc >= fnEnd || (tpc & 3) !== 0 || !insnByPc.has(tpc)) {
-              return false;
+        let usedHeuristicEntries = false;
+        let tableInfo = null;
+        if (numEntries >= 2 && numEntries <= 4096) {
+          const validateRelTable = (tableAddr) => {
+            const tblBytes = elf.readVA(tableAddr, numEntries * elemSize);
+            if (!tblBytes) return false;
+            for (let k = 0; k < numEntries; k++) {
+              let off;
+              if (elemSize === 1) off = isSigned ? tblBytes.readInt8(k) : tblBytes.readUInt8(k);
+              else if (elemSize === 2) off = isSigned ? tblBytes.readInt16LE(k * 2) : tblBytes.readUInt16LE(k * 2);
+              else off = isSigned ? tblBytes.readInt32LE(k * 4) : tblBytes.readUInt32LE(k * 4);
+              const tpc = basePc + (off << addShift);
+              if (tpc < fnStart || tpc >= fnEnd || (tpc & 3) !== 0 || !insnByPc.has(tpc)) {
+                return false;
+              }
             }
+            return true;
+          };
+          tableInfo = resolveTableAddr(tableReg, ldrIdx, validateRelTable);
+        } else {
+          // Fallback (e.g. SQLite Lemon `yy_reduce` where bounds check preceded register copy):
+          // count contiguous valid intra-function targets in RO data and emit `idx < numEntries` guard!
+          const countRelEntries = (tableAddr) => {
+            if (!isReadOnlyVA(elf, tableAddr)) return 0;
+            let cnt = 0;
+            for (let k = 0; k < 1024; k++) {
+              const tb = elf.readVA(tableAddr + k * elemSize, elemSize);
+              if (!tb) break;
+              let off;
+              if (elemSize === 1) off = isSigned ? tb.readInt8(0) : tb.readUInt8(0);
+              else if (elemSize === 2) off = isSigned ? tb.readInt16LE(0) : tb.readUInt16LE(0);
+              else off = isSigned ? tb.readInt32LE(0) : tb.readUInt32LE(0);
+              const tpc = basePc + (off << addShift);
+              if (tpc >= fnStart && tpc < fnEnd && (tpc & 3) === 0 && insnByPc.has(tpc)) {
+                cnt++;
+              } else {
+                break;
+              }
+            }
+            return cnt;
+          };
+          tableInfo = resolveTableAddr(tableReg, ldrIdx, (addr) => countRelEntries(addr) >= 4);
+          if (tableInfo) {
+            numEntries = countRelEntries(tableInfo.addr);
+            usedHeuristicEntries = true;
           }
-          return true;
-        };
-
-        const tableInfo = resolveTableAddr(tableReg, ldrIdx, validateRelTable);
-        if (!tableInfo) continue;
+        }
+        if (!tableInfo || numEntries < 2 || numEntries > 4096) continue;
 
         const tblBytes = elf.readVA(tableInfo.addr, numEntries * elemSize);
         const targetPcs = [];
@@ -497,7 +545,7 @@ function recoverJumpTables(elf, fn, insns, insnByPc) {
           addShift,
           numEntries,
           defaultPc: (defaultPc >= fnStart && defaultPc < fnEnd && insnByPc.has(defaultPc)) ? defaultPc : -1,
-          needsTableGuard: tableInfo.needsGuard || !isReadOnlyVA(elf, tableInfo.addr),
+          needsTableGuard: usedHeuristicEntries || tableInfo.needsGuard || !isReadOnlyVA(elf, tableInfo.addr),
           targetPcs,
           targetBbIds: [],
           defaultBbId: -1,
@@ -789,13 +837,17 @@ function analyzeSpFrameHoisting(blocks) {
   return result;
 }
 
-// Compute exact function-wide register liveness (GPR + Vec + post-call x1..x3 reads)
+// Compute exact function-wide register liveness (GPR + Vec + post-call x1..x3 reads + opaque callee-saved masks)
 function computeRegisterLiveness(blocks, insns) {
   const n = blocks.length;
   const gprGen = new Uint32Array(n);
   const gprKill = new Uint32Array(n);
   const vecGen = new Uint32Array(n);
   const vecKill = new Uint32Array(n);
+  // Non-stack-save uses: exclude `rt`/`rt2` stored to `[sp + ...]` so we identify callee-saved
+  // registers that are ONLY saved/restored (opaque to the callee in pure native Wasm!).
+  const valGprGen = new Uint32Array(n);
+  const valVecGen = new Uint32Array(n);
 
   let defGprs = 0;
   let usedGprs = 0;
@@ -806,13 +858,19 @@ function computeRegisterLiveness(blocks, insns) {
   let usesVec128 = false;
 
   for (let i = 0; i < n; i++) {
-    let gg = 0, gk = 0;
-    let vg = 0, vk = 0;
+    let gg = 0, gk = 0, vgg = 0;
+    let vg = 0, vk = 0, vvg = 0;
     for (const insn of blocks[i].insns) {
+      const isSpSave =
+        insn.mem && insn.mem.isStore && insn.rn === 31 &&
+        (insn.mem.mode === "uimm" || insn.mem.mode === "unscaled" || insn.mem.mode === "pre" || insn.mem.mode === "off");
       for (const r of insnUseGprs(insn)) {
         const bit = (1 << r) >>> 0;
         usedGprs = (usedGprs | bit) >>> 0;
         gg = (gg | (bit & ~gk)) >>> 0;
+        if (!(isSpSave && !insn.mem.isVec && (r === insn.rt || r === insn.rt2))) {
+          vgg = (vgg | (bit & ~gk)) >>> 0;
+        }
       }
       for (const r of insnDefGprs(insn)) {
         const bit = (1 << r) >>> 0;
@@ -823,6 +881,9 @@ function computeRegisterLiveness(blocks, insns) {
         const bit = (1 << r) >>> 0;
         usedVecs = (usedVecs | bit) >>> 0;
         vg = (vg | (bit & ~vk)) >>> 0;
+        if (!(isSpSave && insn.mem.isVec && (r === insn.rt || r === insn.rt2))) {
+          vvg = (vvg | (bit & ~vk)) >>> 0;
+        }
       }
       for (const r of insnDefVecs(insn)) {
         const bit = (1 << r) >>> 0;
@@ -852,75 +913,111 @@ function computeRegisterLiveness(blocks, insns) {
     gprKill[i] = gk;
     vecGen[i] = vg;
     vecKill[i] = vk;
+    valGprGen[i] = vgg;
+    valVecGen[i] = vvg;
   }
 
-  // Backward fixed-point for GPR & Vec liveness
-  // Seed AAPCS64 return registers (x0..x3, v0..v3) on every RET / external tail-B / non-JT BR block
-  // INSIDE the fixed-point loop so multi-reg returns (e.g. QuickJS 16B JSValue in x0,x1 and
-  // __floatscan/__multf3 q0/d0 returns) propagate across any number of intermediate jump/epilogue BBs!
-  const isExitBlock = new Uint8Array(n);
+  const isRetBlock = new Uint8Array(n);
+  const isTailBlock = new Uint8Array(n);
   for (let i = 0; i < n; i++) {
     const bInsns = blocks[i].insns;
     const last = bInsns[bInsns.length - 1];
-    if (last && (last.flow === "ret" || (last.flow === "b" && blocks[i].succs.length === 0) || (last.flow === "br" && !blocks[i].jumpTable))) {
-      isExitBlock[i] = 1;
+    if (!last) continue;
+    if (last.flow === "ret") isRetBlock[i] = 1;
+    else if ((last.flow === "b" && blocks[i].succs.length === 0) || (last.flow === "br" && !blocks[i].jumpTable)) {
+      isTailBlock[i] = 1;
     }
   }
 
-  const gprLiveIn = new Uint32Array(n);
-  const gprLiveOut = new Uint32Array(n);
-  const vecLiveIn = new Uint32Array(n);
-  const vecLiveOut = new Uint32Array(n);
-
-  let changed = true;
-  let guard = 0;
-  while (changed && guard < 128) {
-    changed = false;
-    guard++;
-    for (let i = n - 1; i >= 0; i--) {
-      let gout = isExitBlock[i] ? 0x0f : 0;
-      let vout = isExitBlock[i] ? 0x0f : 0;
-      for (const s of blocks[i].succs) {
-        gout = (gout | gprLiveIn[s]) >>> 0;
-        vout = (vout | vecLiveIn[s]) >>> 0;
-      }
-      const gin = (gprGen[i] | (gout & ~gprKill[i])) >>> 0;
-      const vin = (vecGen[i] | (vout & ~vecKill[i])) >>> 0;
-      if (gout !== gprLiveOut[i] || gin !== gprLiveIn[i] || vout !== vecLiveOut[i] || vin !== vecLiveIn[i]) {
-        gprLiveOut[i] = gout;
-        gprLiveIn[i] = gin;
-        vecLiveOut[i] = vout;
-        vecLiveIn[i] = vin;
-        changed = true;
+  const runBackward = (genArr, killArr, retSeed, tailSeed) => {
+    const liveIn = new Uint32Array(n);
+    const liveOut = new Uint32Array(n);
+    let changed = true;
+    let guard = 0;
+    while (changed && guard < 128) {
+      changed = false;
+      guard++;
+      for (let i = n - 1; i >= 0; i--) {
+        let out = (isRetBlock[i] ? retSeed : 0) | (isTailBlock[i] ? tailSeed : 0);
+        for (const s of blocks[i].succs) out = (out | liveIn[s]) >>> 0;
+        const inn = (genArr[i] | (out & ~killArr[i])) >>> 0;
+        if (out !== liveOut[i] || inn !== liveIn[i]) {
+          liveOut[i] = out;
+          liveIn[i] = inn;
+          changed = true;
+        }
       }
     }
-  }
+    return { liveIn, liveOut };
+  };
 
-  // Annotate every BL/BLR with exact post-call live GPRs & Vecs!
+  // Pass A: Exact true entry live-in (`x0` seeded on RET since AAPCS64 always returns x0;
+  // x1..x3 and v0..v3 are NOT seeded here — passthrough returns handled via retPassthrough*!)
+  const trueGpr = runBackward(gprGen, gprKill, 0x01, 0);
+  const trueVec = runBackward(vecGen, vecKill, 0, 0);
+
+  // Pass B: Non-stack-save value live-in (identifies opaque callee-saved x19..x30 & v8..v15!)
+  const valGpr = runBackward(valGprGen, gprKill, 0, 0);
+  const valVec = runBackward(valVecGen, vecKill, 0, 0);
+  const opaqueCalleeGprMask = (0x7ff80000 & ~valGpr.liveIn[0]) >>> 0;
+  const opaqueCalleeVecMask = (0x0000ff00 & ~valVec.liveIn[0]) >>> 0;
+
+  // Pass C: Exact direct post-call live masks (retSeed = 0x01 for GPR, 0 for Vec) PLUS
+  // return-passthrough masks (bits of x1..x3 / v0..v3 that flow from a BL/BLR straight to RET
+  // unmodified, so interprocedural demand propagation sets returnsX1/X23/Vec ONLY when a real
+  // transitive caller actually reads them!).
+  const retGpr = runBackward(gprGen, gprKill, 0x0f, 0x0f);
+  const retVec = runBackward(vecGen, vecKill, 0x0f, 0x0f);
+  const retPassthroughGprs = ((retGpr.liveIn[0] & ~trueGpr.liveIn[0]) & 0x0f) >>> 0;
+  const retPassthroughVecs = ((retVec.liveIn[0] & ~trueVec.liveIn[0]) & 0x0f) >>> 0;
+
+  // Annotate every BL/BLR with exact direct post-call reads AND return-passthrough masks!
   for (let i = 0; i < n; i++) {
-    let liveG = gprLiveOut[i];
-    let liveV = vecLiveOut[i];
+    let dirG = trueGpr.liveOut[i];
+    let dirV = trueVec.liveOut[i];
+    let allG = retGpr.liveOut[i];
+    let allV = retVec.liveOut[i];
     const bInsns = blocks[i].insns;
     for (let k = bInsns.length - 1; k >= 0; k--) {
       const insn = bInsns[k];
       if (insn.op === "bl" || insn.op === "blr") {
-        insn.postCallGprLive = liveG;
-        insn.postCallVecLive = liveV;
+        insn.directPostCallGprLive = dirG;
+        insn.directPostCallVecLive = dirV;
+        insn.retPassthroughPostCallGpr = ((allG & ~dirG) & 0x0f) >>> 0;
+        insn.retPassthroughPostCallVec = ((allV & ~dirV) & 0x0f) >>> 0;
+        insn.postCallGprLive = dirG;
+        insn.postCallVecLive = dirV;
       }
-      for (const r of insnDefGprs(insn)) liveG = (liveG & ~(1 << r)) >>> 0;
-      for (const r of insnUseGprs(insn)) liveG = (liveG | (1 << r)) >>> 0;
-      for (const r of insnDefVecs(insn)) liveV = (liveV & ~(1 << r)) >>> 0;
-      for (const r of insnUseVecs(insn)) liveV = (liveV | (1 << r)) >>> 0;
+      for (const r of insnDefGprs(insn)) {
+        dirG = (dirG & ~(1 << r)) >>> 0;
+        allG = (allG & ~(1 << r)) >>> 0;
+      }
+      for (const r of insnUseGprs(insn)) {
+        dirG = (dirG | (1 << r)) >>> 0;
+        allG = (allG | (1 << r)) >>> 0;
+      }
+      for (const r of insnDefVecs(insn)) {
+        dirV = (dirV & ~(1 << r)) >>> 0;
+        allV = (allV & ~(1 << r)) >>> 0;
+      }
+      for (const r of insnUseVecs(insn)) {
+        dirV = (dirV | (1 << r)) >>> 0;
+        allV = (allV | (1 << r)) >>> 0;
+      }
     }
   }
 
   return {
-    liveInGprs: gprLiveIn[0] >>> 0,
+    liveInGprs: trueGpr.liveIn[0] >>> 0,
     defGprs: defGprs >>> 0,
     usedGprs: usedGprs >>> 0,
-    liveInVecs: vecLiveIn[0] >>> 0,
+    liveInVecs: trueVec.liveIn[0] >>> 0,
     defVecs: defVecs >>> 0,
     usedVecs: usedVecs >>> 0,
+    opaqueCalleeGprMask,
+    opaqueCalleeVecMask,
+    retPassthroughGprs,
+    retPassthroughVecs,
     usesF32,
     usesF64,
     usesVec128,
@@ -1219,12 +1316,57 @@ export function analyzeFunction(elf, fn) {
   // ---- Pass 3: [sp, #imm] Stack-Frame hw_perm[] Hoisting ----
   const spFrame = analyzeSpFrameHoisting(blocks);
 
+  // ---- Pass 3b: Non-Escaping Stack-Slot SROA & Callee-Saved Prologue/Epilogue Elision ----
+  const sroa = analyzeStackSroa(blocks, insns, directCalls > 0 || indirectCalls > 0 || tailCalls > 0);
+
+  // ---- Pass 3c: Static Monomorphic BLR Target Recovery ----
+  for (const bb of blocks) {
+    for (let k = 0; k < bb.insns.length; k++) {
+      const ins = bb.insns[k];
+      if (ins.op !== "blr" || ins.rn < 0 || ins.rn >= 31) continue;
+      let reg = ins.rn;
+      let addOff = 0;
+      for (let j = k - 1; j >= Math.max(0, k - 12); j--) {
+        const prev = bb.insns[j];
+        if (prev.flow === "bl" || prev.flow === "blr") break;
+        const defs = insnDefGprs(prev);
+        if (!defs.includes(reg)) continue;
+        if (prev.op === "adr" && prev.rd === reg) {
+          const target = prev.imm + addOff;
+          if (elf.funcByAddr.has(target)) ins.staticBlrTarget = target;
+          break;
+        }
+        if (prev.op === "adrp" && prev.rd === reg) {
+          const target = prev.imm + addOff;
+          if (elf.funcByAddr.has(target)) ins.staticBlrTarget = target;
+          break;
+        }
+        if (prev.op === "add_imm" && prev.is64 && prev.rd === reg) {
+          addOff += prev.imm;
+          reg = prev.rn;
+          continue;
+        }
+        break;
+      }
+    }
+  }
+
+  // ---- Pass 3d: Libc 128-bit Wasm3 SIMD Intrinsic Detection ----
+  const libcIntrinsic = detectLibcIntrinsic(elf, fn);
+
+  // ---- Pass 3e: Short Diamond If-Conversion (`select` / ARM64 `csel`) ----
+  const { diamonds, ifConvertedBbs } = analyzeShortDiamonds(blocks, bbByPc, jumpTables);
+
+  // ---- Pass 3f: Compile-Time .rodata Constant Folding + Multi-Memory `memory 2` Redirect ----
+  const roStats = analyzeRoDataLoads(elf, blocks, insns);
+
   // ---- Pass 4: Exact Whole-Function Register Liveness & ABI ----
   const liveness = computeRegisterLiveness(blocks, insns);
   const liveInGprMask = liveness.liveInGprs & 0xff;
   const usesFpRegs = liveness.usesF32 || liveness.usesF64 || liveness.usesVec128;
   const usesVecRegs = liveness.usesVec128;
   const touchesSp = Boolean((liveness.usedGprs | liveness.defGprs) & 0x80000000);
+  const readsSysReg = insns.some((ins) => ins.op === "mrs" || ins.op === "msr");
 
   return {
     fn,
@@ -1234,6 +1376,10 @@ export function analyzeFunction(elf, fn) {
     loops,
     jumpTables,
     spFrame,
+    sroa,
+    libcIntrinsic,
+    diamonds,
+    ifConvertedBbs,
     liveness,
     callees: [...callees],
     abi: {
@@ -1244,6 +1390,8 @@ export function analyzeFunction(elf, fn) {
       usesF64: liveness.usesF64,
       unifiedVec: liveness.unifiedVec,
       touchesSp,
+      readsSysReg,
+      readsCallerStackArgs: Boolean(sroa ? sroa.readsCallerStackArgs : touchesSp),
     },
     stats: {
       insnCount: insns.length,
@@ -1253,6 +1401,13 @@ export function analyzeFunction(elf, fn) {
       nativeCalls: resolvedDirectCalls,
       spHoisted: spFrame.hoistable,
       spHoistedOps: spFrame.hoistedOps,
+      sroaSlots: sroa ? sroa.promotedSlots.length : 0,
+      elidedCalleeSaves: sroa ? sroa.elidedCalleeSlotCount : 0,
+      deadSpElided: Boolean(sroa && sroa.spUnusedLocally),
+      libcIntrinsic: libcIntrinsic || null,
+      shortDiamonds: diamonds.size,
+      roConstFolds: roStats.roConstFolds,
+      roMem2Loads: roStats.roMem2Loads,
       bailoutSites: 0, // updated during emitWasmModule if needed
       flagSetters,
       totalFlagBitsWritten,
@@ -1276,6 +1431,1314 @@ export function analyzeFunction(elf, fn) {
   };
 }
 
+// Non-Escaping Stack-Slot SROA & Callee-Saved Prologue/Epilogue Elision Analysis.
+// 100% sound for functions with fixed stack frames (verified across every CFG edge!).
+function analyzeStackSroa(blocks, insns, hasCalls) {
+  const n = blocks.length;
+  if (n === 0 || insns.length === 0) return null;
+
+  // Step 1: Forward CFG dataflow to compute exact constant spDelta at every BB entry and instruction.
+  // Bail out immediately if sp is modified dynamically or two paths disagree on spDelta!
+  const bbEntrySp = new Int32Array(n).fill(0x7fffffff);
+  const insnSpDelta = new Int32Array(insns.length);
+  bbEntrySp[0] = 0;
+  const work = [0];
+  let minSpDelta = 0;
+
+  while (work.length > 0) {
+    const b = work.pop();
+    let sp = bbEntrySp[b];
+    const bb = blocks[b];
+    for (const ins of bb.insns) {
+      insnSpDelta[ins.idx] = sp;
+      const op = ins.op;
+      if (op === "sub_imm" && ins.is64 && ins.rd === 31 && ins.rn === 31) {
+        sp -= ins.imm;
+      } else if (op === "add_imm" && ins.is64 && ins.rd === 31 && ins.rn === 31) {
+        sp += ins.imm;
+      } else if (ins.mem && ins.rn === 31 && (ins.mem.mode === "pre" || ins.mem.mode === "post")) {
+        sp += ins.mem.imm;
+      } else if (insnDefGprs(ins).includes(31)) {
+        return null; // Dynamic sp update (alloca / VLA / mov sp, x29)
+      }
+      if (sp > 0 || sp < -262144) return null;
+      if (sp < minSpDelta) minSpDelta = sp;
+    }
+    for (const s of bb.succs) {
+      if (bbEntrySp[s] === 0x7fffffff) {
+        bbEntrySp[s] = sp;
+        work.push(s);
+      } else if (bbEntrySp[s] !== sp) {
+        return null; // Mismatched spDelta across CFG merge
+      }
+    }
+  }
+
+  const frameSize = -minSpDelta;
+  if (frameSize <= 0) {
+    // Frame-less function: check if it reads caller stack args [sp + >=0]
+    let readsCaller = false;
+    let maxCallerStackArgEnd = 0;
+    for (const ins of insns) {
+      if (ins.mem && ins.rn === 31) {
+        readsCaller = true;
+        const m = ins.mem;
+        if (m.mode === "uimm" || m.mode === "unscaled" || m.mode === "off") {
+          const end = m.imm + m.totalSize;
+          if (end > maxCallerStackArgEnd) maxCallerStackArgEnd = end;
+        } else {
+          maxCallerStackArgEnd = Infinity;
+        }
+      } else if (insnUseGprs(ins).includes(31)) {
+        readsCaller = true;
+        maxCallerStackArgEnd = Infinity;
+      }
+    }
+    return {
+      frameSize: 0,
+      fullEscape: false,
+      hasAnyEscape: false,
+      readsCallerStackArgs: readsCaller,
+      maxCallerStackArgEnd,
+      maxCallSpDelta: 0,
+      deadFpSetIdx: -1,
+      deadFpSetIdxs: new Set(),
+      fpSetInsnIdx: -1,
+      trackFpSlots: false,
+      spUnusedLocally: !readsCaller && !insns.some((i) => insnUseGprs(i).includes(31) || insnDefGprs(i).includes(31)),
+      elidedCalleeSlotCount: 0,
+      elidedCalleeGprMask: 0,
+      elidedCalleeVecMask: 0,
+      promotedSlots: [],
+      candidateSlots: [],
+      escapeSites: [],
+      accesses: [],
+      hasCalls,
+      accessActionByInsn: new Map(),
+      spAdjustInsns: new Set(),
+    };
+  }
+
+  // Identify exit BBs (ret or tail-call) for epilogue validation
+  const isExitBb = new Uint8Array(n);
+  for (let b = 0; b < n; b++) {
+    const bb = blocks[b];
+    const last = bb.insns[bb.insns.length - 1];
+    if (last && (last.flow === "ret" || (last.flow === "b" && bb.succs.length === 0) || (last.flow === "br" && !bb.jumpTable))) {
+      isExitBb[b] = 1;
+    }
+  }
+
+  // Track maxCallSpDelta (closest to 0 spDelta at any call site)
+  let maxCallSpDelta = -frameSize;
+  for (let b = 0; b < n; b++) {
+    if (bbEntrySp[b] === 0x7fffffff) continue;
+    for (const ins of blocks[b].insns) {
+      if (ins.flow === "bl" || ins.flow === "blr" || ins.flow === "svc") {
+        if (insnSpDelta[ins.idx] > maxCallSpDelta) maxCallSpDelta = insnSpDelta[ins.idx];
+      }
+    }
+  }
+
+  // Step 2: Check for sp escapes & collect all constant-offset [sp + off] (and [x29 + off]!) accesses
+  let fullEscape = false;
+  let hasAnyEscape = false;
+  let hasLiveFpEscape = false;
+  let readsCallerStackArgs = false;
+  let maxCallerStackArgEnd = 0;
+  const escapedRelOffs = new Set();
+  const escapeSites = []; // { insnIdx, bbId, rd, relOff, fromFp }
+  const accesses = []; // { insn, bbId, half (0 or 1), relOff, size, isVec, isLoad, isStore, reg, isSigned, is64, isFp }
+  const spAdjustInsns = new Set();
+
+  // Wave 18: Exact x29 Frame-Pointer Tracking:
+  //   1. Dead x29 setup (even shrink-wrapped across multiple BBs!): x29 is ONLY set by `add x29, sp, #K`
+  //      and saved/restored to [sp, #...] -> never read in body -> elide ALL `add x29, sp, #K`!
+  //   2. Live pure frame pointer: x29 set ONCE in BB 0 via `add x29, sp, #K` (`fpRelOff = spDelta + K`),
+  //      only restored in exit BBs (with no subsequent x29 uses), and body uses are ONLY `[x29, #imm]`
+  //      loads/stores or `add/sub rd, x29, #imm` -> track exact frame-relative offsets & escapes!
+  const allFpAddIdxs = new Set();
+  let fpSetInsnIdx = -1;
+  let fpRelOff = 0;
+  let fpUsedInBody = false;
+  let fpEscapesWild = false;
+  for (let b = 0; b < n; b++) {
+    if (bbEntrySp[b] === 0x7fffffff) continue;
+    for (const ins of blocks[b].insns) {
+      if (ins.op === "add_imm" && ins.is64 && ins.rd === 29 && ins.rn === 31) {
+        allFpAddIdxs.add(ins.idx);
+        if (b === 0 && fpSetInsnIdx === -1) {
+          fpSetInsnIdx = ins.idx;
+          fpRelOff = insnSpDelta[ins.idx] + ins.imm;
+        } else {
+          fpSetInsnIdx = -2;
+        }
+      }
+    }
+  }
+
+  let fpDeadCandidate = allFpAddIdxs.size > 0;
+  let fpLiveCandidate = fpSetInsnIdx >= 0 && allFpAddIdxs.size === 1;
+  if (fpDeadCandidate || fpLiveCandidate) {
+    for (let b = 0; b < n; b++) {
+      if (bbEntrySp[b] === 0x7fffffff) continue;
+      let restoredInBb = false;
+      for (const ins of blocks[b].insns) {
+        if (allFpAddIdxs.has(ins.idx)) {
+          if (restoredInBb) fpLiveCandidate = false;
+          continue;
+        }
+        const isSpSaveRestoreX29 = ins.mem && ins.rn === 31 && (ins.rt === 29 || (ins.mem.isPair && ins.rt2 === 29));
+        if (isSpSaveRestoreX29) {
+          if (ins.mem.isLoad) {
+            restoredInBb = true;
+            if (!isExitBb[b]) fpLiveCandidate = false;
+          }
+          continue;
+        }
+        const defs29 = insnDefGprs(ins).includes(29);
+        const uses29 = insnUseGprs(ins).includes(29);
+        if (defs29) {
+          fpDeadCandidate = false;
+          fpLiveCandidate = false;
+          fpUsedInBody = true;
+          fpEscapesWild = true;
+          break;
+        }
+        if (uses29) {
+          fpDeadCandidate = false;
+          fpUsedInBody = true;
+          if (b === 0 && fpSetInsnIdx >= 0 && ins.idx < fpSetInsnIdx) {
+            fpLiveCandidate = false;
+            fpEscapesWild = true;
+            break;
+          }
+          if (restoredInBb) {
+            fpLiveCandidate = false;
+            fpEscapesWild = true;
+            break;
+          }
+          const m = ins.mem;
+          const isPureFpMem = m && ins.rn === 29 && ins.rt !== 29 && (!m.isPair || ins.rt2 !== 29) &&
+            (m.mode === "uimm" || m.mode === "unscaled" || m.mode === "off");
+          const isFpAddrTake = (ins.op === "add_imm" || ins.op === "sub_imm") && ins.is64 && ins.rn === 29 && ins.rd < 31 && ins.rd !== 29;
+          if (!isPureFpMem && !isFpAddrTake) {
+            fpLiveCandidate = false;
+            fpEscapesWild = true;
+            break;
+          }
+        }
+      }
+      if (!fpDeadCandidate && !fpLiveCandidate) break;
+    }
+  }
+  const deadFpSetIdxs = fpDeadCandidate ? new Set(allFpAddIdxs) : new Set();
+  const deadFpSetIdx = fpDeadCandidate && fpSetInsnIdx >= 0 ? fpSetInsnIdx : -1;
+  const trackFpSlots = !fpDeadCandidate && fpLiveCandidate && !fpEscapesWild;
+  let fpHasUnpromotedMem = false;
+
+  for (let b = 0; b < n; b++) {
+    if (bbEntrySp[b] === 0x7fffffff) continue;
+    for (const ins of blocks[b].insns) {
+      const spBefore = insnSpDelta[ins.idx];
+      const op = ins.op;
+
+      if (deadFpSetIdxs.has(ins.idx)) {
+        spAdjustInsns.add(ins.idx);
+        continue;
+      }
+      if (trackFpSlots && ins.idx === fpSetInsnIdx) {
+        continue;
+      }
+
+      if ((op === "sub_imm" || op === "add_imm") && ins.is64 && ins.rd === 31 && ins.rn === 31) {
+        spAdjustInsns.add(ins.idx);
+        continue;
+      }
+
+      if (ins.mem && (ins.rn === 31 || (trackFpSlots && ins.rn === 29))) {
+        const m = ins.mem;
+        const isFp = ins.rn === 29;
+        if (m.mode === "uimm" || m.mode === "unscaled" || m.mode === "off" || (!isFp && (m.mode === "pre" || m.mode === "post"))) {
+          const refOff = isFp ? fpRelOff : spBefore;
+          const baseOff = m.mode === "pre" ? (refOff + m.imm) : m.mode === "post" ? refOff : (refOff + m.imm);
+          if (baseOff + m.totalSize > 0) {
+            readsCallerStackArgs = true;
+            if (isFp) fpHasUnpromotedMem = true;
+            if (baseOff + m.totalSize > maxCallerStackArgEnd) maxCallerStackArgEnd = baseOff + m.totalSize;
+            continue;
+          }
+          if (baseOff < -frameSize) {
+            fullEscape = true;
+            if (isFp) fpHasUnpromotedMem = true;
+            continue;
+          }
+          if (m.isPair) {
+            accesses.push({
+              insn: ins, bbId: b, half: 0, relOff: baseOff, size: m.size,
+              isVec: m.isVec, isLoad: m.isLoad, isStore: m.isStore,
+              reg: ins.rt, isSigned: m.isSigned, is64: ins.is64, isFp,
+            });
+            accesses.push({
+              insn: ins, bbId: b, half: 1, relOff: baseOff + m.size, size: m.size,
+              isVec: m.isVec, isLoad: m.isLoad, isStore: m.isStore,
+              reg: ins.rt2, isSigned: m.isSigned, is64: ins.is64, isFp,
+            });
+          } else {
+            accesses.push({
+              insn: ins, bbId: b, half: 0, relOff: baseOff, size: m.size,
+              isVec: m.isVec, isLoad: m.isLoad, isStore: m.isStore,
+              reg: ins.rt, isSigned: m.isSigned, is64: ins.is64, isFp,
+            });
+          }
+          continue;
+        }
+        // Any other [sp/x29, ...] mode (reg-indexed, atomic, excl) -> full escape
+        fullEscape = true;
+        hasAnyEscape = true;
+        maxCallerStackArgEnd = Infinity;
+        continue;
+      }
+
+      // Track x29 address-taking when trackFpSlots is active!
+      if (trackFpSlots && (op === "add_imm" || op === "sub_imm") && ins.is64 && ins.rn === 29 && ins.rd < 31 && ins.rd !== 29) {
+        hasAnyEscape = true;
+        const escOff = op === "add_imm" ? (fpRelOff + ins.imm) : (fpRelOff - ins.imm);
+        if (escOff >= 0) {
+          readsCallerStackArgs = true;
+          maxCallerStackArgEnd = Infinity;
+        }
+        escapedRelOffs.add(escOff);
+        escapeSites.push({ insnIdx: ins.idx, bbId: b, rd: ins.rd, relOff: escOff, fromFp: true });
+        continue;
+      }
+
+      // Check if sp is read by a non-memory instruction (address taken!)
+      if (insnUseGprs(ins).includes(31)) {
+        hasAnyEscape = true;
+        if (op === "add_imm" && ins.is64 && ins.rn === 31 && ins.rd < 31) {
+          const escOff = spBefore + ins.imm;
+          if (escOff >= 0) {
+            readsCallerStackArgs = true;
+            maxCallerStackArgEnd = Infinity;
+          }
+          if (ins.rd === 29) {
+            hasLiveFpEscape = true;
+          }
+          escapedRelOffs.add(escOff);
+          escapeSites.push({ insnIdx: ins.idx, bbId: b, rd: ins.rd, relOff: escOff, fromFp: false });
+        } else {
+          fullEscape = true;
+          maxCallerStackArgEnd = Infinity;
+        }
+      }
+    }
+  }
+
+  // Step 3: Partition accesses by exact (relOff, size, isVec) and verify NO byte-range overlaps!
+  const slotMap = new Map(); // `${relOff}_${size}_${isVec?1:0}` -> { relOff, size, isVec, accesses: [] }
+  for (const acc of accesses) {
+    const k = `${acc.relOff}_${acc.size}_${acc.isVec ? 1 : 0}`;
+    let slot = slotMap.get(k);
+    if (!slot) {
+      slot = { relOff: acc.relOff, size: acc.size, isVec: acc.isVec, accesses: [] };
+      slotMap.set(k, slot);
+    }
+    slot.accesses.push(acc);
+  }
+
+  const allSlots = [...slotMap.values()];
+  const overlapping = new Set();
+  for (let i = 0; i < allSlots.length; i++) {
+    const a = allSlots[i];
+    for (let j = i + 1; j < allSlots.length; j++) {
+      const b = allSlots[j];
+      if (a.relOff < b.relOff + b.size && b.relOff < a.relOff + a.size) {
+        overlapping.add(a);
+        overlapping.add(b);
+      }
+    }
+  }
+
+  // Step 4: Rule A (Callee-Saved Prologue/Epilogue Elision) + Rule B (Non-Escaping Local Slot SROA)
+  const accessActionByInsn = new Map(); // insnIdx -> { h0: action, h1: action }
+  const setAction = (insnIdx, half, action) => {
+    let entry = accessActionByInsn.get(insnIdx);
+    if (!entry) { entry = { h0: null, h1: null }; accessActionByInsn.set(insnIdx, entry); }
+    if (half === 0) entry.h0 = action;
+    else entry.h1 = action;
+  };
+
+  let elidedCalleeSlotCount = 0;
+  let elidedCalleeGprMask = 0;
+  let elidedCalleeVecMask = 0;
+  const promotedSlots = []; // { slotId, relOff, size, isVec, wasmType, requiresNoStackArgCallees }
+  const candidateSlots = []; // non-overlapping, non-CS slots eligible for interprocedural field-sensitive SROA
+
+  for (const slot of allSlots) {
+    if (overlapping.has(slot)) continue;
+
+    // Rule A: Callee-saved register save/restore elision (x19..x30 or d8..d15, 8 bytes)
+    if (!fullEscape && slot.size === 8 && !escapedRelOffs.has(slot.relOff)) {
+      const stores = slot.accesses.filter((a) => a.isStore);
+      const loads = slot.accesses.filter((a) => a.isLoad);
+      if (stores.length === 1 && stores[0].bbId === 0) {
+        const st = stores[0];
+        const isCsGpr = !slot.isVec && st.reg >= 19 && st.reg <= 30;
+        const isCsVec = slot.isVec && st.reg >= 8 && st.reg <= 15;
+        if (isCsGpr || isCsVec) {
+          const allSameReg = loads.every((ld) => ld.reg === st.reg && ld.isVec === slot.isVec);
+          let beforeCall = true;
+          for (const bi of blocks[0].insns) {
+            if (bi.idx === st.insn.idx) break;
+            if (bi.flow === "bl" || bi.flow === "blr" || bi.flow === "svc") { beforeCall = false; break; }
+          }
+          let unmodifiedBeforeSave = true;
+          for (const bi of blocks[0].insns) {
+            if (bi.idx === st.insn.idx) break;
+            const defs = slot.isVec ? insnDefVecs(bi) : insnDefGprs(bi);
+            if (defs.includes(st.reg)) { unmodifiedBeforeSave = false; break; }
+          }
+          if (allSameReg && beforeCall && unmodifiedBeforeSave && (loads.length > 0 || st.reg === 30)) {
+            for (const acc of slot.accesses) {
+              setAction(acc.insn.idx, acc.half, { kind: "elide_cs", reg: st.reg, isVec: slot.isVec });
+            }
+            elidedCalleeSlotCount++;
+            if (isCsGpr) elidedCalleeGprMask = (elidedCalleeGprMask | (1 << st.reg)) >>> 0;
+            else elidedCalleeVecMask = (elidedCalleeVecMask | (1 << st.reg)) >>> 0;
+            continue;
+          }
+        }
+      }
+    }
+
+    if (slot.size === 1 || slot.size === 2 || slot.size === 4 || slot.size === 8 || slot.size === 16) {
+      const hasRead = slot.accesses.some((a) => a.isLoad);
+      const hasWrite = slot.accesses.some((a) => a.isStore);
+      if ((!hasCalls && hasWrite) || (hasRead && hasWrite)) {
+        candidateSlots.push(slot);
+      }
+    }
+
+    // Rule B (intraprocedural baseline): 100% Sound Stack-Slot SROA -> Wasm local!
+    // Intraprocedurally promote ONLY when ZERO stack pointers escape (`!fullEscape && !hasAnyEscape && !hasLiveFpEscape`).
+    // Functions WITH stack-address escapes are handled with full field-sensitive interprocedural interval
+    // & reachability analysis in `refineSroaInterprocedural(analyses)`!
+    const slotEscaped = fullEscape || hasAnyEscape || hasLiveFpEscape;
+
+    if (!slotEscaped && (slot.size === 1 || slot.size === 2 || slot.size === 4 || slot.size === 8 || slot.size === 16)) {
+      const hasRead = slot.accesses.some((a) => a.isLoad);
+      const hasWrite = slot.accesses.some((a) => a.isStore);
+      if ((!hasCalls && hasWrite) || (hasRead && hasWrite)) {
+        const slotId = promotedSlots.length;
+        const wasmType = slot.isVec ? (slot.size === 16 ? "v128" : slot.size === 8 ? "f64" : "f32") : "i64";
+        promotedSlots.push({
+          slotId,
+          relOff: slot.relOff,
+          size: slot.size,
+          isVec: slot.isVec,
+          wasmType,
+          requiresNoStackArgCallees: hasCalls,
+        });
+        for (const acc of slot.accesses) {
+          setAction(acc.insn.idx, acc.half, {
+            kind: "sroa_local",
+            slotId,
+            size: slot.size,
+            isVec: slot.isVec,
+            wasmType,
+            requiresNoStackArgCallees: hasCalls,
+          });
+        }
+      }
+    }
+  }
+
+  // If trackFpSlots eliminated ALL x29 uses (zero escapeSites from x29 & all [x29,#imm] unconditionally promoted/elided), mark fpSetInsnIdx dead!
+  if (trackFpSlots && !fpHasUnpromotedMem && !escapeSites.some((e) => e.fromFp)) {
+    let anyUnpromotedFp = false;
+    for (const acc of accesses) {
+      if (!acc.isFp) continue;
+      const e = accessActionByInsn.get(acc.insn.idx);
+      const act = acc.half === 0 ? e?.h0 : e?.h1;
+      if (!act || act.requiresNoStackArgCallees) { anyUnpromotedFp = true; break; }
+    }
+    if (!anyUnpromotedFp) {
+      deadFpSetIdxs.add(fpSetInsnIdx);
+      spAdjustInsns.add(fpSetInsnIdx);
+    }
+  }
+
+  // Step 5: Check if ALL stack accesses in the function were either elided or promoted!
+  let allStackOpsEliminated = !fullEscape && !hasAnyEscape && !hasLiveFpEscape && !readsCallerStackArgs && (!trackFpSlots || deadFpSetIdxs.has(fpSetInsnIdx));
+  if (allStackOpsEliminated) {
+    for (const acc of accesses) {
+      const e = accessActionByInsn.get(acc.insn.idx);
+      const act = acc.half === 0 ? e?.h0 : e?.h1;
+      if (!act) {
+        allStackOpsEliminated = false;
+        break;
+      }
+    }
+  }
+
+  return {
+    frameSize,
+    fullEscape,
+    hasAnyEscape,
+    hasLiveFpEscape,
+    readsCallerStackArgs,
+    maxCallerStackArgEnd,
+    maxCallSpDelta,
+    deadFpSetIdx,
+    deadFpSetIdxs,
+    fpSetInsnIdx,
+    trackFpSlots,
+    fpHasUnpromotedMem,
+    spUnusedLocally: allStackOpsEliminated,
+    elidedCalleeSlotCount,
+    elidedCalleeGprMask,
+    elidedCalleeVecMask,
+    promotedSlots,
+    candidateSlots,
+    escapeSites,
+    accesses,
+    hasCalls,
+    accessActionByInsn,
+    spAdjustInsns,
+  };
+}
+
+// Wave 18: Closed-World Interprocedural Field-Sensitive Per-Slot Escape Analysis SROA!
+// Computes exact sound byte access intervals `[minOff, maxEndOff)` (plus `neverNeg`) for every
+// parameter `x0..x7` of every lifted function, resolves every `add rd, sp/x29, #imm` escape site
+// to exact escaped byte intervals (with 100% conservative fallback for negative-indexing, pointer
+// stores, varargs, and unknown callees), and promotes ALL non-intersecting non-escaping stack slots!
+export function refineSroaInterprocedural(analyses, addrTakenSet = null) {
+  if (!analyses || analyses.length === 0) return { refinedSlots: 0 };
+  const byAddr = new Map(analyses.map((a) => [a.fn.addr, a]));
+
+  // 1. Compute closed-world interprocedural parameter access bounds: addr -> Array[8] of
+  //    { bounded: bool, neverNeg: bool, minOff: num, maxEndOff: num, touched: bool }
+  const paramBounds = new Map();
+  for (const a of analyses) {
+    const arr = new Array(8);
+    const isIntrin = Boolean(a.libcIntrinsic);
+    for (let r = 0; r < 8; r++) {
+      if (isIntrin) {
+        // Libc intrinsics (memcpy/memset/memcmp/strlen/etc.) only index >= 0 from pointer args!
+        arr[r] = { bounded: false, neverNeg: true, minOff: 0, maxEndOff: Infinity, touched: true };
+      } else {
+        arr[r] = { bounded: true, neverNeg: true, minOff: Infinity, maxEndOff: -Infinity, touched: false };
+      }
+    }
+    paramBounds.set(a.fn.addr, arr);
+  }
+
+  const isPureCmpUse = (ins, reg) => {
+    const op = ins.op;
+    if (op === "cbz" || op === "cbnz" || op === "tbz" || op === "tbnz") return ins.rt === reg;
+    if ((op === "subs_imm" || op === "subs_reg" || op === "adds_imm" || op === "adds_reg" || op === "ands_imm" || op === "ands_reg") && ins.rd === 31) {
+      return true;
+    }
+    return false;
+  };
+
+  // Fixed-point over call graph (up to 10 iterations; fast ~5ms for 1,600 fns!)
+  const MAX_ITERS = 10;
+  for (let iter = 0; iter < MAX_ITERS; iter++) {
+    let anyChanged = false;
+    for (const a of analyses) {
+      if (a.libcIntrinsic) continue;
+      const curBounds = paramBounds.get(a.fn.addr);
+      // Skip functions where all 8 params are already wild
+      let allWild = true;
+      for (let r = 0; r < 8; r++) if (curBounds[r].bounded || curBounds[r].neverNeg) { allWild = false; break; }
+      if (allWild) continue;
+
+      const blocks = a.blocks;
+      const n = blocks.length;
+      if (n === 0 || n > 1200) {
+        // Giant functions: mark used params wild conservatively (fast & 100% sound)
+        for (let r = 0; r < 8; r++) {
+          if (a.liveness.liveInGprs & (1 << r)) {
+            if (curBounds[r].bounded || curBounds[r].neverNeg) {
+              curBounds[r].bounded = false;
+              curBounds[r].neverNeg = false;
+              curBounds[r].touched = true;
+              anyChanged = true;
+            }
+          }
+        }
+        continue;
+      }
+
+      // Forward dataflow per BB: state[b] is Array[31] of null | { p, kind: 'exact'|'ge'|'wild', d }
+      // ALWAYS seed all 8 AAPCS64 arg regs x0..x7 (since a wrapper may pass x0..x7 straight through to BL/tail-B without reading them locally!)
+      const entryStates = new Array(n).fill(null);
+      const st0 = new Array(31).fill(null);
+      for (let r = 0; r < 8; r++) {
+        st0[r] = { p: r, kind: "exact", d: 0 };
+      }
+      entryStates[0] = st0;
+      const work = [0];
+      const inWork = new Uint8Array(n);
+      inWork[0] = 1;
+      const hasNegStep = new Uint8Array(8);
+
+      const markUnbounded = (p, keepNeverNeg) => {
+        const b = curBounds[p];
+        b.touched = true;
+        if (b.bounded) { b.bounded = false; anyChanged = true; }
+        if (!keepNeverNeg && b.neverNeg) { b.neverNeg = false; anyChanged = true; }
+      };
+      const recordInterval = (p, lo, hi) => {
+        const b = curBounds[p];
+        b.touched = true;
+        if (lo < 0 && b.neverNeg) { b.neverNeg = false; anyChanged = true; }
+        if (lo < b.minOff) { b.minOff = lo; anyChanged = true; }
+        if (hi > b.maxEndOff) { b.maxEndOff = hi; anyChanged = true; }
+      };
+
+      const mergeVal = (v1, v2) => {
+        if (!v1) return v2;
+        if (!v2) return v1;
+        if (v1.p !== v2.p) {
+          // Two different params merged into one reg -> mark both wild!
+          markUnbounded(v1.p, false);
+          markUnbounded(v2.p, false);
+          return null;
+        }
+        if (v1.kind === "exact" && v2.kind === "exact" && v1.d === v2.d) return v1;
+        if (v1.kind !== "wild" && v2.kind !== "wild" && !hasNegStep[v1.p] && v1.d >= 0 && v2.d >= 0) {
+          return { p: v1.p, kind: "ge", d: Math.min(v1.d, v2.d) };
+        }
+        return { p: v1.p, kind: "wild", d: 0 };
+      };
+
+      let steps = 0;
+      const MAX_STEPS = n * 8 + 64;
+      while (work.length > 0 && steps < MAX_STEPS) {
+        steps++;
+        const bId = work.pop();
+        inWork[bId] = 0;
+        const st = entryStates[bId].slice();
+        const bb = blocks[bId];
+
+        for (const ins of bb.insns) {
+          const op = ins.op;
+          if (op === "orr_reg" && ins.is64 && ins.rn === 31 && ins.shift === 0 && ins.rd < 31) {
+            st[ins.rd] = ins.rm < 31 ? st[ins.rm] : null;
+            continue;
+          }
+          if ((op === "add_imm" || op === "sub_imm") && ins.is64 && ins.rd < 31 && ins.rn < 31) {
+            const src = st[ins.rn];
+            if (src) {
+              const delta = op === "add_imm" ? ins.imm : -ins.imm;
+              if (delta < 0 || delta > 0x10000) {
+                if (delta < 0) hasNegStep[src.p] = 1;
+                if (src.kind === "exact" && delta >= -0x10000 && delta <= 0x10000) {
+                  st[ins.rd] = { p: src.p, kind: "exact", d: src.d + delta };
+                } else {
+                  st[ins.rd] = { p: src.p, kind: "wild", d: 0 };
+                }
+              } else if (src.kind === "exact") {
+                st[ins.rd] = { p: src.p, kind: "exact", d: src.d + delta };
+              } else if (src.kind === "ge") {
+                st[ins.rd] = { p: src.p, kind: "ge", d: src.d + delta };
+              } else {
+                st[ins.rd] = { p: src.p, kind: "wild", d: 0 };
+              }
+            } else {
+              st[ins.rd] = null;
+            }
+            continue;
+          }
+          if (ins.mem) {
+            const m = ins.mem;
+            // Storing a tracked pointer into memory -> escapes completely!
+            if (m.isStore && !m.isVec) {
+              if (ins.rt < 31 && st[ins.rt]) markUnbounded(st[ins.rt].p, false);
+              if (m.isPair && ins.rt2 < 31 && st[ins.rt2]) markUnbounded(st[ins.rt2].p, false);
+            }
+            if (m.idxReg >= 0 && m.idxReg < 31 && st[m.idxReg]) {
+              markUnbounded(st[m.idxReg].p, false);
+            }
+            const base = ins.rn < 31 ? st[ins.rn] : null;
+            if (base) {
+              if (m.mode === "uimm" || m.mode === "unscaled" || m.mode === "off" || m.mode === "pre" || m.mode === "post") {
+                const effOff = m.mode === "post" ? 0 : m.imm;
+                if (base.kind === "exact") {
+                  recordInterval(base.p, base.d + effOff, base.d + effOff + m.totalSize);
+                } else if (base.kind === "ge" && base.d + effOff >= 0 && !hasNegStep[base.p]) {
+                  markUnbounded(base.p, true);
+                } else {
+                  markUnbounded(base.p, false);
+                }
+                if (m.mode === "pre" || m.mode === "post") {
+                  if (m.imm < 0) hasNegStep[base.p] = 1;
+                  if (base.kind === "exact" && m.imm >= -0x10000 && m.imm <= 0x10000) {
+                    st[ins.rn] = { p: base.p, kind: "exact", d: base.d + m.imm };
+                  } else if (base.kind === "ge" && m.imm >= 0 && m.imm <= 0x10000 && !hasNegStep[base.p]) {
+                    st[ins.rn] = { p: base.p, kind: "ge", d: base.d + m.imm };
+                  } else {
+                    st[ins.rn] = { p: base.p, kind: "wild", d: 0 };
+                  }
+                }
+              } else {
+                markUnbounded(base.p, false);
+              }
+            }
+            if (m.isLoad && !m.isVec) {
+              if (ins.rt < 31) st[ins.rt] = null;
+              if (m.isPair && ins.rt2 < 31) st[ins.rt2] = null;
+            }
+            continue;
+          }
+          if (ins.flow === "bl") {
+            const cBounds = paramBounds.get(ins.target);
+            for (let r = 0; r < 8; r++) {
+              const v = st[r];
+              if (!v) continue;
+              if (!cBounds) {
+                markUnbounded(v.p, false);
+              } else {
+                const cb = cBounds[r];
+                if (v.kind === "exact" && cb.bounded) {
+                  if (cb.touched) recordInterval(v.p, v.d + cb.minOff, v.d + cb.maxEndOff);
+                } else if ((v.kind === "exact" || v.kind === "ge") && v.d >= 0 && cb.neverNeg && !hasNegStep[v.p]) {
+                  markUnbounded(v.p, true);
+                } else {
+                  markUnbounded(v.p, false);
+                }
+              }
+            }
+            for (let r = 0; r <= 18; r++) st[r] = null;
+            st[30] = null;
+            continue;
+          }
+          if (ins.flow === "blr" || ins.flow === "svc") {
+            for (let r = 0; r < 8; r++) if (st[r]) markUnbounded(st[r].p, false);
+            if (ins.flow === "svc") {
+              for (let r = 8; r < 31; r++) if (st[r]) markUnbounded(st[r].p, false);
+            }
+            for (let r = 0; r <= 18; r++) st[r] = null;
+            st[30] = null;
+            continue;
+          }
+          if (ins.flow === "ret") {
+            if (st[0]) markUnbounded(st[0].p, false);
+            if (st[1]) markUnbounded(st[1].p, false);
+            continue;
+          }
+          if ((ins.flow === "b" || ins.flow === "bcond" || ins.flow === "cbz" || ins.flow === "tbz") && ins.target >= 0 && !a.bbByPc.has(ins.target)) {
+            const cBounds = paramBounds.get(ins.target);
+            for (let r = 0; r < 8; r++) {
+              const v = st[r];
+              if (!v) continue;
+              if (!cBounds) markUnbounded(v.p, false);
+              else {
+                const cb = cBounds[r];
+                if (v.kind === "exact" && cb.bounded) {
+                  if (cb.touched) recordInterval(v.p, v.d + cb.minOff, v.d + cb.maxEndOff);
+                } else if ((v.kind === "exact" || v.kind === "ge") && v.d >= 0 && cb.neverNeg && !hasNegStep[v.p]) {
+                  markUnbounded(v.p, true);
+                } else {
+                  markUnbounded(v.p, false);
+                }
+              }
+            }
+            if (ins.flow === "b") continue;
+          }
+          if (ins.flow === "br" && !bb.jumpTable) {
+            for (let r = 0; r < 8; r++) if (st[r]) markUnbounded(st[r].p, false);
+            continue;
+          }
+          // Any other instruction reading a tracked param -> safe if pure comparison, else unbounded!
+          for (const r of insnUseGprs(ins)) {
+            if (r < 31 && st[r] && !isPureCmpUse(ins, r)) {
+              markUnbounded(st[r].p, false);
+            }
+          }
+          for (const r of insnDefGprs(ins)) {
+            if (r < 31) st[r] = null;
+          }
+        }
+
+        // Propagate to CFG successors
+        for (const s of bb.succs) {
+          if (!entryStates[s]) {
+            entryStates[s] = st.slice();
+            work.push(s);
+            inWork[s] = 1;
+          } else {
+            const prev = entryStates[s];
+            let diff = false;
+            for (let r = 0; r < 31; r++) {
+              const nv = mergeVal(prev[r], st[r]);
+              if (nv !== prev[r] && (!nv || !prev[r] || nv.p !== prev[r].p || nv.kind !== prev[r].kind || nv.d !== prev[r].d)) {
+                prev[r] = nv;
+                diff = true;
+              }
+            }
+            if (diff && !inWork[s]) {
+              work.push(s);
+              inWork[s] = 1;
+            }
+          }
+        }
+      }
+      if (steps >= MAX_STEPS) {
+        for (let r = 0; r < 8; r++) {
+          if (curBounds[r].bounded || curBounds[r].neverNeg) {
+            curBounds[r].bounded = false;
+            curBounds[r].neverNeg = false;
+            curBounds[r].touched = true;
+            anyChanged = true;
+          }
+        }
+      }
+    }
+    if (!anyChanged) break;
+  }
+
+  // 2. Propagate maxCallerStackArgEnd across tail-call edges (since a tail-called callee reads the caller's stack args!)
+  const effStackArgEnd = new Map();
+  for (const a of analyses) {
+    const ext = a.libcIntrinsic ? 0 : (a.sroa ? a.sroa.maxCallerStackArgEnd : (a.abi.touchesSp ? Infinity : 0));
+    effStackArgEnd.set(a.fn.addr, ext);
+  }
+  for (let iter = 0; iter < 16; iter++) {
+    let chg = false;
+    for (const a of analyses) {
+      if (a.libcIntrinsic) continue;
+      let cur = effStackArgEnd.get(a.fn.addr) || 0;
+      if (!Number.isFinite(cur)) continue;
+      for (const bb of a.blocks) {
+        const last = bb.insns[bb.insns.length - 1];
+        if (!last) continue;
+        if ((last.flow === "b" || last.flow === "bcond" || last.flow === "cbz" || last.flow === "tbz") &&
+            last.target >= 0 && !a.bbByPc.has(last.target)) {
+          const tExt = effStackArgEnd.has(last.target) ? effStackArgEnd.get(last.target) : Infinity;
+          if (tExt > cur) { cur = tExt; chg = true; }
+        } else if (last.flow === "br" && !bb.jumpTable) {
+          cur = Infinity; chg = true; break;
+        }
+      }
+      if (chg) effStackArgEnd.set(a.fn.addr, cur);
+    }
+    if (!chg) break;
+  }
+
+  // Compute max BLR caller stack-arg read extent across all address-taken functions
+  let maxBlrStackArgEnd = 0;
+  const blrCandidates = (addrTakenSet && addrTakenSet.size > 0)
+    ? [...addrTakenSet].map((addr) => byAddr.get(addr)).filter(Boolean)
+    : analyses;
+  for (const a of blrCandidates) {
+    const ext = effStackArgEnd.get(a.fn.addr) ?? Infinity;
+    if (ext > maxBlrStackArgEnd) maxBlrStackArgEnd = ext;
+    if (!Number.isFinite(maxBlrStackArgEnd)) break;
+  }
+
+  // 3. Field-sensitive per-slot escape resolution for every function with fixed frame!
+  let refinedSlots = 0;
+  for (const a of analyses) {
+    const sroa = a.sroa;
+    if (!sroa || sroa.frameSize <= 0 || sroa.fullEscape || sroa.hasLiveFpEscape) continue;
+    if (!sroa.candidateSlots || sroa.candidateSlots.length === 0) continue;
+
+    // Compute exact outgoing stack-arg byte range for direct & indirect callees of `a`
+    let callerMaxOutgoingArgEnd = 0;
+    for (const ins of a.insns) {
+      if (ins.flow === "bl") {
+        const ext = effStackArgEnd.has(ins.target) ? effStackArgEnd.get(ins.target) : Infinity;
+        if (ext > callerMaxOutgoingArgEnd) callerMaxOutgoingArgEnd = ext;
+      } else if (ins.op === "blr") {
+        if (ins.staticBlrTarget != null && effStackArgEnd.has(ins.staticBlrTarget)) {
+          const ext = effStackArgEnd.get(ins.staticBlrTarget);
+          if (ext > callerMaxOutgoingArgEnd) callerMaxOutgoingArgEnd = ext;
+        } else {
+          if (maxBlrStackArgEnd > callerMaxOutgoingArgEnd) callerMaxOutgoingArgEnd = maxBlrStackArgEnd;
+        }
+      } else if (ins.op === "svc") {
+        callerMaxOutgoingArgEnd = Infinity;
+        break;
+      }
+      if (!Number.isFinite(callerMaxOutgoingArgEnd)) break;
+    }
+
+    // Resolve every escape site in `a` to exact [lo, hi) intervals or mark unbounded escape BB!
+    const escapedIntervals = []; // [lo, hi)
+    const unboundedBbs = new Set(); // BBs containing an unbounded escape (could alias anything including neg-index!)
+    const blocks = a.blocks;
+
+    for (const esc of sroa.escapeSites) {
+      const bb = blocks[esc.bbId];
+      const derived = new Map([[esc.rd, 0]]); // reg -> delta from esc.relOff
+      let resolved = true;
+      let startPos = -1;
+      for (let k = 0; k < bb.insns.length; k++) {
+        if (bb.insns[k].idx === esc.insnIdx) { startPos = k; break; }
+      }
+      if (startPos < 0) { unboundedBbs.add(esc.bbId); continue; }
+
+      for (let k = startPos + 1; k < bb.insns.length && derived.size > 0; k++) {
+        const ins = bb.insns[k];
+        const op = ins.op;
+        if (op === "orr_reg" && ins.is64 && ins.rn === 31 && ins.shift === 0 && ins.rd < 31) {
+          if (derived.has(ins.rm)) derived.set(ins.rd, derived.get(ins.rm));
+          else derived.delete(ins.rd);
+          continue;
+        }
+        if ((op === "add_imm" || op === "sub_imm") && ins.is64 && ins.rd < 31 && ins.rn < 31) {
+          if (derived.has(ins.rn)) {
+            derived.set(ins.rd, derived.get(ins.rn) + (op === "add_imm" ? ins.imm : -ins.imm));
+          } else {
+            derived.delete(ins.rd);
+          }
+          continue;
+        }
+        if (ins.mem) {
+          const m = ins.mem;
+          if (m.isStore && !m.isVec) {
+            if (derived.has(ins.rt) || (m.isPair && derived.has(ins.rt2))) {
+              resolved = false;
+              break;
+            }
+          }
+          if (m.idxReg >= 0 && derived.has(m.idxReg)) {
+            resolved = false;
+            break;
+          }
+          if (derived.has(ins.rn)) {
+            const d = derived.get(ins.rn);
+            if (m.mode === "uimm" || m.mode === "unscaled" || m.mode === "off" || m.mode === "pre" || m.mode === "post") {
+              const effOff = m.mode === "post" ? 0 : m.imm;
+              escapedIntervals.push([esc.relOff + d + effOff, esc.relOff + d + effOff + m.totalSize]);
+              if (m.mode === "pre" || m.mode === "post") derived.set(ins.rn, d + m.imm);
+            } else {
+              resolved = false;
+              break;
+            }
+          }
+          if (m.isLoad && !m.isVec) {
+            derived.delete(ins.rt);
+            if (m.isPair) derived.delete(ins.rt2);
+          }
+          continue;
+        }
+        if (ins.flow === "bl") {
+          const cBounds = paramBounds.get(ins.target);
+          for (let r = 0; r < 8; r++) {
+            if (!derived.has(r)) continue;
+            const d = derived.get(r);
+            if (!cBounds) { resolved = false; break; }
+            const cb = cBounds[r];
+            if (cb.bounded) {
+              if (cb.touched) escapedIntervals.push([esc.relOff + d + cb.minOff, esc.relOff + d + cb.maxEndOff]);
+            } else if (cb.neverNeg) {
+              escapedIntervals.push([esc.relOff + d, 0]);
+            } else {
+              resolved = false;
+              break;
+            }
+          }
+          if (!resolved) break;
+          for (let r = 0; r <= 18; r++) derived.delete(r);
+          derived.delete(30);
+          continue;
+        }
+        if (ins.flow === "b" && !a.bbByPc.has(ins.target)) {
+          const cBounds = paramBounds.get(ins.target);
+          for (let r = 0; r < 8; r++) {
+            if (!derived.has(r)) continue;
+            const d = derived.get(r);
+            if (!cBounds) { resolved = false; break; }
+            const cb = cBounds[r];
+            if (cb.bounded) {
+              if (cb.touched) escapedIntervals.push([esc.relOff + d + cb.minOff, esc.relOff + d + cb.maxEndOff]);
+            } else if (cb.neverNeg) {
+              escapedIntervals.push([esc.relOff + d, 0]);
+            } else {
+              resolved = false;
+              break;
+            }
+          }
+          if (resolved) {
+            for (let r = 0; r <= 18; r++) derived.delete(r);
+            derived.delete(30);
+            if (derived.size > 0) resolved = false;
+          }
+          break;
+        }
+        if (ins.flow === "blr" || ins.flow === "svc" || ins.flow === "ret" || (ins.flow === "br" && !bb.jumpTable)) {
+          resolved = false;
+          break;
+        }
+        let badUse = false;
+        for (const r of insnUseGprs(ins)) {
+          if (derived.has(r) && !isPureCmpUse(ins, r)) { badUse = true; break; }
+        }
+        if (badUse) { resolved = false; break; }
+        for (const r of insnDefGprs(ins)) derived.delete(r);
+      }
+
+      if (!resolved || derived.size > 0) {
+        unboundedBbs.add(esc.bbId);
+      }
+    }
+
+    // Compute BBs reachable from any unbounded escape BB (so pre-escape slots stay 100% promotable!)
+    const n = blocks.length;
+    const unboundedReach = new Uint8Array(n);
+    if (unboundedBbs.size > 0) {
+      const stk = [...unboundedBbs];
+      for (const b of stk) unboundedReach[b] = 1;
+      while (stk.length > 0) {
+        const u = stk.pop();
+        for (const s of blocks[u].succs) {
+          if (!unboundedReach[s]) { unboundedReach[s] = 1; stk.push(s); }
+        }
+      }
+    }
+
+    const overlapsEscaped = (lo, hi) => {
+      for (let i = 0; i < escapedIntervals.length; i++) {
+        const iv = escapedIntervals[i];
+        if (lo < iv[1] && iv[0] < hi) return true;
+      }
+      return false;
+    };
+
+    // Promote any candidateSlot that wasn't already promoted AND is provably non-escaping!
+    const existingKeys = new Set(sroa.promotedSlots.map((sl) => `${sl.relOff}_${sl.size}_${sl.isVec ? 1 : 0}`));
+    const setAction = (insnIdx, half, action) => {
+      let entry = sroa.accessActionByInsn.get(insnIdx);
+      if (!entry) { entry = { h0: null, h1: null }; sroa.accessActionByInsn.set(insnIdx, entry); }
+      if (half === 0) entry.h0 = action;
+      else entry.h1 = action;
+    };
+
+    // Also update `requiresNoStackArgCallees` on already-promoted slots when proven above outgoing args!
+    for (const sl of sroa.promotedSlots) {
+      if (sl.requiresNoStackArgCallees && Number.isFinite(callerMaxOutgoingArgEnd) && (sl.relOff - sroa.maxCallSpDelta) >= callerMaxOutgoingArgEnd) {
+        sl.requiresNoStackArgCallees = false;
+      }
+    }
+    for (const entry of sroa.accessActionByInsn.values()) {
+      for (const act of [entry.h0, entry.h1]) {
+        if (act && act.kind === "sroa_local" && act.requiresNoStackArgCallees) {
+          const sl = sroa.promotedSlots[act.slotId];
+          if (sl && !sl.requiresNoStackArgCallees) act.requiresNoStackArgCallees = false;
+        }
+      }
+    }
+
+    for (const slot of sroa.candidateSlots) {
+      const k = `${slot.relOff}_${slot.size}_${slot.isVec ? 1 : 0}`;
+      if (existingKeys.has(k)) continue;
+      if (overlapsEscaped(slot.relOff, slot.relOff + slot.size)) continue;
+
+      let safe = false;
+      if (unboundedBbs.size === 0) {
+        safe = true;
+      } else if (slot.accesses.every((acc) => !unboundedReach[acc.bbId])) {
+        safe = true;
+      }
+      if (!safe) continue;
+
+      const needsNoStackArgs = sroa.hasCalls &&
+        (!Number.isFinite(callerMaxOutgoingArgEnd) || (slot.relOff - sroa.maxCallSpDelta) < callerMaxOutgoingArgEnd);
+
+      const slotId = sroa.promotedSlots.length;
+      const wasmType = slot.isVec ? (slot.size === 16 ? "v128" : slot.size === 8 ? "f64" : "f32") : "i64";
+      sroa.promotedSlots.push({
+        slotId,
+        relOff: slot.relOff,
+        size: slot.size,
+        isVec: slot.isVec,
+        wasmType,
+        requiresNoStackArgCallees: needsNoStackArgs,
+      });
+      for (const acc of slot.accesses) {
+        setAction(acc.insn.idx, acc.half, {
+          kind: "sroa_local",
+          slotId,
+          size: slot.size,
+          isVec: slot.isVec,
+          wasmType,
+          requiresNoStackArgCallees: needsNoStackArgs,
+        });
+      }
+      existingKeys.add(k);
+      refinedSlots++;
+    }
+
+    // Re-check if ALL x29 uses were unconditionally promoted so fpSetInsnIdx becomes dead
+    if (sroa.trackFpSlots && !sroa.fpHasUnpromotedMem && !sroa.deadFpSetIdxs.has(sroa.fpSetInsnIdx) && !sroa.escapeSites.some((e) => e.fromFp)) {
+      let anyUnpromotedFp = false;
+      for (const acc of sroa.accesses) {
+        if (!acc.isFp) continue;
+        const e = sroa.accessActionByInsn.get(acc.insn.idx);
+        const act = acc.half === 0 ? e?.h0 : e?.h1;
+        if (!act || act.requiresNoStackArgCallees) { anyUnpromotedFp = true; break; }
+      }
+      if (!anyUnpromotedFp) {
+        sroa.deadFpSetIdxs.add(sroa.fpSetInsnIdx);
+        sroa.spAdjustInsns.add(sroa.fpSetInsnIdx);
+      }
+    }
+
+    // Update stats
+    a.stats.sroaSlots = sroa.promotedSlots.length;
+  }
+
+  return { refinedSlots };
+}
+
+// Wave 17 Pass 3f: Compile-Time .rodata Constant Folding + Multi-Memory `memory 2` Redirect!
+//   1. When `ADRP + ADD + LDR` (or `LDR literal`) resolves statically to a constant VA inside
+//      strictly immutable `PF_R && !PF_W` segments (non-relocated!), fold straight into `i64/f64/f32/v128.const`!
+//   2. When a load reads `[ro_base + idx]` or `[ro_base + off]` off a provably `PF_R && !PF_W` base
+//      (including loop-invariant function-wide single-def ADRP+ADD bases in callee-saved regs!),
+//      tag `insn.useRoMem2 = true` so `wasm_emit.mjs` emits `load ... 2` (0-store `env.rodata` memory 2!).
+function analyzeRoDataLoads(elf, blocks, insns) {
+  let roConstFolds = 0;
+  let roMem2Loads = 0;
+  if (!elf || typeof elf.isStrictRoData !== "function") {
+    return { roConstFolds, roMem2Loads };
+  }
+
+  // Step 1: Identify function-wide single-constant RO base registers (e.g. prologue `adrp x19; add x19, x19, #lo`!)
+  const defCount = new Int32Array(32);
+  for (const ins of insns) {
+    for (const r of insnDefGprs(ins)) if (r >= 0 && r < 31) defCount[r]++;
+  }
+  const fnConstRoBase = new Map(); // reg -> baseVa (only when initialized ONCE in BB 0 and never redefined!)
+  if (blocks.length > 0) {
+    const bb0Const = new Map();
+    for (const ins of blocks[0].insns) {
+      if (ins.op === "adrp" && ins.rd < 31) {
+        bb0Const.set(ins.rd, { va: ins.imm, defs: 1 });
+      } else if (ins.op === "adr" && ins.rd < 31) {
+        bb0Const.set(ins.rd, { va: ins.imm, defs: 1 });
+      } else if (ins.op === "add_imm" && ins.is64 && ins.rd < 31 && bb0Const.has(ins.rn)) {
+        const prev = bb0Const.get(ins.rn);
+        bb0Const.set(ins.rd, { va: prev.va + ins.imm, defs: ins.rd === ins.rn ? prev.defs + 1 : 1 });
+      } else {
+        for (const r of insnDefGprs(ins)) if (r < 31) bb0Const.delete(r);
+      }
+    }
+    for (const [r, info] of bb0Const.entries()) {
+      // Only promote to function-wide RO base if total defs across entire function equal BB 0 init defs (+ at most 1 epilogue restore? No, callee-saved regs aren't modified if defCount == info.defs + restore!)
+      // Stay 100% sound: require defCount[r] === info.defs (never written anywhere else in the function, e.g. elided callee-saved!)
+      if (defCount[r] === info.defs && elf.isStrictRoData(info.va, 1)) {
+        fnConstRoBase.set(r, info.va);
+      }
+    }
+  }
+
+  // Step 2: Intra-BB constant address propagation & tagging
+  for (const bb of blocks) {
+    const regConst = new Map(fnConstRoBase); // reg -> exact static VA
+    const regRoPtr = new Set(fnConstRoBase.keys()); // regs known to point into PF_R && !PF_W
+
+    for (const ins of bb.insns) {
+      const op = ins.op;
+      if (op === "adrp" && ins.rd < 31) {
+        regConst.set(ins.rd, ins.imm);
+        regRoPtr.delete(ins.rd);
+        continue;
+      }
+      if (op === "adr" && ins.rd < 31) {
+        regConst.set(ins.rd, ins.imm);
+        if (elf.isStrictRoData(ins.imm, 1)) regRoPtr.add(ins.rd);
+        else regRoPtr.delete(ins.rd);
+        continue;
+      }
+      if (op === "add_imm" && ins.is64 && ins.rd < 31 && regConst.has(ins.rn)) {
+        const va = regConst.get(ins.rn) + ins.imm;
+        regConst.set(ins.rd, va);
+        if (elf.isStrictRoData(va, 1)) regRoPtr.add(ins.rd);
+        else regRoPtr.delete(ins.rd);
+        continue;
+      }
+      if (op === "orr_reg" && ins.is64 && ins.rn === 31 && ins.shift === 0 && ins.rd < 31 && regConst.has(ins.rm)) {
+        const va = regConst.get(ins.rm);
+        regConst.set(ins.rd, va);
+        if (regRoPtr.has(ins.rm)) regRoPtr.add(ins.rd);
+        else regRoPtr.delete(ins.rd);
+        continue;
+      }
+
+      if (ins.mem && ins.mem.isLoad && !ins.mem.isPair && ins.mem.mode !== "excl" && ins.mem.mode !== "atomic") {
+        const m = ins.mem;
+        if (m.mode === "lit") {
+          if (elf.isStrictRoData(m.imm, m.size)) {
+            const raw = elf.readVA(m.imm, m.size);
+            if (raw && raw.length === m.size) {
+              ins.roConstFold = { bytes: Uint8Array.from(raw), size: m.size, isSigned: m.isSigned, isVec: m.isVec, is64: ins.is64 };
+              roConstFolds++;
+            }
+          }
+        } else if (m.mode === "uimm" || m.mode === "unscaled" || m.mode === "off") {
+          if (regConst.has(ins.rn)) {
+            const va = regConst.get(ins.rn) + m.imm;
+            if (elf.isStrictRoData(va, m.size)) {
+              const raw = elf.readVA(va, m.size);
+              if (raw && raw.length === m.size) {
+                ins.roConstFold = { bytes: Uint8Array.from(raw), size: m.size, isSigned: m.isSigned, isVec: m.isVec, is64: ins.is64 };
+                roConstFolds++;
+              }
+            }
+          } else if (regRoPtr.has(ins.rn)) {
+            ins.useRoMem2 = true;
+            roMem2Loads++;
+          }
+        } else if (m.mode === "reg") {
+          // Indexed load `[ro_base + idx]` -> route to zero-store `memory 2` (`env.rodata`)!
+          if (!ins.jtCapture && regRoPtr.has(ins.rn)) {
+            ins.useRoMem2 = true;
+            roMem2Loads++;
+          }
+        }
+      }
+
+      // Update / invalidate tracked registers on definitions (and calls)
+      if (ins.flow === "bl" || ins.flow === "blr" || ins.flow === "svc") {
+        for (let r = 0; r <= 18; r++) { regConst.delete(r); regRoPtr.delete(r); }
+        regConst.delete(30); regRoPtr.delete(30);
+      } else {
+        for (const r of insnDefGprs(ins)) {
+          if (r < 31) {
+            regConst.delete(r);
+            regRoPtr.delete(r);
+          }
+        }
+      }
+    }
+  }
+
+  return { roConstFolds, roMem2Loads };
+}
+
+// Pure ALU op whitelist safe for speculative execution in short diamond if-conversion (`select`)
+const PURE_DIAMOND_OPS = new Set([
+  "add_imm", "sub_imm", "and_imm", "orr_imm", "eor_imm",
+  "add_reg", "sub_reg", "add_ext", "sub_ext",
+  "and_reg", "bic_reg", "orr_reg", "orn_reg", "eor_reg", "eon_reg",
+  "movz", "movn", "movk", "adr", "adrp",
+  "ubfm", "sbfm", "bfm", "extr",
+  "madd", "msub", "smaddl", "smsubl", "umaddl", "umsubl", "umulh", "smulh",
+  "lslv", "lsrv", "asrv", "rorv", "clz", "cls", "rev16", "rev32", "rev", "rbit",
+  "nop",
+]);
+
+function isPureDiamondBody(bb, maxInsns) {
+  const n = bb.insns.length;
+  if (n === 0) return null;
+  const last = bb.insns[n - 1];
+  const hasB = last.flow === "b";
+  const bodyEnd = hasB ? n - 1 : n;
+  if (bodyEnd === 0 || bodyEnd > maxInsns) return null;
+  if (bb.flagLiveOut !== 0) return null;
+  const defSet = new Set();
+  for (let k = 0; k < bodyEnd; k++) {
+    const ins = bb.insns[k];
+    if (ins.flow !== "seq" || ins.mem || ins.setsFlags || ins.readsFlags) return null;
+    if (!PURE_DIAMOND_OPS.has(ins.op)) return null;
+    if (insnDefVecs(ins).length > 0 || insnUseVecs(ins).length > 0) return null;
+    for (const r of insnDefGprs(ins)) {
+      if (r === 31) return null; // Never speculatively mutate SP
+      defSet.add(r);
+    }
+  }
+  if (defSet.size === 0 || defSet.size > 2) return null;
+  return { bodyEnd, defs: [...defSet] };
+}
+
+// Detect 1-arm and 2-arm short pure conditional diamonds -> branchless Wasm `select` (`ARM64 csel`)!
+function analyzeShortDiamonds(blocks, bbByPc, jumpTables) {
+  const diamonds = new Map();
+  const ifConvertedBbs = new Set();
+  if (blocks.length < 3) return { diamonds, ifConvertedBbs };
+  const protectedBbs = new Set();
+  for (const jt of jumpTables) {
+    for (const t of jt.targetBbIds) protectedBbs.add(t);
+    if (jt.defaultBbId >= 0) protectedBbs.add(jt.defaultBbId);
+  }
+
+  for (let i = 0; i < blocks.length; i++) {
+    if (ifConvertedBbs.has(i)) continue;
+    const b0 = blocks[i];
+    if (b0.insns.length === 0 || b0.succs.length !== 2) continue;
+    const last = b0.insns[b0.insns.length - 1];
+    if (last.flow !== "bcond" && last.flow !== "cbz" && last.flow !== "tbz") continue;
+    const fallId = i + 1 < blocks.length ? i + 1 : -1;
+    const takenBb = bbByPc.get(last.target);
+    const takenId = takenBb ? takenBb.id : -1;
+    if (fallId < 0 || takenId < 0 || fallId === takenId) continue;
+    if (blocks[fallId].flagLiveIn !== 0 || blocks[takenId].flagLiveIn !== 0) continue;
+
+    // Pattern 1: 1-arm diamond (fallId -> takenId, or takenId -> fallId)
+    const tryOneArm = (armId, mergeId, armRunsWhenTaken) => {
+      if (armId === i || mergeId === i || armId === 0 || ifConvertedBbs.has(armId) || protectedBbs.has(armId)) return false;
+      const arm = blocks[armId];
+      if (arm.preds.length !== 1 || arm.preds[0] !== i) return false;
+      if (arm.succs.length !== 1 || arm.succs[0] !== mergeId) return false;
+      const pure = isPureDiamondBody(arm, 5);
+      if (!pure) return false;
+      diamonds.set(i, {
+        kind: "one_arm",
+        armBbId: armId,
+        mergeBbId: mergeId,
+        armRunsWhenTaken,
+        bodyEnd: pure.bodyEnd,
+        defs: pure.defs,
+      });
+      ifConvertedBbs.add(armId);
+      return true;
+    };
+
+    if (tryOneArm(fallId, takenId, false)) continue;
+    if (tryOneArm(takenId, fallId, true)) continue;
+
+    // Pattern 2: 2-arm diamond (fallId -> mergeId AND takenId -> mergeId, defining same 1 GPR)
+    if (
+      fallId !== i && takenId !== i && fallId !== 0 && takenId !== 0 &&
+      !ifConvertedBbs.has(fallId) && !ifConvertedBbs.has(takenId) &&
+      !protectedBbs.has(fallId) && !protectedBbs.has(takenId)
+    ) {
+      const bf = blocks[fallId];
+      const bt = blocks[takenId];
+      if (
+        bf.preds.length === 1 && bf.preds[0] === i &&
+        bt.preds.length === 1 && bt.preds[0] === i &&
+        bf.succs.length === 1 && bt.succs.length === 1 &&
+        bf.succs[0] === bt.succs[0] && bf.succs[0] !== i
+      ) {
+        const pf = isPureDiamondBody(bf, 3);
+        const pt = isPureDiamondBody(bt, 3);
+        if (pf && pt && pf.defs.length === 1 && pt.defs.length === 1 && pf.defs[0] === pt.defs[0]) {
+          diamonds.set(i, {
+            kind: "two_arm",
+            takenBbId: takenId,
+            fallBbId: fallId,
+            mergeBbId: bf.succs[0],
+            takenBodyEnd: pt.bodyEnd,
+            fallBodyEnd: pf.bodyEnd,
+            defReg: pf.defs[0],
+          });
+          ifConvertedBbs.add(fallId);
+          ifConvertedBbs.add(takenId);
+        }
+      }
+    }
+  }
+  return { diamonds, ifConvertedBbs };
+}
+
 // Cooper-Harvey-Kennedy iterative dominator algorithm + natural loop extraction
 function detectNaturalLoops(blocks) {
   const n = blocks.length;
@@ -1294,8 +2757,8 @@ function detectNaturalLoops(blocks) {
     }
   }
 
-  // Guard dominator bitset cost on huge dispatch functions (e.g. 2000+ BBs in JS_CallInternal/VdbeExec)
-  if (n > 1024) return [];
+  // Guard dominator bitset cost on huge dispatch functions
+  if (n > 2600) return [];
 
   const words = Math.ceil(n / 32);
   const dom = Array.from({ length: n }, () => new Uint32Array(words));

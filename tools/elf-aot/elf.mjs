@@ -606,6 +606,19 @@ export function parseElf(path) {
     return false;
   }
 
+  // Collect relocated addresses (.rela.dyn / .rela.plt) so PIE constant folding never folds a relocated slot
+  const relaOffsetSet = new Set();
+  for (const sec of sections) {
+    if (sec.type !== SHT_RELA || sec.entsize < 24 || sec.size === 0) continue;
+    const count = Math.floor(sec.size / sec.entsize);
+    for (let i = 0; i < count; i++) {
+      const o = sec.offset + i * sec.entsize;
+      if (o + 24 > buf.length) break;
+      const rOffset = readU64(buf, o);
+      relaOffsetSet.add(rOffset);
+    }
+  }
+
   function isReadOnlyData(va) {
     for (const seg of segments) {
       if (va >= seg.vaddr && va < seg.vaddr + seg.filesz) {
@@ -613,6 +626,29 @@ export function parseElf(path) {
       }
     }
     return false;
+  }
+
+  function isStrictRoData(va, size = 1) {
+    if (size <= 0) return false;
+    let inRo = false;
+    for (const seg of segments) {
+      if (va >= seg.vaddr && va + size <= seg.vaddr + seg.filesz) {
+        if ((seg.flags & PF_R) !== 0 && (seg.flags & PF_W) === 0) {
+          inRo = true;
+          break;
+        }
+        return false;
+      }
+    }
+    if (!inRo) return false;
+    if (relaOffsetSet.size > 0) {
+      // Reject if any 8-byte aligned relocation overlaps [va, va + size)
+      const lo = va & ~7;
+      for (let a = lo; a < va + size; a += 8) {
+        if (relaOffsetSet.has(a)) return false;
+      }
+    }
+    return true;
   }
 
   // 1. Discover functions from .symtab / .dynsym
@@ -766,6 +802,57 @@ export function parseElf(path) {
             }
           }
         }
+      } else if ((word & 0x9f000000) === 0x10000000) {
+        // ADR xD, imm21 (e.g. musl/compiler tail-call trampolines into uncovered leaf gaps!)
+        const immlo = (word >>> 29) & 3;
+        const immhi = (word >>> 5) & 0x7ffff;
+        let imm21 = (immhi << 2) | immlo;
+        if (imm21 & 0x100000) imm21 -= 0x200000;
+        const target = pc + imm21;
+        if (
+          target > textStart + 4 &&
+          target < textEnd &&
+          (target & 3) === 0 &&
+          !knownStarts.has(target) &&
+          !findKnownOwner(target)
+        ) {
+          const prevWord = readU32(buf, region.offset + (target - 4 - textStart));
+          const prevTop6 = prevWord >>> 26;
+          const isPrevTerm =
+            prevWord === 0xd65f03c0 || // ret
+            (prevWord & 0xfffffc1f) === 0xd61f0000 || // br xN
+            prevTop6 === 0b000101 || // b imm26
+            prevWord === 0xd503201f || // nop
+            prevWord === 0;
+          if (isPrevTerm) extraTargets.add(target);
+        }
+      }
+    }
+
+    // Also scan non-exec PT_LOAD segments for 8-byte function pointers landing in uncovered
+    // .text gaps right after a function terminator (catches stripped leaf callbacks with no FDE!).
+    for (const seg of segments) {
+      if (seg.type !== PT_LOAD || (seg.flags & 1) !== 0 || seg.filesz < 8) continue;
+      for (let off = 0; off + 8 <= seg.filesz; off += 8) {
+        const ptr = readU64(buf, seg.offset + off);
+        if (
+          ptr > textStart + 4 &&
+          ptr < textEnd &&
+          (ptr & 3) === 0 &&
+          !knownStarts.has(ptr) &&
+          !extraTargets.has(ptr) &&
+          !findKnownOwner(ptr)
+        ) {
+          const prevWord = readU32(buf, region.offset + (ptr - 4 - textStart));
+          const prevTop6 = prevWord >>> 26;
+          const isPrevTerm =
+            prevWord === 0xd65f03c0 ||
+            (prevWord & 0xfffffc1f) === 0xd61f0000 ||
+            prevTop6 === 0b000101 ||
+            prevWord === 0xd503201f ||
+            prevWord === 0;
+          if (isPrevTerm) extraTargets.add(ptr);
+        }
       }
     }
 
@@ -845,6 +932,91 @@ export function parseElf(path) {
     if (fn && !funcByName.has(alias)) funcByName.set(alias, fn);
   }
 
+  // Closed-world static scan for address-taken functions (.rela.dyn, .rela.plt,
+  // .got, .data.rel.ro, .data, .rodata, .init_array, .fini_array, and .text ADR/ADRP+ADD).
+  const addressTakenAddrs = new Set();
+  if (funcByAddr.has(entry)) addressTakenAddrs.add(entry);
+
+  // (a) Relocation tables (.rela.dyn / .rela.plt): R_AARCH64_RELATIVE (1027) addends & ABS64/GLOB_DAT
+  for (const sec of sections) {
+    if (sec.type !== SHT_RELA || sec.entsize < 24 || sec.size === 0) continue;
+    const count = Math.floor(sec.size / sec.entsize);
+    for (let i = 0; i < count; i++) {
+      const o = sec.offset + i * sec.entsize;
+      if (o + 24 > buf.length) break;
+      const rInfo = buf.readBigUInt64LE(o + 8);
+      const rType = Number(rInfo & 0xffffffffn);
+      const rAddend = readI64(buf, o + 16);
+      if (rType === 1027 /* R_AARCH64_RELATIVE */) {
+        if (funcByAddr.has(rAddend)) addressTakenAddrs.add(rAddend);
+      }
+    }
+  }
+
+  // (b) Scan all non-executable PT_LOAD segments (.rodata, .data.rel.ro, .got, .data, .init_array, ...)
+  //     for 8-byte aligned pointers equal to any known function entry address
+  for (const seg of segments) {
+    if ((seg.flags & PF_X) !== 0 || seg.filesz < 8) continue;
+    const segBytes = readVA(seg.vaddr, seg.filesz);
+    if (!segBytes) continue;
+    for (let off = 0; off + 8 <= segBytes.length; off += 8) {
+      const val = Number(segBytes.readBigUInt64LE(off));
+      if (funcByAddr.has(val)) addressTakenAddrs.add(val);
+    }
+  }
+
+  // (c) Also scan executable RO segments for literal pools (8-byte pointers) & ADR / ADRP+ADD
+  for (const region of execRegions) {
+    const startVa = region.addr;
+    const pageOf = new Map(); // rd -> page VA from recent ADRP
+    for (let off = 0; off + 4 <= region.size; off += 4) {
+      const pc = startVa + off;
+      const w = readU32(buf, region.offset + off);
+      // ADR: op=0, bits [28:24]=10000
+      if (((w >>> 24) & 0x9f) === 0x10) {
+        const rd = w & 31;
+        let imm21 = (((w >>> 5) & 0x7ffff) << 2) | ((w >>> 29) & 3);
+        if (imm21 & 0x100000) imm21 -= 0x200000;
+        const target = pc + imm21;
+        if (funcByAddr.has(target)) addressTakenAddrs.add(target);
+        pageOf.delete(rd);
+      } else if (((w >>> 24) & 0x9f) === 0x90) {
+        // ADRP: op=1, bits [28:24]=10000
+        const rd = w & 31;
+        let imm21 = (((w >>> 5) & 0x7ffff) << 2) | ((w >>> 29) & 3);
+        if (imm21 & 0x100000) imm21 -= 0x200000;
+        const page = (pc & ~0xfff) + imm21 * 4096;
+        if (funcByAddr.has(page)) addressTakenAddrs.add(page);
+        if (rd < 31) pageOf.set(rd, page);
+      } else if (((w >>> 22) & 0x3ff) === 0b1001000100) {
+        // ADD Xd, Xn, #imm12{, lsl #12}
+        const rd = w & 31;
+        const rn = (w >>> 5) & 31;
+        const sh = ((w >>> 22) & 1) ? 12 : 0;
+        const imm12 = ((w >>> 10) & 0xfff) << sh;
+        if (pageOf.has(rn)) {
+          const va = pageOf.get(rn) + imm12;
+          if (funcByAddr.has(va)) addressTakenAddrs.add(va);
+        }
+        if (rd < 31) pageOf.delete(rd);
+      } else if ((w >>> 24) === 0x58) {
+        // LDR Xt, label (literal pool 64-bit load)
+        let imm19 = (w >>> 5) & 0x7ffff;
+        if (imm19 & 0x40000) imm19 -= 0x80000;
+        const litVa = pc + imm19 * 4;
+        const val = readU64VA(litVa);
+        if (val !== null && funcByAddr.has(val)) addressTakenAddrs.add(val);
+        pageOf.delete(w & 31);
+      } else {
+        // Reset pageOf on branches/calls/ret
+        const top6 = w >>> 26;
+        if (top6 === 0b000101 || top6 === 0b100101 || (w & 0xfc000000) === 0xd4000000 || (w & 0xfe000000) === 0xd6000000) {
+          pageOf.clear();
+        }
+      }
+    }
+  }
+
   return {
     path,
     buf,
@@ -877,6 +1049,7 @@ export function parseElf(path) {
     functions,
     funcByAddr,
     funcByName,
+    addressTakenAddrs,
     readVA,
     readU8,
     readI8,
@@ -888,5 +1061,6 @@ export function parseElf(path) {
     readI64: readI64VA,
     isReadOnlyText,
     isReadOnlyData,
+    isStrictRoData,
   };
 }

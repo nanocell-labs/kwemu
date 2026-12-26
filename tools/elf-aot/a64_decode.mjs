@@ -296,18 +296,20 @@ export function decodeInsn(word, pc) {
       // System / hints / barriers / MRS / MSR
       // All hint space (NOP, YIELD, WFE, WFI, SEV, SEVL, BTI, PAC hints, CSDB) & barriers (CLREX, DSB, DMB, ISB)
       const sysTop = (w & 0xfffff000) >>> 0;
-      if (sysTop === 0xd5032000 || sysTop === 0xd5033000) {
+      if (((w & 0xfffff0ff) >>> 0) === 0xd503305f) {
+        insn.op = "clrex";
+      } else if (sysTop === 0xd5032000 || sysTop === 0xd5033000) {
         insn.op = "nop";
       } else if ((w >>> 20) === 0xd53) {
         insn.op = "mrs";
         insn.rd = w & 31;
         insn.imm = (w >>> 5) & 0x7fff;
-        if (insn.imm === 0b11_011_0100_0010_000) insn.readsFlags = FLAG_ALL; // MRS NZCV
+        if (insn.imm === 0x5a10) insn.readsFlags = FLAG_ALL; // MRS NZCV (op0=3,op1=3,CRn=4,CRm=2,op2=0 -> 15-bit 0x5a10)
       } else if ((w >>> 20) === 0xd51) {
         insn.op = "msr";
         insn.rt = w & 31;
         insn.imm = (w >>> 5) & 0x7fff;
-        if (insn.imm === 0b11_011_0100_0010_000) insn.setsFlags = FLAG_ALL; // MSR NZCV
+        if (insn.imm === 0x5a10) insn.setsFlags = FLAG_ALL; // MSR NZCV
       } else {
         insn.op = "sys";
       }
@@ -919,6 +921,23 @@ export function decodeInsn(word, pc) {
       const rm = (w >>> 16) & 31;
       insn.is64 = ftype === 1;
 
+      if (S === 0 && bit21 === 0 && ((w >>> 30) & 1) === 0 && (ftype === 0 || ftype === 1)) {
+        // Floating-point fixed-point conversion: SCVTF / UCVTF / FCVTZS / FCVTZU with #fbits
+        // sf 0 0 11110 ftype 0 rmode(2) opcode(3) scale(6) Rn Rd
+        const rmode = (w >>> 19) & 3;
+        const opcode = (w >>> 16) & 7;
+        const scale = (w >>> 10) & 0x3f;
+        const fbits = 64 - scale;
+        insn.rd = rd;
+        insn.rn = rn;
+        insn.imm = sf;
+        insn.shift = fbits;
+        if (rmode === 0 && opcode === 2) { insn.op = "scvtf_fix"; return insn; }
+        if (rmode === 0 && opcode === 3) { insn.op = "ucvtf_fix"; return insn; }
+        if (rmode === 3 && opcode === 0) { insn.op = "fcvtzs_fix"; return insn; }
+        if (rmode === 3 && opcode === 1) { insn.op = "fcvtzu_fix"; return insn; }
+      }
+
       if (S === 0 && bit21 === 1) {
         const low10 = (w >>> 10) & 0x3f;
         // FP-integer conversion & FMOV GPR<->FP: bits [15:10] = 000000
@@ -1125,28 +1144,221 @@ export function decodeInsn(word, pc) {
       return insn;
     }
 
-    // Across-lanes: UMAXV / SMAXV / ADDV / UADDLV (0 Q U 01110 size 11000 opcode 10 Rn Rd)
+    // INS (element): 0 1 1 01110000 imm5 0 imm4 1 Rn Rd
+    if (((w >>> 21) & 0x7ff) === 0b01101110000 && ((w >>> 15) & 1) === 0 && ((w >>> 10) & 1) === 1) {
+      const imm5 = (w >>> 16) & 0x1f;
+      const imm4 = (w >>> 11) & 0xf;
+      const tz = imm5 & -imm5;
+      if (tz > 0 && tz <= 8) {
+        const eszLog = Math.log2(tz);
+        const dstLane = imm5 >> (eszLog + 1);
+        const srcLane = imm4 >> eszLog;
+        insn.op = "simd_ins_elem";
+        insn.rd = rd;
+        insn.rn = rn;
+        insn.vec = { Q: 1, elemBytes: tz, dstLane, srcLane };
+        return insn;
+      }
+    }
+
+    // Scalar Copy DUP (element): 0 1 0 11110000 imm5 000001 Rn Rd
+    if (((w >>> 21) & 0x7ff) === 0b01011110000 && ((w >>> 10) & 0x3f) === 0b000001) {
+      const imm5 = (w >>> 16) & 0x1f;
+      const tz = imm5 & -imm5;
+      if (tz > 0 && tz <= 8) {
+        const lane = imm5 >> (Math.log2(tz) + 1);
+        insn.op = "simd_dup_scalar";
+        insn.rd = rd;
+        insn.rn = rn;
+        insn.vec = { elemBytes: tz, lane };
+        return insn;
+      }
+    }
+
+    // TBL / TBX: 0 Q 0 01110 000 Rm 0 len[1:0] op 00 Rn Rd
+    if (((w >>> 31) & 1) === 0 && ((w >>> 21) & 0x1ff) === 0b001110000 && ((w >>> 15) & 1) === 0 && ((w >>> 10) & 3) === 0) {
+      const len = ((w >>> 13) & 3) + 1;
+      const isTbx = (w >>> 12) & 1;
+      insn.op = isTbx ? "simd_tbx" : "simd_tbl";
+      insn.rd = rd;
+      insn.rn = rn;
+      insn.rm = rm;
+      insn.vec = { Q, len };
+      return insn;
+    }
+
+    // Across-lanes: UMAXV / UMINV / SMAXV / SMINV / ADDV / UADDLV
+    // 0 Q U 01110 size 11000 opcode 10 Rn Rd
     if (((w >>> 24) & 0x1f) === 0b01110 && ((w >>> 17) & 0x1f) === 0b11000 && ((w >>> 10) & 3) === 0b10 && ((w >>> 31) & 1) === 0) {
       const opcode = (w >>> 12) & 0x1f;
       if (U === 1 && opcode === 0b01010) {
         insn.op = "simd_umaxv";
-        insn.rd = rd;
-        insn.rn = rn;
-        insn.vec = { Q, elemBytes: 1 << size };
-        return insn;
+        insn.rd = rd; insn.rn = rn; insn.vec = { Q, elemBytes: 1 << size }; return insn;
+      }
+      if (U === 1 && opcode === 0b11010) {
+        insn.op = "simd_uminv";
+        insn.rd = rd; insn.rn = rn; insn.vec = { Q, elemBytes: 1 << size }; return insn;
+      }
+      if (U === 0 && opcode === 0b01010) {
+        insn.op = "simd_smaxv";
+        insn.rd = rd; insn.rn = rn; insn.vec = { Q, elemBytes: 1 << size }; return insn;
+      }
+      if (U === 0 && opcode === 0b11010) {
+        insn.op = "simd_sminv";
+        insn.rd = rd; insn.rn = rn; insn.vec = { Q, elemBytes: 1 << size }; return insn;
       }
       if (U === 1 && opcode === 0b00011) {
         insn.op = "simd_uaddlv";
-        insn.rd = rd;
-        insn.rn = rn;
-        insn.vec = { Q, elemBytes: 1 << size };
-        return insn;
+        insn.rd = rd; insn.rn = rn; insn.vec = { Q, elemBytes: 1 << size }; return insn;
       }
       if (U === 0 && opcode === 0b11011) {
         insn.op = "simd_addv";
+        insn.rd = rd; insn.rn = rn; insn.vec = { Q, elemBytes: 1 << size }; return insn;
+      }
+    }
+
+    // AdvSIMD Shift by immediate: 0 Q U 011110 immh(4) immb(3) opcode(5) 1 Rn Rd (immh != 0)
+    if (((w >>> 31) & 1) === 0 && ((w >>> 23) & 0x3f) === 0b011110 && ((w >>> 10) & 1) === 1) {
+      const immh = (w >>> 19) & 0xf;
+      const immb = (w >>> 16) & 7;
+      const opcode = (w >>> 11) & 0x1f;
+      if (immh !== 0) {
+        const eszLog = 31 - Math.clz32(immh);
+        const elemBytes = 1 << eszLog;
+        const ebits = elemBytes * 8;
+        const immh_immb = (immh << 3) | immb;
         insn.rd = rd;
         insn.rn = rn;
-        insn.vec = { Q, elemBytes: 1 << size };
+        if (U === 0 && opcode === 0x0a) {
+          insn.op = "simd_shl_imm";
+          insn.vec = { Q, elemBytes, shift: immh_immb - ebits };
+          return insn;
+        }
+        if (U === 1 && opcode === 0x00) {
+          insn.op = "simd_ushr_imm";
+          insn.vec = { Q, elemBytes, shift: 2 * ebits - immh_immb };
+          return insn;
+        }
+        if (U === 0 && opcode === 0x00) {
+          insn.op = "simd_sshr_imm";
+          insn.vec = { Q, elemBytes, shift: 2 * ebits - immh_immb };
+          return insn;
+        }
+        if (U === 1 && opcode === 0x08) {
+          insn.op = "simd_sri_imm";
+          insn.vec = { Q, elemBytes, shift: 2 * ebits - immh_immb };
+          return insn;
+        }
+        if (U === 1 && opcode === 0x0a) {
+          insn.op = "simd_sli_imm";
+          insn.vec = { Q, elemBytes, shift: immh_immb - ebits };
+          return insn;
+        }
+        if (U === 0 && opcode === 0x10 && elemBytes <= 4) {
+          insn.op = "simd_shrn_imm";
+          insn.vec = { Q, elemBytes, shift: 2 * ebits - immh_immb };
+          return insn;
+        }
+        if (opcode === 0x14 && elemBytes <= 4) {
+          insn.op = U === 1 ? "simd_ushll_imm" : "simd_sshll_imm";
+          insn.vec = { Q, elemBytes, shift: immh_immb - ebits };
+          return insn;
+        }
+      }
+    }
+
+    // AdvSIMD Scalar x Indexed Element: 0 1 U 11111 size L M Rm[3:0] opcode[3:0] H 0 Rn Rd
+    if (((w >>> 30) & 3) === 1 && ((w >>> 24) & 0x1f) === 0b11111 && ((w >>> 10) & 1) === 0) {
+      const L = (w >>> 21) & 1;
+      const M = (w >>> 20) & 1;
+      const rmLo = (w >>> 16) & 0xf;
+      const opcode = (w >>> 12) & 0xf;
+      const H = (w >>> 11) & 1;
+      if (U === 0 && (opcode === 9 || opcode === 1 || opcode === 5) && (size === 2 || size === 3)) {
+        const isF64 = (size & 1) === 1;
+        const rmIdx = (M << 4) | rmLo;
+        const lane = isF64 ? H : ((H << 1) | L);
+        insn.op = opcode === 9 ? "simd_fmul_elem_scalar" : opcode === 1 ? "simd_fmla_elem_scalar" : "simd_fmls_elem_scalar";
+        insn.is64 = isF64;
+        insn.rd = rd;
+        insn.rn = rn;
+        insn.rm = rmIdx;
+        insn.vec = { isF64, lane };
+        return insn;
+      }
+    }
+
+    // AdvSIMD Vector x Indexed Element: 0 Q U 01111 size L M Rm[3:0] opcode[3:0] H 0 Rn Rd
+    if (((w >>> 31) & 1) === 0 && ((w >>> 24) & 0x1f) === 0b01111 && ((w >>> 10) & 1) === 0) {
+      const L = (w >>> 21) & 1;
+      const M = (w >>> 20) & 1;
+      const rmLo = (w >>> 16) & 0xf;
+      const opcode = (w >>> 12) & 0xf;
+      const H = (w >>> 11) & 1;
+      if (U === 0 && (opcode === 9 || opcode === 1 || opcode === 5) && (size === 2 || size === 3)) {
+        const isF64 = (size & 1) === 1;
+        const rmIdx = (M << 4) | rmLo;
+        const lane = isF64 ? H : ((H << 1) | L);
+        insn.op = opcode === 9 ? "simd_fmul_elem" : opcode === 1 ? "simd_fmla_elem" : "simd_fmls_elem";
+        insn.rd = rd;
+        insn.rn = rn;
+        insn.rm = rmIdx;
+        insn.vec = { Q, isF64, lane };
+        return insn;
+      }
+      if ((opcode === 8 || opcode === 0 || opcode === 4) && (size === 1 || size === 2)) {
+        const rmIdx = size === 1 ? rmLo : ((M << 4) | rmLo);
+        const lane = size === 1 ? ((H << 2) | (L << 1) | M) : ((H << 1) | L);
+        insn.op = opcode === 8 ? "simd_mul_elem" : opcode === 0 ? "simd_mla_elem" : "simd_mls_elem";
+        insn.rd = rd;
+        insn.rn = rn;
+        insn.rm = rmIdx;
+        insn.vec = { Q, size, lane };
+        return insn;
+      }
+      // AdvSIMD DotProd by-element: SDOT/UDOT Vd.{2S,4S}, Vn.{8B,16B}, Vm.4B[index]
+      // 0 Q U 01111 10 L M Rm(3:0) 1110 H 0 Rn Rd
+      if (size === 2 && opcode === 0b1110) {
+        const rmIdx = (M << 4) | rmLo;
+        const lane = (H << 1) | L;
+        insn.op = U ? "simd_udot_elem" : "simd_sdot_elem";
+        insn.rd = rd;
+        insn.rn = rn;
+        insn.rm = rmIdx;
+        insn.vec = { Q, U, lane };
+        return insn;
+      }
+    }
+
+    // AdvSIMD DotProd vector: SDOT/UDOT Vd.{2S,4S}, Vn.{8B,16B}, Vm.{8B,16B}
+    // 0 Q U 01110 10 0 Rm 100101 Rn Rd
+    if ((w & 0x9fe0fc00) === 0x0e809400) {
+      insn.op = U ? "simd_udot" : "simd_sdot";
+      insn.rd = rd;
+      insn.rn = rn;
+      insn.rm = rm;
+      insn.vec = { Q, U };
+      return insn;
+    }
+
+    // AdvSIMD Three-Different: 0 Q U 01110 size 1 Rm opcode 00 Rn Rd (size <= 2)
+    if (((w >>> 31) & 1) === 0 && ((w >>> 24) & 0x1f) === 0b01110 && ((w >>> 21) & 1) === 1 && ((w >>> 10) & 3) === 0 && size <= 2) {
+      const opcode = (w >>> 12) & 0xf;
+      const dmap = {
+        0x0: U ? "simd_uaddl" : "simd_saddl",
+        0x1: U ? "simd_uaddw" : "simd_saddw",
+        0x2: U ? "simd_usubl" : "simd_ssubl",
+        0x3: U ? "simd_usubw" : "simd_ssubw",
+        0x8: U ? "simd_umlal" : "simd_smlal",
+        0xa: U ? "simd_umlsl" : "simd_smlsl",
+        0xc: U ? "simd_umull" : "simd_smull",
+      };
+      if (dmap[opcode]) {
+        insn.op = dmap[opcode];
+        insn.rd = rd;
+        insn.rn = rn;
+        insn.rm = rm;
+        insn.vec = { Q, U, size };
         return insn;
       }
     }
@@ -1171,16 +1383,27 @@ export function decodeInsn(word, pc) {
       if (U === 0 && opcode === 0b10000) { insn.op = "simd_add"; return insn; }
       if (U === 1 && opcode === 0b10000) { insn.op = "simd_sub"; return insn; }
       if (U === 0 && opcode === 0b10011 && size <= 2) { insn.op = "simd_mul"; return insn; }
+      if (U === 0 && opcode === 0b10010 && size <= 2) { insn.op = "simd_mla"; return insn; }
+      if (U === 1 && opcode === 0b10010 && size <= 2) { insn.op = "simd_mls"; return insn; }
       if (U === 1 && opcode === 0b10001) { insn.op = "simd_cmeq"; return insn; }
+      if (U === 0 && opcode === 0b10001) { insn.op = "simd_cmtst"; return insn; }
       if (U === 0 && opcode === 0b00110) { insn.op = "simd_cmgt"; return insn; }
       if (U === 0 && opcode === 0b00111) { insn.op = "simd_cmge"; return insn; }
       if (U === 1 && opcode === 0b00110) { insn.op = "simd_cmhi"; return insn; }
       if (U === 1 && opcode === 0b00111) { insn.op = "simd_cmhs"; return insn; }
+      if (U === 0 && opcode === 0b01000) { insn.op = "simd_sshl"; return insn; }
+      if (U === 1 && opcode === 0b01000) { insn.op = "simd_ushl"; return insn; }
+      if (U === 0 && opcode === 0b10111) { insn.op = "simd_addp"; return insn; }
       if (U === 0 && opcode === 0b01100 && size <= 2) { insn.op = "simd_smax"; return insn; }
       if (U === 0 && opcode === 0b01101 && size <= 2) { insn.op = "simd_smin"; return insn; }
       if (U === 1 && opcode === 0b01100 && size <= 2) { insn.op = "simd_umax"; return insn; }
       if (U === 1 && opcode === 0b01101 && size <= 2) { insn.op = "simd_umin"; return insn; }
       if (U === 1 && opcode === 0b11011 && (size === 0 || size === 1)) { insn.op = "simd_fmul"; return insn; }
+      if (U === 0 && opcode === 0b11001) {
+        insn.op = (size & 2) ? "simd_fmls" : "simd_fmla";
+        insn.vec = { Q, U, size: size & 1 };
+        return insn;
+      }
       if (U === 0 && opcode === 0b11010) {
         insn.op = (size & 2) ? "simd_fsub" : "simd_fadd";
         insn.vec = { Q, U, size: size & 1 };
@@ -1191,7 +1414,7 @@ export function decodeInsn(word, pc) {
       return insn;
     }
 
-    // Two-reg misc (CNT, NOT, etc.): 0 Q U 01110 size 10000 opcode 10 Rn Rd
+    // Two-reg misc: 0 Q U 01110 size 10000 opcode 10 Rn Rd
     if (((w >>> 24) & 0x1f) === 0b01110 && ((w >>> 17) & 0x1f) === 0b10000 && ((w >>> 10) & 3) === 0b10 && ((w >>> 31) & 1) === 0) {
       const opcode = (w >>> 12) & 0x1f;
       insn.rd = rd;
@@ -1200,14 +1423,76 @@ export function decodeInsn(word, pc) {
       if (U === 0 && opcode === 0b00101 && size === 0) { insn.op = "simd_cnt"; return insn; }
       if (U === 1 && opcode === 0b00101 && size === 0) { insn.op = "simd_not"; return insn; }
       if (U === 0 && opcode === 0b00000 && size <= 2) { insn.op = "simd_rev64"; return insn; }
+      if (U === 1 && opcode === 0b00000 && size <= 1) { insn.op = "simd_rev32"; return insn; }
+      if (U === 0 && opcode === 0b00001 && size === 0) { insn.op = "simd_rev16"; return insn; }
+      if (U === 0 && opcode === 0b01001) { insn.op = "simd_cmeq_zero"; return insn; }
+      if (U === 0 && opcode === 0b01000) { insn.op = "simd_cmgt_zero"; return insn; }
+      if (U === 1 && opcode === 0b01000) { insn.op = "simd_cmge_zero"; return insn; }
+      if (U === 1 && opcode === 0b01001) { insn.op = "simd_cmle_zero"; return insn; }
+      if (U === 0 && opcode === 0b01010) { insn.op = "simd_cmlt_zero"; return insn; }
+      if (U === 0 && opcode === 0b01011) { insn.op = "simd_abs"; return insn; }
+      if (U === 1 && opcode === 0b01011) { insn.op = "simd_neg"; return insn; }
+      if (U === 0 && opcode === 0b01111 && (size === 2 || size === 3)) { insn.op = "simd_fabs"; insn.vec = { Q, U, size: size & 1 }; return insn; }
+      if (U === 1 && opcode === 0b01111 && (size === 2 || size === 3)) { insn.op = "simd_fneg"; insn.vec = { Q, U, size: size & 1 }; return insn; }
+      if (U === 0 && opcode === 0b10010 && size <= 2) { insn.op = "simd_xtn"; return insn; }
+      if (U === 1 && opcode === 0b10011 && size <= 2) { insn.op = "simd_shll"; return insn; }
+      if (opcode === 0b11101 && (size === 0 || size === 1)) {
+        insn.op = U === 1 ? "simd_ucvtf" : "simd_scvtf";
+        return insn;
+      }
+      if (opcode === 0b11011 && (size === 2 || size === 3)) {
+        insn.op = U === 1 ? "simd_fcvtzu" : "simd_fcvtzs";
+        insn.vec = { Q, U, size: size & 1 };
+        return insn;
+      }
       insn.op = "simd_2misc";
       return insn;
     }
 
-    // Permute (UZP1, UZP2, ZIP1, ZIP2): 0 Q 0 01110 size 0 Rm 0 opcode 10 Rn Rd
+    // AdvSIMD Scalar Two-Reg Misc: 0 1 U 11110 size 10000 opcode 10 Rn Rd
+    if (((w >>> 30) & 3) === 1 && ((w >>> 24) & 0x1f) === 0b11110 && ((w >>> 17) & 0x1f) === 0b10000 && ((w >>> 10) & 3) === 0b10) {
+      const opcode = (w >>> 12) & 0x1f;
+      insn.rd = rd;
+      insn.rn = rn;
+      insn.vec = { U, size };
+      if (opcode === 0b11101 && (size === 0 || size === 1)) {
+        insn.op = U === 1 ? "simd_ucvtf_scalar" : "simd_scvtf_scalar";
+        return insn;
+      }
+      if (opcode === 0b11011 && (size === 2 || size === 3)) {
+        insn.op = U === 1 ? "simd_fcvtzu_scalar" : "simd_fcvtzs_scalar";
+        insn.vec = { U, size: size & 1 };
+        return insn;
+      }
+      if (U === 0 && opcode === 0b01011 && size === 3) { insn.op = "simd_abs_scalar"; return insn; }
+      if (U === 1 && opcode === 0b01011 && size === 3) { insn.op = "simd_neg_scalar"; return insn; }
+    }
+
+    // AdvSIMD Scalar Pairwise: ADDP Dd, Vn.2D (0x5ef1_b800) / FADDP Sd/Dd (0x7e30_d800 / 0x7e70_d800)
+    if ((w & 0xff3ffc00) === 0x5e31b800) {
+      insn.op = "simd_addp_scalar";
+      insn.rd = rd; insn.rn = rn;
+      return insn;
+    }
+    if ((w & 0xffbefc00) === 0x7e30d800) {
+      insn.op = "simd_faddp_scalar";
+      insn.rd = rd; insn.rn = rn; insn.is64 = ((w >>> 22) & 1) === 1;
+      return insn;
+    }
+
+    // AdvSIMD Scalar Three-Same: ADD/SUB/CMEQ Dd, Dn, Dm (0x5e20_0400, size=3)
+    if ((w & 0xdf200400) === 0x5e200400 && size === 3) {
+      const opcode = (w >>> 11) & 0x1f;
+      insn.rd = rd; insn.rn = rn; insn.rm = rm;
+      if (U === 0 && opcode === 16) { insn.op = "simd_add_scalar"; return insn; }
+      if (U === 1 && opcode === 16) { insn.op = "simd_sub_scalar"; return insn; }
+      if (U === 1 && opcode === 17) { insn.op = "simd_cmeq_scalar"; return insn; }
+    }
+
+    // Permute (UZP1, TRN1, ZIP1, UZP2, TRN2, ZIP2): 0 Q 0 01110 size 0 Rm 0 opcode 10 Rn Rd
     if (((w >>> 24) & 0x1f) === 0b01110 && U === 0 && ((w >>> 21) & 1) === 0 && ((w >>> 10) & 3) === 0b10 && ((w >>> 31) & 1) === 0) {
       const opcode = (w >>> 12) & 7;
-      const map = { 1: "simd_uzp1", 3: "simd_zip1", 5: "simd_uzp2", 7: "simd_zip2" };
+      const map = { 1: "simd_uzp1", 2: "simd_trn1", 3: "simd_zip1", 5: "simd_uzp2", 6: "simd_trn2", 7: "simd_zip2" };
       if (map[opcode]) {
         insn.op = map[opcode];
         insn.rd = rd;

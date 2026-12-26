@@ -37,6 +37,10 @@ import { fileURLToPath } from "node:url";
 import { ET_DYN, PF_W, PF_X, extractBuildId, parseElf } from "./elf.mjs";
 import { analyzeFunction } from "./cfg_analyze.mjs";
 import * as wasmEmitMod from "./wasm_emit.mjs";
+import { linkMultiElfBundle } from "./multi_elf_link.mjs";
+import { buildPgoTieredAotPack } from "./pgo_tier.mjs";
+
+export { buildPgoTieredAotPack };
 
 const { emitWasmModule } = wasmEmitMod;
 
@@ -441,7 +445,18 @@ function lifterSupportsV2() {
 
 // ---- Function Selection & Whole-Program Lifting ----
 
-function selectLiftableFunctions(elf, roTextRanges, mode, abiVersion) {
+function validateWasmBytes(bytes, wasmToolsBin) {
+  const r = spawnSync(wasmToolsBin, ["validate", "--features", "all", "-"], {
+    input: bytes,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return {
+    ok: r.status === 0,
+    stderr: (r.stderr ? r.stderr.toString("utf8") : "").trim(),
+  };
+}
+
+function selectLiftableFunctions(elf, roTextRanges, mode, abiVersion, hwMemDirect) {
   const inRoRange = (va, size) =>
     roTextRanges.some((r) => va >= r.vaddr && va + size <= r.vaddr + r.filesz);
 
@@ -462,9 +477,10 @@ function selectLiftableFunctions(elf, roTextRanges, mode, abiVersion) {
 
   const useV2 = abiVersion >= 2 && lifterSupportsV2();
   const skipReasons = new Map();
+  const wasmToolsBin = resolveWasmTools();
 
   // Fast path for v2 whole-program mode: emit all candidates in one batch first.
-  // Only fall back to per-function filtering if batch emission/validation fails.
+  // Use `wasm-tools validate --features all` so Wasm3 features (wide-arithmetic, etc.) validate!
   if (useV2 && candidates.length > 0) {
     try {
       const sorted = [...candidates].sort((a, b) => a.fn.addr - b.fn.addr);
@@ -474,9 +490,11 @@ function selectLiftableFunctions(elf, roTextRanges, mode, abiVersion) {
         abiVersion: 2,
         hostHelpers: true,
         isPie: elf.isPie,
+        hwMemDirect,
+        addressTakenAddrs: elf.addressTakenAddrs,
         mathImports: [],
       });
-      if (WebAssembly.validate(batch)) {
+      if (validateWasmBytes(batch, wasmToolsBin).ok) {
         return {
           candidates,
           lifted: sorted,
@@ -513,10 +531,13 @@ function selectLiftableFunctions(elf, roTextRanges, mode, abiVersion) {
         abiVersion: useV2 ? 2 : 1,
         hostHelpers: useV2,
         isPie: elf.isPie,
+        hwMemDirect,
+        addressTakenAddrs: elf.addressTakenAddrs,
         mathImports: useV2 ? [] : blMath,
         stubImports: useV2 ? [] : blStubs,
       });
-      if (!WebAssembly.validate(single)) {
+      const valid = useV2 ? validateWasmBytes(single, wasmToolsBin).ok : WebAssembly.validate(single);
+      if (!valid) {
         skipReasons.set(
           "wasm validation failed",
           (skipReasons.get("wasm validation failed") || 0) + 1
@@ -585,6 +606,8 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
     mode = DEFAULT_ABI_MODE,
     abiVersion = 2,
     optimize = true,
+    hwMemDirect = true,
+    enableLibcSimd = undefined,
     wasmOptPath = null,
     witnessGlobal = DEFAULT_WITNESS_GLOBAL,
     elfBaseGlobal = DEFAULT_ELF_BASE_GLOBAL,
@@ -602,14 +625,11 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
   if (roTextRanges.length === 0) {
     throw new Error(`No RO executable PT_LOAD segment found in ${absElfPath}`);
   }
-  // In v2, pc_base == load_vaddr (0 for PIE/ET_DYN, lowest PT_LOAD vaddr for ET_EXEC)
-  // so guest_va_in_elf == load_vaddr + pc_offset, and at runtime for PIE:
-  // pc_offset == runtime_va - elf_base!
   const loadVaddr = elf.loadVaddr;
   const pcBase = loadVaddr;
 
   const { candidates, lifted, usedMathImports, skipReasons, effectiveAbiVersion } =
-    selectLiftableFunctions(elf, roTextRanges, mode, abiVersion);
+    selectLiftableFunctions(elf, roTextRanges, mode, abiVersion, hwMemDirect);
   if (lifted.length === 0) {
     throw new Error(`No cleanly-liftable functions found in ${absElfPath}`);
   }
@@ -640,6 +660,9 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
     abiVersion: effectiveAbiVersion,
     hostHelpers: effectiveAbiVersion >= 2,
     isPie: elf.isPie,
+    hwMemDirect,
+    enableLibcSimd,
+    addressTakenAddrs: elf.addressTakenAddrs,
     mathImports: usedMathImports,
   });
 
@@ -670,6 +693,8 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
   const optBin = optimize ? resolveWasmOpt(wasmOptPath) : null;
 
   if (optBin) {
+    // Explicit stock Wasmtime 52.0.1 + Node 24 feature set (avoid `--all-features` which
+    // enables Binaryen 134 compact-import `0x7f` encoding rejected by Wasmtime 52 / V8!).
     const optRes = spawnSync(
       optBin,
       [
@@ -680,6 +705,14 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
         "--enable-tail-call",
         "--enable-multivalue",
         "--enable-reference-types",
+        "--enable-nontrapping-float-to-int",
+        "--enable-sign-ext",
+        "--enable-bulk-memory",
+        "--enable-mutable-globals",
+        "--enable-wide-arithmetic",
+        "--enable-gc",
+        "--enable-exception-handling",
+        "--flexible-inline-max-function-size=120",
         rawTmpPath,
         "-o",
         packWasmPath,
@@ -687,7 +720,7 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
       { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }
     );
     if (optRes.status !== 0) {
-      // Fallback: keep validated raw Wasm if wasm-opt rejects an exotic feature combo
+      console.error(`[pack.mjs] wasm-opt -O3 failed on ${basename(absElfPath)} (rc=${optRes.status}): ${optRes.stderr}`);
       writeFileSync(packWasmPath, instrumentedRaw);
       finalWasm = instrumentedRaw;
       optLevel = "none";
@@ -716,7 +749,7 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
     );
   }
 
-  // Aggregate lifting statistics
+  // Aggregate lifting statistics (including Wave 16 Wasm3-Native metrics!)
   let liftedInsns = 0;
   let hoistedLoops = 0;
   let hoistedLoopMemOps = 0;
@@ -727,6 +760,13 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
   let spHoistedFunctions = 0;
   let totalSpHoistedOps = 0;
   let totalBailoutSites = 0;
+  let pureNativeFunctions = 0;
+  let sroaFunctions = 0;
+  let totalSroaSlots = 0;
+  let totalElidedCalleeSaves = 0;
+  let deadSpFunctions = 0;
+  let libcSimdIntrinsics = 0;
+  let addrTakenFunctions = 0;
 
   const liftedAddrSet = new Set(liftedForEmit.map((x) => x.analysis.fn.addr));
 
@@ -752,6 +792,15 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
       if (spHoisted) spHoistedFunctions++;
       totalSpHoistedOps += spHoistedOps;
       totalBailoutSites += bailoutSites;
+      if (a.stats.pureNative) pureNativeFunctions++;
+      if (a.stats.sroaApplied) {
+        sroaFunctions++;
+        totalSroaSlots += a.stats.sroaSlots || 0;
+        totalElidedCalleeSaves += a.stats.elidedCalleeSaves || 0;
+      }
+      if (a.stats.deadSpApplied) deadSpFunctions++;
+      if (a.stats.libcSimdApplied) libcSimdIntrinsics++;
+      if (a.stats.addrTaken) addrTakenFunctions++;
 
       return {
         pc_offset: pcOffset,
@@ -817,6 +866,14 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
       sp_hoisted_functions: spHoistedFunctions,
       sp_hoisted_ops: totalSpHoistedOps,
       bailout_sites: totalBailoutSites,
+      pure_native_functions: pureNativeFunctions,
+      sroa_functions: sroaFunctions,
+      sroa_slots: totalSroaSlots,
+      elided_callee_saves: totalElidedCalleeSaves,
+      dead_sp_functions: deadSpFunctions,
+      libc_simd_intrinsics: libcSimdIntrinsics,
+      addr_taken_functions: addrTakenFunctions,
+      hw_mem_direct: hwMemDirect,
     },
     func_table: funcTable,
   };
@@ -852,6 +909,14 @@ export function buildDistroAotPacks(elfPaths, outDir, options = {}) {
     results.push(buildElfAotPack(p, outDir, options));
   }
   return results;
+}
+
+/**
+ * Build a Multi-ELF `.so` PLT/GOT linked AOT pack (merged `.kw-aot.wasm` and/or
+ * modular cross-DSO v2 manifests compatible with `nanocell-os/src/wasm_os/aot_pack.rs`).
+ */
+export function buildMultiElfAotPack(mainElfPath, outDir, options = {}) {
+  return linkMultiElfBundle(mainElfPath, outDir, options);
 }
 
 /**
@@ -987,19 +1052,83 @@ function parseCli(argv) {
     optimize: true,
     mode: DEFAULT_ABI_MODE,
     abiVersion: 2,
+    multiElf: false,
+    sysroot: null,
+    libPaths: [],
+    extraLibs: [],
+    preloadLibs: [],
+    bindMode: "auto",
+    interpositionSafe: false,
+    linkMode: "merged",
+    hwMemDirect: true,
+    pgoTier: null,
+    profilePath: null,
+    autoProfile: false,
+    guestArgs: [],
+    hotPct: 10,
+    hotWeightPct: 95,
+    closureHops: 1,
+    unboundedClosure: false,
+    loadBias: null,
+    binaryFilter: null,
+    coldOpt: "none",
+    prefaultCapMib: 4,
+    stem: null,
     elfs: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--self-test") args.selfTest = true;
     else if (a === "--no-opt") args.optimize = false;
+    else if (a === "--safe-mem") args.hwMemDirect = false;
     else if (a === "--out" || a === "-o") args.outDir = argv[++i];
     else if (a === "--mode") args.mode = argv[++i];
     else if (a === "--abi-version") args.abiVersion = Number(argv[++i]);
-    else if (a === "--help" || a === "-h") {
+    else if (a === "--pgo-tier") args.pgoTier = argv[++i];
+    else if (a === "--profile" || a === "-p") args.profilePath = argv[++i];
+    else if (a === "--auto-profile") args.autoProfile = true;
+    else if (a === "--guest-args") args.guestArgs = argv[++i].split(",").filter(Boolean);
+    else if (a === "--hot-pct") args.hotPct = Number(argv[++i]);
+    else if (a === "--hot-weight-pct") args.hotWeightPct = Number(argv[++i]);
+    else if (a === "--closure-hops") args.closureHops = Number(argv[++i]);
+    else if (a === "--unbounded-closure") args.unboundedClosure = true;
+    else if (a === "--load-bias") args.loadBias = argv[++i];
+    else if (a === "--binary-filter") args.binaryFilter = argv[++i];
+    else if (a === "--cold-opt") args.coldOpt = argv[++i];
+    else if (a === "--prefault-cap-mib") args.prefaultCapMib = Number(argv[++i]);
+    else if (a === "--stem") args.stem = argv[++i];
+    else if (a === "--multi-elf") args.multiElf = true;
+    else if (a === "--sysroot") {
+      args.sysroot = argv[++i];
+      args.multiElf = true;
+    } else if (a === "--lib-path" || a === "-L") {
+      args.libPaths.push(argv[++i]);
+      args.multiElf = true;
+    } else if (a === "--lib" || a === "-l") {
+      args.extraLibs.push(argv[++i]);
+      args.multiElf = true;
+    } else if (a === "--preload") {
+      args.preloadLibs.push(argv[++i]);
+      args.multiElf = true;
+    } else if (a === "--bind-mode") {
+      args.bindMode = argv[++i];
+      args.multiElf = true;
+    } else if (a === "--interposition-safe") {
+      args.interpositionSafe = true;
+      args.multiElf = true;
+    } else if (a === "--link-mode") {
+      args.linkMode = argv[++i];
+      args.multiElf = true;
+    } else if (a === "--help" || a === "-h") {
       console.log(
         "Usage:\n" +
           "  node pack.mjs --out <dir> [--no-opt] [--mode whole-fn-hoist] [--abi-version 2] <elf1> [elf2 ...]\n" +
+          "  node pack.mjs --out <dir> --pgo-tier <hot-only|split-cold> (--profile <file> | --auto-profile)\n" +
+          "                [--hot-pct 10] [--hot-weight-pct 95] [--closure-hops 1] [--cold-opt none|O1]\n" +
+          "                [--load-bias 0x...] [--prefault-cap-mib 4] [--guest-args 5] [--stem <name>] <elf>\n" +
+          "  node pack.mjs --out <dir> --multi-elf [--sysroot <dir>] [--lib-path <dir>] [--lib <so>]\n" +
+          "                [--preload <so>] [--bind-mode auto|static|guarded|bind_now_guarded]\n" +
+          "                [--interposition-safe] [--link-mode merged|modular|both] [--no-opt] <main-pie-elf>\n" +
           "  node pack.mjs --self-test [--no-opt]"
       );
       process.exit(0);
@@ -1016,6 +1145,75 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const cli = parseCli(process.argv.slice(2));
   if (cli.selfTest) {
     runSelfTest({ optimize: cli.optimize, mode: cli.mode, abiVersion: cli.abiVersion });
+  } else if (cli.pgoTier) {
+    if (!cli.outDir || cli.elfs.length === 0) {
+      console.error("Error: specify --out <dir> and <elf> with --pgo-tier");
+      process.exit(2);
+    }
+    for (const elfArg of cli.elfs) {
+      const res = buildPgoTieredAotPack(elfArg, resolve(cli.outDir), {
+        pgoTier: cli.pgoTier,
+        profilePath: cli.profilePath,
+        autoProfile: cli.autoProfile,
+        guestArgs: cli.guestArgs,
+        hotPct: cli.hotPct,
+        hotWeightPct: cli.hotWeightPct,
+        closureHops: cli.closureHops,
+        unboundedClosure: cli.unboundedClosure,
+        loadBias: cli.loadBias,
+        binaryFilter: cli.binaryFilter,
+        hotOpt: cli.optimize ? "O3" : "none",
+        coldOpt: cli.coldOpt,
+        prefaultCapBytes: Math.round(cli.prefaultCapMib * 1024 * 1024),
+        mode: cli.mode,
+        hwMemDirect: cli.hwMemDirect,
+        stem: cli.stem,
+        validate: true,
+      });
+      const hotInfo = `hot=${res.hot.liftedFunctions}fns (${res.hot.finalWasmBytes}B ${res.hot.optLevel}, prefault=${res.hot.hotTextPrefaultBytes}B)`;
+      const coldInfo = res.cold
+        ? ` + cold=${res.cold.liftedFunctions}fns (${res.cold.finalWasmBytes}B ${res.cold.optLevel}, lazy=true)`
+        : ` (cold=${res.classification.coldFunctions.length}fns -> kwemu fallback)`;
+      console.log(
+        `[pack:pgo-${res.pgoTier}] ${res.elfName} (${res.hot.manifest.elf_type}, pie=${res.isPie}) -> ` +
+          `build_id=${res.buildId.slice(0, 16)}.. ${hotInfo}${coldInfo} packMs=${res.totalPackMs.toFixed(0)}ms`
+      );
+    }
+  } else if (cli.multiElf) {
+    if (!cli.outDir || cli.elfs.length === 0) {
+      console.error("Error: specify --out <dir> and <main-pie-elf> with --multi-elf");
+      process.exit(2);
+    }
+    const res = buildMultiElfAotPack(cli.elfs[0], resolve(cli.outDir), {
+      sysroot: cli.sysroot,
+      libPaths: cli.libPaths,
+      extraLibs: cli.extraLibs,
+      preloadLibs: cli.preloadLibs,
+      bindMode: cli.bindMode,
+      interpositionSafe: cli.interpositionSafe,
+      linkMode: cli.linkMode,
+      mode: cli.mode,
+      hwMemDirect: cli.hwMemDirect,
+      optimize: cli.optimize,
+      validate: true,
+    });
+    if (res.outputs.merged) {
+      const m = res.outputs.merged.manifest;
+      const ms = m.multi_elf_stats;
+      console.log(
+        `[pack:multi-elf] MERGED ${m.elf_name} + ${ms.dso_count - 1} .so ` +
+          `build_id=${m.build_id.slice(0, 16)}.. ` +
+          `plt_linked=${ms.linked_plt_stubs}/${ms.total_plt_stubs} ` +
+          `bl_eliminated=${ms.cross_dso_bl_sites_eliminated} ` +
+          `wasm=${res.outputs.merged.rawWasmBytes}B -> ${res.outputs.merged.finalWasmBytes}B (${res.outputs.merged.optLevel}) ` +
+          `out=${res.outputs.merged.wasmPath}`
+      );
+    }
+    if (res.outputs.modular) {
+      console.log(
+        `[pack:multi-elf] MODULAR ${res.outputs.modular.dsos.length} DSOs -> ${res.outputs.modular.manifestPath}`
+      );
+    }
   } else {
     if (!cli.outDir || cli.elfs.length === 0) {
       console.error("Error: specify --out <dir> and at least one ELF, or --self-test");
