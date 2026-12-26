@@ -65,35 +65,54 @@ compilation strategies:
    position-independent `cap_relocatable` JIT modules for cold/warm AOT
    benchmarking and near-instant warm startup (`0.01–0.05 ms` deserialization).
 4. **`--winch-to-aot` (Tiered Background AOT)**: Executes immediately on Winch
-   FastJIT (`~90–91%` of solo Winch throughput) while a bounded hybrid-QoS LPT
+   FastJIT (`~92%` of solo Winch throughput) while a bounded hybrid-QoS LPT
    background thread pool (with mid-compile P-core QoS promotion on `drain()`)
-   compiles Cranelift `.cwasm` artifacts to disk for subsequent warm runs
-   (`0.1 ms` cold drain wait on 6/9 E2E workloads).
+   compiles Cranelift `.cwasm` artifacts to disk for subsequent warm runs.
+5. **`--hw-mmu` (`CAP_HW_MMU`, default ON on `mem32`) & `--super-aot`**:
+   Zero-software-D-TLB safe hardware MMU built 100% on stock `wasmtime = "52.0.1"`
+   Wasm Multi-Memory (`memory 0` = harness RAM, `memory 1` = 4 GiB `env.guest_va`
+   hardware-protected aperture via `mach_vm_remap` / `memfd_create+mmap` /
+   `VirtualAlloc2+MapViewOfFile3` with per-4 KiB `hw_perm[]` write/dirty/SMC
+   enforcement and `memory.fill 1`/`memory.copy 1 1` intrinsics), plus optional
+   PGO-ordered Super-Module AOT linking (`--super-aot`, shrinking `.cwasm` disk
+   size by `65%–93%` and lifting SQLite3 past `1,011 MIPS`).
 
-### Verified Performance Highlights (Wasmtime 52.0.1, Apple M5)
+### Verified Performance Highlights (Stock Wasmtime 52.0.1, Apple M5)
 
 Measured across **45 benchmarks** (9 real-world E2E + 30 diverse corpus + 6 core
-guests; 1 warmup + 5 interleaved randomized rounds; **260 / 260** bit-exact
-differential parity across all 52 ELFs). See
-[`bench/OPTIMIZATION_LOG.md`](bench/OPTIMIZATION_LOG.md) for the full v0 → v7
-longitudinal report and per-benchmark tables:
+guests; 1 warmup + 5 interleaved randomized rounds; **520 / 520** bit-exact
+differential parity across all 52 ELFs — **260 / 260** with `--hw-mmu` +
+**260 / 260** with `--no-hw-mmu`). See
+[`bench/OPTIMIZATION_LOG.md`](bench/OPTIMIZATION_LOG.md) for the full v0 → v8
+longitudinal report, bare-metal Apple M5 comparison, and `--super-aot` results:
 
 | Backend | 45-Bench Geomean MIPS | 9-E2E Geomean | 30-Corpus Geomean | Speedup vs v0 | Total Compile (45 benches) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `native` (decoded-op tier) | **522.8** | 511.5 | 496.5 | — | 0 ms |
-| `wasmtime-winch` (FastJIT) | **659.3** | 568.6 | 609.7 | **1.92× (+92.5%)** | 603.9 ms (`-26.2%`) |
-| `wasmtime-cranelift` (JIT) | **1,341.1** | 1,114.8 | 1,188.3 | **2.35× (+135.3%)** | 2,434.4 ms (`-59.4%`) |
-| `wasmtime-aot-cold` (AOT cold) | **1,329.8** | 1,111.1 | 1,177.6 | **2.41× (+140.7%)** | 2,435.0 ms (`-59.7%`) |
-| `wasmtime-aot-warm` (AOT warm) | **2,217.3** | 1,940.6 | 2,020.4 | **2.11× (+110.6%)** | **0 ms** (`deser 0.01–0.05 ms`) |
+| `native` (decoded-op tier) | **628.9** | 639.1 | 598.6 | **1.41× (+40.6%)** | 0 ms |
+| `wasmtime-winch` (FastJIT) | **708.5** | 599.4 | 673.3 | **2.07× (+106.8%)** | 611.0 ms (`-25.4%`) |
+| `wasmtime-cranelift` (JIT) | **1,329.4** | 1,085.2 | 1,231.8 | **2.33× (+133.3%)** | 2,465.9 ms (`-58.9%`) |
+| `wasmtime-aot-cold` (AOT cold) | **1,313.6** | 1,080.4 | 1,208.8 | **2.38× (+137.8%)** | 2,479.8 ms (`-59.0%`) |
+| `wasmtime-aot-warm` (AOT warm) | **2,391.7** | **2,037.7** (`2,161` cool) | **2,279.2** | **2.27× (+127.1%)** | **0 ms** (`deser 0.01–0.05 ms`) |
 
-Selected warm AOT (`wasmtime-aot-warm`) guest throughput: `core/kbench-sha`
-**7,674 MIPS**, `core/kbench-mem` **4,957 MIPS**, `mem_scan_simd` **4,455 MIPS**,
-`bignum_rsa` **4,058 MIPS**, `blake2_sip` **3,982 MIPS**, `chacha_poly`
-**3,672 MIPS**, `e2e_graphics_png` **3,020 MIPS**, `e2e_http_crypto_pipeline`
-**3,005 MIPS**, `bitfield_w32_o2` **2,962 MIPS**, `q8_matmul` **2,422 MIPS**,
-`fft_radix2` **2,385 MIPS**, `e2e_kv_engine` **2,293 MIPS**, `e2e_transformer`
-**2,288 MIPS**, `e2e_compiler_vm` **2,287 MIPS**, `e2e_zstd` **2,200 MIPS**,
-`e2e_chess` **1,976 MIPS**, `e2e_quickjs` **962 MIPS**, `e2e_sqlite` **858 MIPS**.
+**Bare-Metal Apple M5 Reference** (`tools/bare-metal-m5.mjs`, 35 identical-source
+C benchmarks compiled natively with `zig cc` at identical `-O2`/`-O3`): `aot-warm`
+achieves **11.6% of bare-metal Apple M5** geomean (**12.8%** across 26 corpus,
+**8.7%** across 9 real-world E2E — up to **37.0%** on `blake2_sip`, **28.4%** on
+`rbtree_hash`, **25.3%** on `utf8_base64`, **24.6%** on `huffman`/`bitfield_w32_o2`,
+and **20.2%** on `e2e_graphics_png`).
+
+Selected warm AOT (`wasmtime-aot-warm`) guest throughput: `regex_nfa`
+**9,929 MIPS**, `core/kbench-sha` **7,290 MIPS**, `page_straddle` **6,043 MIPS**
+(`+384%` via `CAP_HW_MMU`!), `blake2_sip` **4,382 MIPS**, `core/sieve+fib`
+**4,350 MIPS**, `bignum_rsa` **4,031 MIPS**, `mem_scan_simd` **3,988 MIPS**,
+`chacha_poly` **3,859 MIPS**, `lz77_codec` **3,201 MIPS**, `e2e_graphics_png`
+**3,118 MIPS** (`3,398` cool), `e2e_http_crypto_pipeline` **3,045 MIPS**,
+`bwt_rle` **2,873 MIPS**, `huffman` **2,721 MIPS**, `q8_matmul` **2,578 MIPS**,
+`e2e_compiler_vm` **2,568 MIPS** (`2,814` cool), `e2e_transformer` **2,488 MIPS**,
+`e2e_kv_engine` **2,376 MIPS**, `e2e_zstd` **2,280 MIPS** (`2,643` w/ `--super-aot`),
+`rbtree_hash` **2,006 MIPS** (`+59%`), `e2e_chess` **1,957 MIPS** (`2,302` w/ `--super-aot`),
+`e2e_quickjs` **1,010 MIPS** (`1,132` w/ `--super-aot`), `e2e_sqlite` **933 MIPS**
+(`1,011` w/ `--super-aot`).
 
 ```sh
 cd host/wasmtime && cargo build --release
@@ -159,6 +178,11 @@ regression analysis:
   two `bench-suite.mjs` JSON reports using Mann-Whitney U tests + IQR overlap +
   noise-floor filtering to classify `WIN`, `REG`, and `~` (noise), plus
   compile-time and JIT bytecode-size deltas.
+- **`tools/bare-metal-m5.mjs`** — Native Apple Silicon (`aarch64-macos`)
+  reference comparator: compiles the 35 identical-source E2E + corpus C
+  benchmarks natively with `zig cc` at matching `-O2`/`-O3`, measures pure
+  in-process execution time via `CLOCK_MONOTONIC_RAW`, verifies `stdout_sha256`
+  parity, and computes exact `% of bare-metal M5` against `bench/vN.json`.
 - **`tools/stats-profile.mjs`** — `-Dkwemu-stats` X-ray profiler: builds an
   instrumented harness into `vendor/build/kwemu-stats/` without clobbering
   `zig-out/` and extracts JIT entries, hand-backs, region hops, chaining counts,

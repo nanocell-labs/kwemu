@@ -51,7 +51,12 @@ pub fn setElem(v: u128, size: u2, i: usize, x: u64) u128 {
 }
 /// The low 8 << size bits of x in every element of a 128-bit value.
 pub fn dup(size: u2, x: u64) u128 {
-    const r = c.replicate(x, @as(u7, 8) << size);
+    const r: u64 = switch (size) {
+        0 => (x & 0xff) * 0x0101_0101_0101_0101,
+        1 => (x & 0xffff) * 0x0001_0001_0001_0001,
+        2 => (x & 0xffff_ffff) * 0x0000_0001_0000_0001,
+        3 => x,
+    };
     return c.v128(r, r);
 }
 
@@ -187,15 +192,25 @@ fn tableLookup(s: c.St, inst: u32) c.Exit {
     const q = c.bit(inst, 30);
     const regs = c.bits(inst, 14, 13) + 1;
     const n = c.rn(inst);
-    var table: [64]u8 = @splat(0);
-    for (0..4) |r| {
-        if (r < regs) table[16 * r ..][0..16].* = c.lanes(u8, c.vq(s, (n + @as(u32, @intCast(r))) & 31));
-    }
     const idx = c.lanes(u8, c.vq(s, c.rm(inst)));
     const d = c.rd(inst);
-    var r = if (c.bit(inst, 12)) c.lanes(u8, c.vq(s, d)) else @as([16]u8, @splat(0));
+    const tbx = c.bit(inst, 12);
+    const nl: usize = if (q) 16 else 8;
+    var r = if (tbx) c.lanes(u8, c.vq(s, d)) else @as([16]u8, @splat(0));
+    if (regs == 1) {
+        const tbl = c.lanes(u8, c.vq(s, n));
+        for (0..nl) |i| {
+            if (idx[i] < 16) r[i] = tbl[idx[i]];
+        }
+        c.setVec(s, d, q, c.fromLanes(u8, r));
+        return .next;
+    }
+    var table: [64]u8 = undefined;
+    for (0..4) |k| {
+        if (k < regs) table[16 * k ..][0..16].* = c.lanes(u8, c.vq(s, (n + @as(u32, @intCast(k))) & 31));
+    }
     const limit = 16 * regs;
-    for (0..16) |i| {
+    for (0..nl) |i| {
         if (idx[i] < limit) r[i] = table[idx[i]];
     }
     c.setVec(s, d, q, c.fromLanes(u8, r));
@@ -232,9 +247,11 @@ pub fn permuteOp(comptime T: type, opcode: u3, q: bool, n: u128, m: u128) u128 {
     const part: usize = opcode >> 2;
     var r: [L]T = @splat(0);
     switch (opcode & 3) {
-        1 => for (0..elems) |e| { // UZP: even (odd) elements of m:n
-            const i = 2 * e + part;
-            r[e] = if (i < elems) a[i] else b[i - elems];
+        1 => { // UZP: even (odd) elements of m:n
+            for (0..half) |e| {
+                r[e] = a[2 * e + part];
+                r[e + half] = b[2 * e + part];
+            }
         },
         2 => for (0..half) |p| { // TRN
             r[2 * p] = a[2 * p + part];
@@ -259,14 +276,23 @@ fn extract(s: c.St, inst: u32) c.Exit {
     return .next;
 }
 pub fn ext(q: bool, pos: u32, n: u128, m: u128) u128 {
-    const a = c.lanes(u8, n);
-    const b = c.lanes(u8, m);
-    const bytes: u32 = if (q) 16 else 8;
-    var r: [16]u8 = @splat(0);
-    for (0..16) |i| {
-        if (i >= bytes) break;
-        const k = pos + @as(u32, @intCast(i));
-        r[i] = if (k < bytes) a[k] else b[k - bytes];
+    if (!q) {
+        const a: u64 = @truncate(n);
+        const b: u64 = @truncate(m);
+        if (pos == 0) return a;
+        const sh: u6 = @intCast(pos * 8);
+        return (a >> sh) | (b << @intCast(64 - @as(u7, sh)));
     }
-    return c.fromLanes(u8, r);
+    if (pos == 0) return n;
+    const a = c.lanes(u64, n);
+    const b = c.lanes(u64, m);
+    if (pos == 8) return c.v128(a[1], b[0]);
+    if (pos < 8) {
+        const sh: u6 = @intCast(pos * 8);
+        const rsh: u6 = @intCast(64 - @as(u7, sh));
+        return c.v128((a[0] >> sh) | (a[1] << rsh), (a[1] >> sh) | (b[0] << rsh));
+    }
+    const sh: u6 = @intCast((pos - 8) * 8);
+    const rsh: u6 = @intCast(64 - @as(u7, sh));
+    return c.v128((a[1] >> sh) | (b[0] << rsh), (b[0] >> sh) | (b[1] << rsh));
 }

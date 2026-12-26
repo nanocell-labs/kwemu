@@ -10,11 +10,14 @@
 
 use crate::bg_aot::{AotPrefetcher, BgAotPool};
 use crate::engine::atomic_write;
+use crate::hw_mmu::{HwMmuController, MMU_OP_DISCARD, discard_anonymous_range};
+use crate::super_aot::{InputModule, SuperModuleRuntime};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 use wasmtime::error::Context;
 use wasmtime::{
@@ -35,6 +38,12 @@ pub struct JitStats {
     pub bg_aot_compiled: u64,
     pub bg_aot_cpu_ms: f64,
     pub bg_aot_drain_wait_ms: f64,
+    pub super_aot_loaded: bool,
+    pub super_aot_members: u64,
+    pub super_aot_hits: u64,
+    pub super_aot_misses: u64,
+    pub super_aot_build_ms: f64,
+    pub super_aot_cwasm_bytes: u64,
     pub errors: Vec<String>,
 }
 
@@ -48,6 +57,8 @@ pub struct TimingStats {
     pub jit_first_call_ns: u64,
     pub jit_serialize_ns: u64,
     pub jit_deserialize_ns: u64,
+    pub super_aot_load_ns: u64,
+    pub super_aot_instantiate_ns: u64,
 }
 
 pub struct JitConfig {
@@ -61,6 +72,7 @@ pub struct JitConfig {
     pub mmap_cache: bool,
     pub adaptive_cost: bool,
     pub dump_jit_dir: Option<PathBuf>,
+    pub super_aot_collect: bool,
 }
 
 pub struct HostState {
@@ -71,6 +83,8 @@ pub struct HostState {
 
     // Attached harness exports (populated right after harness instantiation).
     pub memory: Option<Memory>,
+    pub guest_va: Option<Memory>,
+    pub hw_mmu: Option<Arc<HwMmuController>>,
     pub table: Option<Table>,
     pub compile_hook: Option<TypedFunc<(), ()>>,
     pub compile_refuse: Option<TypedFunc<(), i32>>,
@@ -79,6 +93,9 @@ pub struct HostState {
     pub jit_cfg: JitConfig,
     pub bg_pool: Option<BgAotPool>,
     pub prefetcher: Option<AotPrefetcher>,
+    pub super_rt: Option<SuperModuleRuntime>,
+    pub super_collected: Vec<InputModule>,
+    pub super_collected_set: HashSet<String>,
     pub recorded_hashes: Vec<String>,
     pub recorded_set: HashSet<String>,
     pub saved_slots: HashMap<u32, Ref>,
@@ -101,12 +118,17 @@ impl HostState {
             guest_stdout: Vec::new(),
             guest_stderr: Vec::new(),
             memory: None,
+            guest_va: None,
+            hw_mmu: None,
             table: None,
             compile_hook: None,
             compile_refuse: None,
             jit_cfg,
             bg_pool,
             prefetcher,
+            super_rt: None,
+            super_collected: Vec::new(),
+            super_collected_set: HashSet::new(),
             recorded_hashes: Vec::new(),
             recorded_set: HashSet::new(),
             saved_slots: HashMap::new(),
@@ -114,6 +136,7 @@ impl HostState {
             timing: TimingStats::default(),
             total_branch_hints: 0,
             limits: StoreLimitsBuilder::new()
+                .memory_size(usize::MAX)
                 .instances(usize::MAX)
                 .tables(usize::MAX)
                 .memories(usize::MAX)
@@ -255,6 +278,29 @@ pub fn register_host_imports(linker: &mut Linker<HostState>, has_unkernel: bool)
                 handle_jit_free(&mut caller, slot as u32);
             },
         )?;
+
+        linker.func_wrap(
+            "unkernel",
+            "kw_host_jit_mmu",
+            |caller: Caller<'_, HostState>, op: i32, a: i64, b: i64, c: i64| -> i32 {
+                let op_u32 = op as u32;
+                if let Some(ctrl) = caller.data().hw_mmu.as_ref() {
+                    return ctrl.handle_op(op_u32, a as u64, b as u64, c as u64);
+                }
+                if op_u32 == MMU_OP_DISCARD {
+                    if let Some(mem) = caller.data().memory {
+                        let data = mem.data(&caller);
+                        return discard_anonymous_range(
+                            data.as_ptr(),
+                            data.len(),
+                            a as u64,
+                            b as u64,
+                        );
+                    }
+                }
+                0
+            },
+        )?;
     }
 
     Ok(())
@@ -306,6 +352,169 @@ fn handle_jit_compile(
     // Vec copies when strict/dump aren't enabled.
     let need_bytes_upfront =
         caller.data().jit_cfg.strict || caller.data().jit_cfg.dump_jit_dir.is_some();
+
+    // Super-Module AOT fast path & cold-run collection:
+    // 1. Always clear any previous Super-Module witness global bound to `slot`
+    //    before reinstalling (100% SMC / overwrite safety).
+    let prev_super_global = caller
+        .data_mut()
+        .super_rt
+        .as_mut()
+        .and_then(|s| s.slot_to_global.remove(&slot));
+    if let Some(old_g) = prev_super_global {
+        if matches!(old_g.get(&mut *caller), wasmtime::Val::I32(v) if v == slot as i32) {
+            let _ = old_g.set(&mut *caller, wasmtime::Val::I32(0));
+        }
+    }
+
+    // 2. If a Super-Module is loaded, try O(1) SHA-256 lookup before touching
+    //    individual `.cwasm` files or compiling.
+    if caller.data().super_rt.is_some() {
+        let hash = {
+            let data = memory.data(&*caller);
+            let Some(slice) = data.get(start..end) else {
+                caller.data_mut().jit_stats.failures += 1;
+                caller.data_mut().push_error(format!(
+                    "module slice out of bounds (slot {slot}, ptr={ptr}, len={len})"
+                ));
+                return -1;
+            };
+            hex::encode(Sha256::digest(slice))
+        };
+
+        if let Some(dump_dir) = caller.data().jit_cfg.dump_jit_dir.clone() {
+            let bytes = {
+                let data = memory.data(&*caller);
+                data.get(start..end).map(|s| s.to_vec())
+            };
+            if let Some(bytes) = bytes {
+                let idx = caller.data().jit_stats.compiles;
+                let _ = std::fs::create_dir_all(&dump_dir);
+                let _ = std::fs::write(dump_dir.join(format!("{idx:04}.wasm")), &bytes);
+            }
+        }
+
+        let hit = caller
+            .data()
+            .super_rt
+            .as_ref()
+            .and_then(|s| s.entries.get(&hash).cloned());
+        if let Some((_member_idx, f_func, g_tidx)) = hit {
+            caller.data_mut().record_hash(&hash);
+            if caller.data().saved_slots.contains_key(&slot) {
+                if caller.data().jit_cfg.strict {
+                    caller
+                        .data_mut()
+                        .push_error(format!("compile into installed slot {slot}"));
+                }
+            } else {
+                match table.get(&mut *caller, slot as u64) {
+                    Some(old) => {
+                        caller.data_mut().saved_slots.insert(slot, old);
+                    }
+                    None => {
+                        caller.data_mut().jit_stats.failures += 1;
+                        caller
+                            .data_mut()
+                            .push_error(format!("table slot {slot} out of bounds"));
+                        return -1;
+                    }
+                }
+            }
+
+            if let Err(e) = table.set(&mut *caller, slot as u64, Ref::Func(Some(f_func))) {
+                caller.data_mut().jit_stats.failures += 1;
+                caller
+                    .data_mut()
+                    .push_error(format!("table.set failed (slot {slot}): {e}"));
+                return -1;
+            }
+            if slot > 0 && slot <= i32::MAX as u32 {
+                if g_tidx
+                    .set(&mut *caller, wasmtime::Val::I32(slot as i32))
+                    .is_ok()
+                {
+                    if let Some(ref mut srt) = caller.data_mut().super_rt {
+                        srt.slot_to_global.insert(slot, g_tidx);
+                    }
+                }
+            }
+
+            if caller.data().jit_cfg.strict {
+                if flags & 1 == 0 {
+                    caller
+                        .data_mut()
+                        .push_error(format!("compile without flags bit 0 (slot {slot})"));
+                } else {
+                    match f_func.typed::<(i64, i64, i64, i64), i64>(&*caller) {
+                        Ok(typed_f) => match typed_f.call(&mut *caller, (0, 0, 0, 0)) {
+                            Ok(0) => {}
+                            Ok(other) => {
+                                caller.data_mut().push_error(format!(
+                                    "f(0, 0, 0, 0) returned {other}, expected 0 (slot {slot})"
+                                ));
+                            }
+                            Err(e) => {
+                                caller.data_mut().push_error(format!(
+                                    "f(0, 0, 0, 0) trapped (slot {slot}): {e}"
+                                ));
+                            }
+                        },
+                        Err(e) => {
+                            caller
+                                .data_mut()
+                                .push_error(format!("f signature mismatch (slot {slot}): {e}"));
+                        }
+                    }
+                }
+            }
+
+            caller.data_mut().jit_stats.compiles += 1;
+            caller.data_mut().jit_stats.bytes += byte_len as u64;
+            caller.data_mut().jit_stats.aot_cache_hits += 1;
+            caller.data_mut().jit_stats.super_aot_hits += 1;
+
+            if let Some(hook) = caller.data().compile_hook.clone() {
+                if let Err(e) = hook.call(&mut *caller, ()) {
+                    caller
+                        .data_mut()
+                        .push_error(format!("compile_hook trap: {e}"));
+                }
+            }
+
+            if caller.data().jit_cfg.adaptive_cost {
+                return 1;
+            }
+            return 0;
+        } else {
+            caller.data_mut().jit_stats.super_aot_misses += 1;
+        }
+    }
+
+    // 3. Cold `--super-aot` collection: retain unique Wasm micro-modules in memory
+    //    so `run_guest` links and precompiles 1 unified Super-Module at end of run.
+    if caller.data().jit_cfg.super_aot_collect {
+        let collected_opt = {
+            let data = memory.data(&*caller);
+            data.get(start..end).map(|slice| {
+                let hash = hex::encode(Sha256::digest(slice));
+                (hash, slice)
+            })
+        };
+        if let Some((hash, slice)) = collected_opt {
+            if !caller.data().super_collected_set.contains(&hash) {
+                let bytes = slice.to_vec();
+                let cidx = caller.data().jit_stats.compiles as usize;
+                let st = caller.data_mut();
+                st.super_collected_set.insert(hash.clone());
+                st.super_collected.push(InputModule {
+                    sha256: hash,
+                    wasm_bytes: bytes,
+                    compile_idx: cidx,
+                });
+            }
+        }
+    }
 
     let engine = caller.engine().clone();
     let cache_dir = caller.data().jit_cfg.aot_cache_dir.clone();
@@ -546,9 +755,14 @@ fn handle_jit_compile(
         }
     };
 
-    // Match imports dynamically (`env.memory`, optional `env.table`) on the stack
-    // with zero heap allocation.
-    let mut imports_buf: [Extern; 2] = [Extern::Memory(memory), Extern::Memory(memory)];
+    // Match imports dynamically (`env.memory`, optional `env.guest_va`, optional
+    // `env.table`) on the stack with zero heap allocation.
+    let guest_va = caller.data().guest_va;
+    let mut imports_buf: [Extern; 3] = [
+        Extern::Memory(memory),
+        Extern::Memory(memory),
+        Extern::Memory(memory),
+    ];
     let mut n_imports = 0usize;
     for imp in module.imports() {
         if n_imports >= imports_buf.len() {
@@ -561,6 +775,17 @@ fn handle_jit_compile(
         match (imp.module(), imp.name()) {
             ("env", "memory") => {
                 imports_buf[n_imports] = Extern::Memory(memory);
+                n_imports += 1;
+            }
+            ("env", "guest_va") => {
+                let Some(mem1) = guest_va else {
+                    caller.data_mut().jit_stats.failures += 1;
+                    caller.data_mut().push_error(format!(
+                        "JIT module imports env.guest_va but hardware MMU aperture is not active (slot {slot})"
+                    ));
+                    return -1;
+                };
+                imports_buf[n_imports] = Extern::Memory(mem1);
                 n_imports += 1;
             }
             ("env", "table") => {
@@ -772,6 +997,19 @@ fn compile_or_load_module(
 }
 
 fn handle_jit_free(caller: &mut Caller<'_, HostState>, slot: u32) {
+    // SMC / eviction safety: reset any Super-Module witness global bound to `slot` to 0
+    // so direct `return_call` guards immediately fall back to `return_call_indirect`.
+    let super_global = caller
+        .data_mut()
+        .super_rt
+        .as_mut()
+        .and_then(|s| s.slot_to_global.remove(&slot));
+    if let Some(g) = super_global {
+        if matches!(g.get(&mut *caller), wasmtime::Val::I32(v) if v == slot as i32) {
+            let _ = g.set(&mut *caller, wasmtime::Val::I32(0));
+        }
+    }
+
     let Some(saved) = caller.data_mut().saved_slots.remove(&slot) else {
         caller
             .data_mut()

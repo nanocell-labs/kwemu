@@ -56,6 +56,9 @@ const n_hoist_slots = cm.n_hoist; // l_hoist + 0 .. l_hoist + 3
 const max_span_seg: i64 = 512;
 const max_span_xseg: i64 = 256;
 const max_span_hoist: i64 = 128;
+const hw_max_span_seg: i64 = 4095;
+const hw_max_span_xseg: i64 = 1024;
+const hw_max_span_hoist: i64 = 1024;
 const max_sym_off: i64 = 0x1000_0000; // 256 MiB: keeps i64 off arithmetic overflow-free
 
 const PlanMode = enum(u3) { normal, head, use, hoist_use, rg_hoist_head, rg_hoist_use, iv_use };
@@ -314,23 +317,34 @@ fn isVLoad(h: H) bool {
     };
 }
 
-/// Emit the address calculation and TLB check (or reuse a cached base local),
-/// leaving the host address operand on the stack. For pairs/Q, `base` is the
-/// local holding the host address (when `base == l_host`, caller must `keepHost`).
+/// Emit the address calculation and TLB/hardware-MMU permission check (or reuse
+/// a cached base local), leaving the address operand on the stack (`memory 1`
+/// `(u32)va` when `e.hw_mmu`, else `memory 0` host address). For pairs/Q, `base`
+/// is the local holding the address (when `base == lHost(e)`, caller must `keepHost`).
 fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: bool, pre: u8) ResolvedAddr {
     const p: Plan = if (at.k < max_plan_ops) e.x.mem.plan[at.k] else .{};
+    const is_write = tlb_off == jc.tlb_w_off;
     switch (p.mode) {
         .normal => {
             if (p.is_const) {
-                e.tlbCheckConst(at.k, at.pc, tlb_off, @bitCast(e.x.mem.head_lo[p.cluster]), size);
+                const va: u64 = @bitCast(e.x.mem.head_lo[p.cluster]);
+                if (e.hw_mmu)
+                    e.hwPermCheckConst(at.k, at.pc, is_write, va, size)
+                else
+                    e.tlbCheckConst(at.k, at.pc, tlb_off, va, size);
                 return .{ .off = 0, .base = lHost(e) };
             }
-            if (!is_reg and !wb and o.b == ops.zr and (o.imm & 4095) + size <= 4096) {
-                e.tlbCheckConst(at.k, at.pc, tlb_off, o.imm, size);
+            if (!is_reg and !wb and o.b == ops.zr and (e.hw_mmu or (o.imm & 4095) + size <= 4096)) {
+                if (e.hw_mmu)
+                    e.hwPermCheckConst(at.k, at.pc, is_write, o.imm, size)
+                else
+                    e.tlbCheckConst(at.k, at.pc, tlb_off, o.imm, size);
                 return .{ .off = 0, .base = lHost(e) };
             }
             normalVa(e, o, p, is_reg, wb, pre);
-            if (isVLoad(o.h)) {
+            if (e.hw_mmu) {
+                e.hwPermCheck(at.k, at.pc, is_write, size, size);
+            } else if (isVLoad(o.h)) {
                 vCheck(e, at, !is_reg and !wb and o.b == ops.zr, o.imm, size);
             } else {
                 e.tlbCheck(at.k, at.pc, tlb_off, size);
@@ -338,8 +352,13 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             return .{ .off = 0, .base = lHost(e) };
         },
         .iv_use => {
-            // In the loop head's page window: va + the group's addend directly on stack.
+            // In the loop head's page window: direct `(u32)va` on memory 1 under hw_mmu,
+            // else `va + addend` directly on stack.
             normalVaPush(e, o, p, is_reg, wb, pre);
+            if (e.hw_mmu) {
+                e.op(W.i32_wrap);
+                return .{ .off = 0, .base = lHost(e) };
+            }
             // On a memory32 kernel an i32 sum of the low halves, as in the
             // core's `tlbHost`.
             e.addr();
@@ -352,20 +371,36 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             const lo = e.x.mem.head_lo[p.cluster];
             const span = e.x.mem.head_span[p.cluster];
             const chk_off: u64 = if (p.is_write) jc.tlb_w_off else jc.tlb_r_off;
+            const is_narrow = narrow(e, if (e.rg) |rg| rg.cur else 0) or @as(u64, span) + 1 == size;
             if (is_reg) {
                 normalVa(e, o, p, true, false, 0);
-                if (narrow(e, if (e.rg) |rg| rg.cur else 0) or @as(u64, span) + 1 == size)
-                    e.tlbCheck(at.k, at.pc, chk_off, @as(u64, span) + 1)
-                else
+                if (e.hw_mmu) {
+                    if (is_narrow)
+                        e.hwPermCheck(at.k, at.pc, p.is_write, size, @as(u64, span) + 1)
+                    else
+                        e.hwPermCheckSpan(at.k, at.pc, p.is_write, @as(u64, span) + 1);
+                } else if (is_narrow) {
+                    e.tlbCheck(at.k, at.pc, chk_off, @as(u64, span) + 1);
+                } else {
                     e.tlbCheckSpan(at.k, at.pc, chk_off, @as(u64, span) + 1);
+                }
             } else if (p.is_const) {
-                e.tlbCheckConst(at.k, at.pc, chk_off, @bitCast(lo), @as(u64, span) + 1);
+                if (e.hw_mmu)
+                    e.hwPermCheckConst(at.k, at.pc, p.is_write, @bitCast(lo), @as(u64, span) + 1)
+                else
+                    e.tlbCheckConst(at.k, at.pc, chk_off, @bitCast(lo), @as(u64, span) + 1);
             } else {
                 vaImm(e, o.b, @bitCast(lo));
-                if (narrow(e, if (e.rg) |rg| rg.cur else 0) or @as(u64, span) + 1 == size)
-                    e.tlbCheck(at.k, at.pc, chk_off, @as(u64, span) + 1)
-                else
+                if (e.hw_mmu) {
+                    if (is_narrow)
+                        e.hwPermCheck(at.k, at.pc, p.is_write, size, @as(u64, span) + 1)
+                    else
+                        e.hwPermCheckSpan(at.k, at.pc, p.is_write, @as(u64, span) + 1);
+                } else if (is_narrow) {
+                    e.tlbCheck(at.k, at.pc, chk_off, @as(u64, span) + 1);
+                } else {
                     e.tlbCheckSpan(at.k, at.pc, chk_off, @as(u64, span) + 1);
+                }
             }
             const l_base = lCache(e, p.slot);
             if (e.hasPtrs()) {
@@ -389,8 +424,8 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
         },
         .rg_hoist_head => {
             // Check l_g bit (16 + slot): on the first iteration of the region loop,
-            // run tlbCheck once and cache host_lo in lHoist(slot); all subsequent
-            // iterations skip tlbCheck via a single predicted-not-taken branch.
+            // run hwPermCheck/tlbCheck once and cache base in lHoist(slot); all
+            // subsequent iterations skip the check via a predicted-not-taken branch.
             const h = e.x.mem.rg_hoist[p.slot];
             const l_base = lHoist(e, p.slot);
             const bit: u64 = @as(u64, 1) << @intCast(16 + @as(u32, p.slot));
@@ -402,7 +437,14 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             e.hintUnlikely();
             e.open(W.@"if", W.void_t);
             const chk_off: u64 = if (h.is_write) jc.tlb_w_off else jc.tlb_r_off;
-            if (h.is_const) {
+            if (e.hw_mmu) {
+                if (h.is_const) {
+                    e.hwPermCheckConst(at.k, at.pc, h.is_write, @bitCast(h.min_off), 1);
+                } else {
+                    vaImm(e, h.reg, @bitCast(h.min_off));
+                    e.hwPermCheckSpan(at.k, at.pc, h.is_write, @as(u64, h.span) + 1);
+                }
+            } else if (h.is_const) {
                 e.tlbCheckConst(at.k, at.pc, chk_off, @bitCast(h.min_off), 1);
             } else {
                 vaImm(e, h.reg, @bitCast(h.min_off));
@@ -440,11 +482,20 @@ fn normalVa(e: *Emit, o: Op, p: Plan, is_reg: bool, wb: bool, pre: u8) void {
     e.set(cm.l_va);
 }
 
-/// With SIMD: a v128 load or store at the address operand on the stack.
+/// Guest memory load/store: direct `memory 1` under `e.hw_mmu`, else `memory 0`.
+inline fn guestMem(e: *Emit, opc: u8, alignment: u8, off: u64) void {
+    if (e.hw_mmu) e.mem1(opc, alignment, off) else e.mem(opc, alignment, off);
+}
+
+/// With SIMD: a guest v128 load or store at the address operand on the stack.
 fn vmem(e: *Emit, code: u32, off: u64) void {
-    e.vop(code);
-    e.uleb(0);
-    e.uleb(off);
+    if (e.hw_mmu) {
+        e.vmem1(code, 0, off);
+    } else {
+        e.vop(code);
+        e.uleb(0);
+        e.uleb(off);
+    }
 }
 /// The V register whose low half is slot s.
 fn vreg(s: u8) u8 {
@@ -470,17 +521,17 @@ fn storeOp(size: u64) u8 {
 fn storeSlot(e: *Emit, slot: u8, size: u64, off: u64) void {
     if (size == 8 and cm.isV(slot) and ((slot - ops.v0_slot) & 1) == 0 and cm.isDOnly(e, vreg(slot))) {
         e.get(cm.vloc(vreg(slot)));
-        e.mem(0x39, 0, off); // f64.store
+        guestMem(e, 0x39, 0, off); // f64.store
     } else if (size == 4 and cm.isV(slot) and ((slot - ops.v0_slot) & 1) == 0 and cm.isSOnly(e, vreg(slot))) {
         e.get(cm.vloc(vreg(slot)));
-        e.mem(0x38, 0, off); // f32.store
+        guestMem(e, 0x38, 0, off); // f32.store
     } else if (e.simd and cm.isV(slot) and ((slot - ops.v0_slot) & 1) == 0 and (size == 4 or size == 8)) {
         cm.getV(e, vreg(slot));
         vmem(e, if (size == 8) cm.S.v128_store64_lane else cm.S.v128_store32_lane, off);
         e.op(0);
     } else {
         cm.get(e, slot);
-        e.mem(storeOp(size), 0, off);
+        guestMem(e, storeOp(size), 0, off);
     }
 }
 
@@ -510,7 +561,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             };
             const a = emitAddr(e, o, at, r_off, size, is_reg, wb, o.f);
             const signed = o.d != 0;
-            e.mem(loadOp(size, signed), 0, a.off);
+            guestMem(e, loadOp(size, signed), 0, a.off);
             if (signed and o.g & 1 != 0) {
                 e.k64(0xffff_ffff);
                 e.op(W.i64_and);
@@ -537,10 +588,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const a = emitAddr(e, o, at, r_off, 2 * size, false, wb, o.e);
             if (a.base == lHost(e)) keepHost(e);
             const signed = o.d != 0; // LDPSW
-            e.mem(loadOp(size, signed), 0, a.off);
+            guestMem(e, loadOp(size, signed), 0, a.off);
             cm.set(e, o.a);
             hostOf(e, a.base);
-            e.mem(loadOp(size, signed), 0, a.off + size);
+            guestMem(e, loadOp(size, signed), 0, a.off + size);
             cm.set(e, o.c); // after Rt: Rt2 wins when they are equal
             if (wb and o.b != o.a and o.b != o.c) writeback(e, o);
         },
@@ -549,7 +600,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const a = emitAddr(e, o, at, w_off, 2 * size, false, wb, o.e);
             if (o.a == ops.zr and o.c == ops.zr and size == 4) {
                 e.k64(0);
-                e.mem(W.i64_store, 0, a.off);
+                guestMem(e, W.i64_store, 0, a.off);
             } else if (o.a == ops.zr and o.c == ops.zr and size == 8 and e.simd) {
                 e.vop(cm.S.v128_const);
                 e.ops(&([_]u8{0} ** 16));
@@ -566,11 +617,11 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             const n: u64 = @as(u64, 1) << @intCast(o.d);
             const a = emitAddr(e, o, at, r_off, n, o.e == 2, o.e == 1, o.f);
             if (n == 8 and cm.isDOnly(e, vreg(o.a))) {
-                e.mem(0x2b, 0, a.off); // f64.load
+                guestMem(e, 0x2b, 0, a.off); // f64.load
                 if (o.e == 1) writeback(e, o);
                 e.set(cm.vloc(vreg(o.a)));
             } else if (n == 4 and cm.isSOnly(e, vreg(o.a))) {
-                e.mem(0x2a, 0, a.off); // f32.load
+                guestMem(e, 0x2a, 0, a.off); // f32.load
                 if (o.e == 1) writeback(e, o);
                 e.set(cm.vloc(vreg(o.a)));
             } else if (e.simd and (n == 4 or n == 8)) {
@@ -578,7 +629,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 if (o.e == 1) writeback(e, o);
                 cm.setV(e, vreg(o.a));
             } else {
-                e.mem(loadOp(n, false), 0, a.off);
+                guestMem(e, loadOp(n, false), 0, a.off);
                 if (o.e == 1) writeback(e, o);
                 cm.setScalar(e, o.a);
             }
@@ -590,10 +641,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 cm.setV(e, vreg(o.a));
             } else {
                 if (a.base == lHost(e)) keepHost(e);
-                e.mem(W.i64_load, 0, a.off);
+                guestMem(e, W.i64_load, 0, a.off);
                 cm.set(e, o.a);
                 hostOf(e, a.base);
-                e.mem(W.i64_load, 0, a.off + 8);
+                guestMem(e, W.i64_load, 0, a.off + 8);
                 cm.set(e, o.a + 1);
             }
             if (o.h == .ldr_q_w) writeback(e, o);
@@ -606,10 +657,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             } else {
                 if (a.base == lHost(e)) keepHost(e);
                 cm.get(e, o.a);
-                e.mem(W.i64_store, 0, a.off);
+                guestMem(e, W.i64_store, 0, a.off);
                 hostOf(e, a.base);
                 cm.get(e, o.a + 1);
-                e.mem(W.i64_store, 0, a.off + 8);
+                guestMem(e, W.i64_store, 0, a.off + 8);
             }
             if (o.h == .str_q_w) writeback(e, o);
         },
@@ -624,13 +675,13 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 vmem(e, cm.S.v128_load, a.off + 16);
                 cm.setV(e, vreg(o.c));
             } else {
-                e.mem(W.i64_load, 0, a.off);
+                guestMem(e, W.i64_load, 0, a.off);
                 cm.set(e, o.a);
                 // Rt's halves, then Rt2's: Rt2 wins when they are equal.
                 const rest = [3]struct { u64, u8 }{ .{ 8, o.a + 1 }, .{ 16, o.c }, .{ 24, o.c + 1 } };
                 for (rest) |p| {
                     hostOf(e, a.base);
-                    e.mem(W.i64_load, 0, a.off + p[0]);
+                    guestMem(e, W.i64_load, 0, a.off + p[0]);
                     cm.set(e, p[1]);
                 }
             }
@@ -647,12 +698,12 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 vmem(e, cm.S.v128_store, a.off + 16);
             } else {
                 cm.get(e, o.a);
-                e.mem(W.i64_store, 0, a.off);
+                guestMem(e, W.i64_store, 0, a.off);
                 const rest = [3]struct { u64, u8 }{ .{ 8, o.a + 1 }, .{ 16, o.c }, .{ 24, o.c + 1 } };
                 for (rest) |p| {
                     hostOf(e, a.base);
                     cm.get(e, p[1]);
-                    e.mem(W.i64_store, 0, a.off + p[0]);
+                    guestMem(e, W.i64_store, 0, a.off + p[0]);
                 }
             }
             if (o.h == .stp_q_w) writeback(e, o);
@@ -1077,20 +1128,21 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
                             n_cand += 1;
                         }
                     }
-                } else if (!mi.is_reg and mi.base < 32 and (!e.table or !isVLoad(op.h))) {
+                } else if (!mi.is_reg and mi.base < 32 and (e.hw_mmu or !e.table or !isVLoad(op.h))) {
                     const sv = syms[mi.base];
                     if (sv.kind == .reg_off and sv.root < 32 and (region_use.write & (@as(u32, 1) << @intCast(sv.root))) == 0 and inSymRange(mi.off)) {
                         const eff = sv.off + mi.off;
                         if (inSymRange(eff)) {
                             const end_off = eff + @as(i64, mi.size) - 1;
                             const reg: u8 = @intCast(sv.root);
+                            const hoist_lim: i64 = if (e.hw_mmu) hw_max_span_hoist else max_span_hoist;
                             var found = false;
                             for (0..n_cand) |ci| {
                                 const c = &cands[ci];
                                 if (!c.is_const and c.reg == reg and c.is_write == mi.is_write) {
                                     const lo = @min(c.min_off, eff);
                                     const hi = @max(c.max_off, end_off);
-                                    if (hi - lo <= max_span_hoist) {
+                                    if (hi - lo <= hoist_lim) {
                                         c.min_off = lo;
                                         c.max_off = hi;
                                         c.hits += 1;
@@ -1217,18 +1269,19 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
                     }
                 } else if (mi.base < 32) {
                     const sv = syms[mi.base];
-                    if (sv.kind == .reg_off and sv.root < 32 and (written & (@as(u32, 1) << @intCast(sv.root))) == 0 and inSymRange(mi.off) and (!e.table or !isVLoad(op.h))) {
+                    if (sv.kind == .reg_off and sv.root < 32 and (written & (@as(u32, 1) << @intCast(sv.root))) == 0 and inSymRange(mi.off) and (e.hw_mmu or !e.table or !isVLoad(op.h))) {
                         const eff = sv.off + mi.off;
                         if (inSymRange(eff)) {
                             const end_off = eff + @as(i64, mi.size) - 1;
                             const reg: u8 = @intCast(sv.root);
+                            const hoist_lim: i64 = if (e.hw_mmu) hw_max_span_hoist else max_span_hoist;
                             var matched: ?usize = null;
                             for (0..n_cand) |ci| {
                                 const c = &cands[ci];
                                 if (!c.is_const and c.reg == reg and (c.is_write == mi.is_write or (c.is_write and !mi.is_write))) {
                                     const lo = @min(c.min_off, eff);
                                     const hi = @max(c.max_off, end_off);
-                                    if (hi - lo <= max_span_hoist) {
+                                    if (hi - lo <= hoist_lim) {
                                         c.min_off = lo;
                                         c.max_off = hi;
                                         c.count += 1;
@@ -1257,7 +1310,7 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     }
     if (n_cand == 0) return;
 
-    // Emit preheader tlbChecks into l_hoist[base_slot .. n_hoist_slots)
+    // Emit preheader hwPermCheck / tlbChecks into l_hoist[base_slot .. n_hoist_slots)
     var slot = base_slot;
     var hoisted_mask: u64 = 0;
     for (0..n_cand) |ci| {
@@ -1265,7 +1318,15 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
         const c = &cands[ci];
         c.slot = @intCast(slot);
         const l_base = lHoist(e, @intCast(slot));
-        if (c.is_const) {
+        if (e.hw_mmu) {
+            if (c.is_const) {
+                e.hwPermCheckConst(0, b.pc, c.is_write, c.const_page << 12, 1);
+            } else {
+                vaImm(e, c.reg, @bitCast(c.min_off));
+                const span: u64 = @intCast(c.max_off - c.min_off);
+                e.hwPermCheckSpan(0, b.pc, c.is_write, span + 1);
+            }
+        } else if (c.is_const) {
             e.tlbCheckConst(0, b.pc, if (c.is_write) jc.tlb_w_off else jc.tlb_r_off, c.const_page << 12, 1);
         } else {
             vaImm(e, c.reg, @bitCast(c.min_off));
@@ -1569,7 +1630,7 @@ pub fn loopHead(e: *Emit, b: *const kwemu.Block) void {
         }
         e.set(cm.l_va);
         const tlb_off: u64 = if (g.is_write) jc.tlb_w_off else jc.tlb_r_off;
-        e.tlbProbe(tlb_off, g.span);
+        if (e.hw_mmu) e.hwPermProbe(g.is_write, g.span) else e.tlbProbe(tlb_off, g.span);
         e.hintUnlikely();
         e.open(W.@"if", W.void_t);
         if (e.rg != null) {
@@ -1613,18 +1674,39 @@ pub fn loopHead(e: *Emit, b: *const kwemu.Block) void {
             e.handBack(0, b.pc);
         }
         e.close();
-        e.tlbAddend(tlb_off);
-        if (!e.hasPtrs() and e.mem32) e.op(W.i64_ext_u);
-        e.set(lIvAdd(e, @intCast(gi)));
+        if (!e.hw_mmu) {
+            e.tlbAddend(tlb_off);
+            if (!e.hasPtrs() and e.mem32) e.op(W.i64_ext_u);
+            e.set(lIvAdd(e, @intCast(gi)));
+        }
         if (g.stride == 0) continue;
-        // Passes left in the page, this one included.
+        // Passes left in the verified page(s), this one included.
         const step: u64 = @abs(g.stride);
         if (g.stride > 0) {
-            e.k64(4096 - @as(u64, g.span));
-            e.get(cm.l_va);
-            e.k64(4095);
-            e.op(W.i64_and);
-            e.op(W.i64_sub);
+            if (e.hw_mmu) {
+                // If `(va & 4095) > 4096 - g.span`, hwPermProbe only succeeded
+                // because BOTH `vpn` and `vpn + 1` are mapped, so the window
+                // extends through `(vpn + 2) * 4096` without underflow.
+                const lim: u64 = 4096 - @as(u64, g.span);
+                e.get(cm.l_va);
+                e.k64(4095);
+                e.op(W.i64_and);
+                e.set(l_n);
+                e.k64(lim);
+                e.k64(lim + 4096);
+                e.get(l_n);
+                e.k64(lim);
+                e.op(W.i64_le_u);
+                e.op(W.select);
+                e.get(l_n);
+                e.op(W.i64_sub);
+            } else {
+                e.k64(4096 - @as(u64, g.span));
+                e.get(cm.l_va);
+                e.k64(4095);
+                e.op(W.i64_and);
+                e.op(W.i64_sub);
+            }
         } else {
             e.get(cm.l_va);
             e.k64(4095);
@@ -1774,7 +1856,7 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                                 }
                             }
                         }
-                    } else if (mi.base < 32 and (!e.table or !isVLoad(op.h))) {
+                    } else if (mi.base < 32 and (e.hw_mmu or !e.table or !isVLoad(op.h))) {
                         const sv = syms[mi.base];
                         if (sv.kind == .reg_off and sv.root < 32 and inSymRange(mi.off)) {
                             const eff = sv.off + mi.off;
@@ -1802,7 +1884,7 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                         }
                     }
                 }
-                if (!claimed_rg and mi.is_reg and mi.base < 32 and op.c < 32 and (!e.table or !isVLoad(op.h))) {
+                if (!claimed_rg and mi.is_reg and mi.base < 32 and op.c < 32 and (e.hw_mmu or !e.table or !isVLoad(op.h))) {
                     const sb = syms[mi.base];
                     const si = syms[op.c];
                     if (si.kind == .reg_off) {
@@ -1857,7 +1939,7 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                                 .const_addr = addr,
                             };
                             mem_count += 1;
-                        } else if (inSymRange(mi.off) and (!e.table or !isVLoad(op.h))) {
+                        } else if (inSymRange(mi.off) and (e.hw_mmu or !e.table or !isVLoad(op.h))) {
                             const eff = sv.off + mi.off;
                             if (inSymRange(eff)) {
                                 nodes[k] = .{
@@ -1930,12 +2012,14 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                 const hi = @max(c.max_off, end_off);
                 const span = hi - lo;
                 if (own and (lo != c.min_off or hi != c.max_off)) continue;
+                const seg_lim: i64 = if (e.hw_mmu) hw_max_span_seg else max_span_seg;
+                const xseg_lim: i64 = if (e.hw_mmu) hw_max_span_xseg else max_span_xseg;
                 if (nd.seg == c.seg) {
-                    if (span > max_span_seg) continue;
+                    if (span > seg_lim) continue;
                 } else {
                     const inside = (nd.eff_off >= c.min_off and end_off <= c.max_off);
                     if (!inside) {
-                        if (span > max_span_xseg) continue;
+                        if (span > xseg_lim) continue;
                         if (c.min_off >= 0 and lo < 0) continue;
                     }
                 }

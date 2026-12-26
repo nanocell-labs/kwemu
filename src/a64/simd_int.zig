@@ -14,7 +14,10 @@
 //! and handle amounts of the element width and more explicitly.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("common.zig");
+
+const has_dotprod = builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .dotprod);
 
 pub fn Sgn(comptime T: type) type {
     return std.meta.Int(.signed, @bitSizeOf(T));
@@ -255,8 +258,100 @@ pub fn op2(comptime T: type, op: Op2, a: T, b: T, d: T, qc: *bool) T {
     };
 }
 
+/// Keep only the low `nl` lanes of `raw`, zeroing the rest.
+pub inline fn maskLanes(comptime T: type, raw: u128, nl: usize) u128 {
+    const L = 16 / @sizeOf(T);
+    if (nl == L) return raw;
+    if (L > 2 and nl == L / 2) return raw & std.math.maxInt(u64);
+    return @as(T, @truncate(raw));
+}
+
+inline fn vecMask(comptime T: type, pred: @Vector(16 / @sizeOf(T), bool)) @Vector(16 / @sizeOf(T), T) {
+    const L = 16 / @sizeOf(T);
+    const V = @Vector(L, T);
+    return @select(T, pred, @as(V, @splat(std.math.maxInt(T))), @as(V, @splat(0)));
+}
+
 /// op2 over the low `nl` lanes of n, m (and d); the other lanes are zero.
 pub fn map2(comptime T: type, op: Op2, n: u128, m: u128, d: u128, nl: usize, qc: *bool) u128 {
+    const L = 16 / @sizeOf(T);
+    const V = @Vector(L, T);
+    const VS = @Vector(L, Sgn(T));
+    const va: V = @bitCast(n);
+    const vb: V = @bitCast(m);
+    const vd: V = @bitCast(d);
+    const res: ?V = switch (op) {
+        .add => va +% vb,
+        .sub => va -% vb,
+        .mul => va *% vb,
+        .mla => vd +% (va *% vb),
+        .mls => vd -% (va *% vb),
+        .umax => @max(va, vb),
+        .umin => @min(va, vb),
+        .smax => @bitCast(@max(@as(VS, @bitCast(va)), @as(VS, @bitCast(vb)))),
+        .smin => @bitCast(@min(@as(VS, @bitCast(va)), @as(VS, @bitCast(vb)))),
+        .cmeq => vecMask(T, va == vb),
+        .cmhi => vecMask(T, va > vb),
+        .cmhs => vecMask(T, va >= vb),
+        .cmgt => vecMask(T, @as(VS, @bitCast(va)) > @as(VS, @bitCast(vb))),
+        .cmge => vecMask(T, @as(VS, @bitCast(va)) >= @as(VS, @bitCast(vb))),
+        .cmtst => vecMask(T, (va & vb) != @as(V, @splat(0))),
+        .uabd => @max(va, vb) -% @min(va, vb),
+        .uaba => vd +% (@max(va, vb) -% @min(va, vb)),
+        .sabd => blk: {
+            const sa: VS = @bitCast(va);
+            const sb: VS = @bitCast(vb);
+            break :blk @bitCast(@max(sa, sb) -% @min(sa, sb));
+        },
+        .saba => blk: {
+            const sa: VS = @bitCast(va);
+            const sb: VS = @bitCast(vb);
+            break :blk vd +% @as(V, @bitCast(@max(sa, sb) -% @min(sa, sb)));
+        },
+        .uhadd => (va & vb) +% ((va ^ vb) >> @splat(1)),
+        .urhadd => (va | vb) -% ((va ^ vb) >> @splat(1)),
+        .shadd => blk: {
+            const sa: VS = @bitCast(va);
+            const sb: VS = @bitCast(vb);
+            break :blk @bitCast((sa & sb) +% ((sa ^ sb) >> @splat(1)));
+        },
+        .srhadd => blk: {
+            const sa: VS = @bitCast(va);
+            const sb: VS = @bitCast(vb);
+            break :blk @bitCast((sa | sb) -% ((sa ^ sb) >> @splat(1)));
+        },
+        .uqadd => {
+            const sat = maskLanes(T, @bitCast(va +| vb), nl);
+            const wrap = maskLanes(T, @bitCast(va +% vb), nl);
+            if (sat != wrap) qc.* = true;
+            return sat;
+        },
+        .uqsub => {
+            const sat = maskLanes(T, @bitCast(va -| vb), nl);
+            const wrap = maskLanes(T, @bitCast(va -% vb), nl);
+            if (sat != wrap) qc.* = true;
+            return sat;
+        },
+        .sqadd => {
+            const sa: VS = @bitCast(va);
+            const sb: VS = @bitCast(vb);
+            const sat = maskLanes(T, @bitCast(sa +| sb), nl);
+            const wrap = maskLanes(T, @bitCast(sa +% sb), nl);
+            if (sat != wrap) qc.* = true;
+            return sat;
+        },
+        .sqsub => {
+            const sa: VS = @bitCast(va);
+            const sb: VS = @bitCast(vb);
+            const sat = maskLanes(T, @bitCast(sa -| sb), nl);
+            const wrap = maskLanes(T, @bitCast(sa -% sb), nl);
+            if (sat != wrap) qc.* = true;
+            return sat;
+        },
+        else => null,
+    };
+    if (res) |rv| return maskLanes(T, @bitCast(rv), nl);
+
     const a = c.lanes(T, n);
     const b = c.lanes(T, m);
     const acc = c.lanes(T, d);
@@ -276,31 +371,62 @@ pub inline fn vlanes(q: bool, size: u2) usize {
 }
 /// Element `i` (of 8 << size bits) of v in every lane (by-element operands).
 pub fn bcast(v: u128, size: u2, i: usize) u128 {
-    const x: u64 = switch (size) {
-        0 => c.lane(u8, v, i),
-        1 => c.lane(u16, v, i),
-        2 => c.lane(u32, v, i),
+    const r: u64 = switch (size) {
+        0 => @as(u64, c.lane(u8, v, i)) * 0x0101_0101_0101_0101,
+        1 => @as(u64, c.lane(u16, v, i)) * 0x0001_0001_0001_0001,
+        2 => @as(u64, c.lane(u32, v, i)) * 0x0000_0001_0000_0001,
         3 => c.lane(u64, v, i),
     };
-    const r = c.replicate(x, @as(u7, 8) << size);
     return c.v128(r, r);
 }
 /// SDOT, UDOT (FEAT_DotProd): each 32-bit lane of d plus the four products
 /// of the bytes of n and m in that lane (signed x signed or unsigned x
 /// unsigned), wrapping; `nl` lanes (2 or 4), the others zero.
 pub fn dot(n: u128, m: u128, d: u128, signed: bool, nl: usize) u128 {
+    if (comptime has_dotprod) {
+        var acc_v: @Vector(4, u32) = @bitCast(d);
+        const vn: @Vector(16, u8) = @bitCast(n);
+        const vm: @Vector(16, u8) = @bitCast(m);
+        if (signed) {
+            asm ("sdot %[r].4s, %[a].16b, %[b].16b"
+                : [r] "+w" (acc_v),
+                : [a] "w" (vn),
+                  [b] "w" (vm),
+            );
+        } else {
+            asm ("udot %[r].4s, %[a].16b, %[b].16b"
+                : [r] "+w" (acc_v),
+                : [a] "w" (vn),
+                  [b] "w" (vm),
+            );
+        }
+        const raw: u128 = @bitCast(acc_v);
+        return if (nl == 4) raw else raw & std.math.maxInt(u64);
+    }
     const a = c.lanes(u8, n);
     const b = c.lanes(u8, m);
     const acc = c.lanes(u32, d);
-    var r: [4]u32 = @splat(0);
-    for (0..nl) |i| {
-        var sum: i32 = 0;
-        for (0..4) |j| {
-            const x: i32 = if (signed) @as(i8, @bitCast(a[4 * i + j])) else a[4 * i + j];
-            const y: i32 = if (signed) @as(i8, @bitCast(b[4 * i + j])) else b[4 * i + j];
-            sum += x * y; // at most 4 * 255 * 255: no overflow
+    var r: [4]u32 = .{ 0, 0, 0, 0 };
+    if (signed) {
+        for (0..nl) |i| {
+            const base = 4 * i;
+            const sum: i32 =
+                @as(i32, @as(i8, @bitCast(a[base]))) * @as(i32, @as(i8, @bitCast(b[base]))) +
+                @as(i32, @as(i8, @bitCast(a[base + 1]))) * @as(i32, @as(i8, @bitCast(b[base + 1]))) +
+                @as(i32, @as(i8, @bitCast(a[base + 2]))) * @as(i32, @as(i8, @bitCast(b[base + 2]))) +
+                @as(i32, @as(i8, @bitCast(a[base + 3]))) * @as(i32, @as(i8, @bitCast(b[base + 3])));
+            r[i] = acc[i] +% @as(u32, @bitCast(sum));
         }
-        r[i] = acc[i] +% @as(u32, @bitCast(sum));
+    } else {
+        for (0..nl) |i| {
+            const base = 4 * i;
+            const sum: u32 =
+                @as(u32, a[base]) * @as(u32, b[base]) +
+                @as(u32, a[base + 1]) * @as(u32, b[base + 1]) +
+                @as(u32, a[base + 2]) * @as(u32, b[base + 2]) +
+                @as(u32, a[base + 3]) * @as(u32, b[base + 3]);
+            r[i] = acc[i] +% sum;
+        }
     }
     return c.fromLanes(u32, r);
 }

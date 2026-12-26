@@ -68,8 +68,15 @@
 //! Not here: FRINT32/64, BF16, FEAT_RPRES.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("common.zig");
 const fpu = c.fpu;
+
+pub const has_hw_fma = switch (builtin.cpu.arch) {
+    .aarch64 => std.Target.aarch64.featureSetHas(builtin.cpu.features, .fp_armv8),
+    .x86_64 => std.Target.x86.featureSetHas(builtin.cpu.features, .fma),
+    else => false,
+};
 
 pub const IOC = c.FPSR_IOC;
 pub const DZC = c.FPSR_DZC;
@@ -196,12 +203,29 @@ inline fn fzOut(comptime B: type, fpcr: u32) bool {
 /// halves). FP to FP conversions (FPUnpackCV) do not flush halves and do not
 /// call this for them.
 inline fn flushIn(comptime B: type, x: B, fpcr: u32, fl: *u32) B {
-    if (!fzOut(B, fpcr)) return x;
+    if (!fzOut(B, fpcr)) {
+        @branchHint(.likely);
+        return x;
+    }
     if (x & (P(B).inf) == 0 and x & P(B).mmask != 0) {
         if (B != u16) fl.* |= IDC;
         return x & P(B).sign;
     }
     return x;
+}
+
+/// True iff `rb` is a normal finite float with biased exponent in `[2, emaxf-2]`:
+/// guaranteed non-NaN, non-Inf, non-zero, non-subnormal, non-tiny-before-rounding,
+/// and non-overflowing in RNE.
+pub inline fn isSafeNormal(comptime B: type, rb: B) bool {
+    const p = P(B);
+    return ((rb & p.inf) -% (@as(B, 2) << p.mb)) < (@as(B, p.emaxf - 3) << p.mb);
+}
+
+/// True iff FPCR selects default round-to-nearest-even without flush-to-zero.
+pub inline fn isDefaultRne(comptime B: type, fpcr: u32) bool {
+    const fz_bit: u32 = if (B == u16) c.FPCR_FZ16 else c.FPCR_FZ;
+    return fpcr & (fz_bit | (3 << c.FPCR_RMODE_SHIFT)) == 0;
 }
 
 // ---- NaN handling --------------------------------------------------------------
@@ -215,7 +239,10 @@ pub fn processNaN(comptime B: type, a: B, fpcr: u32, fl: *u32) B {
 /// FPProcessNaNs: the NaN result of a two-operand operation, or null when
 /// neither operand is a NaN.
 fn nans2(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) ?B {
-    if (!isNaN(B, a) and !isNaN(B, b)) return null;
+    if (!isNaN(B, a) and !isNaN(B, b)) {
+        @branchHint(.likely);
+        return null;
+    }
     if (isSnan(B, a)) return processNaN(B, a, fpcr, fl);
     if (isSnan(B, b)) return processNaN(B, b, fpcr, fl);
     if (isNaN(B, a)) return processNaN(B, a, fpcr, fl);
@@ -285,6 +312,22 @@ pub fn add(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) B {
     if (nans2(B, x, y, fpcr, fl)) |n| return n;
     return arith(B, .add, x, y, 0, fpcr, fl);
 }
+/// Fast FPAdd when `ixc_known` (FPSR.IXC is already set): in default RNE+no-FZ,
+/// a normal result in `[2, emaxf-2]` can only raise IXC, skipping TwoSum.
+pub inline fn addFast(comptime B: type, a: B, b: B, fpcr: u32, ixc_known: bool, fl: *u32) B {
+    if (comptime B != u16) {
+        if (ixc_known and isDefaultRne(B, fpcr)) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            const rb: B = @bitCast(@as(H, @bitCast(a)) + @as(H, @bitCast(b)));
+            if (isSafeNormal(B, rb)) {
+                @branchHint(.likely);
+                return rb;
+            }
+        }
+    }
+    return add(B, a, b, fpcr, fl);
+}
 /// FPSub (NaN operands propagate with their own sign).
 pub fn sub(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) B {
     const x = flushIn(B, a, fpcr, fl);
@@ -292,12 +335,40 @@ pub fn sub(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) B {
     if (nans2(B, x, y, fpcr, fl)) |n| return n;
     return arith(B, .sub, x, y, 0, fpcr, fl);
 }
+pub inline fn subFast(comptime B: type, a: B, b: B, fpcr: u32, ixc_known: bool, fl: *u32) B {
+    if (comptime B != u16) {
+        if (ixc_known and isDefaultRne(B, fpcr)) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            const rb: B = @bitCast(@as(H, @bitCast(a)) - @as(H, @bitCast(b)));
+            if (isSafeNormal(B, rb)) {
+                @branchHint(.likely);
+                return rb;
+            }
+        }
+    }
+    return sub(B, a, b, fpcr, fl);
+}
 /// FPMul. FNMUL is `neg(mul(a, b))`.
 pub fn mul(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) B {
     const x = flushIn(B, a, fpcr, fl);
     const y = flushIn(B, b, fpcr, fl);
     if (nans2(B, x, y, fpcr, fl)) |n| return n;
     return arith(B, .mul, x, y, 0, fpcr, fl);
+}
+pub inline fn mulFast(comptime B: type, a: B, b: B, fpcr: u32, ixc_known: bool, fl: *u32) B {
+    if (comptime B != u16) {
+        if (ixc_known and isDefaultRne(B, fpcr)) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            const rb: B = @bitCast(@as(H, @bitCast(a)) * @as(H, @bitCast(b)));
+            if (isSafeNormal(B, rb)) {
+                @branchHint(.likely);
+                return rb;
+            }
+        }
+    }
+    return mul(B, a, b, fpcr, fl);
 }
 /// FPMulX (FMULX): like FPMul, but Inf * 0 is 2.0 with the product's sign
 /// (no IOC).
@@ -316,12 +387,27 @@ pub fn div(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) B {
     if (nans2(B, x, y, fpcr, fl)) |n| return n;
     return arith(B, .div, x, y, 0, fpcr, fl);
 }
+pub inline fn divFast(comptime B: type, a: B, b: B, fpcr: u32, ixc_known: bool, fl: *u32) B {
+    if (comptime B != u16) {
+        if (ixc_known and isDefaultRne(B, fpcr)) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            const rb: B = @bitCast(@as(H, @bitCast(a)) / @as(H, @bitCast(b)));
+            if (isSafeNormal(B, rb)) {
+                @branchHint(.likely);
+                return rb;
+            }
+        }
+    }
+    return div(B, a, b, fpcr, fl);
+}
 /// FPMulAdd: addend + op1 * op2 with a single rounding.
 pub fn mulAdd(comptime B: type, addend: B, op1: B, op2: B, fpcr: u32, fl: *u32) B {
     const a = flushIn(B, addend, fpcr, fl);
     const x = flushIn(B, op1, fpcr, fl);
     const y = flushIn(B, op2, fpcr, fl);
     if (isNaN(B, a) or isNaN(B, x) or isNaN(B, y)) {
+        @branchHint(.unlikely);
         const inf_zero = (isInf(B, x) and isZero(B, y)) or (isZero(B, x) and isInf(B, y));
         if (isQnan(B, a) and inf_zero) {
             fl.* |= IOC;
@@ -331,14 +417,42 @@ pub fn mulAdd(comptime B: type, addend: B, op1: B, op2: B, fpcr: u32, fl: *u32) 
     }
     return arith(B, .fma, x, y, a, fpcr, fl);
 }
+/// Fast FPMulAdd on hosts with hardware FMA when `ixc_known`.
+pub inline fn mulAddFast(comptime B: type, addend: B, op1: B, op2: B, fpcr: u32, ixc_known: bool, fl: *u32) B {
+    if (comptime has_hw_fma and B != u16) {
+        if (ixc_known and isDefaultRne(B, fpcr)) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            const rb: B = @bitCast(@mulAdd(H, @as(H, @bitCast(op1)), @as(H, @bitCast(op2)), @as(H, @bitCast(addend))));
+            if (isSafeNormal(B, rb)) {
+                @branchHint(.likely);
+                return rb;
+            }
+        }
+    }
+    return mulAdd(B, addend, op1, op2, fpcr, fl);
+}
 /// FPSqrt (the result is never tiny).
 pub fn sqrt(comptime B: type, a: B, fpcr: u32, fl: *u32) B {
     const x = flushIn(B, a, fpcr, fl);
-    if (isNaN(B, x)) return processNaN(B, x, fpcr, fl);
+    if (isNaN(B, x)) {
+        @branchHint(.unlikely);
+        return processNaN(B, x, fpcr, fl);
+    }
     var f: u32 = 0;
     const r = fpu.Fmt(B).sqrt(x, fpuMode(fpcrRounding(fpcr)), &f);
     fl.* |= c.fpsrBits(f);
     return r;
+}
+pub inline fn sqrtFast(comptime B: type, a: B, fpcr: u32, ixc_known: bool, fl: *u32) B {
+    if (comptime B != u16) {
+        if (ixc_known and isDefaultRne(B, fpcr) and a < P(B).inf) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            return @bitCast(@sqrt(@as(H, @bitCast(a))));
+        }
+    }
+    return sqrt(B, a, fpcr, fl);
 }
 
 // ---- min / max -----------------------------------------------------------------
@@ -358,6 +472,20 @@ inline fn ordKey(x: u16) i32 {
 
 /// FPMax: NaNs propagate; of two zeros +0 wins.
 pub fn max(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) B {
+    if (comptime B != u16) {
+        if (!fzOut(B, fpcr)) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            const x: H = @bitCast(a);
+            const y: H = @bitCast(b);
+            if (x > y) return a;
+            if (y > x) return b;
+            if (x == y) return a & b else {
+                @branchHint(.unlikely);
+                return nans2(B, a, b, fpcr, fl).?;
+            }
+        }
+    }
     const x = flushIn(B, a, fpcr, fl);
     const y = flushIn(B, b, fpcr, fl);
     if (nans2(B, x, y, fpcr, fl)) |n| return n;
@@ -367,6 +495,20 @@ pub fn max(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) B {
 }
 /// FPMin: NaNs propagate; of two zeros -0 wins.
 pub fn min(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) B {
+    if (comptime B != u16) {
+        if (!fzOut(B, fpcr)) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            const x: H = @bitCast(a);
+            const y: H = @bitCast(b);
+            if (y > x) return a;
+            if (x > y) return b;
+            if (x == y) return a | b else {
+                @branchHint(.unlikely);
+                return nans2(B, a, b, fpcr, fl).?;
+            }
+        }
+    }
     const x = flushIn(B, a, fpcr, fl);
     const y = flushIn(B, b, fpcr, fl);
     if (nans2(B, x, y, fpcr, fl)) |n| return n;
@@ -377,6 +519,17 @@ pub fn min(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) B {
 /// FPMaxNum (IEEE maxNum): a single quiet NaN loses to a number;
 /// signalling NaNs propagate.
 pub fn maxNum(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) B {
+    if (comptime B != u16) {
+        if (!fzOut(B, fpcr)) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            const x: H = @bitCast(a);
+            const y: H = @bitCast(b);
+            if (x > y) return a;
+            if (y > x) return b;
+            if (x == y) return a & b;
+        }
+    }
     var x = a;
     var y = b;
     if (isQnan(B, x) and !isQnan(B, y)) x = P(B).sign | P(B).inf else if (!isQnan(B, x) and isQnan(B, y)) y = P(B).sign | P(B).inf;
@@ -384,6 +537,17 @@ pub fn maxNum(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) B {
 }
 /// FPMinNum (IEEE minNum).
 pub fn minNum(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) B {
+    if (comptime B != u16) {
+        if (!fzOut(B, fpcr)) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            const x: H = @bitCast(a);
+            const y: H = @bitCast(b);
+            if (y > x) return a;
+            if (x > y) return b;
+            if (x == y) return a | b;
+        }
+    }
     var x = a;
     var y = b;
     if (isQnan(B, x) and !isQnan(B, y)) x = P(B).inf else if (!isQnan(B, x) and isQnan(B, y)) y = P(B).inf;
@@ -396,9 +560,25 @@ pub fn minNum(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) B {
 /// greater, 0011 unordered. IOC for a signalling NaN, or for any NaN when
 /// `signal` (FCMPE).
 pub fn compare(comptime B: type, a: B, b: B, signal: bool, fpcr: u32, fl: *u32) u32 {
+    if (comptime B != u16) {
+        if (!fzOut(B, fpcr)) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            const x: H = @bitCast(a);
+            const y: H = @bitCast(b);
+            if (x < y) return c.N;
+            if (x > y) return c.C;
+            if (x == y) return c.Z | c.C else {
+                @branchHint(.unlikely);
+                if (signal or isSnan(B, a) or isSnan(B, b)) fl.* |= IOC;
+                return c.C | c.V;
+            }
+        }
+    }
     const x = flushIn(B, a, fpcr, fl);
     const y = flushIn(B, b, fpcr, fl);
     if (isNaN(B, x) or isNaN(B, y)) {
+        @branchHint(.unlikely);
         if (signal or isSnan(B, x) or isSnan(B, y)) fl.* |= IOC;
         return c.C | c.V;
     }
@@ -408,6 +588,20 @@ pub fn compare(comptime B: type, a: B, b: B, signal: bool, fpcr: u32, fl: *u32) 
 }
 /// FPCompareEQ: quiet (IOC only for a signalling NaN).
 pub fn cmpEq(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) bool {
+    if (comptime B != u16) {
+        if (!fzOut(B, fpcr)) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            const x: H = @bitCast(a);
+            const y: H = @bitCast(b);
+            if (x == y) return true;
+            if (x < y or x > y) return false else {
+                @branchHint(.unlikely);
+                if (isSnan(B, a) or isSnan(B, b)) fl.* |= IOC;
+                return false;
+            }
+        }
+    }
     const x = flushIn(B, a, fpcr, fl);
     const y = flushIn(B, b, fpcr, fl);
     if (isNaN(B, x) or isNaN(B, y)) {
@@ -418,6 +612,20 @@ pub fn cmpEq(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) bool {
 }
 /// FPCompareGE: signalling (IOC for any NaN).
 pub fn cmpGe(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) bool {
+    if (comptime B != u16) {
+        if (!fzOut(B, fpcr)) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            const x: H = @bitCast(a);
+            const y: H = @bitCast(b);
+            if (x >= y) return true;
+            if (x < y) return false else {
+                @branchHint(.unlikely);
+                fl.* |= IOC;
+                return false;
+            }
+        }
+    }
     const x = flushIn(B, a, fpcr, fl);
     const y = flushIn(B, b, fpcr, fl);
     if (isNaN(B, x) or isNaN(B, y)) {
@@ -428,6 +636,20 @@ pub fn cmpGe(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) bool {
 }
 /// FPCompareGT: signalling (IOC for any NaN).
 pub fn cmpGt(comptime B: type, a: B, b: B, fpcr: u32, fl: *u32) bool {
+    if (comptime B != u16) {
+        if (!fzOut(B, fpcr)) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            const x: H = @bitCast(a);
+            const y: H = @bitCast(b);
+            if (x > y) return true;
+            if (x <= y) return false else {
+                @branchHint(.unlikely);
+                fl.* |= IOC;
+                return false;
+            }
+        }
+    }
     const x = flushIn(B, a, fpcr, fl);
     const y = flushIn(B, b, fpcr, fl);
     if (isNaN(B, x) or isNaN(B, y)) {
@@ -697,6 +919,14 @@ fn convertNaN(comptime To: type, comptime From: type, a: From) To {
 /// use the alternative format under FPCR.AHP and are never flushed.
 pub fn convert(comptime To: type, comptime From: type, a: From, rnd: Rounding, fpcr: u32, fl: *u32) To {
     comptime std.debug.assert(To != From);
+    // Widening f32 -> f64 is always exact (no flags, independent of rounding mode)
+    // for all non-NaN inputs when FPCR.FZ is clear.
+    if (comptime To == u64 and From == u32) {
+        if (fpcr & c.FPCR_FZ == 0 and !isNaN(u32, a)) {
+            @branchHint(.likely);
+            return @bitCast(@as(f64, @as(f32, @bitCast(a))));
+        }
+    }
     const ahp = fpcr & c.FPCR_AHP != 0;
     const from_ahp = From == u16 and ahp;
     const to_ahp = To == u16 and ahp;
@@ -720,6 +950,65 @@ pub fn convert(comptime To: type, comptime From: type, a: From, rnd: Rounding, f
     const u = unpack(From, x);
     const flush = To != u16 and fpcr & c.FPCR_FZ != 0;
     return roundArm(To, u.s, u.e, u.m, rnd, flush, to_ahp, fl);
+}
+
+/// Fast f64 -> f32 conversion when `ixc_known` and default RNE+no-FZ.
+pub inline fn convertFast(comptime To: type, comptime From: type, a: From, rnd: Rounding, fpcr: u32, ixc_known: bool, fl: *u32) To {
+    if (comptime To == u32 and From == u64) {
+        if (ixc_known and rnd == .tieeven and isDefaultRne(u32, fpcr)) {
+            @branchHint(.likely);
+            const rb: u32 = @bitCast(@as(f32, @floatCast(@as(f64, @bitCast(a)))));
+            if (isSafeNormal(u32, rb)) {
+                @branchHint(.likely);
+                return rb;
+            }
+        }
+    }
+    return convert(To, From, a, rnd, fpcr, fl);
+}
+
+/// Fast FPToFixed for integer conversions (`fbits == 0`, `rnd == .zero`) when `ixc_known`.
+pub inline fn toFixedFast(comptime B: type, a: B, fbits: u32, unsigned: bool, n: u7, rnd: Rounding, fpcr: u32, ixc_known: bool, fl: *u32) u64 {
+    if (comptime B != u16) {
+        if (ixc_known and fbits == 0 and rnd == .zero and (fpcr & c.FPCR_FZ) == 0) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            const v: H = @bitCast(a);
+            if (n == 32) {
+                if (unsigned) {
+                    if (v >= 0.0 and v < 4294967296.0) return @as(u32, @intFromFloat(v));
+                } else {
+                    if (v >= -2147483648.0 and v < 2147483648.0) return @as(u32, @bitCast(@as(i32, @intFromFloat(v))));
+                }
+            } else if (n == 64) {
+                if (unsigned) {
+                    if (v >= 0.0 and v < 18446744073709551616.0) return @as(u64, @intFromFloat(v));
+                } else {
+                    if (v >= -9223372036854775808.0 and v < 9223372036854775808.0) return @bitCast(@as(i64, @intFromFloat(v)));
+                }
+            }
+        }
+    }
+    return toFixed(B, a, fbits, unsigned, n, rnd, fpcr, fl);
+}
+
+/// Fast FixedToFP for integer conversions (`fbits == 0`) when `ixc_known` and RNE.
+pub inline fn fromFixedFast(comptime B: type, v: u64, n: u7, fbits: u32, unsigned: bool, rnd: Rounding, fpcr: u32, ixc_known: bool, fl: *u32) B {
+    if (comptime B != u16) {
+        if (ixc_known and fbits == 0 and rnd == .tieeven) {
+            @branchHint(.likely);
+            const H = fpu.Fmt(B).H;
+            if (n == 32) {
+                const w: u32 = @truncate(v);
+                const f: H = if (unsigned) @floatFromInt(w) else @floatFromInt(@as(i32, @bitCast(w)));
+                return @bitCast(f);
+            } else if (n == 64) {
+                const f: H = if (unsigned) @floatFromInt(v) else @floatFromInt(@as(i64, @bitCast(v)));
+                return @bitCast(f);
+            }
+        }
+    }
+    return fromFixed(B, v, n, fbits, unsigned, rnd, fpcr, fl);
 }
 
 /// FPToFixed: `a` * 2^fbits (fbits 0..64) rounded with `rnd` (not .odd) to

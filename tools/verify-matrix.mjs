@@ -51,11 +51,14 @@ function parseCli(argv) {
     if (a === "--manifest") {
       const list = argv[++i].split(",").map((s) => resolve(s.trim())).filter(Boolean);
       opts.manifests = [...(opts.manifests ?? []), ...list];
-    } else if (a === "--wasmtime-flags") opts.wasmtimeFlags.push(...argv[++i].split(/\s+/).filter(Boolean)); else if (a === "--backends") opts.backends = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
+    } else if (a === "--wasmtime-flags") opts.wasmtimeFlags.push(...argv[++i].split(/\s+/).filter(Boolean));
+    else if (a === "--hw-mmu") opts.wasmtimeFlags.push("--hw-mmu");
+    else if (a === "--no-hw-mmu") opts.wasmtimeFlags.push("--no-hw-mmu");
+    else if (a === "--backends") opts.backends = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
     else if (a === "--filter") opts.filter = argv[++i];
     else if (a === "--parallel") opts.parallel = Math.max(1, Number(argv[++i]));
-    else if (a === "--json") opts.json = resolve(argv[++i]);
-    else if (a === "--md") opts.md = resolve(argv[++i]);
+    else if (a === "--json" || a === "--out-json") opts.json = resolve(argv[++i]);
+    else if (a === "--md" || a === "--out-md") opts.md = resolve(argv[++i]);
     else if (a === "--include-core") opts.includeCore = true;
     else if (a === "--no-core") opts.includeCore = false;
     else if (a === "--no-e2e") opts.includeE2e = false;
@@ -75,7 +78,7 @@ function parseCli(argv) {
     else if (a === "--timeout") opts.timeoutMs = Math.max(1000, Number(argv[++i]));
     else if (a === "--help" || a === "-h") {
       console.log(
-        "usage: node tools/verify-matrix.mjs [--backends list] [--filter regex] [--parallel N] [--json out.json] [--md out.md] [--corpus-only|--e2e-only|--core-only] [--no-core] [--no-e2e] [--manifest path[,path2]]",
+        "usage: node tools/verify-matrix.mjs [--backends list] [--filter regex] [--parallel N] [--json|--out-json out.json] [--md|--out-md out.md] [--hw-mmu|--no-hw-mmu] [--wasmtime-flags \"...\"] [--corpus-only|--e2e-only|--core-only] [--no-core] [--no-e2e] [--manifest path[,path2]]",
       );
       process.exit(0);
     } else {
@@ -172,6 +175,9 @@ function renderMarkdown(report) {
   lines.push(`- **Timestamp**: ${report.metadata.timestamp}`);
   lines.push(`- **CPU**: ${report.metadata.cpu_brand} (${report.metadata.arch})`);
   lines.push(`- **Cases**: ${report.summary.cases} | **Backends**: ${report.backends.join(", ")}`);
+  if (report.wasmtime_flags?.length) {
+    lines.push(`- **Wasmtime flags**: \`${report.wasmtime_flags.join(" ")}\``);
+  }
   lines.push(`- **Result**: ${report.summary.passed}/${report.summary.total_checks} checks PASSED (${report.summary.failed} failed)`);
   lines.push("");
 
@@ -230,8 +236,9 @@ async function main() {
   let failedChecks = 0;
 
   try {
+    const flagSuffix = opts.wasmtimeFlags.length ? ` flags=[${opts.wasmtimeFlags.join(" ")}]` : "";
     console.log(
-      `verify-matrix: ${cases.length} cases x ${backends.length} backends [${backends.join(", ")}] (parallel=${opts.parallel})`,
+      `verify-matrix: ${cases.length} cases x ${backends.length} backends [${backends.join(", ")}] (parallel=${opts.parallel})${flagSuffix}`,
     );
 
     const caseResults = await runPool(cases, opts.parallel, async (tc) => {
@@ -243,6 +250,7 @@ async function main() {
         args: tc.args,
         expected_status: tc.expected_status,
         reference_instret: null,
+        reference_hw_mmu_instret: null,
         reference_stdout_sha256: null,
         results: {},
       };
@@ -293,7 +301,25 @@ async function main() {
               `stdout_sha256=${rec.stdout_sha256.slice(0, 12)} != native ${perCase.reference_stdout_sha256.slice(0, 12)}`,
             );
           }
-          if (
+          if (rec.hw_mmu) {
+            if (!rec.instret) {
+              reasons.push("hw_mmu instret=0");
+            } else if (perCase.reference_hw_mmu_instret === null) {
+              perCase.reference_hw_mmu_instret = rec.instret;
+              if (
+                perCase.reference_instret &&
+                Math.abs(rec.instret - perCase.reference_instret) / perCase.reference_instret > 0.01
+              ) {
+                reasons.push(
+                  `hw_mmu instret=${rec.instret} diverged >1% from native ${perCase.reference_instret}`,
+                );
+              }
+            } else if (rec.instret !== perCase.reference_hw_mmu_instret) {
+              reasons.push(
+                `instret=${rec.instret} != hw_mmu ref ${perCase.reference_hw_mmu_instret}`,
+              );
+            }
+          } else if (
             perCase.reference_instret !== null &&
             rec.instret !== perCase.reference_instret
           ) {
@@ -315,6 +341,8 @@ async function main() {
           exit_status: rec.exit_status,
           instret: rec.instret,
           stdout_sha256: rec.stdout_sha256,
+          caps: rec.caps,
+          hw_mmu: rec.hw_mmu,
           guest_mips: rec.guest_mips,
           exec_ms: rec.exec_ms,
           compile_ms: rec.compile_ms,
@@ -347,6 +375,7 @@ async function main() {
         wasmtimeBin: DEFAULT_PATHS.wasmtimeBin,
       }),
       backends,
+      wasmtime_flags: opts.wasmtimeFlags,
       summary: {
         cases: cases.length,
         total_checks: totalChecks,

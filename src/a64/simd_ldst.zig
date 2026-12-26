@@ -58,6 +58,20 @@ fn multiple(s: c.St, inst: u32) c.Error!c.Exit {
     const n = c.rn(inst);
     const t = c.rd(inst);
     const base = c.xsp(s, n);
+    // Fast path for single-register LD1 / ST1 (the common vld1/vst1 case).
+    if (nregs == 1) {
+        @branchHint(.likely);
+        if (c.bit(inst, 22)) {
+            const v: u128 = if (q) try c.load128(s, base) else try c.load(s, u64, base);
+            if (post) c.setXsp(s, n, postBase(s, inst, base, if (q) 16 else 8));
+            c.setVq(s, t, v);
+        } else {
+            const v = c.vq(s, t);
+            if (q) try c.store128(s, base, v) else try c.store(s, u64, base, @truncate(v));
+            if (post) c.setXsp(s, n, postBase(s, inst, base, if (q) 16 else 8));
+        }
+        return .next;
+    }
     // memory as 64-bit words (no aggregate copies of buf: on wasm those
     // become memory.copy)
     var buf: [8]u64 = undefined;

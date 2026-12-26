@@ -34,12 +34,12 @@ const Op2 = si.Op2;
 pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
     if (c.bit(inst, 28)) return scalar(s, inst);
     if (inst & 0x9f20_0400 == 0x0e20_0400) return threeSame(s, inst, false);
+    if (inst & 0x9f20_8400 == 0x0e00_8400) return threeSameExtra(s, inst);
+    if (inst & 0x9f80_0400 == 0x0f00_0400) return shift.shiftImm(s, inst, false); // immh != 0 (else modified immediate)
     if (inst & 0x9f3e_0c00 == 0x0e30_0800) return acrossLanes(s, inst);
     if (inst & 0x9f3e_0c00 == 0x0e20_0800) return twoRegMisc(s, inst);
     if (inst & 0x9f20_0c00 == 0x0e20_0000) return long.threeDiff(s, inst, false);
-    if (inst & 0x9f80_0400 == 0x0f00_0400) return shift.shiftImm(s, inst, false); // immh != 0 (else modified immediate)
     if (inst & 0x9f00_0400 == 0x0f00_0000) return long.indexed(s, inst, false);
-    if (inst & 0x9f20_8400 == 0x0e00_8400) return threeSameExtra(s, inst);
     if (inst & 0x9f60_c400 == 0x0e40_0400) return fp.threeSameHalf(s, inst, false);
     if (inst & 0x9f7e_0c00 == 0x0e78_0800) return fp.twoRegMiscHalf(s, inst, false);
     return c.ill(s, inst);
@@ -186,28 +186,50 @@ fn acrossLanes(s: c.St, inst: u32) c.Exit {
 }
 
 fn reduce(comptime T: type, q: bool, unsigned: bool, op: anytype, v: u128) T {
+    const L = 16 / @sizeOf(T);
     const S = si.Sgn(T);
-    const a = c.lanes(T, v);
-    const n = if (q) a.len else a.len / 2;
-    var r: T = a[0];
-    for (a[1..n]) |x| {
-        r = switch (op) {
-            .add => r +% x,
-            .max => if (unsigned) @max(r, x) else @bitCast(@max(@as(S, @bitCast(r)), @as(S, @bitCast(x)))),
-            .min => if (unsigned) @min(r, x) else @bitCast(@min(@as(S, @bitCast(r)), @as(S, @bitCast(x)))),
+    if (q) {
+        const vu: @Vector(L, T) = @bitCast(v);
+        const vs: @Vector(L, S) = @bitCast(v);
+        return switch (op) {
+            .add => @reduce(.Add, vu),
+            .max => if (unsigned) @reduce(.Max, vu) else @bitCast(@reduce(.Max, vs)),
+            .min => if (unsigned) @reduce(.Min, vu) else @bitCast(@reduce(.Min, vs)),
             .addl => unreachable,
         };
     }
-    return r;
+    const lo: u64 = @truncate(v);
+    const vu: @Vector(L / 2, T) = @bitCast(lo);
+    const vs: @Vector(L / 2, S) = @bitCast(lo);
+    return switch (op) {
+        .add => @reduce(.Add, vu),
+        .max => if (unsigned) @reduce(.Max, vu) else @bitCast(@reduce(.Max, vs)),
+        .min => if (unsigned) @reduce(.Min, vu) else @bitCast(@reduce(.Min, vs)),
+        .addl => unreachable,
+    };
 }
 
 /// SADDLV, UADDLV: the sum at twice the element width.
 fn addlv(comptime T: type, q: bool, unsigned: bool, v: u128) si.Wide(T) {
-    const a = c.lanes(T, v);
-    const n = if (q) a.len else a.len / 2;
-    var r: i128 = 0;
-    for (a[0..n]) |x| r += si.int(T, x, !unsigned);
-    return si.trunc(si.Wide(T), r);
+    const L = 16 / @sizeOf(T);
+    const W = si.Wide(T);
+    const SW = si.Sgn(W);
+    const S = si.Sgn(T);
+    if (q) {
+        if (unsigned) {
+            const vu: @Vector(L, T) = @bitCast(v);
+            return @reduce(.Add, @as(@Vector(L, W), vu));
+        }
+        const vs: @Vector(L, S) = @bitCast(v);
+        return @bitCast(@reduce(.Add, @as(@Vector(L, SW), vs)));
+    }
+    const lo: u64 = @truncate(v);
+    if (unsigned) {
+        const vu: @Vector(L / 2, T) = @bitCast(lo);
+        return @reduce(.Add, @as(@Vector(L / 2, W), vu));
+    }
+    const vs: @Vector(L / 2, S) = @bitCast(lo);
+    return @bitCast(@reduce(.Add, @as(@Vector(L / 2, SW), vs)));
 }
 
 /// AdvSIMD scalar pairwise (`01 U 11110 size 11000 opcode 10 Rn Rd`).
@@ -253,6 +275,30 @@ fn op1(comptime T: type, op: Op1, a: T, d: T, qc: *bool) T {
     };
 }
 fn map1(comptime T: type, op: Op1, n: u128, d: u128, nl: usize, qc: *bool) u128 {
+    const L = 16 / @sizeOf(T);
+    const V = @Vector(L, T);
+    const VS = @Vector(L, si.Sgn(T));
+    const va: V = @bitCast(n);
+    const vs: VS = @bitCast(n);
+    const zero: VS = @splat(0);
+    const ones: V = @splat(std.math.maxInt(T));
+    const vzero: V = @splat(0);
+    const res: ?V = switch (op) {
+        .not => ~va,
+        .neg => vzero -% va,
+        .abs => @bitCast(@select(si.Sgn(T), vs < zero, zero -% vs, vs)),
+        .clz => @clz(va),
+        .cnt => @popCount(va),
+        .rbit => @bitReverse(va),
+        .cmgt0 => @select(T, vs > zero, ones, vzero),
+        .cmge0 => @select(T, vs >= zero, ones, vzero),
+        .cmeq0 => @select(T, vs == zero, ones, vzero),
+        .cmle0 => @select(T, vs <= zero, ones, vzero),
+        .cmlt0 => @select(T, vs < zero, ones, vzero),
+        else => null,
+    };
+    if (res) |rv| return si.maskLanes(T, @bitCast(rv), nl);
+
     const a = c.lanes(T, n);
     const acc = c.lanes(T, d);
     var r: [a.len]T = undefined;
@@ -285,14 +331,33 @@ const Narrow = enum { xtn, sqxtn, uqxtn, sqxtun };
 /// narrowed to T, packed into 64 bits.
 fn narrow(comptime T: type, mode: Narrow, n: u128, nl: usize, qc: *bool) u64 {
     const W = si.Wide(T);
+    const L = 8 / @sizeOf(T);
     const a = c.lanes(W, n);
-    var r: [8 / @sizeOf(T)]T = undefined;
-    for (&r, 0..) |*x, i| x.* = if (i >= nl) 0 else switch (mode) {
-        .xtn => @truncate(a[i]),
-        .sqxtn => si.narrowSat(T, W, a[i], true, true, qc),
-        .uqxtn => si.narrowSat(T, W, a[i], false, false, qc),
-        .sqxtun => si.narrowSat(T, W, a[i], true, false, qc),
-    };
+    var r: [L]T = @splat(0);
+    switch (mode) {
+        .xtn => {
+            const vw: @Vector(L, W) = a;
+            const vt: @Vector(L, T) = @truncate(vw);
+            if (nl == L) return @bitCast(vt);
+            const lo: [L]T = vt;
+            for (0..nl) |i| r[i] = lo[i];
+        },
+        .sqxtn => for (0..nl) |i| {
+            r[i] = si.narrowSat(T, W, a[i], true, true, qc);
+        },
+        .uqxtn => {
+            const maxv: W = std.math.maxInt(T);
+            for (0..nl) |i| {
+                if (a[i] > maxv) {
+                    qc.* = true;
+                    r[i] = std.math.maxInt(T);
+                } else r[i] = @truncate(a[i]);
+            }
+        },
+        .sqxtun => for (0..nl) |i| {
+            r[i] = si.narrowSat(T, W, a[i], true, false, qc);
+        },
+    }
     return @bitCast(r);
 }
 fn narrowS(size: u2, mode: Narrow, n: u128, nl: usize, qc: *bool) u64 {
@@ -318,13 +383,22 @@ fn rev(comptime T: type, v: u128, per: usize) u128 {
 /// [SU]ADDLP, [SU]ADALP: adjacent pairs summed at twice the width.
 fn addlp(comptime T: type, n: u128, d: u128, q: bool, signed: bool, acc: bool) u128 {
     const W = si.Wide(T);
+    const SW = si.Sgn(W);
+    const S = si.Sgn(T);
     const a = c.lanes(T, n);
     const dw = c.lanes(W, d);
-    var r: [8 / @sizeOf(T)]W = undefined;
+    var r: [8 / @sizeOf(T)]W = @splat(0);
     const cnt: usize = @as(usize, if (q) 16 else 8) / (2 * @sizeOf(T));
-    for (&r, 0..) |*y, i| {
-        const x = si.trunc(W, si.int(T, a[2 * i], signed) + si.int(T, a[2 * i + 1], signed));
-        y.* = if (i >= cnt) 0 else if (acc) x +% dw[i] else x;
+    if (signed) {
+        for (0..cnt) |i| {
+            const x: W = @bitCast(@as(SW, @as(S, @bitCast(a[2 * i]))) + @as(SW, @as(S, @bitCast(a[2 * i + 1]))));
+            r[i] = if (acc) x +% dw[i] else x;
+        }
+    } else {
+        for (0..cnt) |i| {
+            const x: W = @as(W, a[2 * i]) + @as(W, a[2 * i + 1]);
+            r[i] = if (acc) x +% dw[i] else x;
+        }
     }
     return c.fromLanes(W, r);
 }
@@ -332,10 +406,10 @@ fn addlp(comptime T: type, n: u128, d: u128, q: bool, signed: bool, acc: bool) u
 /// SHLL, SHLL2: each element of a half widened and shifted left by its width.
 fn shll(comptime T: type, n: u128, part: bool) u128 {
     const W = si.Wide(T);
-    const a = si.half(T, n, part);
-    var r: [a.len]W = undefined;
-    for (&r, a) |*x, e| x.* = @as(W, e) << @bitSizeOf(T);
-    return c.fromLanes(W, r);
+    const L = 8 / @sizeOf(T);
+    const va: @Vector(L, T) = si.half(T, n, part);
+    const vw: @Vector(L, W) = va;
+    return @bitCast(vw << @splat(@bitSizeOf(T)));
 }
 
 /// AdvSIMD two-register misc, vector (`0 Q U 01110 size 10000 opcode 10 Rn Rd`).

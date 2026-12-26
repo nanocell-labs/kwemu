@@ -1,0 +1,18 @@
+[package]
+name = "elf-aot-runner"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Stock Wasmtime 52.0.1 verifier and benchmarker for offline AArch64 ELF -> Wasm AOT"
+
+[dependencies]
+wasmtime = { version = "52.0.1", default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

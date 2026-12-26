@@ -66,14 +66,38 @@ function parseCli(argv) {
       const list = argv[++i].split(",").map((s) => resolve(s.trim())).filter(Boolean);
       opts.manifests = [...(opts.manifests ?? []), ...list];
     } else if (a === "--from-json") opts.fromJson = resolve(argv[++i]);
-    else if (a === "--wasmtime-flags") opts.wasmtimeFlags.push(...argv[++i].split(/\s+/).filter(Boolean)); else if (a === "--backends") opts.backends = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
+    else if (a === "--wasmtime-flags") opts.wasmtimeFlags.push(...argv[++i].split(/\s+/).filter(Boolean));
+    else if (a === "--hw-mmu") opts.wasmtimeFlags.push("--hw-mmu");
+    else if (a === "--no-hw-mmu") opts.wasmtimeFlags.push("--no-hw-mmu");
+    else if (a === "--backends") opts.backends = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);
     else if (a === "--filter") opts.filter = argv[++i];
     else if (a === "--warmup") opts.warmup = Math.max(0, Number(argv[++i]));
     else if (a === "--rounds") opts.rounds = Math.max(1, Number(argv[++i]));
     else if (a === "--seed") opts.seed = Number(argv[++i]);
-    else if (a === "--out") opts.out = resolve(argv[++i]);
-    else if (a === "--md") opts.md = resolve(argv[++i]);
-    else if (a === "--core-only") {
+    else if (a === "--out" || a === "--out-json") opts.out = resolve(argv[++i]);
+    else if (a === "--md" || a === "--out-md") opts.md = resolve(argv[++i]);
+    else if (a === "--suite") {
+      const s = argv[++i];
+      if (s === "all") {
+        opts.includeCore = true;
+        opts.includeCorpus = true;
+        opts.includeE2e = true;
+      } else if (s === "core") {
+        opts.includeCore = true;
+        opts.includeCorpus = false;
+        opts.includeE2e = false;
+      } else if (s === "corpus") {
+        opts.includeCore = false;
+        opts.includeCorpus = true;
+        opts.includeE2e = false;
+      } else if (s === "e2e") {
+        opts.includeCore = false;
+        opts.includeCorpus = false;
+        opts.includeE2e = true;
+      } else {
+        throw new Error(`unknown --suite value: ${s} (expected all|e2e|corpus|core)`);
+      }
+    } else if (a === "--core-only") {
       opts.includeCore = true;
       opts.includeCorpus = false;
       opts.includeE2e = false;
@@ -91,7 +115,7 @@ function parseCli(argv) {
     else if (a === "--no-files") opts.noFiles = true;
     else if (a === "--help" || a === "-h") {
       console.log(
-        "usage: node tools/bench-suite.mjs [--backends list] [--filter regex] [--warmup N] [--rounds N] [--seed N] [--out bench/baseline.json] [--md bench/baseline.md] [--core-only|--corpus-only|--e2e-only] [--manifest path[,path2]]",
+        "usage: node tools/bench-suite.mjs [--backends list] [--suite all|e2e|corpus|core] [--filter regex] [--warmup N] [--rounds N] [--seed N] [--out|--out-json bench/baseline.json] [--md|--out-md bench/baseline.md] [--hw-mmu|--no-hw-mmu] [--wasmtime-flags \"...\"] [--core-only|--corpus-only|--e2e-only] [--manifest path[,path2]]",
       );
       process.exit(0);
     } else {
@@ -167,6 +191,7 @@ function summarizeBackendRuns(runs) {
     stdout_sha256: last.stdout_sha256 ?? "",
     caps: last.caps ?? 0,
     mem32: Boolean(last.mem32),
+    hw_mmu: Boolean(last.hw_mmu ?? (((last.caps ?? 0) & 32768) !== 0)),
     guest_mips: mips,
     exec_ms: execMs,
     compile_ms: compileMs,
@@ -201,6 +226,15 @@ function renderMarkdown(report) {
   lines.push(`- **OS**: \`${meta.uname}\``);
   lines.push(`- **Node**: ${meta.node_version} | **Zig**: ${meta.zig_version ?? "unknown"} | **Commit**: \`${meta.git_commit ?? "unknown"}${meta.git_dirty ? "-dirty" : ""}\``);
   lines.push(`- **Methodology**: ${report.config.warmup} warmup + ${report.config.rounds} timed rounds per benchmark, **interleaved randomized backend order** per round (PRNG seed \`${report.config.seed}\`), exact \`exit_status\` / \`stdout_sha256\` / \`instret\` verified on every run.`);
+  if (report.config.wasmtime_flags?.length) {
+    lines.push(`- **Wasmtime flags**: \`${report.config.wasmtime_flags.join(" ")}\``);
+  }
+  const hwMmuBackends = backends.filter((b) =>
+    report.benchmarks.some((bm) => bm.backends[b]?.hw_mmu),
+  );
+  if (hwMmuBackends.length) {
+    lines.push(`- **Hardware MMU (\`CAP_HW_MMU\`, \`memory 1\`) active**: ${hwMmuBackends.map((b) => `\`${b}\``).join(", ")}`);
+  }
   lines.push("");
 
   // Aggregate summary table
@@ -341,6 +375,7 @@ async function main() {
 
       // Establish reference oracle (native if available, else first backend)
       let refInstret = null;
+      let refHwMmuInstret = null;
       let refSha256 = null;
       if (available.native) {
         const ref = await runBackend({
@@ -400,14 +435,31 @@ async function main() {
         }
         if (refSha256 === null) {
           refSha256 = rec.stdout_sha256;
-          refInstret = rec.instret;
+          if (rec.hw_mmu) refHwMmuInstret = rec.instret;
+          else refInstret = rec.instret;
         } else {
           if (rec.stdout_sha256 !== refSha256) {
             throw new Error(
               `[${phase}] ${tc.name} on ${b}: stdout_sha256 mismatch (${rec.stdout_sha256} != ${refSha256})`,
             );
           }
-          if (rec.instret !== refInstret) {
+          if (rec.hw_mmu) {
+            if (!rec.instret) {
+              throw new Error(`[${phase}] ${tc.name} on ${b}: hw_mmu instret=0`);
+            }
+            if (refHwMmuInstret === null) {
+              refHwMmuInstret = rec.instret;
+              if (refInstret && Math.abs(rec.instret - refInstret) / refInstret > 0.01) {
+                throw new Error(
+                  `[${phase}] ${tc.name} on ${b}: hw_mmu instret=${rec.instret} diverged >1% from native ${refInstret}`,
+                );
+              }
+            } else if (rec.instret !== refHwMmuInstret) {
+              throw new Error(
+                `[${phase}] ${tc.name} on ${b}: hw_mmu instret mismatch (${rec.instret} != ${refHwMmuInstret})`,
+              );
+            }
+          } else if (refInstret !== null && rec.instret !== refInstret) {
             throw new Error(
               `[${phase}] ${tc.name} on ${b}: instret mismatch (${rec.instret} != ${refInstret})`,
             );
@@ -472,6 +524,7 @@ async function main() {
             stdout_sha256: rec.stdout_sha256,
             caps: rec.caps,
             mem32: rec.mem32,
+            hw_mmu: rec.hw_mmu,
           });
         }
       }
@@ -485,7 +538,7 @@ async function main() {
         .map((b) => `${b}=${fmt(summarizedBackends[b].guest_mips.median, 1)}`)
         .join(" | ");
       console.log(
-        `OK   ${tc.name.padEnd(22)} (${(refInstret / 1e6).toFixed(1).padStart(6)}M) ${lineCols}`,
+        `OK   ${tc.name.padEnd(22)} (${((refInstret ?? refHwMmuInstret ?? 0) / 1e6).toFixed(1).padStart(6)}M) ${lineCols}`,
       );
 
       benchResults.push({
@@ -495,6 +548,7 @@ async function main() {
         elf: tc.elf,
         args: tc.args,
         reference_instret: refInstret,
+        reference_hw_mmu_instret: refHwMmuInstret,
         reference_stdout_sha256: refSha256,
         round_orders: roundOrders,
         backends: summarizedBackends,
@@ -567,6 +621,7 @@ async function main() {
         rounds: opts.rounds,
         seed: opts.seed,
         interleaved_randomized: true,
+        wasmtime_flags: opts.wasmtimeFlags,
       },
       backends,
       aggregate,

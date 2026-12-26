@@ -648,6 +648,7 @@ fn run_wasm_opt(wasm_opt: &Path, opt_level: &str, wasm_bytes: &[u8], is_mem32: b
         "--enable-mutable-globals",
         "--enable-extended-const",
         "--enable-multivalue",
+        "--enable-multimemory",
         "--enable-reference-types",
         "--enable-wide-arithmetic",
     ]);

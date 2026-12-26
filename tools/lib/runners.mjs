@@ -101,6 +101,7 @@ function buildRecord(raw) {
     stdout_bytes: raw.stdout_bytes ?? 0,
     caps: raw.caps ?? 0,
     mem32: Boolean(raw.mem32),
+    hw_mmu: Boolean(raw.hw_mmu ?? (((raw.caps ?? 0) & 32768) !== 0)),
     opt_level: raw.opt_level ?? "default",
     exec_ms: execMs,
     compile_ms: compileMs,
@@ -147,6 +148,10 @@ export const WASMTIME_PRESETS = {
   "wasmtime-aot-warm-wc": { wtBackend: "aot", presetFlags: ["--aot-profile", "winch-compat"], isAotWarm: true, isWinchCompat: true },
   "wasmtime-aot-winch-compat-cold": { wtBackend: "aot", presetFlags: ["--aot-profile", "winch-compat"], isAotCold: true },
   "wasmtime-aot-winch-compat-warm": { wtBackend: "aot", presetFlags: ["--aot-profile", "winch-compat"], isAotWarm: true, isWinchCompat: true },
+  "wasmtime-winch-swmmu": { wtBackend: "winch", presetFlags: ["--no-hw-mmu"] },
+  "wasmtime-cranelift-swmmu": { wtBackend: "cranelift", presetFlags: ["--no-hw-mmu"] },
+  "wasmtime-aot-swmmu-cold": { wtBackend: "aot", presetFlags: ["--no-hw-mmu"], isAotCold: true },
+  "wasmtime-aot-swmmu-warm": { wtBackend: "aot", presetFlags: ["--no-hw-mmu"], isAotWarm: true },
 };
 
 /** Check which backends are currently built and available on disk. */

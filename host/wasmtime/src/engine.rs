@@ -9,10 +9,11 @@ use sha2::{Digest, Sha256};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use wasmtime::error::Context;
 use wasmtime::{
-    Config, Engine, Inlining, InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig,
-    RegallocAlgorithm, Result, Strategy, WasmBacktraceDetails, bail,
+    Config, Engine, Inlining, InstanceAllocationStrategy, MemoryCreator, OptLevel,
+    PoolingAllocationConfig, RegallocAlgorithm, Result, Strategy, WasmBacktraceDetails, bail,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
@@ -161,11 +162,26 @@ pub fn effective_compiler(backend: BackendKind, aot_compiler: CompilerKind) -> C
 
 /// Build a Wasmtime `Engine` configured for the chosen compiler backend and tuning.
 pub fn build_engine(compiler: CompilerKind, tuning: EngineTuning) -> Result<Engine> {
+    build_engine_with_memory_creator(compiler, tuning, None)
+}
+
+/// Build a Wasmtime `Engine` with an optional custom [`MemoryCreator`] (used by
+/// `CAP_HW_MMU` to back `memory 0` and the 4 GiB `memory 1` guest VA aperture).
+pub fn build_engine_with_memory_creator(
+    compiler: CompilerKind,
+    tuning: EngineTuning,
+    mem_creator: Option<Arc<dyn MemoryCreator>>,
+) -> Result<Engine> {
     let mut config = Config::new();
+    // Enable Wasm Multi-Memory on both Cranelift and Winch for `memory 1` (`env.guest_va`).
+    config.wasm_multi_memory(true);
     // Disable native `.eh_frame` registration & Wasm backtrace tables unless
     // explicitly requested: avoids per-module macOS libunwind registration
-    // overhead across hundreds of JIT-compiled modules.
-    config.native_unwind_info(tuning.unwind_info);
+    // overhead across hundreds of JIT-compiled modules. Wasmtime 52.0.1 bails
+    // if `native_unwind_info(false)` is set on Windows, so keep it enabled there.
+    if !cfg!(windows) || tuning.unwind_info {
+        config.native_unwind_info(tuning.unwind_info);
+    }
     if !tuning.unwind_info {
         config.wasm_backtrace_max_frames(None);
         config.wasm_backtrace_details(WasmBacktraceDetails::Disable);
@@ -179,12 +195,14 @@ pub fn build_engine(compiler: CompilerKind, tuning: EngineTuning) -> Result<Engi
         pool.total_core_instances(8192)
             .max_core_instance_size(1024 * 1024)
             .total_memories(4)
-            .max_memories_per_module(1)
+            .max_memories_per_module(2)
             .max_memory_size(1 << 30)
             .total_tables(4)
             .max_tables_per_module(1)
             .table_elements(16384);
         config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+    } else if let Some(creator) = mem_creator {
+        config.with_host_memory(creator);
     }
     match compiler {
         CompilerKind::Winch => {
@@ -324,12 +342,19 @@ pub fn find_wasm_opt(explicit: Option<&Path>) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    // Check PATH via `which`
-    if let Ok(out) = Command::new("which").arg("wasm-opt").output() {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return Some(PathBuf::from(s));
+    // Scan PATH directly (cross-platform: works on Windows without `which`).
+    if let Some(path_os) = std::env::var_os("PATH") {
+        let names: &[&str] = if cfg!(windows) {
+            &["wasm-opt.exe", "wasm-opt"]
+        } else {
+            &["wasm-opt"]
+        };
+        for dir in std::env::split_paths(&path_os) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -416,6 +441,17 @@ pub fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::write(&tmp, bytes)?;
     if let Err(e) = std::fs::rename(&tmp, dest) {
         let _ = std::fs::remove_file(&tmp);
+        // On Windows, renaming over an already-mmapped immutable `.cwasm` returns
+        // PermissionDenied/AlreadyExists; treat as success if `dest` is already in place.
+        if cfg!(windows)
+            && matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+            )
+            && dest.exists()
+        {
+            return Ok(());
+        }
         return Err(e.into());
     }
     Ok(())

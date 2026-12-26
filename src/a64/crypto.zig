@@ -29,8 +29,14 @@
 //! instead of a table lookup.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("common.zig");
 const bitmanip = @import("../cpu/core.zig").bitmanip;
+
+const has_hw_aes = builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .aes);
+const has_hw_sha2 = builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .sha2);
+const has_hw_sha3 = builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .sha3);
+const has_hw_crc = builtin.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.cpu.features, .crc);
 
 pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
     if (inst & 0xff3e_0c00 == 0x4e28_0800) return aes(s, inst);
@@ -121,8 +127,8 @@ fn sha3reg(s: c.St, inst: u32) c.Exit {
         1 => sha1Hash(.parity, vd, @truncate(vn), vm), // SHA1P
         2 => sha1Hash(.majority, vd, @truncate(vn), vm), // SHA1M
         3 => sha1su0(vd, vn, vm),
-        4 => sha256Hash(vd, vn, vm, true), // SHA256H
-        5 => sha256Hash(vn, vd, vm, false), // SHA256H2
+        4 => sha256HashImpl(vd, vn, vm, true), // SHA256H
+        5 => sha256HashImpl(vn, vd, vm, false), // SHA256H2
         6 => sha256su1(vd, vn, vm),
         else => unreachable,
     };
@@ -159,6 +165,17 @@ pub fn pmull64(a: u64, b: u64) ?u128 {
 /// The 128-bit carry-less product of a and b (constant-time: no branches,
 /// no memory indexed by data, no u128 multiply).
 pub fn clmul128(a: u64, b: u64) u128 {
+    if (comptime has_hw_aes) {
+        var r: @Vector(16, u8) = undefined;
+        const va: @Vector(2, u64) = .{ a, 0 };
+        const vb: @Vector(2, u64) = .{ b, 0 };
+        asm ("pmull %[r].1q, %[a].1d, %[b].1d"
+            : [r] "=w" (r),
+            : [a] "w" (va),
+              [b] "w" (vb),
+        );
+        return @bitCast(r);
+    }
     return c.v128(bitmanip.clmul(a, b), bitmanip.clmulh(a, b));
 }
 
@@ -186,6 +203,34 @@ pub const crc32c_poly: u32 = 0x82F6_3B78;
 
 /// The CRC accumulator `acc` updated with the low 8 << sz bits of `val`.
 pub fn crcUpdate(comptime poly: u32, acc: u32, val: u64, sz: u2) u32 {
+    if (comptime has_hw_crc and (poly == crc32_poly or poly == crc32c_poly)) {
+        const cast = poly == crc32c_poly;
+        const v32: u32 = @truncate(val);
+        var r: u32 = undefined;
+        switch (sz) {
+            0 => asm (if (cast) "crc32cb %[r:w], %[a:w], %[v:w]" else "crc32b %[r:w], %[a:w], %[v:w]"
+                : [r] "=r" (r),
+                : [a] "r" (acc),
+                  [v] "r" (v32),
+            ),
+            1 => asm (if (cast) "crc32ch %[r:w], %[a:w], %[v:w]" else "crc32h %[r:w], %[a:w], %[v:w]"
+                : [r] "=r" (r),
+                : [a] "r" (acc),
+                  [v] "r" (v32),
+            ),
+            2 => asm (if (cast) "crc32cw %[r:w], %[a:w], %[v:w]" else "crc32w %[r:w], %[a:w], %[v:w]"
+                : [r] "=r" (r),
+                : [a] "r" (acc),
+                  [v] "r" (v32),
+            ),
+            3 => asm (if (cast) "crc32cx %[r:w], %[a:w], %[v:x]" else "crc32x %[r:w], %[a:w], %[v:x]"
+                : [r] "=r" (r),
+                : [a] "r" (acc),
+                  [v] "r" (val),
+            ),
+        }
+        return r;
+    }
     return switch (sz) {
         0 => crcSteps(poly, acc ^ (@as(u32, @truncate(val)) & 0xff), 8),
         1 => crcSteps(poly, acc ^ (@as(u32, @truncate(val)) & 0xffff), 16),
@@ -221,10 +266,28 @@ fn crcColumns(comptime poly: u32, comptime k: u6) [k]u32 {
 
 /// AESE: AddRoundKey (state = Vd ^ Vn), ShiftRows, SubBytes.
 pub fn aese(d: u128, n: u128) u128 {
+    if (comptime has_hw_aes) {
+        var vd: @Vector(16, u8) = @bitCast(d);
+        const vn: @Vector(16, u8) = @bitCast(n);
+        asm ("aese %[d].16b, %[n].16b"
+            : [d] "+w" (vd),
+            : [n] "w" (vn),
+        );
+        return @bitCast(vd);
+    }
     return subBytes(shuffle(d ^ n, shift_rows));
 }
 /// AESD: AddRoundKey, InvShiftRows, InvSubBytes.
 pub fn aesd(d: u128, n: u128) u128 {
+    if (comptime has_hw_aes) {
+        var vd: @Vector(16, u8) = @bitCast(d);
+        const vn: @Vector(16, u8) = @bitCast(n);
+        asm ("aesd %[d].16b, %[n].16b"
+            : [d] "+w" (vd),
+            : [n] "w" (vn),
+        );
+        return @bitCast(vd);
+    }
     return invSubBytes(shuffle(d ^ n, inv_shift_rows));
 }
 
@@ -252,12 +315,30 @@ inline fn xtime4(v: V4) V4 {
 }
 /// MixColumns of the four columns (AESMC): b_r = 2 s_r ^ 3 s_r+1 ^ s_r+2 ^ s_r+3.
 pub fn mixColumns(v: u128) u128 {
+    if (comptime has_hw_aes) {
+        var r: @Vector(16, u8) = undefined;
+        const vn: @Vector(16, u8) = @bitCast(v);
+        asm ("aesmc %[r].16b, %[n].16b"
+            : [r] "=w" (r),
+            : [n] "w" (vn),
+        );
+        return @bitCast(r);
+    }
     const x: V4 = @bitCast(v);
     const r1 = rotr4(x, 8);
     return @bitCast(xtime4(x ^ r1) ^ r1 ^ rotr4(x, 16) ^ rotr4(x, 24));
 }
 /// InvMixColumns (AESIMC), as MixColumns after the circulant (5, 0, 4, 0).
 pub fn invMixColumns(v: u128) u128 {
+    if (comptime has_hw_aes) {
+        var r: @Vector(16, u8) = undefined;
+        const vn: @Vector(16, u8) = @bitCast(v);
+        asm ("aesimc %[r].16b, %[n].16b"
+            : [r] "=w" (r),
+            : [n] "w" (vn),
+        );
+        return @bitCast(r);
+    }
     const x: V4 = @bitCast(v);
     const y = x ^ xtime4(xtime4(x ^ rotr4(x, 16)));
     return mixColumns(@bitCast(y));
@@ -274,8 +355,9 @@ pub fn invSubBytes(v: u128) u128 {
     return fromPlanes(invAffine(sbox(invAffine(toPlanes(v)))));
 }
 
-/// Plane b holds bit b of state byte j in its bit j.
-const Planes = [8]u16;
+/// Plane b holds bit b of state byte j in its bit j (stored in u32 so bitwise
+/// ops need no 16-bit masking on wasm32/wasm64 or AArch64; upper 16 bits are ignored).
+const Planes = [8]u32;
 
 /// Transpose the 8x8 bit matrix whose row j is byte j (bit 8j + i <->
 /// bit 8i + j).
@@ -294,7 +376,7 @@ fn toPlanes(v: u128) Planes {
     const lo = transpose8(h[0]);
     const hi = transpose8(h[1]);
     var p: Planes = undefined;
-    inline for (0..8) |b| p[b] = @as(u16, @as(u8, @truncate(lo >> (8 * b)))) | @as(u16, @as(u8, @truncate(hi >> (8 * b)))) << 8;
+    inline for (0..8) |b| p[b] = @as(u32, @as(u8, @truncate(lo >> (8 * b)))) | (@as(u32, @as(u8, @truncate(hi >> (8 * b)))) << 8);
     return p;
 }
 fn fromPlanes(p: Planes) u128 {
@@ -302,7 +384,7 @@ fn fromPlanes(p: Planes) u128 {
     var hi: u64 = 0;
     inline for (0..8) |b| {
         lo |= @as(u64, @as(u8, @truncate(p[b]))) << (8 * b);
-        hi |= @as(u64, p[b] >> 8) << (8 * b);
+        hi |= @as(u64, @as(u8, @truncate(p[b] >> 8))) << (8 * b);
     }
     return c.v128(transpose8(lo), transpose8(hi));
 }
@@ -476,28 +558,57 @@ const Sha1Fn = enum { choose, parity, majority };
 /// SHA1C, SHA1P, SHA1M: four rounds on the hash state x = (a, b, c, d) and
 /// y = e with the four schedule words of w; returns the new (a, b, c, d).
 pub fn sha1Hash(comptime f: Sha1Fn, x0: u128, y0: u32, w: u128) u128 {
-    var x = c.lanes(u32, x0);
+    if (comptime has_hw_sha2) {
+        var vd: @Vector(4, u32) = @bitCast(x0);
+        const vn: @Vector(4, u32) = .{ y0, 0, 0, 0 };
+        const vm: @Vector(4, u32) = @bitCast(w);
+        asm (switch (f) {
+                .choose => "sha1c %[d:q], %[n:s], %[m].4s",
+                .parity => "sha1p %[d:q], %[n:s], %[m].4s",
+                .majority => "sha1m %[d:q], %[n:s], %[m].4s",
+            }
+            : [d] "+w" (vd),
+            : [n] "w" (vn),
+              [m] "w" (vm),
+        );
+        return @bitCast(vd);
+    }
+    const xl = c.lanes(u32, x0);
+    var a = xl[0];
+    var b = xl[1];
+    var cc = xl[2];
+    var d = xl[3];
     var y = y0;
     const wl = c.lanes(u32, w);
     inline for (0..4) |e| {
         const t = switch (f) {
-            .choose => choose(x[1], x[2], x[3]),
-            .parity => x[1] ^ x[2] ^ x[3],
-            .majority => majority(x[1], x[2], x[3]),
+            .choose => choose(b, cc, d),
+            .parity => b ^ cc ^ d,
+            .majority => majority(b, cc, d),
         };
-        y = y +% rotl(x[0], 5) +% t +% wl[e];
-        x[1] = rotl(x[1], 30);
-        // <Y, X> = ROL(Y:X, 32) (through a copy: `x = .{ .., x[0], .. }`
-        // would write x while reading it)
-        const nx = [4]u32{ y, x[0], x[1], x[2] };
-        y = x[3];
-        x = nx;
+        const ny = y +% rotl(a, 5) +% t +% wl[e];
+        y = d;
+        d = cc;
+        cc = rotl(b, 30);
+        b = a;
+        a = ny;
     }
-    return c.fromLanes(u32, x);
+    return c.fromLanes(u32, .{ a, b, cc, d });
 }
 
 /// SHA1SU0: (n<63:0> : d<127:64>) ^ d ^ m.
 pub fn sha1su0(d: u128, n: u128, m: u128) u128 {
+    if (comptime has_hw_sha2) {
+        var vd: @Vector(4, u32) = @bitCast(d);
+        const vn: @Vector(4, u32) = @bitCast(n);
+        const vm: @Vector(4, u32) = @bitCast(m);
+        asm ("sha1su0 %[d].4s, %[n].4s, %[m].4s"
+            : [d] "+w" (vd),
+            : [n] "w" (vn),
+              [m] "w" (vm),
+        );
+        return @bitCast(vd);
+    }
     const a = c.lanes(u32, d);
     const b = c.lanes(u32, n);
     return c.fromLanes(u32, .{ a[2], a[3], b[0], b[1] }) ^ d ^ m;
@@ -506,6 +617,15 @@ pub fn sha1su0(d: u128, n: u128, m: u128) u128 {
 /// SHA1SU1: T = d ^ (n >> 32); each word rotated left by 1, the top one
 /// also xored with T<31:0> rotated left by 2.
 pub fn sha1su1(d: u128, n: u128) u128 {
+    if (comptime has_hw_sha2) {
+        var vd: @Vector(4, u32) = @bitCast(d);
+        const vn: @Vector(4, u32) = @bitCast(n);
+        asm ("sha1su1 %[d].4s, %[n].4s"
+            : [d] "+w" (vd),
+            : [n] "w" (vn),
+        );
+        return @bitCast(vd);
+    }
     const a = c.lanes(u32, d);
     const b = c.lanes(u32, n);
     const t = [4]u32{ a[0] ^ b[1], a[1] ^ b[2], a[2] ^ b[3], a[3] };
@@ -515,22 +635,49 @@ pub fn sha1su1(d: u128, n: u128) u128 {
 /// SHA256hash(X, Y, W, part1): four rounds on X = (a, b, c, d),
 /// Y = (e, f, g, h); returns X (SHA256H) or Y (SHA256H2).
 pub fn sha256Hash(x0: u128, y0: u128, w: u128, part1: bool) u128 {
-    var x = c.lanes(u32, x0);
-    var y = c.lanes(u32, y0);
-    const wl = c.lanes(u32, w);
-    inline for (0..4) |e| {
-        const ch = choose(y[0], y[1], y[2]);
-        const mj = majority(x[0], x[1], x[2]);
-        const t1 = y[3] +% (rotr(y[0], 6) ^ rotr(y[0], 11) ^ rotr(y[0], 25)) +% ch +% wl[e];
-        x[3] +%= t1;
-        y[3] = t1 +% (rotr(x[0], 2) ^ rotr(x[0], 13) ^ rotr(x[0], 22)) +% mj;
-        // <Y, X> = ROL(Y:X, 32), through copies
-        const nx = [4]u32{ y[3], x[0], x[1], x[2] };
-        const ny = [4]u32{ x[3], y[0], y[1], y[2] };
-        x = nx;
-        y = ny;
+    return if (part1) sha256HashImpl(x0, y0, w, true) else sha256HashImpl(x0, y0, w, false);
+}
+
+inline fn sha256HashImpl(x0: u128, y0: u128, w: u128, comptime part1: bool) u128 {
+    if (comptime has_hw_sha2) {
+        var vd: @Vector(4, u32) = @bitCast(if (part1) x0 else y0);
+        const vn: @Vector(4, u32) = @bitCast(if (part1) y0 else x0);
+        const vm: @Vector(4, u32) = @bitCast(w);
+        asm (if (part1) "sha256h %[d:q], %[n:q], %[m].4s" else "sha256h2 %[d:q], %[n:q], %[m].4s"
+            : [d] "+w" (vd),
+            : [n] "w" (vn),
+              [m] "w" (vm),
+        );
+        return @bitCast(vd);
     }
-    return c.fromLanes(u32, if (part1) x else y);
+    const xl = c.lanes(u32, x0);
+    const yl = c.lanes(u32, y0);
+    var a = xl[0];
+    var b = xl[1];
+    var cc = xl[2];
+    var d = xl[3];
+    var e = yl[0];
+    var f = yl[1];
+    var g = yl[2];
+    var h = yl[3];
+    const wl = c.lanes(u32, w);
+    inline for (0..4) |i| {
+        const ch = choose(e, f, g);
+        const mj = majority(a, b, cc);
+        const t1 = h +% (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) +% ch +% wl[i];
+        const t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) +% mj;
+        const ne = d +% t1;
+        const na = t1 +% t2;
+        d = cc;
+        cc = b;
+        b = a;
+        a = na;
+        h = g;
+        g = f;
+        f = e;
+        e = ne;
+    }
+    return c.fromLanes(u32, if (part1) .{ a, b, cc, d } else .{ e, f, g, h });
 }
 
 inline fn sigma0(x: u32) u32 {
@@ -542,27 +689,43 @@ inline fn sigma1(x: u32) u32 {
 
 /// SHA256SU0: T = n<31:0> : d<127:32>; d + sigma0(T) per word.
 pub fn sha256su0(d: u128, n: u128) u128 {
-    const a = c.lanes(u32, d);
-    const b = c.lanes(u32, n);
-    const t = [4]u32{ a[1], a[2], a[3], b[0] };
-    var r: [4]u32 = undefined;
-    inline for (0..4) |e| r[e] = sigma0(t[e]) +% a[e];
-    return c.fromLanes(u32, r);
+    if (comptime has_hw_sha2) {
+        var vd: @Vector(4, u32) = @bitCast(d);
+        const vn: @Vector(4, u32) = @bitCast(n);
+        asm ("sha256su0 %[d].4s, %[n].4s"
+            : [d] "+w" (vd),
+            : [n] "w" (vn),
+        );
+        return @bitCast(vd);
+    }
+    const a: V4 = @bitCast(d);
+    const b: V4 = @bitCast(n);
+    const t = @shuffle(u32, a, b, [4]i32{ 1, 2, 3, -1 });
+    return @bitCast((rotr4(t, 7) ^ rotr4(t, 18) ^ (t >> @splat(3))) +% a);
 }
 
 /// SHA256SU1: T0 = m<31:0> : n<127:32>; words 0-1 from sigma1(m<127:64>),
 /// words 2-3 from sigma1 of the new words 0-1.
 pub fn sha256su1(d: u128, n: u128, m: u128) u128 {
+    if (comptime has_hw_sha2) {
+        var vd: @Vector(4, u32) = @bitCast(d);
+        const vn: @Vector(4, u32) = @bitCast(n);
+        const vm: @Vector(4, u32) = @bitCast(m);
+        asm ("sha256su1 %[d].4s, %[n].4s, %[m].4s"
+            : [d] "+w" (vd),
+            : [n] "w" (vn),
+              [m] "w" (vm),
+        );
+        return @bitCast(vd);
+    }
     const a = c.lanes(u32, d);
     const b = c.lanes(u32, n);
     const w = c.lanes(u32, m);
-    const t0 = [4]u32{ b[1], b[2], b[3], w[0] };
-    var r: [4]u32 = undefined;
-    r[0] = sigma1(w[2]) +% a[0] +% t0[0];
-    r[1] = sigma1(w[3]) +% a[1] +% t0[1];
-    r[2] = sigma1(r[0]) +% a[2] +% t0[2];
-    r[3] = sigma1(r[1]) +% a[3] +% t0[3];
-    return c.fromLanes(u32, r);
+    const r0 = sigma1(w[2]) +% a[0] +% b[1];
+    const r1 = sigma1(w[3]) +% a[1] +% b[2];
+    const r2 = sigma1(r0) +% a[2] +% b[3];
+    const r3 = sigma1(r1) +% a[3] +% w[0];
+    return c.fromLanes(u32, .{ r0, r1, r2, r3 });
 }
 
 // ---- SHA-512 (FEAT_SHA512) -------------------------------------------------------
@@ -595,6 +758,17 @@ inline fn maj64(x: u64, y: u64, z: u64) u64 {
 /// SHA512H Qd, Qn, Vm.2D: two rounds' worth of the T1 sums (d = W, n = X,
 /// m = Y in the pseudocode).
 pub fn sha512h(d: u128, n: u128, m: u128) u128 {
+    if (comptime has_hw_sha3) {
+        var vd: @Vector(2, u64) = @bitCast(d);
+        const vn: @Vector(2, u64) = @bitCast(n);
+        const vm: @Vector(2, u64) = @bitCast(m);
+        asm ("sha512h %[d:q], %[n:q], %[m].2d"
+            : [d] "+w" (vd),
+            : [n] "w" (vn),
+              [m] "w" (vm),
+        );
+        return @bitCast(vd);
+    }
     const w = c.lanes(u64, d);
     const x = c.lanes(u64, n);
     const y = c.lanes(u64, m);
@@ -606,6 +780,17 @@ pub fn sha512h(d: u128, n: u128, m: u128) u128 {
 
 /// SHA512H2 Qd, Qn, Vm.2D: the T2 sums (d = W, n = X, m = Y).
 pub fn sha512h2(d: u128, n: u128, m: u128) u128 {
+    if (comptime has_hw_sha3) {
+        var vd: @Vector(2, u64) = @bitCast(d);
+        const vn: @Vector(2, u64) = @bitCast(n);
+        const vm: @Vector(2, u64) = @bitCast(m);
+        asm ("sha512h2 %[d:q], %[n:q], %[m].2d"
+            : [d] "+w" (vd),
+            : [n] "w" (vn),
+              [m] "w" (vm),
+        );
+        return @bitCast(vd);
+    }
     const w = c.lanes(u64, d);
     const x = c.lanes(u64, n);
     const y = c.lanes(u64, m);
@@ -616,6 +801,15 @@ pub fn sha512h2(d: u128, n: u128, m: u128) u128 {
 
 /// SHA512SU0 Vd.2D, Vn.2D: message schedule, sigma0 part.
 pub fn sha512su0(d: u128, n: u128) u128 {
+    if (comptime has_hw_sha3) {
+        var vd: @Vector(2, u64) = @bitCast(d);
+        const vn: @Vector(2, u64) = @bitCast(n);
+        asm ("sha512su0 %[d].2d, %[n].2d"
+            : [d] "+w" (vd),
+            : [n] "w" (vn),
+        );
+        return @bitCast(vd);
+    }
     const w = c.lanes(u64, d);
     const x = c.lanes(u64, n);
     return c.v128(w[0] +% smallSigma0(w[1]), w[1] +% smallSigma0(x[0]));
@@ -623,6 +817,17 @@ pub fn sha512su0(d: u128, n: u128) u128 {
 
 /// SHA512SU1 Vd.2D, Vn.2D, Vm.2D: message schedule, sigma1 part.
 pub fn sha512su1(d: u128, n: u128, m: u128) u128 {
+    if (comptime has_hw_sha3) {
+        var vd: @Vector(2, u64) = @bitCast(d);
+        const vn: @Vector(2, u64) = @bitCast(n);
+        const vm: @Vector(2, u64) = @bitCast(m);
+        asm ("sha512su1 %[d].2d, %[n].2d, %[m].2d"
+            : [d] "+w" (vd),
+            : [n] "w" (vn),
+              [m] "w" (vm),
+        );
+        return @bitCast(vd);
+    }
     const w = c.lanes(u64, d);
     const x = c.lanes(u64, n);
     const y = c.lanes(u64, m);

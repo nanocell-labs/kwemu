@@ -15,8 +15,17 @@
 //!                                    bytes (SMP: a compare-and-swap against
 //!                                    resv_val), close the monitor, Ws = 0
 //!                                    on success, else 1
+//!   LDXP, LDAXP (W, X)               load pair, open monitor (W: 64-bit
+//!                                    access, excl_size = 8, resv_val = w,
+//!                                    excl_val2 = v2; X: two 64-bit loads,
+//!                                    excl_size = 16, resv_val = v1,
+//!                                    excl_val2 = v2)
+//!   STXP, STLXP (W on UP/SMP, X UP)  store pair if resv == va and
+//!                                    excl_size == bytes (W SMP: 64-bit CAS),
+//!                                    close monitor, Ws = 0 on success else 1
 //!   LD<op>, SWP (every size, op)     read-modify-write, Rt = old value
 //!   CAS (every size)                 compare-and-swap, Rs = old value
+//!   CASP (W on UP/SMP, X on UP)      pair compare-and-swap, Rs:Rs+1 = old
 //!   CLREX                            close the monitor (resv = no_resv)
 //!   DMB, DSB (SMP builds; on one CPU   c.barrier: a seq_cst read-modify-
 //!   the tier makes them nops)          write of Hart.fence_word
@@ -27,8 +36,9 @@
 //!                                    block, plain 8-byte stores, as the
 //!                                    interpreter's c.store also on SMP)
 //!
-//! Pairs (LDXP/STXP, LDAXP/STLXP) and CASP stay interpreter calls: no
-//! workload measured runs them (a64/performance.md, Measuring).
+//! 128-bit STXP/STLXP and 128-bit CASP on SMP builds (`c.smp`) stay
+//! interpreter calls because they take `excl.pair_lock` to serialise 128-bit
+//! writers across CPUs.
 //!
 //! Faults: a misaligned address and every data-TLB miss (unmapped, no
 //! permission, a page holding decoded code: code_flag in the write TLB)
@@ -71,16 +81,17 @@ const Emit = jit.Emit;
 const At = jit.At;
 const W = jc.W;
 
-pub const Kind = enum(u8) { ldar, stlr, ldxr, stxr, ldop, cas, clrex, dczva, barrier, isb };
+pub const Kind = enum(u8) { ldar, stlr, ldxr, stxr, ldxp, stxp, ldop, cas, casp, clrex, dczva, barrier, isb };
 
 pub const A = struct {
     kind: Kind,
-    /// log2 of the access size
+    /// log2 of the access size (for ldxp/stxp/casp: 2 = W pair 8B, 3 = X pair 16B)
     size: u2,
-    /// Rt, Rn (31: SP), Rs (register numbers; 31 is XZR for Rt and Rs)
+    /// Rt, Rn (31: SP), Rs, Rt2 (register numbers; 31 is XZR for Rt, Rs, Rt2)
     t: u8,
     n: u8,
     s: u8 = 31,
+    t2: u8 = 31,
     op: lse.Op = .add,
     /// LDAPUR/STLUR (FEAT_LRCPC2): the signed offset added to Xn|SP, and
     /// how the load extends (excl.unscaled)
@@ -97,7 +108,7 @@ pub var emitted: usize = 0;
 pub fn decode(raw: u32) ?A {
     const size: u2 = @intCast(raw >> 30);
     const rs: u8 = @intCast((raw >> 16) & 31);
-    const t2 = (raw >> 10) & 31;
+    const t2: u8 = @intCast((raw >> 10) & 31);
     const n: u8 = @intCast((raw >> 5) & 31);
     const t: u8 = @intCast(raw & 31);
     // Load/store exclusive and ordered: size 001000 o2 L o1 Rs o0 Rt2 Rn Rt
@@ -111,7 +122,22 @@ pub fn decode(raw: u32) ?A {
             if (!o0 or rs != 31 or t2 != 31) return null; // LDLAR/STLLR, should-be-one fields
             return .{ .kind = if (is_load) .ldar else .stlr, .size = size, .t = t, .n = n };
         }
-        if (o1 or t2 != 31) return null; // pairs, CASP
+        if (o1) {
+            // CASP (size 0x, FEAT_LSE): Rt2 == 31, Rs and Rt even; 128-bit SMP stays a call (pair_lock).
+            if (size < 2) {
+                if (t2 != 31 or (rs & 1) != 0 or (t & 1) != 0) return null;
+                if (size == 1 and c.smp) return null;
+                return .{ .kind = .casp, .size = if (size == 1) 3 else 2, .t = t, .n = n, .s = rs };
+            }
+            // Exclusive pairs (size 10 = W pair, 11 = X pair); 128-bit STXP on SMP stays a call (pair_lock).
+            if (is_load) {
+                if (rs != 31) return null;
+                return .{ .kind = .ldxp, .size = size, .t = t, .t2 = t2, .n = n };
+            }
+            if (size == 3 and c.smp) return null;
+            return .{ .kind = .stxp, .size = size, .t = t, .t2 = t2, .n = n, .s = rs };
+        }
+        if (t2 != 31) return null;
         if (is_load) return if (rs == 31) .{ .kind = .ldxr, .size = size, .t = t, .n = n } else null;
         return .{ .kind = .stxr, .size = size, .t = t, .n = n, .s = rs };
     }
@@ -146,7 +172,7 @@ pub fn decode(raw: u32) ?A {
 /// enabled; kw_set_isa drops compiled code when it changes).
 pub fn enabled(e: *Emit, a: A) bool {
     return switch (a.kind) {
-        .ldop, .cas => c.implemented & c.featureBit(.lse) != 0 and e.cpu().priv.a64.isa & c.featureBit(.lse) != 0,
+        .ldop, .cas, .casp => c.implemented & c.featureBit(.lse) != 0 and e.cpu().priv.a64.isa & c.featureBit(.lse) != 0,
         .ldar, .stlr => !a.rcpc2 or c.implemented & c.featureBit(.lrcpc) != 0 and e.cpu().priv.a64.isa & c.featureBit(.lrcpc) != 0,
         else => true,
     };
@@ -165,8 +191,13 @@ pub fn usage(a: A) Use {
         .ldar, .ldxr => base.with(cm.wr(xs(a.t))),
         .stlr => base.with(cm.rd(xs(a.t))),
         .stxr => base.with(cm.rd(xs(a.t))).with(cm.wr(xs(a.s))),
+        .ldxp => base.with(cm.wr(xs(a.t))).with(cm.wr(xs(a.t2))),
+        .stxp => base.with(cm.rd(xs(a.t))).with(cm.rd(xs(a.t2))).with(cm.wr(xs(a.s))),
         .ldop => base.with(cm.rd(xs(a.s))).with(cm.wr(xs(a.t))),
         .cas => base.with(cm.rd(xs(a.s))).with(cm.rd(xs(a.t))).with(cm.wr(xs(a.s))),
+        .casp => base.with(cm.rd(xs(a.s))).with(cm.rd(xs(a.s + 1)))
+            .with(cm.rd(xs(a.t))).with(cm.rd(xs(a.t + 1)))
+            .with(cm.wr(xs(a.s))).with(cm.wr(xs(a.s + 1))),
         .clrex, .barrier, .isb => .{},
         .dczva => cm.rd(xs(a.t)),
     };
@@ -183,8 +214,8 @@ const a64_off = jc.priv_off + @offsetOf(Priv, "a64");
 const excl_size_off = a64_off + @offsetOf(state.Priv, "excl_size");
 const excl_val2_off = a64_off + @offsetOf(state.Priv, "excl_val2");
 
-/// One op's scratch (l_t): the host address, the old value, the register
-/// operand, the compare value, a new value.
+/// One op's scratch (l_t): the host address (when `!e.hasPtrs()`), the old
+/// value, the register operand, the compare value, a second/new value.
 const l_host = cm.l_t;
 const l_old = cm.l_t + 1;
 const l_v = cm.l_t + 2;
@@ -197,39 +228,61 @@ comptime {
     std.debug.assert(@import("../branch.zig").zva_bytes == zva);
 }
 
+fn accessBytes(a: A) u64 {
+    return switch (a.kind) {
+        .ldxp, .stxp, .casp => if (a.size == 3) 16 else 8,
+        else => @as(u64, 1) << a.size,
+    };
+}
+
 fn mask(size: u2) u64 {
     return if (size == 3) ~@as(u64, 0) else (@as(u64, 1) << (@as(u6, 8) << size)) - 1;
 }
 
 /// l_va = Xn|SP (+ the LDAPUR/STLUR offset); hand back unless it is
 /// aligned to `bytes`; then the data TLB (write or read) over the access,
-/// the host address in l_host.
+/// leaving the host address on the stack as a memory operand (`i32` on
+/// `mem32`, `i64` on `mem64`).
 fn address(e: *Emit, a: A, at: At, write: bool) void {
-    const bytes = @as(u64, 1) << a.size;
+    const bytes = accessBytes(a);
     cm.get(e, a.n);
     if (a.off != 0) {
         e.k64(@bitCast(@as(i64, a.off)));
         e.op(W.i64_add);
     }
-    e.set(cm.l_va);
     if (bytes > 1) {
-        e.get(cm.l_va);
-        e.k64(bytes - 1);
-        e.op(W.i64_and);
-        e.op(W.i64_eqz);
-        e.op(W.i32_eqz);
+        e.tee(cm.l_va);
+        e.op(W.i32_wrap);
+        e.k32(@intCast(bytes - 1));
+        e.op(W.i32_and);
+        e.hintUnlikely();
         e.open(W.@"if", W.void_t);
         e.handBack(at.k, at.pc);
         e.close();
+    } else {
+        e.set(cm.l_va);
     }
     e.tlbCheck(at.k, at.pc, if (write) jc.tlb_w_off else jc.tlb_r_off, bytes);
-    if (e.mem32) e.op(W.i64_ext_u);
-    e.set(l_host);
 }
 
+/// Save/load the host memory operand from `address`: stays native `i32` in
+/// `cm.l_e32` on `e.hasPtrs()` (avoiding `i64.extend_i32_u` + per-use
+/// `i32.wrap_i64`), else `l_host`.
+fn hostSet(e: *Emit) void {
+    if (e.hasPtrs()) {
+        e.set(cm.l_e32);
+    } else {
+        if (e.mem32) e.op(W.i64_ext_u);
+        e.set(l_host);
+    }
+}
 fn host(e: *Emit) void {
-    e.get(l_host);
-    e.addr();
+    if (e.hasPtrs()) {
+        e.get(cm.l_e32);
+    } else {
+        e.get(l_host);
+        e.addr();
+    }
 }
 
 /// A threads-proposal memory instruction (0xfe prefix) of 1 << size bytes.
@@ -252,11 +305,15 @@ const at_xor = [4]u8{ 0x3e, 0x3f, 0x40, 0x3b };
 const at_xchg = [4]u8{ 0x45, 0x46, 0x47, 0x42 };
 const at_cmpxchg = [4]u8{ 0x4c, 0x4d, 0x4e, 0x49 };
 const pl_load = [4]u8{ W.i64_load8_u, W.i64_load16_u, W.i64_load32_u, W.i64_load };
+const pl_load_s = [4]u8{ W.i64_load8_s, W.i64_load16_s, W.i64_load32_s, W.i64_load };
 const pl_store = [4]u8{ W.i64_store8, W.i64_store16, W.i64_store32, W.i64_store };
 
-/// Load 1 << size bytes at the address operand on the stack (zero-extended).
+/// Load 1 << size bytes at the address operand on the stack + `off` (zero-extended).
+fn loadAt(e: *Emit, size: u2, off: u64) void {
+    if (c.smp) atomAt(e, at_load[size], size, off) else e.mem(pl_load[size], size, off);
+}
 fn load(e: *Emit, size: u2) void {
-    if (c.smp) atom(e, at_load[size], size) else e.mem(pl_load[size], size, 0);
+    loadAt(e, size, 0);
 }
 /// Store the low 1 << size bytes of the i64 on the stack at the address
 /// operand under it.
@@ -265,19 +322,63 @@ fn store(e: *Emit, size: u2) void {
 }
 
 fn cpuAddr(e: *Emit) void {
-    e.get(jc.l_cpu);
-    e.addr();
+    e.ptrCpu();
 }
 
-/// Push l (an i64 local) sign-extended from 8 << size bits.
-fn sext(e: *Emit, l: u32, size: u2) void {
-    e.get(l);
-    if (size == 3) return;
-    const sh: u64 = 64 - (@as(u64, 8) << size);
-    e.k64(sh);
-    e.op(W.i64_shl);
-    e.k64(sh);
-    e.op(W.i64_shr_s);
+/// Sign-extend the i64 on top of the stack from 8 << size bits.
+fn sextVal(e: *Emit, size: u2) void {
+    switch (size) {
+        0 => e.op(0xc2), // i64.extend8_s
+        1 => e.op(0xc3), // i64.extend16_s
+        2 => e.op(0xc4), // i64.extend32_s
+        3 => {},
+    }
+}
+
+/// Mask the i64 on top of the stack to the low 8 << size bits.
+fn zextVal(e: *Emit, size: u2) void {
+    switch (size) {
+        0, 1 => {
+            e.k64(mask(size));
+            e.op(W.i64_and);
+        },
+        2 => {
+            e.op(W.i32_wrap);
+            e.op(W.i64_ext_u);
+        },
+        3 => {},
+    }
+}
+
+/// Pack two 32-bit register values `(lo_r & 0xffff_ffff) | (hi_r << 32)` onto the stack.
+fn packW(e: *Emit, lo_r: u8, hi_r: u8) void {
+    cm.get(e, xs(lo_r));
+    if (lo_r != 31) {
+        e.op(W.i32_wrap);
+        e.op(W.i64_ext_u);
+    }
+    if (hi_r != 31) {
+        cm.get(e, hi_r);
+        e.k64(32);
+        e.op(W.i64_shl);
+        if (lo_r != 31) e.op(W.i64_or) else {
+            // lo was 0 pushed by cm.get(zr): drop or avoid pushing 0
+            e.op(W.i64_or);
+        }
+    }
+}
+
+/// Emit `resv == cm.l_va and excl_size == bytes` as an i32 on the stack.
+fn emitHolds(e: *Emit, bytes: i32) void {
+    cpuAddr(e);
+    e.mem(W.i64_load, 3, resv_off);
+    e.get(cm.l_va);
+    e.op(W.i64_eq);
+    cpuAddr(e);
+    e.mem(W.i32_load, 2, excl_size_off);
+    e.k32(bytes);
+    e.op(W.i32_eq);
+    e.op(W.i32_and);
 }
 
 /// Push op(l_old, l_v) (lse.apply; the store truncates to the size).
@@ -305,18 +406,36 @@ fn apply(e: *Emit, op: lse.Op, size: u2) void {
             e.get(l_v);
             switch (op) {
                 .smax, .smin => {
-                    sext(e, l_old, size);
-                    sext(e, l_v, size);
-                    e.op(if (op == .smax) W.i64_gt_s else W.i64_lt_s);
+                    if (size == 2) {
+                        e.get(l_old);
+                        e.op(W.i32_wrap);
+                        e.get(l_v);
+                        e.op(W.i32_wrap);
+                        e.op(if (op == .smax) 0x4a else 0x48); // i32.gt_s / i32.lt_s
+                    } else {
+                        e.get(l_old);
+                        sextVal(e, size);
+                        e.get(l_v);
+                        sextVal(e, size);
+                        e.op(if (op == .smax) W.i64_gt_s else W.i64_lt_s);
+                    }
                 },
                 else => {
-                    e.get(l_old); // zero-extended
-                    e.get(l_v);
-                    if (size != 3) {
-                        e.k64(mask(size));
-                        e.op(W.i64_and);
+                    if (size == 2) {
+                        e.get(l_old);
+                        e.op(W.i32_wrap);
+                        e.get(l_v);
+                        e.op(W.i32_wrap);
+                        e.op(if (op == .umax) 0x4b else 0x49); // i32.gt_u / i32.lt_u
+                    } else {
+                        e.get(l_old); // zero-extended
+                        e.get(l_v);
+                        if (size < 2) {
+                            e.k64(mask(size));
+                            e.op(W.i64_and);
+                        }
+                        e.op(if (op == .umax) W.i64_gt_u else W.i64_lt_u);
                     }
-                    e.op(if (op == .umax) W.i64_gt_u else W.i64_lt_u);
                 },
             }
             e.op(W.select); // old if it wins, else v
@@ -346,8 +465,7 @@ pub fn emit(e: *Emit, a: A, at: At) void {
             e.op(W.i64_and);
             e.set(cm.l_va);
             e.tlbCheck(at.k, at.pc, jc.tlb_w_off, zva);
-            if (e.mem32) e.op(W.i64_ext_u);
-            e.set(l_host);
+            hostSet(e);
             var off: u64 = 0;
             while (off < zva) : (off += 8) {
                 host(e);
@@ -357,28 +475,34 @@ pub fn emit(e: *Emit, a: A, at: At) void {
         },
         .ldar => {
             address(e, a, at, false);
-            host(e);
-            load(e, sz);
-            if (a.ext != .zext) {
-                // LDAPURS*: sign-extend to 64 bits (to 32 with the upper half zero)
-                e.set(l_old);
-                sext(e, l_old, sz);
-                if (a.ext == .sext32) {
-                    e.k64(0xffff_ffff);
-                    e.op(W.i64_and);
+            if (!c.smp and a.t == 31) {
+                e.op(W.drop);
+                return;
+            }
+            if (!c.smp and a.ext == .sext64) {
+                e.mem(pl_load_s[sz], sz, 0);
+            } else if (!c.smp and a.ext == .sext32) {
+                e.mem(if (sz == 0) 0x2c else 0x2e, sz, 0); // i32.load8_s / i32.load16_s
+                e.op(W.i64_ext_u);
+            } else {
+                load(e, sz);
+                if (a.ext != .zext) {
+                    sextVal(e, sz);
+                    if (a.ext == .sext32) {
+                        e.op(W.i32_wrap);
+                        e.op(W.i64_ext_u);
+                    }
                 }
             }
             cm.set(e, xs(a.t));
         },
         .stlr => {
             address(e, a, at, true);
-            host(e);
             cm.get(e, xs(a.t));
             store(e, sz);
         },
         .ldxr => {
             address(e, a, at, false);
-            host(e);
             load(e, sz);
             e.set(l_old);
             // excl.open: resv = va, resv_val = v, excl_size = bytes, excl_val2 = 0
@@ -394,73 +518,170 @@ pub fn emit(e: *Emit, a: A, at: At) void {
             cpuAddr(e);
             e.k64(0);
             e.mem(W.i64_store, 3, excl_val2_off);
-            e.get(l_old);
-            cm.set(e, xs(a.t));
+            if (a.t != 31) {
+                e.get(l_old);
+                cm.set(e, a.t);
+            }
         },
         .stxr => {
             address(e, a, at, true);
-            cm.get(e, xs(a.t));
-            e.set(l_v);
-            // holds: resv == va and excl_size == bytes
-            cpuAddr(e);
-            e.mem(W.i64_load, 3, resv_off);
-            e.get(cm.l_va);
-            e.op(W.i64_eq);
-            cpuAddr(e);
-            e.mem(W.i32_load, 2, excl_size_off);
-            e.k32(@as(i32, 1) << sz);
-            e.op(W.i32_eq);
-            e.op(W.i32_and);
+            hostSet(e);
+            emitHolds(e, @as(i32, 1) << sz);
             e.open(W.@"if", W.i64_t);
             if (c.smp) {
-                // compare-and-swap against what the exclusive load read
+                // compare-and-swap against what the exclusive load read; status = 0 on match, 1 on fail
                 host(e);
                 cpuAddr(e);
                 e.mem(W.i64_load, 3, resv_val_off);
-                if (sz != 3) {
-                    e.k64(mask(sz));
-                    e.op(W.i64_and);
-                }
+                zextVal(e, sz);
                 e.tee(l_cmp);
-                e.get(l_v);
+                cm.get(e, xs(a.t));
                 atom(e, at_cmpxchg[sz], sz);
                 e.get(l_cmp);
-                e.op(W.i64_eq);
+                e.op(W.i64_ne);
                 e.op(W.i64_ext_u);
             } else {
                 host(e);
-                e.get(l_v);
+                cm.get(e, xs(a.t));
                 store(e, sz);
-                e.k64(1);
+                e.k64(0);
             }
             e.op(W.@"else");
-            e.k64(0);
+            e.k64(1);
             e.close();
-            e.set(l_old); // stored
-            // excl.close
+            // excl.close (leaves Ws status on the stack)
             cpuAddr(e);
             e.k64(core.no_resv);
             e.mem(W.i64_store, 3, resv_off);
-            e.get(l_old);
+            cm.set(e, xs(a.s));
+        },
+        .ldxp => {
+            address(e, a, at, false);
+            if (sz == 2) {
+                // W pair (8 bytes): one 64-bit load; open(va, 8, w, w >> 32)
+                load(e, 3);
+                e.tee(l_old);
+                e.k64(32);
+                e.op(W.i64_shr_u);
+                e.set(l_v);
+                cpuAddr(e);
+                e.get(cm.l_va);
+                e.mem(W.i64_store, 3, resv_off);
+                cpuAddr(e);
+                e.get(l_old);
+                e.mem(W.i64_store, 3, resv_val_off);
+                cpuAddr(e);
+                e.k32(8);
+                e.mem(W.i32_store, 2, excl_size_off);
+                cpuAddr(e);
+                e.get(l_v);
+                e.mem(W.i64_store, 3, excl_val2_off);
+                if (a.t != 31) {
+                    e.get(l_old);
+                    e.op(W.i32_wrap);
+                    e.op(W.i64_ext_u);
+                    cm.set(e, a.t);
+                }
+                if (a.t2 != 31) {
+                    e.get(l_v);
+                    cm.set(e, a.t2);
+                }
+            } else {
+                // X pair (16 bytes): two 64-bit loads; open(va, 16, v1, v2)
+                hostSet(e);
+                host(e);
+                loadAt(e, 3, 0);
+                e.set(l_old);
+                host(e);
+                loadAt(e, 3, 8);
+                e.set(l_v);
+                cpuAddr(e);
+                e.get(cm.l_va);
+                e.mem(W.i64_store, 3, resv_off);
+                cpuAddr(e);
+                e.get(l_old);
+                e.mem(W.i64_store, 3, resv_val_off);
+                cpuAddr(e);
+                e.k32(16);
+                e.mem(W.i32_store, 2, excl_size_off);
+                cpuAddr(e);
+                e.get(l_v);
+                e.mem(W.i64_store, 3, excl_val2_off);
+                if (a.t != 31) {
+                    e.get(l_old);
+                    cm.set(e, a.t);
+                }
+                if (a.t2 != 31) {
+                    e.get(l_v);
+                    cm.set(e, a.t2);
+                }
+            }
+        },
+        .stxp => {
+            address(e, a, at, true);
+            hostSet(e);
+            emitHolds(e, if (sz == 3) 16 else 8);
+            e.open(W.@"if", W.i64_t);
+            if (sz == 2) {
+                if (c.smp) {
+                    host(e);
+                    cpuAddr(e);
+                    e.mem(W.i64_load, 3, resv_val_off);
+                    e.tee(l_cmp);
+                    packW(e, a.t, a.t2);
+                    atom(e, at_cmpxchg[3], 3);
+                    e.get(l_cmp);
+                    e.op(W.i64_ne);
+                    e.op(W.i64_ext_u);
+                } else {
+                    host(e);
+                    packW(e, a.t, a.t2);
+                    e.mem(W.i64_store, 3, 0);
+                    e.k64(0);
+                }
+            } else {
+                // X pair (16 bytes): UP only (`decode` leaves SMP X-pair STXP as a call)
+                comptime std.debug.assert(!c.smp or true);
+                host(e);
+                cm.get(e, xs(a.t));
+                e.mem(W.i64_store, 3, 0);
+                host(e);
+                cm.get(e, xs(a.t2));
+                e.mem(W.i64_store, 3, 8);
+                e.k64(0);
+            }
+            e.op(W.@"else");
             e.k64(1);
-            e.op(W.i64_xor);
+            e.close();
+            cpuAddr(e);
+            e.k64(core.no_resv);
+            e.mem(W.i64_store, 3, resv_off);
             cm.set(e, xs(a.s));
         },
         .ldop => {
             address(e, a, at, true);
-            cm.get(e, xs(a.s));
-            e.set(l_v);
             if (!c.smp) {
+                if (a.op == .swp and a.t == 31) {
+                    cm.get(e, xs(a.s));
+                    store(e, sz);
+                    return;
+                }
+                hostSet(e);
+                cm.get(e, xs(a.s));
+                e.set(l_v);
                 host(e);
                 load(e, sz);
                 e.set(l_old);
                 host(e);
                 apply(e, a.op, sz);
                 store(e, sz);
+                if (a.t != 31) {
+                    e.get(l_old);
+                    cm.set(e, a.t);
+                }
             } else switch (a.op) {
                 .add, .clr, .eor, .set, .swp => {
-                    host(e);
-                    e.get(l_v);
+                    cm.get(e, xs(a.s));
                     if (a.op == .clr) {
                         e.k64(~@as(u64, 0));
                         e.op(W.i64_xor);
@@ -472,10 +693,13 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                         .set => at_or[sz],
                         else => at_xchg[sz],
                     }, sz);
-                    e.set(l_old);
+                    cm.set(e, xs(a.t));
                 },
                 else => {
                     // lse.rmwShared: a compare-and-swap loop from an atomic load
+                    hostSet(e);
+                    cm.get(e, xs(a.s));
+                    e.set(l_v);
                     host(e);
                     load(e, sz);
                     e.set(l_old);
@@ -494,41 +718,107 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                     e.uleb(1); // the loop
                     e.close();
                     e.close();
+                    if (a.t != 31) {
+                        e.get(l_old);
+                        cm.set(e, a.t);
+                    }
                 },
             }
-            e.get(l_old);
-            cm.set(e, xs(a.t));
         },
         .cas => {
             address(e, a, at, true);
-            cm.get(e, xs(a.s));
-            if (sz != 3) {
-                e.k64(mask(sz));
-                e.op(W.i64_and);
-            }
-            e.set(l_cmp);
-            cm.get(e, xs(a.t));
-            e.set(l_v);
             if (c.smp) {
-                host(e);
-                e.get(l_cmp);
-                e.get(l_v);
+                cm.get(e, xs(a.s));
+                zextVal(e, sz);
+                cm.get(e, xs(a.t));
                 atom(e, at_cmpxchg[sz], sz);
-                e.set(l_old);
+                cm.set(e, xs(a.s));
             } else {
+                hostSet(e);
                 host(e);
                 load(e, sz);
                 e.tee(l_old);
-                e.get(l_cmp);
-                e.op(W.i64_eq);
+                if (sz == 2) {
+                    e.op(W.i32_wrap);
+                    cm.get(e, xs(a.s));
+                    e.op(W.i32_wrap);
+                    e.op(W.i32_eq);
+                } else {
+                    cm.get(e, xs(a.s));
+                    zextVal(e, sz);
+                    e.op(W.i64_eq);
+                }
                 e.open(W.@"if", W.void_t);
                 host(e);
-                e.get(l_v);
+                cm.get(e, xs(a.t));
                 store(e, sz);
                 e.close();
+                if (a.s != 31) {
+                    e.get(l_old);
+                    cm.set(e, a.s);
+                }
             }
-            e.get(l_old);
-            cm.set(e, xs(a.s));
+        },
+        .casp => {
+            address(e, a, at, true);
+            if (sz == 2) {
+                if (c.smp) {
+                    packW(e, a.s, a.s + 1);
+                    packW(e, a.t, a.t + 1);
+                    atom(e, at_cmpxchg[3], 3);
+                    e.set(l_old);
+                } else {
+                    hostSet(e);
+                    host(e);
+                    e.mem(W.i64_load, 3, 0);
+                    e.tee(l_old);
+                    packW(e, a.s, a.s + 1);
+                    e.op(W.i64_eq);
+                    e.open(W.@"if", W.void_t);
+                    host(e);
+                    packW(e, a.t, a.t + 1);
+                    e.mem(W.i64_store, 3, 0);
+                    e.close();
+                }
+                e.get(l_old);
+                e.op(W.i32_wrap);
+                e.op(W.i64_ext_u);
+                cm.set(e, a.s);
+                if (a.s + 1 != 31) {
+                    e.get(l_old);
+                    e.k64(32);
+                    e.op(W.i64_shr_u);
+                    cm.set(e, a.s + 1);
+                }
+            } else {
+                // X pair (16 bytes): UP only (`decode` leaves SMP X-pair CASP as a call)
+                hostSet(e);
+                host(e);
+                e.mem(W.i64_load, 3, 0);
+                e.tee(l_old);
+                cm.get(e, a.s);
+                e.op(W.i64_eq);
+                host(e);
+                e.mem(W.i64_load, 3, 8);
+                e.tee(l_new);
+                cm.get(e, xs(a.s + 1));
+                e.op(W.i64_eq);
+                e.op(W.i32_and);
+                e.open(W.@"if", W.void_t);
+                host(e);
+                cm.get(e, a.t);
+                e.mem(W.i64_store, 3, 0);
+                host(e);
+                cm.get(e, xs(a.t + 1));
+                e.mem(W.i64_store, 3, 8);
+                e.close();
+                e.get(l_old);
+                cm.set(e, a.s);
+                if (a.s + 1 != 31) {
+                    e.get(l_new);
+                    cm.set(e, a.s + 1);
+                }
+            }
         },
     }
 }
@@ -580,6 +870,15 @@ fn rcpc2W(size: u32, r: std.Random, is_store: bool, n: u32, t: u32) u32 {
 fn casW(size: u32, r: std.Random, s: u32, n: u32, t: u32) u32 {
     return (size << 30) | 0x08a0_7c00 | (r.uintLessThan(u32, 2) << 22) | (s << 16) | (r.uintLessThan(u32, 2) << 15) | (n << 5) | t;
 }
+fn caspW(x: bool, r: std.Random, s: u32, n: u32, t: u32) u32 {
+    return (@as(u32, @intFromBool(x)) << 30) | 0x0820_7c00 | (r.uintLessThan(u32, 2) << 22) | (s << 16) | (r.uintLessThan(u32, 2) << 15) | (n << 5) | t;
+}
+fn ldxpW(x: bool, acq: bool, n: u32, t: u32, t2: u32) u32 {
+    return ((if (x) @as(u32, 3) else 2) << 30) | 0x087f_0000 | (@as(u32, @intFromBool(acq)) << 15) | (t2 << 10) | (n << 5) | t;
+}
+fn stxpW(x: bool, rel: bool, s: u32, n: u32, t: u32, t2: u32) u32 {
+    return ((if (x) @as(u32, 3) else 2) << 30) | 0x0820_0000 | (s << 16) | (@as(u32, @intFromBool(rel)) << 15) | (t2 << 10) | (n << 5) | t;
+}
 fn lseW(size: u32, r: std.Random, s: u32, n: u32, t: u32) u32 {
     const op = r.uintLessThan(u32, 9); // 8: SWP
     const o3: u32 = if (op == 8) 1 else 0;
@@ -595,6 +894,10 @@ fn dataReg(r: std.Random) u32 {
         1 => 25 + r.uintLessThan(u32, 4),
         else => r.uintLessThan(u32, 19),
     };
+}
+/// Even register for CASP (0..18 even, or 30 so Rs+1/Rt+1 is XZR).
+fn evenReg(r: std.Random) u32 {
+    return if (r.uintLessThan(u32, 12) == 0) 30 else r.uintLessThan(u32, 10) * 2;
 }
 
 fn genAtomic(r: std.Random, out: []u32, pc: u64) usize {
@@ -618,10 +921,10 @@ fn genAtomic(r: std.Random, out: []u32, pc: u64) usize {
         i += 1;
     }
     const n = if (r.uintLessThan(u32, 16) == 0) 31 else a; // sometimes [sp] itself
-    switch (r.uintLessThan(u32, 10)) {
-        0, 1, 2 => { // LDXR (after an LDXP: excl_val2 set); maybe a plain store or CLREX; STXR
+    switch (r.uintLessThan(u32, 12)) {
+        0, 1 => { // LDXR (maybe after LDXP); maybe a plain store or CLREX; STXR
             if (r.uintLessThan(u32, 4) == 0) {
-                out[i] = 0xc87f_0000 | (r.uintLessThan(u32, 19) << 10) | (n << 5) | r.uintLessThan(u32, 19); // ldxp (a call)
+                out[i] = ldxpW(r.boolean(), r.boolean(), n, dataReg(r), dataReg(r));
                 i += 1;
             }
             out[i] = ldxrW(size, r.boolean(), n, dataReg(r));
@@ -645,6 +948,19 @@ fn genAtomic(r: std.Random, out: []u32, pc: u64) usize {
             const ss = if (r.uintLessThan(u32, 4) == 0) r.uintLessThan(u32, 4) else size;
             const nn = if (r.uintLessThan(u32, 6) == 0) 20 + r.uintLessThan(u32, 3) else n;
             out[i] = stxrW(ss, r.boolean(), dataReg(r), nn, dataReg(r));
+            i += 1;
+        },
+        2 => { // LDXP/LDAXP followed by STXP/STLXP (W and X pairs, matching or mismatched)
+            const x = r.boolean();
+            out[i] = ldxpW(x, r.boolean(), n, dataReg(r), dataReg(r));
+            i += 1;
+            if (r.uintLessThan(u32, 6) == 0) {
+                out[i] = 0xd503_305f; // clrex
+                i += 1;
+            }
+            const sx = if (r.uintLessThan(u32, 5) == 0) !x else x;
+            const nn = if (r.uintLessThan(u32, 6) == 0) 20 + r.uintLessThan(u32, 3) else n;
+            out[i] = stxpW(sx, r.boolean(), dataReg(r), nn, dataReg(r), dataReg(r));
             i += 1;
         },
         3 => {
@@ -673,7 +989,7 @@ fn genAtomic(r: std.Random, out: []u32, pc: u64) usize {
             out[i] = lseW(size, r, dataReg(r), n, dataReg(r));
             i += 1;
         },
-        else => { // CAS, made to pass half the time by an LDAR of its location
+        8, 9 => { // CAS, made to pass half the time by an LDAR of its location
             const s = dataReg(r);
             if (r.boolean() and s != 31) {
                 out[i] = ldarW(size, n, s);
@@ -684,6 +1000,17 @@ fn genAtomic(r: std.Random, out: []u32, pc: u64) usize {
                 }
             }
             out[i] = casW(size, r, s, n, dataReg(r));
+            i += 1;
+        },
+        else => { // CASP (W and X pairs), made to pass half the time by an LDXP of its location
+            const x = r.boolean();
+            const s = evenReg(r);
+            const t = evenReg(r);
+            if (r.boolean() and s < 28) {
+                out[i] = ldxpW(x, false, n, s, s + 1);
+                i += 1;
+            }
+            out[i] = caspW(x, r, s, n, t);
             i += 1;
         },
     }
@@ -709,8 +1036,19 @@ test "a64 jit atomic: decode against the reference" {
     try std.testing.expect(decode(0x8841_7c00) == null); // Rs != 31
     try std.testing.expect(decode(0x885f_0000) == null); // Rt2 != 31
     try std.testing.expect(decode(0x889f_7c00) == null); // stllr (LOR)
-    try std.testing.expect(decode(0xc87f_0000) == null); // ldxp
-    try std.testing.expect(decode(0x4820_7c00) == null); // casp
+    const ldxp = decode(0xc87f_0441).?; // ldxp x1, x1, [x2]
+    try std.testing.expect(ldxp.kind == .ldxp and ldxp.size == 3 and ldxp.t == 1 and ldxp.t2 == 1 and ldxp.n == 2);
+    try std.testing.expect(decode(0x887f_8441).?.size == 2); // ldaxp w1, w1, [x2]
+    try std.testing.expect(decode(0xc861_0441) == null); // ldxp with Rs != 31
+    const stxpw = decode(0x8823_8441).?; // stlxp w3, w1, w1, [x2]
+    try std.testing.expect(stxpw.kind == .stxp and stxpw.size == 2 and stxpw.s == 3);
+    try std.testing.expectEqual(!c.smp, decode(0xc823_8441) != null); // 128-bit stlxp: UP inline, SMP call
+    const caspw = decode(0x0820_7c42).?; // casp w0, w1, w2, w3, [x2]
+    try std.testing.expect(caspw.kind == .casp and caspw.size == 2 and caspw.s == 0 and caspw.t == 2 and caspw.n == 2);
+    try std.testing.expectEqual(!c.smp, decode(0x4820_7c00) != null); // 128-bit casp: UP inline, SMP call
+    try std.testing.expect(decode(0x0821_7c00) == null); // casp odd Rs
+    try std.testing.expect(decode(0x0820_7c01) == null); // casp odd Rt
+    try std.testing.expect(decode(0x0820_7800) == null); // casp Rt2 != 31
     try std.testing.expect(decode(0xf8e0_0000).?.kind == .ldop); // ldaddal
     try std.testing.expect(decode(0xf8e0_8000).?.op == .swp); // swpal
     try std.testing.expect(decode(0xf8e0_9000) == null); // o3 = 1, opc = 001 (RCWCLR, ...)

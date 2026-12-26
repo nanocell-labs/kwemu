@@ -163,7 +163,15 @@ const nsets_default: u32 = 8192;
 /// compiled (`tenure`). A full nursery is reset without touching compiled
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
-const nops_default = 448 * 1024 - dtlb_extra_ops - xfer_extra_ops - fp_extra_ops - iv_extra_ops - pool_extra_ops - xtlb_extra_ops - members_extra_ops - emit_extra_ops;
+const nops_default = 448 * 1024 - dtlb_extra_ops - xfer_extra_ops - fp_extra_ops - iv_extra_ops - pool_extra_ops - xtlb_extra_ops - members_extra_ops - emit_extra_ops - hw_mmu_extra_ops;
+/// Fast log of dirty 64 KiB VA chunks mapped into memory 1 (`CAP_HW_MMU`).
+const hw_log_cap = 128;
+/// Direct-mapped cache of active `memory 1` `hw_gran` mappings so A/D upgrades
+/// and sub-page `mprotect` updates refresh `hw_perm` in place without OS syscalls.
+const hw_cache_n = 2048;
+/// Ops given up for the hardware-MMU bookkeeping (`hw_perm_base`, `hw_dirty`,
+/// `hw_log`, `hw_w_phys`, `hw_map_cache`), so `KW_CPU_SIZE` stays unchanged.
+const hw_mmu_extra_ops = (24 + (if (jc.enabled) 1024 * 8 + hw_log_cap * 2 + 16 * 8 + hw_cache_n * 8 else 0) + @sizeOf(Slot) - 1) / @sizeOf(Slot);
 /// Ops given up for the expanded JIT EmitArea (Flat IR + LocalMap scratch)
 /// beyond its original 8 KiB, so `KW_CPU_SIZE` stays unchanged.
 const emit_extra_ops = if (jc.enabled and jc.emit_size > 8 * 1024) (jc.emit_size - 8 * 1024 + @sizeOf(Slot) - 1) / @sizeOf(Slot) else 0;
@@ -415,6 +423,19 @@ const Priv = extern struct {
     grow: Grow,
     /// The bytes of a compiled load that crossed a page end (`jitLoadSplit`).
     split: [jc.split_max / 8]u64,
+    /// Hardware MMU (`CAP_HW_MMU`, memory 1): base address of the 1 MiB + 2 byte
+    /// 4 KiB permission table in memory 0 (`0`: disabled), VA limit (`<= 4 GiB`),
+    /// host alias granularity (`4096`/`16384`/`65536`), and dirty-chunk count.
+    hw_perm_base: u64,
+    hw_va_limit: u64,
+    hw_gran: u32,
+    hw_log_n: u32,
+    /// Coarse 64 KiB dirty bitset (65,536 chunks across 4 GiB = 8 KiB) + fast log
+    /// + 1024-bit physical-page Bloom filter + active `memory 1` slot cache.
+    hw_dirty: if (jc.enabled) [1024]u64 else [0]u64,
+    hw_log: if (jc.enabled) [hw_log_cap]u16 else [0]u16,
+    hw_w_phys: if (jc.enabled) [16]u64 else [0]u64,
+    hw_map_cache: if (jc.enabled) [hw_cache_n]u64 else [0]u64,
     /// JIT tier bookkeeping (-Dkwemu-jit); empty otherwise.
     jit: jc.State,
     /// A64 (src/a64): exclusive-monitor extras, enabled features.
@@ -603,7 +624,10 @@ pub const Cpu = extern struct {
             }
         }
         xl.n = 0;
-        if (jc.enabled) jc.clearXfer(self);
+        if (jc.enabled) {
+            jc.clearXfer(self);
+            self.hwFlushAll();
+        }
         if (rmap_check) {
             self.rmapCheck();
             for (&self.priv.tlb_x) |*x| if (x.tag != invalid_tag or x.gen != 0) @panic("flushAll: an exec-TLB entry outside the logged sets");
@@ -636,7 +660,267 @@ pub const Cpu = extern struct {
             if (vpn == last) break;
         }
         if (xhit and jc.enabled) jc.clearXfer(self);
+        if (jc.enabled) self.hwFlushRange(start, end);
         if (rmap_check) self.rmapCheck();
+    }
+
+    // ---- hardware MMU (`CAP_HW_MMU`, memory 1) ------------------------------
+
+    const HwSlotInfo = struct {
+        host_base: u64,
+        block_prot: u64,
+        sub_perm: [16]u8,
+    };
+
+    inline fn hwPerm(self: *const Cpu) [*]volatile u8 {
+        return @ptrFromInt(@as(usize, @intCast(self.priv.hw_perm_base)));
+    }
+
+    inline fn hwCacheIdx(self: *const Cpu, va_base: u64) usize {
+        return @intCast((va_base >> @intCast(@ctz(self.priv.hw_gran))) & (hw_cache_n - 1));
+    }
+
+    inline fn hwCacheKey(va_base: u64, host_base: u64, prot: u64) u64 {
+        return ((va_base >> page_shift) << 44) | (((host_base >> page_shift) & 0xffff_ffff) << 12) | prot;
+    }
+
+    /// Inspect the `hw_gran`-aligned VA slot at `va_base` in the current page table.
+    /// Returns null if unmapped, non-user, fragmented, or unaligned in memory 0.
+    fn hwInspectSlot(self: *Cpu, va_base: u64) ?HwSlotInfo {
+        const g: u64 = self.priv.hw_gran;
+        if (va_base + g > self.priv.hw_va_limit) return null;
+        const n_pages: usize = @intCast(g >> page_shift);
+        var table = self.pgd;
+        var level: u6 = 3;
+        while (level > 0) : (level -= 1) {
+            const idx = (va_base >> (page_shift + 9 * @as(u6, level))) & 511;
+            const e = hostLoad(u64, self.phys_base +% table +% idx * 8);
+            if (e & pte_v == 0 or e & (pte_r | pte_w | pte_x) != 0) return null;
+            table = ((e >> 10) & ppn_mask) << page_shift;
+        }
+        const idx0: usize = @intCast((va_base >> page_shift) & 511);
+        const l0_base = self.phys_base +% table;
+        var sub_perm: [16]u8 = @splat(0);
+        var host_base: u64 = 0;
+        var have_base = false;
+        var any_w = false;
+        for (0..n_pages) |k| {
+            const e = hostLoad(u64, l0_base +% (idx0 + k) * 8);
+            if (e & pte_v == 0) continue; // unmapped neighbor: sub_perm[k] stays 0
+            if (e & pte_u == 0) return null;
+            if (e & (pte_r | pte_w | pte_x) == 0) return null;
+            if (e & (pte_w | pte_r) == pte_w) return null;
+            const host_p = self.phys_base +% (((e >> 10) & ppn_mask) << page_shift);
+            const page_off = @as(u64, k) * page_size;
+            if (!have_base) {
+                if (host_p < page_off) return null;
+                const cand = host_p - page_off;
+                if (cand & (g - 1) != 0) return null;
+                host_base = cand;
+                have_base = true;
+            } else if (host_p != host_base + page_off) {
+                return null;
+            }
+            var p: u8 = 0;
+            if (e & (pte_r | pte_a) == (pte_r | pte_a)) p |= 1;
+            if (e & (pte_w | pte_a | pte_d) == (pte_w | pte_a | pte_d) and !self.isMarked(host_p)) p |= 2;
+            if (e & pte_w != 0) any_w = true;
+            sub_perm[k] = p;
+        }
+        if (!have_base) return null;
+        return .{ .host_base = host_base, .block_prot = if (any_w) 2 else 1, .sub_perm = sub_perm };
+    }
+
+    inline fn hwWritePerms(self: *Cpu, va_base: u64, host_base: u64, sub_perm: [16]u8, n_pages: usize) void {
+        const perm = self.hwPerm();
+        const vpn_base: usize = @intCast(va_base >> page_shift);
+        for (0..n_pages) |k| {
+            const p = sub_perm[k];
+            perm[vpn_base + k] = p;
+            if (p & 2 != 0) {
+                const pfn = (host_base + @as(u64, k) * page_size) >> page_shift;
+                self.priv.hw_w_phys[@intCast((pfn >> 6) & 15)] |= @as(u64, 1) << @intCast(pfn & 63);
+            }
+        }
+    }
+
+    /// Clear all `memory 1` hardware mappings and dirty `hw_perm` bytes in O(mapped).
+    fn hwFlushAll(self: *Cpu) void {
+        if (!jc.enabled) return;
+        if (self.priv.hw_perm_base == 0 or self.priv.hw_log_n == 0) return;
+        _ = jc.hostMmu(4, 0, 0, 0); // RESET
+        const perm = self.hwPerm();
+        const dirty: [*]volatile u64 = &self.priv.hw_dirty;
+        const n = self.priv.hw_log_n;
+        if (n <= hw_log_cap) {
+            for (self.priv.hw_log[0..n]) |ch| {
+                const base: usize = @as(usize, ch) << 4;
+                for (0..16) |k| perm[base + k] = 0;
+                dirty[ch >> 6] = 0;
+            }
+        } else {
+            for (0..1024) |w| {
+                var bits = dirty[w];
+                if (bits == 0) continue;
+                dirty[w] = 0;
+                while (bits != 0) {
+                    const b: u6 = @intCast(@ctz(bits));
+                    bits &= bits - 1;
+                    const base: usize = (w * 64 + b) << 4;
+                    for (0..16) |k| perm[base + k] = 0;
+                }
+            }
+        }
+        const wp: [*]volatile u64 = &self.priv.hw_w_phys;
+        for (0..16) |i| wp[i] = 0;
+        const mc: [*]volatile u64 = &self.priv.hw_map_cache;
+        for (0..hw_cache_n) |i| mc[i] = 0;
+        self.priv.hw_log_n = 0;
+    }
+
+    /// Reconcile or unmap `[start, end)` aligned outward to `hw_gran` in `memory 1`.
+    /// When the slot's physical `host_base` and `block_prot` are unchanged (e.g.
+    /// per-4 KiB A/D upgrades), refreshes `hw_perm` in place with ZERO OS syscalls!
+    fn hwFlushRange(self: *Cpu, start: u64, end: u64) void {
+        if (!jc.enabled) return;
+        if (self.priv.hw_perm_base == 0 or self.priv.hw_gran == 0 or self.priv.hw_log_n == 0) return;
+        if (start >= self.priv.hw_va_limit) return;
+        const g: u64 = self.priv.hw_gran;
+        const n_pages: usize = @intCast(g >> page_shift);
+        const eff_end = @min(end, self.priv.hw_va_limit);
+        const lo = start & ~(g - 1);
+        const hi = @min((eff_end + g - 1) & ~(g - 1), self.priv.hw_va_limit);
+        const perm = self.hwPerm();
+        var va = lo;
+        while (va < hi) : (va += g) {
+            const ch: usize = @intCast(va >> 16);
+            if (self.priv.hw_dirty[ch >> 6] & (@as(u64, 1) << @intCast(ch & 63)) == 0) continue;
+            const vpn_base: usize = @intCast(va >> page_shift);
+            var any = false;
+            for (0..n_pages) |k| {
+                if (perm[vpn_base + k] != 0) {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any) continue;
+            const cidx = self.hwCacheIdx(va);
+            const cached = self.priv.hw_map_cache[cidx];
+            if (cached != 0) {
+                if (self.hwInspectSlot(va)) |info| {
+                    var any_new = false;
+                    for (0..n_pages) |k| {
+                        if (info.sub_perm[k] != 0) {
+                            any_new = true;
+                            break;
+                        }
+                    }
+                    if (any_new) {
+                        const want = hwCacheKey(va, info.host_base, info.block_prot);
+                        if (cached == want) {
+                            // Fast path: exact same physical folio & OS prot (A/D upgrade or
+                            // sub-page perm change) — refresh `hw_perm` in place, 0 syscalls!
+                            self.hwWritePerms(va, info.host_base, info.sub_perm, n_pages);
+                            continue;
+                        }
+                        if ((cached & ~@as(u64, 3)) == (want & ~@as(u64, 3))) {
+                            // Same physical folio, OS prot changed (R <-> RW): PROTECT in place.
+                            if (jc.hostMmu(3, va, g, info.block_prot) == 1) {
+                                self.priv.hw_map_cache[cidx] = want;
+                                self.hwWritePerms(va, info.host_base, info.sub_perm, n_pages);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            // Full unmap path (unmapped, remapped to new physical folio, or cache miss).
+            for (0..n_pages) |k| perm[vpn_base + k] = 0;
+            self.priv.hw_map_cache[cidx] = 0;
+            _ = jc.hostMmu(2, va, g, 0); // UNMAP
+            for (0..n_pages) |k| {
+                const vpn = (va >> page_shift) + k;
+                const d: usize = dtlbIdx(vpn);
+                if (self.priv.tlb_r[d].tag == vpn) self.priv.tlb_r[d].tag = invalid_tag;
+                if (self.priv.tlb_w[d].tag & ~code_flag == vpn) {
+                    self.rmapUnlink(d);
+                    self.priv.tlb_w[d].tag = invalid_tag;
+                }
+            }
+        }
+    }
+
+    /// Physical page `host_page` just acquired decoded-code marks: clear bit 1
+    /// (`W`) on any `hw_perm` entry that may alias it (checked in O(1) via the
+    /// writable-physical Bloom filter `hw_w_phys`).
+    fn hwMarkCode(self: *Cpu, host_page: u64) void {
+        if (!jc.enabled) return;
+        if (self.priv.hw_perm_base == 0 or self.priv.hw_log_n == 0) return;
+        const pfn = host_page >> page_shift;
+        if (self.priv.hw_w_phys[@intCast((pfn >> 6) & 15)] & (@as(u64, 1) << @intCast(pfn & 63)) == 0) return;
+        const perm = self.hwPerm();
+        const n = self.priv.hw_log_n;
+        if (n <= hw_log_cap) {
+            for (self.priv.hw_log[0..n]) |ch| {
+                const base: usize = @as(usize, ch) << 4;
+                for (0..16) |k| perm[base + k] &= ~@as(u8, 2);
+            }
+        } else {
+            for (0..1024) |w| {
+                var bits = self.priv.hw_dirty[w];
+                while (bits != 0) {
+                    const b: u6 = @intCast(@ctz(bits));
+                    bits &= bits - 1;
+                    const base: usize = (w * 64 + b) << 4;
+                    for (0..16) |k| perm[base + k] &= ~@as(u8, 2);
+                }
+            }
+        }
+        const wp: [*]volatile u64 = &self.priv.hw_w_phys;
+        for (0..16) |i| wp[i] = 0;
+        // Clear write TLB so subsequent stores to non-code data pages re-enter
+        // `translate` and restore bit 1 in `hw_perm`.
+        const p: [*]volatile Tlb = &self.priv.tlb_w;
+        for (0..dtlb_n) |i| p[i].tag = invalid_tag;
+        const h: [*]volatile u16 = &self.priv.wrmap.head;
+        for (0..dtlb_n) |i| h[i] = 0;
+    }
+
+    /// Try to hardware-alias the `hw_gran`-aligned VA slot containing `va` into
+    /// `memory 1` and populate per-4 KiB `hw_perm[vpn]` bytes (`0x01`=R, `0x02`=W+D+!code).
+    noinline fn hwMapBlock(self: *Cpu, va: u64, access: core.Access) void {
+        if (!jc.enabled) return;
+        const vpn: usize = @intCast(va >> page_shift);
+        const perm = self.hwPerm();
+        const cur_p = perm[vpn];
+        if (access == .read and (cur_p & 1) != 0) return;
+        if (access == .write and (cur_p & 2) != 0) return;
+        const g: u64 = self.priv.hw_gran;
+        const va_base = va & ~(g - 1);
+        const info = self.hwInspectSlot(va_base) orelse return;
+        const cidx = self.hwCacheIdx(va_base);
+        const want = hwCacheKey(va_base, info.host_base, info.block_prot);
+        const cached = self.priv.hw_map_cache[cidx];
+        if (cached != want) {
+            const prot_ok = (cached & ~@as(u64, 3)) == (want & ~@as(u64, 3)) and
+                jc.hostMmu(3, va_base, g, info.block_prot) == 1;
+            if (!prot_ok) {
+                if (jc.hostMmu(1, va_base, info.host_base, (g << 8) | info.block_prot) != 1) {
+                    self.priv.hw_map_cache[cidx] = 0;
+                    return;
+                }
+            }
+            self.priv.hw_map_cache[cidx] = want;
+        }
+        const ch: usize = @intCast(va_base >> 16);
+        const word = ch >> 6;
+        const bit = @as(u64, 1) << @intCast(ch & 63);
+        if (self.priv.hw_dirty[word] & bit == 0) {
+            self.priv.hw_dirty[word] |= bit;
+            if (self.priv.hw_log_n < hw_log_cap) self.priv.hw_log[self.priv.hw_log_n] = @intCast(ch);
+            self.priv.hw_log_n +|= 1;
+        }
+        self.hwWritePerms(va_base, info.host_base, info.sub_perm, @intCast(g >> page_shift));
     }
 
     /// Retire every exec-TLB generation: each block is revalidated (same
@@ -778,14 +1062,19 @@ pub const Cpu = extern struct {
                 const d: u16 = @intCast(dtlbIdx(vpn));
                 self.priv.tlb_r[d] = .{ .tag = vpn, .add = add };
                 self.logFill(d);
+                if (jc.enabled and self.priv.hw_perm_base != 0 and self.priv.hw_gran != 0 and va < self.priv.hw_va_limit)
+                    self.hwMapBlock(va, .read);
             },
             .write => {
                 const d: u16 = @intCast(dtlbIdx(vpn));
                 if (self.priv.tlb_w[d].tag != invalid_tag) self.rmapUnlink(d);
-                self.priv.tlb_w[d] = .{ .tag = if (self.isMarked(host)) vpn | code_flag else vpn, .add = add };
+                const marked = self.isMarked(host);
+                self.priv.tlb_w[d] = .{ .tag = if (marked) vpn | code_flag else vpn, .add = add };
                 self.rmapLink(d, host);
                 if (rmap_check) self.rmapCheck();
                 self.logFill(d | 0x8000);
+                if (jc.enabled and !marked and self.priv.hw_perm_base != 0 and self.priv.hw_gran != 0 and va < self.priv.hw_va_limit)
+                    self.hwMapBlock(va, .write);
             },
             .exec => {
                 const x = self.priv.tlb_x[2 * i ..][0..2];
@@ -954,6 +1243,7 @@ pub const Cpu = extern struct {
     fn markCode(self: *Cpu, page: u64, mask: u64) void {
         if (!self.markChunks(page, mask)) return;
         self.rmapFlag(page);
+        if (jc.enabled and self.priv.hw_perm_base != 0) self.hwMarkCode(page);
         if (rmap_check) self.rmapCheck();
     }
 
@@ -1217,7 +1507,11 @@ pub const Cpu = extern struct {
         // Stores into the marked pages take the slow path (markCode does
         // this per page).
         for (&self.priv.marks) |*m| {
-            if (m.mask != 0) self.rmapFlag(m.key & ~page_mask);
+            if (m.mask != 0) {
+                const page = m.key & ~page_mask;
+                self.rmapFlag(page);
+                if (jc.enabled and self.priv.hw_perm_base != 0) self.hwMarkCode(page);
+            }
         }
         if (rmap_check) self.rmapCheck();
         if (jc.enabled) jc.clearXfer(self);
@@ -1628,8 +1922,52 @@ pub fn clearReservation(cpu: *Cpu) void {
 /// table holds the stubs again. Forget compiled code without freeing it,
 /// ask the new host for its JIT, then drop every decoded block.
 pub fn hostReset(cpu: *Cpu) void {
-    if (jc.enabled) jc.forgetHost(cpu);
+    if (jc.enabled) {
+        cpu.hwFlushAll();
+        jc.forgetHost(cpu);
+        if (cpu.priv.hw_perm_base != 0) {
+            const perm: [*]u8 = @ptrFromInt(@as(usize, @intCast(cpu.priv.hw_perm_base)));
+            _ = setHwMmu(cpu, perm, cpu.priv.hw_va_limit);
+        }
+    }
     cpu.resetCache();
+}
+
+/// Configure the optional Phase-1 hardware MMU (`CAP_HW_MMU`, memory 1).
+/// Queries host granularity via `kw_host_jit_mmu(0, ...)` and resets `memory 1`.
+/// Returns the active granularity (`4096`/`16384`/`65536`), or `0` if disabled.
+pub fn setHwMmu(cpu: *Cpu, perm_ptr: ?[*]u8, va_limit: u64) u32 {
+    if (!jc.enabled) return 0;
+    cpu.hwFlushAll();
+    cpu.priv.hw_perm_base = 0;
+    cpu.priv.hw_va_limit = 0;
+    cpu.priv.hw_gran = 0;
+    cpu.priv.hw_log_n = 0;
+    const p = perm_ptr orelse return 0;
+    const caps = cpu.priv.jit.caps;
+    if (caps & jc.cap_hw_mmu == 0 or caps & jc.cap_mem32 == 0) return 0;
+    const g_raw = jc.hostMmu(0, 0, 0, 0);
+    if (g_raw < 4096 or g_raw > 65536) return 0;
+    const g: u32 = @intCast(g_raw);
+    if (g & (g - 1) != 0) return 0;
+    cpu.priv.hw_perm_base = @intFromPtr(p);
+    cpu.priv.hw_va_limit = @min(va_limit, @as(u64, 1) << 32);
+    cpu.priv.hw_gran = g;
+    _ = jc.hostMmu(4, 0, 0, 0); // RESET
+    return g;
+}
+
+pub fn exportHwMmu() void {
+    @export(&kw_set_hw_mmu, .{ .name = "kw_set_hw_mmu" });
+    @export(&kw_get_hw_mmu_gran, .{ .name = "kw_get_hw_mmu_gran" });
+}
+
+fn kw_set_hw_mmu(cpu: *Cpu, perm_ptr: [*]u8, va_limit: u64) callconv(.c) void {
+    _ = setHwMmu(cpu, perm_ptr, va_limit);
+}
+
+fn kw_get_hw_mmu_gran(cpu: *const Cpu) callconv(.c) u32 {
+    return cpu.priv.hw_gran;
 }
 
 /// -Dkwemu-stats with the JIT only (not part of the ABI): the struct kw_cpu

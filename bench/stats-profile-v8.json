@@ -1,0 +1,4257 @@
+{
+  "version": 1,
+  "timestamp": "2026-12-26T06:08:21.822Z",
+  "args_mode": "bench_args",
+  "extra_flags": [],
+  "op_enum_count": 90,
+  "rows": [
+    {
+      "case": "e2e_sqlite",
+      "backend": "cranelift",
+      "caps": 51187,
+      "instret": 297506979,
+      "mips": 434.8,
+      "exec_ms": 685.217917,
+      "compile_ms": 298.049207,
+      "jit_compiles": 164,
+      "jit_bytes": 1400523,
+      "stats": {
+        "lookups_slow": 8450,
+        "revalidated": 0,
+        "decoded": 8252,
+        "resets": 1,
+        "blocks": 4563899,
+        "block_insns": 74281515,
+        "single_steps": 746,
+        "walks_r": 1444,
+        "walks_w": 5961,
+        "walks_x": 396,
+        "generic": 124449
+      },
+      "jx": {
+        "entries": 1099174,
+        "handbacks": 2503,
+        "region_hops": 13391679,
+        "chained": 13556426,
+        "chain_left": 1099174,
+        "v2_xfer": 4129556,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 8.6
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 8.4
+        },
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 7.3
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 6.2
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 5.3
+        },
+        {
+          "id": 35,
+          "name": "ldr32_i",
+          "pct": 4.5
+        },
+        {
+          "id": 77,
+          "name": "cbz_x",
+          "pct": 4.5
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 3.5
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 3.4
+        },
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 3.1
+        },
+        {
+          "id": 58,
+          "name": "ldp64",
+          "pct": 2.7
+        },
+        {
+          "id": 48,
+          "name": "str64_i",
+          "pct": 2.7
+        },
+        {
+          "id": 34,
+          "name": "ldr16_i",
+          "pct": 2.5
+        },
+        {
+          "id": 62,
+          "name": "stp64",
+          "pct": 2.3
+        },
+        {
+          "id": 47,
+          "name": "str32_i",
+          "pct": 2
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 2
+        },
+        {
+          "id": 79,
+          "name": "b_f",
+          "pct": 1.8
+        },
+        {
+          "id": 78,
+          "name": "tbz_x",
+          "pct": 1.7
+        },
+        {
+          "id": 86,
+          "name": "br",
+          "pct": 1.7
+        },
+        {
+          "id": 85,
+          "name": "bl",
+          "pct": 1.7
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 1.3
+        },
+        {
+          "id": 46,
+          "name": "str16_i",
+          "pct": 1.2
+        },
+        {
+          "id": 84,
+          "name": "b",
+          "pct": 1.2
+        },
+        {
+          "id": 26,
+          "name": "maddl",
+          "pct": 1
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 1
+        },
+        {
+          "id": 8,
+          "name": "addsub_r",
+          "pct": 1
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 0.9
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 0.9
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 0.8
+        },
+        {
+          "id": 45,
+          "name": "str8_i",
+          "pct": 0.8
+        },
+        {
+          "id": 37,
+          "name": "ldr8_w",
+          "pct": 0.8
+        },
+        {
+          "id": 60,
+          "name": "ldp64_w",
+          "pct": 0.7
+        },
+        {
+          "id": 41,
+          "name": "ldr8_r",
+          "pct": 0.7
+        },
+        {
+          "id": 13,
+          "name": "ands_r",
+          "pct": 0.7
+        },
+        {
+          "id": 44,
+          "name": "ldr64_r",
+          "pct": 0.6
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 0.6
+        },
+        {
+          "id": 64,
+          "name": "stp64_w",
+          "pct": 0.6
+        },
+        {
+          "id": 16,
+          "name": "sbfm",
+          "pct": 0.5
+        },
+        {
+          "id": 82,
+          "name": "cbz",
+          "pct": 0.4
+        },
+        {
+          "id": 31,
+          "name": "rev1",
+          "pct": 0.4
+        }
+      ]
+    },
+    {
+      "case": "e2e_sqlite",
+      "backend": "winch",
+      "caps": 45619,
+      "instret": 297506979,
+      "mips": 296.6,
+      "exec_ms": 1004.07775,
+      "compile_ms": 59.185128,
+      "jit_compiles": 225,
+      "jit_bytes": 1385791,
+      "stats": {
+        "lookups_slow": 8451,
+        "revalidated": 0,
+        "decoded": 8253,
+        "resets": 1,
+        "blocks": 2016955,
+        "block_insns": 31529519,
+        "single_steps": 746,
+        "walks_r": 1372,
+        "walks_w": 5882,
+        "walks_x": 396,
+        "generic": 122107
+      },
+      "jx": {
+        "entries": 585100,
+        "handbacks": 2575,
+        "region_hops": 14725943,
+        "chained": 14769113,
+        "chain_left": 585100,
+        "v2_xfer": 0,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 8.4
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 8.1
+        },
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 7.5
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 6
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 5.2
+        },
+        {
+          "id": 77,
+          "name": "cbz_x",
+          "pct": 4.3
+        },
+        {
+          "id": 35,
+          "name": "ldr32_i",
+          "pct": 4.1
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 3.4
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 3.2
+        },
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 3
+        },
+        {
+          "id": 58,
+          "name": "ldp64",
+          "pct": 2.8
+        },
+        {
+          "id": 48,
+          "name": "str64_i",
+          "pct": 2.7
+        },
+        {
+          "id": 34,
+          "name": "ldr16_i",
+          "pct": 2.2
+        },
+        {
+          "id": 86,
+          "name": "br",
+          "pct": 2.1
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 2.1
+        },
+        {
+          "id": 62,
+          "name": "stp64",
+          "pct": 2
+        },
+        {
+          "id": 79,
+          "name": "b_f",
+          "pct": 1.8
+        },
+        {
+          "id": 47,
+          "name": "str32_i",
+          "pct": 1.8
+        },
+        {
+          "id": 85,
+          "name": "bl",
+          "pct": 1.8
+        },
+        {
+          "id": 78,
+          "name": "tbz_x",
+          "pct": 1.7
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 1.6
+        },
+        {
+          "id": 84,
+          "name": "b",
+          "pct": 1.4
+        },
+        {
+          "id": 46,
+          "name": "str16_i",
+          "pct": 1.2
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 1.2
+        },
+        {
+          "id": 26,
+          "name": "maddl",
+          "pct": 0.9
+        },
+        {
+          "id": 89,
+          "name": "generic",
+          "pct": 0.9
+        },
+        {
+          "id": 60,
+          "name": "ldp64_w",
+          "pct": 0.9
+        },
+        {
+          "id": 45,
+          "name": "str8_i",
+          "pct": 0.9
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 0.9
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 0.9
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 0.8
+        },
+        {
+          "id": 8,
+          "name": "addsub_r",
+          "pct": 0.8
+        },
+        {
+          "id": 191,
+          "name": "op_191",
+          "pct": 0.8
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 0.8
+        },
+        {
+          "id": 37,
+          "name": "ldr8_w",
+          "pct": 0.7
+        },
+        {
+          "id": 41,
+          "name": "ldr8_r",
+          "pct": 0.7
+        },
+        {
+          "id": 13,
+          "name": "ands_r",
+          "pct": 0.6
+        },
+        {
+          "id": 64,
+          "name": "stp64_w",
+          "pct": 0.6
+        },
+        {
+          "id": 44,
+          "name": "ldr64_r",
+          "pct": 0.5
+        },
+        {
+          "id": 16,
+          "name": "sbfm",
+          "pct": 0.5
+        }
+      ]
+    },
+    {
+      "case": "e2e_quickjs",
+      "backend": "cranelift",
+      "caps": 51187,
+      "instret": 396521802,
+      "mips": 494.9,
+      "exec_ms": 802.052875,
+      "compile_ms": 360.91925,
+      "jit_compiles": 180,
+      "jit_bytes": 1581624,
+      "stats": {
+        "lookups_slow": 6012,
+        "revalidated": 0,
+        "decoded": 5858,
+        "resets": 1,
+        "blocks": 5248749,
+        "block_insns": 87437441,
+        "single_steps": 2141,
+        "walks_r": 335,
+        "walks_w": 731,
+        "walks_x": 308,
+        "generic": 159066
+      },
+      "jx": {
+        "entries": 1179001,
+        "handbacks": 5,
+        "region_hops": 16361130,
+        "chained": 13723767,
+        "chain_left": 1179001,
+        "v2_xfer": 2247553,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 13.9
+        },
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 9
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 8.6
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 7.1
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 6.4
+        },
+        {
+          "id": 58,
+          "name": "ldp64",
+          "pct": 5.4
+        },
+        {
+          "id": 35,
+          "name": "ldr32_i",
+          "pct": 4
+        },
+        {
+          "id": 62,
+          "name": "stp64",
+          "pct": 3.9
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 3
+        },
+        {
+          "id": 77,
+          "name": "cbz_x",
+          "pct": 2.7
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 2.7
+        },
+        {
+          "id": 86,
+          "name": "br",
+          "pct": 2.6
+        },
+        {
+          "id": 48,
+          "name": "str64_i",
+          "pct": 2.1
+        },
+        {
+          "id": 85,
+          "name": "bl",
+          "pct": 1.9
+        },
+        {
+          "id": 79,
+          "name": "b_f",
+          "pct": 1.9
+        },
+        {
+          "id": 47,
+          "name": "str32_i",
+          "pct": 1.7
+        },
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 1.5
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 1.4
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 1.3
+        },
+        {
+          "id": 8,
+          "name": "addsub_r",
+          "pct": 1.1
+        },
+        {
+          "id": 44,
+          "name": "ldr64_r",
+          "pct": 1.1
+        },
+        {
+          "id": 78,
+          "name": "tbz_x",
+          "pct": 1
+        },
+        {
+          "id": 60,
+          "name": "ldp64_w",
+          "pct": 0.9
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 0.9
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 0.9
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 0.8
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 0.8
+        },
+        {
+          "id": 34,
+          "name": "ldr16_i",
+          "pct": 0.6
+        },
+        {
+          "id": 64,
+          "name": "stp64_w",
+          "pct": 0.5
+        },
+        {
+          "id": 84,
+          "name": "b",
+          "pct": 0.4
+        },
+        {
+          "id": 89,
+          "name": "generic",
+          "pct": 0.4
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 0.3
+        },
+        {
+          "id": 37,
+          "name": "ldr8_w",
+          "pct": 0.3
+        },
+        {
+          "id": 53,
+          "name": "str8_r",
+          "pct": 0.3
+        },
+        {
+          "id": 2,
+          "name": "movk",
+          "pct": 0.3
+        },
+        {
+          "id": 25,
+          "name": "madd",
+          "pct": 0.3
+        },
+        {
+          "id": 7,
+          "name": "ands_i",
+          "pct": 0.2
+        },
+        {
+          "id": 46,
+          "name": "str16_i",
+          "pct": 0.2
+        },
+        {
+          "id": 41,
+          "name": "ldr8_r",
+          "pct": 0.2
+        },
+        {
+          "id": 45,
+          "name": "str8_i",
+          "pct": 0.2
+        }
+      ]
+    },
+    {
+      "case": "e2e_quickjs",
+      "backend": "winch",
+      "caps": 45619,
+      "instret": 396521802,
+      "mips": 332.4,
+      "exec_ms": 1193.966292,
+      "compile_ms": 72.538579,
+      "jit_compiles": 259,
+      "jit_bytes": 1744038,
+      "stats": {
+        "lookups_slow": 6012,
+        "revalidated": 0,
+        "decoded": 5858,
+        "resets": 1,
+        "blocks": 2375159,
+        "block_insns": 38147720,
+        "single_steps": 2141,
+        "walks_r": 323,
+        "walks_w": 731,
+        "walks_x": 308,
+        "generic": 155625
+      },
+      "jx": {
+        "entries": 671142,
+        "handbacks": 93,
+        "region_hops": 16804828,
+        "chained": 16159953,
+        "chain_left": 671142,
+        "v2_xfer": 0,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 13.8
+        },
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 8.7
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 8.5
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 6.9
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 6
+        },
+        {
+          "id": 58,
+          "name": "ldp64",
+          "pct": 4.9
+        },
+        {
+          "id": 35,
+          "name": "ldr32_i",
+          "pct": 4
+        },
+        {
+          "id": 62,
+          "name": "stp64",
+          "pct": 3.8
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 3.1
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 2.9
+        },
+        {
+          "id": 77,
+          "name": "cbz_x",
+          "pct": 2.5
+        },
+        {
+          "id": 86,
+          "name": "br",
+          "pct": 2.5
+        },
+        {
+          "id": 85,
+          "name": "bl",
+          "pct": 2.5
+        },
+        {
+          "id": 48,
+          "name": "str64_i",
+          "pct": 2
+        },
+        {
+          "id": 47,
+          "name": "str32_i",
+          "pct": 1.7
+        },
+        {
+          "id": 79,
+          "name": "b_f",
+          "pct": 1.7
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 1.5
+        },
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 1.4
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 1.2
+        },
+        {
+          "id": 8,
+          "name": "addsub_r",
+          "pct": 1.1
+        },
+        {
+          "id": 44,
+          "name": "ldr64_r",
+          "pct": 1
+        },
+        {
+          "id": 60,
+          "name": "ldp64_w",
+          "pct": 1
+        },
+        {
+          "id": 89,
+          "name": "generic",
+          "pct": 1
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 0.9
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 0.9
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 0.9
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 0.9
+        },
+        {
+          "id": 78,
+          "name": "tbz_x",
+          "pct": 0.9
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 0.7
+        },
+        {
+          "id": 84,
+          "name": "b",
+          "pct": 0.6
+        },
+        {
+          "id": 34,
+          "name": "ldr16_i",
+          "pct": 0.5
+        },
+        {
+          "id": 64,
+          "name": "stp64_w",
+          "pct": 0.5
+        },
+        {
+          "id": 37,
+          "name": "ldr8_w",
+          "pct": 0.3
+        },
+        {
+          "id": 2,
+          "name": "movk",
+          "pct": 0.3
+        },
+        {
+          "id": 25,
+          "name": "madd",
+          "pct": 0.3
+        },
+        {
+          "id": 185,
+          "name": "op_185",
+          "pct": 0.3
+        },
+        {
+          "id": 7,
+          "name": "ands_i",
+          "pct": 0.2
+        },
+        {
+          "id": 41,
+          "name": "ldr8_r",
+          "pct": 0.2
+        },
+        {
+          "id": 53,
+          "name": "str8_r",
+          "pct": 0.2
+        },
+        {
+          "id": 20,
+          "name": "lsrv",
+          "pct": 0.2
+        }
+      ]
+    },
+    {
+      "case": "e2e_zstd",
+      "backend": "cranelift",
+      "caps": 51187,
+      "instret": 319656430,
+      "mips": 1061.5,
+      "exec_ms": 301.991958,
+      "compile_ms": 152.833334,
+      "jit_compiles": 69,
+      "jit_bytes": 628397,
+      "stats": {
+        "lookups_slow": 4736,
+        "revalidated": 1876,
+        "decoded": 2803,
+        "resets": 1,
+        "blocks": 811012,
+        "block_insns": 24254885,
+        "single_steps": 3033,
+        "walks_r": 955,
+        "walks_w": 2137,
+        "walks_x": 202,
+        "generic": 75174
+      },
+      "jx": {
+        "entries": 151653,
+        "handbacks": 11461,
+        "region_hops": 6013038,
+        "chained": 3039191,
+        "chain_left": 151653,
+        "v2_xfer": 1332849,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 8.2
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 7.4
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 7
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 6.4
+        },
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 5.6
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 5.5
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 3.7
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 3.1
+        },
+        {
+          "id": 43,
+          "name": "ldr32_r",
+          "pct": 2.9
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 2.9
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 2.9
+        },
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 2.1
+        },
+        {
+          "id": 8,
+          "name": "addsub_r",
+          "pct": 1.8
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 1.7
+        },
+        {
+          "id": 20,
+          "name": "lsrv",
+          "pct": 1.7
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 1.7
+        },
+        {
+          "id": 35,
+          "name": "ldr32_i",
+          "pct": 1.7
+        },
+        {
+          "id": 55,
+          "name": "str32_r",
+          "pct": 1.7
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 1.7
+        },
+        {
+          "id": 37,
+          "name": "ldr8_w",
+          "pct": 1.4
+        },
+        {
+          "id": 25,
+          "name": "madd",
+          "pct": 1.4
+        },
+        {
+          "id": 19,
+          "name": "lslv",
+          "pct": 1.3
+        },
+        {
+          "id": 42,
+          "name": "ldr16_r",
+          "pct": 1.3
+        },
+        {
+          "id": 31,
+          "name": "rev1",
+          "pct": 1.2
+        },
+        {
+          "id": 48,
+          "name": "str64_i",
+          "pct": 1.2
+        },
+        {
+          "id": 58,
+          "name": "ldp64",
+          "pct": 1
+        },
+        {
+          "id": 79,
+          "name": "b_f",
+          "pct": 1
+        },
+        {
+          "id": 77,
+          "name": "cbz_x",
+          "pct": 1
+        },
+        {
+          "id": 46,
+          "name": "str16_i",
+          "pct": 0.9
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 0.9
+        },
+        {
+          "id": 62,
+          "name": "stp64",
+          "pct": 0.9
+        },
+        {
+          "id": 45,
+          "name": "str8_i",
+          "pct": 0.8
+        },
+        {
+          "id": 54,
+          "name": "str16_r",
+          "pct": 0.8
+        },
+        {
+          "id": 44,
+          "name": "ldr64_r",
+          "pct": 0.8
+        },
+        {
+          "id": 41,
+          "name": "ldr8_r",
+          "pct": 0.8
+        },
+        {
+          "id": 49,
+          "name": "str8_w",
+          "pct": 0.7
+        },
+        {
+          "id": 40,
+          "name": "ldr64_w",
+          "pct": 0.7
+        },
+        {
+          "id": 34,
+          "name": "ldr16_i",
+          "pct": 0.6
+        },
+        {
+          "id": 82,
+          "name": "cbz",
+          "pct": 0.6
+        },
+        {
+          "id": 86,
+          "name": "br",
+          "pct": 0.6
+        }
+      ]
+    },
+    {
+      "case": "e2e_zstd",
+      "backend": "winch",
+      "caps": 45619,
+      "instret": 319656430,
+      "mips": 828.7,
+      "exec_ms": 386.841,
+      "compile_ms": 32.480339,
+      "jit_compiles": 117,
+      "jit_bytes": 780670,
+      "stats": {
+        "lookups_slow": 4736,
+        "revalidated": 1876,
+        "decoded": 2803,
+        "resets": 1,
+        "blocks": 417117,
+        "block_insns": 11891047,
+        "single_steps": 3033,
+        "walks_r": 927,
+        "walks_w": 2146,
+        "walks_x": 202,
+        "generic": 67416
+      },
+      "jx": {
+        "entries": 104360,
+        "handbacks": 11641,
+        "region_hops": 6722704,
+        "chained": 3204385,
+        "chain_left": 104360,
+        "v2_xfer": 0,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 8.7
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 7
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 6.8
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 6.1
+        },
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 5.5
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 5.4
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 3.5
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 2.7
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 2.7
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 2.6
+        },
+        {
+          "id": 43,
+          "name": "ldr32_r",
+          "pct": 2.5
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 2.1
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 2
+        },
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 1.9
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 1.8
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 1.7
+        },
+        {
+          "id": 35,
+          "name": "ldr32_i",
+          "pct": 1.7
+        },
+        {
+          "id": 58,
+          "name": "ldp64",
+          "pct": 1.5
+        },
+        {
+          "id": 20,
+          "name": "lsrv",
+          "pct": 1.5
+        },
+        {
+          "id": 8,
+          "name": "addsub_r",
+          "pct": 1.5
+        },
+        {
+          "id": 55,
+          "name": "str32_r",
+          "pct": 1.3
+        },
+        {
+          "id": 42,
+          "name": "ldr16_r",
+          "pct": 1.3
+        },
+        {
+          "id": 48,
+          "name": "str64_i",
+          "pct": 1.2
+        },
+        {
+          "id": 19,
+          "name": "lslv",
+          "pct": 1.2
+        },
+        {
+          "id": 25,
+          "name": "madd",
+          "pct": 1.1
+        },
+        {
+          "id": 62,
+          "name": "stp64",
+          "pct": 1.1
+        },
+        {
+          "id": 79,
+          "name": "b_f",
+          "pct": 1.1
+        },
+        {
+          "id": 37,
+          "name": "ldr8_w",
+          "pct": 1
+        },
+        {
+          "id": 77,
+          "name": "cbz_x",
+          "pct": 1
+        },
+        {
+          "id": 89,
+          "name": "generic",
+          "pct": 1
+        },
+        {
+          "id": 31,
+          "name": "rev1",
+          "pct": 1
+        },
+        {
+          "id": 40,
+          "name": "ldr64_w",
+          "pct": 0.9
+        },
+        {
+          "id": 44,
+          "name": "ldr64_r",
+          "pct": 0.9
+        },
+        {
+          "id": 191,
+          "name": "op_191",
+          "pct": 0.8
+        },
+        {
+          "id": 54,
+          "name": "str16_r",
+          "pct": 0.8
+        },
+        {
+          "id": 47,
+          "name": "str32_i",
+          "pct": 0.7
+        },
+        {
+          "id": 45,
+          "name": "str8_i",
+          "pct": 0.7
+        },
+        {
+          "id": 86,
+          "name": "br",
+          "pct": 0.7
+        },
+        {
+          "id": 82,
+          "name": "cbz",
+          "pct": 0.7
+        },
+        {
+          "id": 41,
+          "name": "ldr8_r",
+          "pct": 0.6
+        }
+      ]
+    },
+    {
+      "case": "e2e_chess",
+      "backend": "cranelift",
+      "caps": 51187,
+      "instret": 517614868,
+      "mips": 1509,
+      "exec_ms": 343.895416,
+      "compile_ms": 65.601712,
+      "jit_compiles": 36,
+      "jit_bytes": 333006,
+      "stats": {
+        "lookups_slow": 1407,
+        "revalidated": 0,
+        "decoded": 1399,
+        "resets": 1,
+        "blocks": 480372,
+        "block_insns": 13005360,
+        "single_steps": 6124,
+        "walks_r": 269,
+        "walks_w": 599,
+        "walks_x": 16,
+        "generic": 17900
+      },
+      "jx": {
+        "entries": 162012,
+        "handbacks": 250,
+        "region_hops": 18031966,
+        "chained": 14526173,
+        "chain_left": 162012,
+        "v2_xfer": 6320541,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 8.3
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 8.1
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 7.6
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 6.4
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 5
+        },
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 4.6
+        },
+        {
+          "id": 58,
+          "name": "ldp64",
+          "pct": 3.9
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 3.4
+        },
+        {
+          "id": 43,
+          "name": "ldr32_r",
+          "pct": 3.3
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 3.2
+        },
+        {
+          "id": 77,
+          "name": "cbz_x",
+          "pct": 3.1
+        },
+        {
+          "id": 13,
+          "name": "ands_r",
+          "pct": 2.8
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 2.7
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 2.7
+        },
+        {
+          "id": 31,
+          "name": "rev1",
+          "pct": 2.6
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 2.4
+        },
+        {
+          "id": 19,
+          "name": "lslv",
+          "pct": 2.2
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 2.1
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 2.1
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 1.7
+        },
+        {
+          "id": 86,
+          "name": "br",
+          "pct": 1.5
+        },
+        {
+          "id": 44,
+          "name": "ldr64_r",
+          "pct": 1.3
+        },
+        {
+          "id": 8,
+          "name": "addsub_r",
+          "pct": 1.3
+        },
+        {
+          "id": 48,
+          "name": "str64_i",
+          "pct": 1.2
+        },
+        {
+          "id": 49,
+          "name": "str8_w",
+          "pct": 1.1
+        },
+        {
+          "id": 85,
+          "name": "bl",
+          "pct": 1.1
+        },
+        {
+          "id": 55,
+          "name": "str32_r",
+          "pct": 1
+        },
+        {
+          "id": 51,
+          "name": "str32_w",
+          "pct": 1
+        },
+        {
+          "id": 41,
+          "name": "ldr8_r",
+          "pct": 0.8
+        },
+        {
+          "id": 79,
+          "name": "b_f",
+          "pct": 0.8
+        },
+        {
+          "id": 78,
+          "name": "tbz_x",
+          "pct": 0.7
+        },
+        {
+          "id": 62,
+          "name": "stp64",
+          "pct": 0.6
+        },
+        {
+          "id": 2,
+          "name": "movk",
+          "pct": 0.6
+        },
+        {
+          "id": 47,
+          "name": "str32_i",
+          "pct": 0.5
+        },
+        {
+          "id": 35,
+          "name": "ldr32_i",
+          "pct": 0.5
+        },
+        {
+          "id": 82,
+          "name": "cbz",
+          "pct": 0.5
+        },
+        {
+          "id": 56,
+          "name": "str64_r",
+          "pct": 0.4
+        },
+        {
+          "id": 89,
+          "name": "generic",
+          "pct": 0.4
+        },
+        {
+          "id": 39,
+          "name": "ldr32_w",
+          "pct": 0.4
+        },
+        {
+          "id": 45,
+          "name": "str8_i",
+          "pct": 0.3
+        }
+      ]
+    },
+    {
+      "case": "e2e_chess",
+      "backend": "winch",
+      "caps": 45619,
+      "instret": 517614868,
+      "mips": 576,
+      "exec_ms": 899.674083,
+      "compile_ms": 11.844627,
+      "jit_compiles": 41,
+      "jit_bytes": 262937,
+      "stats": {
+        "lookups_slow": 1407,
+        "revalidated": 0,
+        "decoded": 1399,
+        "resets": 1,
+        "blocks": 222058,
+        "block_insns": 5056966,
+        "single_steps": 6124,
+        "walks_r": 258,
+        "walks_w": 600,
+        "walks_x": 16,
+        "generic": 19497
+      },
+      "jx": {
+        "entries": 84610,
+        "handbacks": 256,
+        "region_hops": 17278773,
+        "chained": 15826339,
+        "chain_left": 84610,
+        "v2_xfer": 0,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 7.7
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 6.7
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 6.6
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 5.7
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 5.7
+        },
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 5.2
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 5
+        },
+        {
+          "id": 77,
+          "name": "cbz_x",
+          "pct": 3.9
+        },
+        {
+          "id": 58,
+          "name": "ldp64",
+          "pct": 3.3
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 3.1
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 2.8
+        },
+        {
+          "id": 43,
+          "name": "ldr32_r",
+          "pct": 2.7
+        },
+        {
+          "id": 31,
+          "name": "rev1",
+          "pct": 2.6
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 2.5
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 2.3
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 2.1
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 2.1
+        },
+        {
+          "id": 13,
+          "name": "ands_r",
+          "pct": 2
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 1.6
+        },
+        {
+          "id": 84,
+          "name": "b",
+          "pct": 1.6
+        },
+        {
+          "id": 86,
+          "name": "br",
+          "pct": 1.6
+        },
+        {
+          "id": 44,
+          "name": "ldr64_r",
+          "pct": 1.5
+        },
+        {
+          "id": 19,
+          "name": "lslv",
+          "pct": 1.4
+        },
+        {
+          "id": 85,
+          "name": "bl",
+          "pct": 1.3
+        },
+        {
+          "id": 89,
+          "name": "generic",
+          "pct": 1.3
+        },
+        {
+          "id": 48,
+          "name": "str64_i",
+          "pct": 1.3
+        },
+        {
+          "id": 8,
+          "name": "addsub_r",
+          "pct": 1.2
+        },
+        {
+          "id": 79,
+          "name": "b_f",
+          "pct": 1
+        },
+        {
+          "id": 51,
+          "name": "str32_w",
+          "pct": 0.9
+        },
+        {
+          "id": 55,
+          "name": "str32_r",
+          "pct": 0.8
+        },
+        {
+          "id": 49,
+          "name": "str8_w",
+          "pct": 0.8
+        },
+        {
+          "id": 2,
+          "name": "movk",
+          "pct": 0.7
+        },
+        {
+          "id": 191,
+          "name": "op_191",
+          "pct": 0.6
+        },
+        {
+          "id": 185,
+          "name": "op_185",
+          "pct": 0.6
+        },
+        {
+          "id": 62,
+          "name": "stp64",
+          "pct": 0.6
+        },
+        {
+          "id": 41,
+          "name": "ldr8_r",
+          "pct": 0.6
+        },
+        {
+          "id": 78,
+          "name": "tbz_x",
+          "pct": 0.6
+        },
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 0.5
+        },
+        {
+          "id": 47,
+          "name": "str32_i",
+          "pct": 0.5
+        },
+        {
+          "id": 35,
+          "name": "ldr32_i",
+          "pct": 0.4
+        }
+      ]
+    },
+    {
+      "case": "e2e_transformer",
+      "backend": "cranelift",
+      "caps": 51187,
+      "instret": 261856498,
+      "mips": 1261,
+      "exec_ms": 208.473709,
+      "compile_ms": 90.164954,
+      "jit_compiles": 73,
+      "jit_bytes": 416949,
+      "stats": {
+        "lookups_slow": 872,
+        "revalidated": 0,
+        "decoded": 863,
+        "resets": 1,
+        "blocks": 131950,
+        "block_insns": 3259662,
+        "single_steps": 1238,
+        "walks_r": 488,
+        "walks_w": 1989,
+        "walks_x": 18,
+        "generic": 1062709
+      },
+      "jx": {
+        "entries": 48923,
+        "handbacks": 960,
+        "region_hops": 1468545,
+        "chained": 2789207,
+        "chain_left": 48923,
+        "v2_xfer": 637232,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 89,
+          "name": "generic",
+          "pct": 25.5
+        },
+        {
+          "id": 191,
+          "name": "op_191",
+          "pct": 8.9
+        },
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 7.5
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 5.9
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 5
+        },
+        {
+          "id": 171,
+          "name": "op_171",
+          "pct": 4.3
+        },
+        {
+          "id": 65,
+          "name": "ldr_v",
+          "pct": 4.1
+        },
+        {
+          "id": 189,
+          "name": "op_189",
+          "pct": 2.7
+        },
+        {
+          "id": 186,
+          "name": "op_186",
+          "pct": 2.6
+        },
+        {
+          "id": 167,
+          "name": "op_167",
+          "pct": 2.2
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 2
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 1.9
+        },
+        {
+          "id": 72,
+          "name": "ldp_q",
+          "pct": 1.8
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 1.5
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 1.4
+        },
+        {
+          "id": 25,
+          "name": "madd",
+          "pct": 1.4
+        },
+        {
+          "id": 175,
+          "name": "op_175",
+          "pct": 1.3
+        },
+        {
+          "id": 53,
+          "name": "str8_r",
+          "pct": 1.3
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 1.1
+        },
+        {
+          "id": 55,
+          "name": "str32_r",
+          "pct": 1
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 1
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 1
+        },
+        {
+          "id": 188,
+          "name": "op_188",
+          "pct": 1
+        },
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 0.9
+        },
+        {
+          "id": 170,
+          "name": "op_170",
+          "pct": 0.9
+        },
+        {
+          "id": 66,
+          "name": "ldr_q_i",
+          "pct": 0.8
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 0.8
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 0.8
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 0.7
+        },
+        {
+          "id": 74,
+          "name": "stp_q",
+          "pct": 0.7
+        },
+        {
+          "id": 181,
+          "name": "op_181",
+          "pct": 0.6
+        },
+        {
+          "id": 85,
+          "name": "bl",
+          "pct": 0.6
+        },
+        {
+          "id": 185,
+          "name": "op_185",
+          "pct": 0.6
+        },
+        {
+          "id": 183,
+          "name": "op_183",
+          "pct": 0.5
+        },
+        {
+          "id": 190,
+          "name": "op_190",
+          "pct": 0.5
+        },
+        {
+          "id": 166,
+          "name": "op_166",
+          "pct": 0.5
+        },
+        {
+          "id": 69,
+          "name": "str_q_i",
+          "pct": 0.2
+        },
+        {
+          "id": 2,
+          "name": "movk",
+          "pct": 0.2
+        },
+        {
+          "id": 173,
+          "name": "op_173",
+          "pct": 0.2
+        },
+        {
+          "id": 177,
+          "name": "op_177",
+          "pct": 0.2
+        }
+      ]
+    },
+    {
+      "case": "e2e_transformer",
+      "backend": "winch",
+      "caps": 45619,
+      "instret": 261856498,
+      "mips": 526,
+      "exec_ms": 498.846334,
+      "compile_ms": 19.532168,
+      "jit_compiles": 79,
+      "jit_bytes": 347874,
+      "stats": {
+        "lookups_slow": 872,
+        "revalidated": 0,
+        "decoded": 863,
+        "resets": 1,
+        "blocks": 121499,
+        "block_insns": 2993957,
+        "single_steps": 1238,
+        "walks_r": 499,
+        "walks_w": 2185,
+        "walks_x": 18,
+        "generic": 1131220
+      },
+      "jx": {
+        "entries": 40383,
+        "handbacks": 864,
+        "region_hops": 1727560,
+        "chained": 2540643,
+        "chain_left": 40383,
+        "v2_xfer": 0,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 89,
+          "name": "generic",
+          "pct": 27.7
+        },
+        {
+          "id": 191,
+          "name": "op_191",
+          "pct": 10.3
+        },
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 6.2
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 5.4
+        },
+        {
+          "id": 171,
+          "name": "op_171",
+          "pct": 4.2
+        },
+        {
+          "id": 65,
+          "name": "ldr_v",
+          "pct": 4.1
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 3.8
+        },
+        {
+          "id": 189,
+          "name": "op_189",
+          "pct": 2.4
+        },
+        {
+          "id": 167,
+          "name": "op_167",
+          "pct": 2.3
+        },
+        {
+          "id": 186,
+          "name": "op_186",
+          "pct": 2.3
+        },
+        {
+          "id": 72,
+          "name": "ldp_q",
+          "pct": 1.9
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 1.8
+        },
+        {
+          "id": 170,
+          "name": "op_170",
+          "pct": 1.6
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 1.5
+        },
+        {
+          "id": 175,
+          "name": "op_175",
+          "pct": 1.4
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 1.4
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 1.4
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 1.1
+        },
+        {
+          "id": 188,
+          "name": "op_188",
+          "pct": 1.1
+        },
+        {
+          "id": 66,
+          "name": "ldr_q_i",
+          "pct": 1.1
+        },
+        {
+          "id": 25,
+          "name": "madd",
+          "pct": 1
+        },
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 1
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 1
+        },
+        {
+          "id": 55,
+          "name": "str32_r",
+          "pct": 0.9
+        },
+        {
+          "id": 166,
+          "name": "op_166",
+          "pct": 0.9
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 0.8
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 0.7
+        },
+        {
+          "id": 53,
+          "name": "str8_r",
+          "pct": 0.7
+        },
+        {
+          "id": 74,
+          "name": "stp_q",
+          "pct": 0.7
+        },
+        {
+          "id": 185,
+          "name": "op_185",
+          "pct": 0.6
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 0.6
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 0.6
+        },
+        {
+          "id": 183,
+          "name": "op_183",
+          "pct": 0.5
+        },
+        {
+          "id": 190,
+          "name": "op_190",
+          "pct": 0.5
+        },
+        {
+          "id": 181,
+          "name": "op_181",
+          "pct": 0.5
+        },
+        {
+          "id": 85,
+          "name": "bl",
+          "pct": 0.5
+        },
+        {
+          "id": 69,
+          "name": "str_q_i",
+          "pct": 0.4
+        },
+        {
+          "id": 173,
+          "name": "op_173",
+          "pct": 0.3
+        },
+        {
+          "id": 177,
+          "name": "op_177",
+          "pct": 0.3
+        },
+        {
+          "id": 58,
+          "name": "ldp64",
+          "pct": 0.2
+        }
+      ]
+    },
+    {
+      "case": "huffman",
+      "backend": "cranelift",
+      "caps": 51187,
+      "instret": 119267461,
+      "mips": 1534.6,
+      "exec_ms": 78.568417,
+      "compile_ms": 31.787915,
+      "jit_compiles": 26,
+      "jit_bytes": 118543,
+      "stats": {
+        "lookups_slow": 452,
+        "revalidated": 0,
+        "decoded": 446,
+        "resets": 1,
+        "blocks": 158405,
+        "block_insns": 5165427,
+        "single_steps": 785,
+        "walks_r": 32,
+        "walks_w": 51,
+        "walks_x": 12,
+        "generic": 52
+      },
+      "jx": {
+        "entries": 49007,
+        "handbacks": 8,
+        "region_hops": 7915257,
+        "chained": 1788702,
+        "chain_left": 49007,
+        "v2_xfer": 8298,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 9.7
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 9.7
+        },
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 9
+        },
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 7.8
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 6.4
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 5.1
+        },
+        {
+          "id": 43,
+          "name": "ldr32_r",
+          "pct": 4.9
+        },
+        {
+          "id": 55,
+          "name": "str32_r",
+          "pct": 4.2
+        },
+        {
+          "id": 41,
+          "name": "ldr8_r",
+          "pct": 2.8
+        },
+        {
+          "id": 35,
+          "name": "ldr32_i",
+          "pct": 2.8
+        },
+        {
+          "id": 37,
+          "name": "ldr8_w",
+          "pct": 2.7
+        },
+        {
+          "id": 26,
+          "name": "maddl",
+          "pct": 2.6
+        },
+        {
+          "id": 79,
+          "name": "b_f",
+          "pct": 2.5
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 2.4
+        },
+        {
+          "id": 44,
+          "name": "ldr64_r",
+          "pct": 2.4
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 2.3
+        },
+        {
+          "id": 77,
+          "name": "cbz_x",
+          "pct": 1.8
+        },
+        {
+          "id": 16,
+          "name": "sbfm",
+          "pct": 1.7
+        },
+        {
+          "id": 53,
+          "name": "str8_r",
+          "pct": 1.7
+        },
+        {
+          "id": 49,
+          "name": "str8_w",
+          "pct": 1.7
+        },
+        {
+          "id": 25,
+          "name": "madd",
+          "pct": 1.6
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 1.3
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 1.3
+        },
+        {
+          "id": 20,
+          "name": "lsrv",
+          "pct": 1
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 0.9
+        },
+        {
+          "id": 17,
+          "name": "bfm",
+          "pct": 0.9
+        },
+        {
+          "id": 19,
+          "name": "lslv",
+          "pct": 0.8
+        },
+        {
+          "id": 47,
+          "name": "str32_i",
+          "pct": 0.8
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 0.7
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 0.6
+        },
+        {
+          "id": 48,
+          "name": "str64_i",
+          "pct": 0.5
+        },
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 0.4
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 0.3
+        },
+        {
+          "id": 58,
+          "name": "ldp64",
+          "pct": 0.3
+        },
+        {
+          "id": 62,
+          "name": "stp64",
+          "pct": 0.3
+        },
+        {
+          "id": 78,
+          "name": "tbz_x",
+          "pct": 0.3
+        },
+        {
+          "id": 56,
+          "name": "str64_r",
+          "pct": 0.1
+        },
+        {
+          "id": 24,
+          "name": "ccmp",
+          "pct": 0.1
+        },
+        {
+          "id": 27,
+          "name": "umulh",
+          "pct": 0.1
+        },
+        {
+          "id": 88,
+          "name": "goto",
+          "pct": 0.1
+        }
+      ]
+    },
+    {
+      "case": "huffman",
+      "backend": "winch",
+      "caps": 45619,
+      "instret": 119267461,
+      "mips": 855.7,
+      "exec_ms": 140.4155,
+      "compile_ms": 7.246044,
+      "jit_compiles": 32,
+      "jit_bytes": 139322,
+      "stats": {
+        "lookups_slow": 452,
+        "revalidated": 0,
+        "decoded": 446,
+        "resets": 1,
+        "blocks": 56510,
+        "block_insns": 2031440,
+        "single_steps": 785,
+        "walks_r": 30,
+        "walks_w": 52,
+        "walks_x": 12,
+        "generic": 99
+      },
+      "jx": {
+        "entries": 18300,
+        "handbacks": 10,
+        "region_hops": 7884761,
+        "chained": 1919770,
+        "chain_left": 18300,
+        "v2_xfer": 0,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 11.3
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 8.9
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 8.8
+        },
+        {
+          "id": 55,
+          "name": "str32_r",
+          "pct": 6.8
+        },
+        {
+          "id": 43,
+          "name": "ldr32_r",
+          "pct": 6.3
+        },
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 5.8
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 5.6
+        },
+        {
+          "id": 41,
+          "name": "ldr8_r",
+          "pct": 3.8
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 3.8
+        },
+        {
+          "id": 79,
+          "name": "b_f",
+          "pct": 3.5
+        },
+        {
+          "id": 77,
+          "name": "cbz_x",
+          "pct": 2.9
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 2.6
+        },
+        {
+          "id": 35,
+          "name": "ldr32_i",
+          "pct": 2.6
+        },
+        {
+          "id": 53,
+          "name": "str8_r",
+          "pct": 2.1
+        },
+        {
+          "id": 26,
+          "name": "maddl",
+          "pct": 2.1
+        },
+        {
+          "id": 44,
+          "name": "ldr64_r",
+          "pct": 2.1
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 1.8
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 1.7
+        },
+        {
+          "id": 37,
+          "name": "ldr8_w",
+          "pct": 1.7
+        },
+        {
+          "id": 47,
+          "name": "str32_i",
+          "pct": 1.7
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 1.6
+        },
+        {
+          "id": 16,
+          "name": "sbfm",
+          "pct": 1.2
+        },
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 1.2
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 1.1
+        },
+        {
+          "id": 25,
+          "name": "madd",
+          "pct": 1
+        },
+        {
+          "id": 49,
+          "name": "str8_w",
+          "pct": 1
+        },
+        {
+          "id": 20,
+          "name": "lsrv",
+          "pct": 0.9
+        },
+        {
+          "id": 19,
+          "name": "lslv",
+          "pct": 0.6
+        },
+        {
+          "id": 17,
+          "name": "bfm",
+          "pct": 0.6
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 0.6
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 0.4
+        },
+        {
+          "id": 88,
+          "name": "goto",
+          "pct": 0.3
+        },
+        {
+          "id": 48,
+          "name": "str64_i",
+          "pct": 0.3
+        },
+        {
+          "id": 61,
+          "name": "stp32",
+          "pct": 0.1
+        },
+        {
+          "id": 84,
+          "name": "b",
+          "pct": 0.1
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 0.1
+        },
+        {
+          "id": 24,
+          "name": "ccmp",
+          "pct": 0.1
+        },
+        {
+          "id": 56,
+          "name": "str64_r",
+          "pct": 0.1
+        },
+        {
+          "id": 27,
+          "name": "umulh",
+          "pct": 0.1
+        },
+        {
+          "id": 82,
+          "name": "cbz",
+          "pct": 0.1
+        }
+      ]
+    },
+    {
+      "case": "json_parse",
+      "backend": "cranelift",
+      "caps": 51187,
+      "instret": 100370958,
+      "mips": 479.7,
+      "exec_ms": 210.10575,
+      "compile_ms": 99.138917,
+      "jit_compiles": 50,
+      "jit_bytes": 514468,
+      "stats": {
+        "lookups_slow": 1227,
+        "revalidated": 67,
+        "decoded": 1148,
+        "resets": 1,
+        "blocks": 1564421,
+        "block_insns": 30509834,
+        "single_steps": 844,
+        "walks_r": 39,
+        "walks_w": 47,
+        "walks_x": 38,
+        "generic": 128870
+      },
+      "jx": {
+        "entries": 466166,
+        "handbacks": 16,
+        "region_hops": 2054664,
+        "chained": 3514946,
+        "chain_left": 466166,
+        "v2_xfer": 586129,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 8.3
+        },
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 6.6
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 6.3
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 6.1
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 5.2
+        },
+        {
+          "id": 58,
+          "name": "ldp64",
+          "pct": 4.6
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 4.3
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 3.9
+        },
+        {
+          "id": 62,
+          "name": "stp64",
+          "pct": 2.9
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 2.7
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 2.6
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 2.6
+        },
+        {
+          "id": 85,
+          "name": "bl",
+          "pct": 2.6
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 2.5
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 2.1
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 2
+        },
+        {
+          "id": 48,
+          "name": "str64_i",
+          "pct": 1.9
+        },
+        {
+          "id": 86,
+          "name": "br",
+          "pct": 1.8
+        },
+        {
+          "id": 79,
+          "name": "b_f",
+          "pct": 1.6
+        },
+        {
+          "id": 77,
+          "name": "cbz_x",
+          "pct": 1.6
+        },
+        {
+          "id": 25,
+          "name": "madd",
+          "pct": 1.5
+        },
+        {
+          "id": 66,
+          "name": "ldr_q_i",
+          "pct": 1.5
+        },
+        {
+          "id": 26,
+          "name": "maddl",
+          "pct": 1.3
+        },
+        {
+          "id": 35,
+          "name": "ldr32_i",
+          "pct": 1.3
+        },
+        {
+          "id": 69,
+          "name": "str_q_i",
+          "pct": 1.2
+        },
+        {
+          "id": 47,
+          "name": "str32_i",
+          "pct": 1
+        },
+        {
+          "id": 89,
+          "name": "generic",
+          "pct": 1
+        },
+        {
+          "id": 41,
+          "name": "ldr8_r",
+          "pct": 0.9
+        },
+        {
+          "id": 78,
+          "name": "tbz_x",
+          "pct": 0.9
+        },
+        {
+          "id": 18,
+          "name": "extr",
+          "pct": 0.9
+        },
+        {
+          "id": 37,
+          "name": "ldr8_w",
+          "pct": 0.8
+        },
+        {
+          "id": 191,
+          "name": "op_191",
+          "pct": 0.8
+        },
+        {
+          "id": 60,
+          "name": "ldp64_w",
+          "pct": 0.8
+        },
+        {
+          "id": 32,
+          "name": "adc",
+          "pct": 0.7
+        },
+        {
+          "id": 49,
+          "name": "str8_w",
+          "pct": 0.7
+        },
+        {
+          "id": 2,
+          "name": "movk",
+          "pct": 0.7
+        },
+        {
+          "id": 8,
+          "name": "addsub_r",
+          "pct": 0.6
+        },
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 0.6
+        },
+        {
+          "id": 53,
+          "name": "str8_r",
+          "pct": 0.5
+        },
+        {
+          "id": 27,
+          "name": "umulh",
+          "pct": 0.5
+        }
+      ]
+    },
+    {
+      "case": "json_parse",
+      "backend": "winch",
+      "caps": 45619,
+      "instret": 100370958,
+      "mips": 339,
+      "exec_ms": 297.179083,
+      "compile_ms": 18.867752,
+      "jit_compiles": 67,
+      "jit_bytes": 421591,
+      "stats": {
+        "lookups_slow": 1227,
+        "revalidated": 67,
+        "decoded": 1148,
+        "resets": 1,
+        "blocks": 685252,
+        "block_insns": 13080403,
+        "single_steps": 844,
+        "walks_r": 39,
+        "walks_w": 47,
+        "walks_x": 38,
+        "generic": 88334
+      },
+      "jx": {
+        "entries": 244511,
+        "handbacks": 23,
+        "region_hops": 2304423,
+        "chained": 4144361,
+        "chain_left": 244511,
+        "v2_xfer": 0,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 8.3
+        },
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 6.2
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 5.9
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 5.8
+        },
+        {
+          "id": 58,
+          "name": "ldp64",
+          "pct": 4.3
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 4.2
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 3.9
+        },
+        {
+          "id": 85,
+          "name": "bl",
+          "pct": 3.7
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 3.3
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 2.7
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 2.6
+        },
+        {
+          "id": 62,
+          "name": "stp64",
+          "pct": 2.3
+        },
+        {
+          "id": 66,
+          "name": "ldr_q_i",
+          "pct": 2.3
+        },
+        {
+          "id": 86,
+          "name": "br",
+          "pct": 2.3
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 2.2
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 2.2
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 2.1
+        },
+        {
+          "id": 79,
+          "name": "b_f",
+          "pct": 2.1
+        },
+        {
+          "id": 89,
+          "name": "generic",
+          "pct": 2
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 1.8
+        },
+        {
+          "id": 69,
+          "name": "str_q_i",
+          "pct": 1.8
+        },
+        {
+          "id": 48,
+          "name": "str64_i",
+          "pct": 1.7
+        },
+        {
+          "id": 191,
+          "name": "op_191",
+          "pct": 1.6
+        },
+        {
+          "id": 35,
+          "name": "ldr32_i",
+          "pct": 1.5
+        },
+        {
+          "id": 77,
+          "name": "cbz_x",
+          "pct": 1.4
+        },
+        {
+          "id": 25,
+          "name": "madd",
+          "pct": 1.3
+        },
+        {
+          "id": 60,
+          "name": "ldp64_w",
+          "pct": 1.1
+        },
+        {
+          "id": 26,
+          "name": "maddl",
+          "pct": 1
+        },
+        {
+          "id": 47,
+          "name": "str32_i",
+          "pct": 1
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 0.9
+        },
+        {
+          "id": 41,
+          "name": "ldr8_r",
+          "pct": 0.9
+        },
+        {
+          "id": 8,
+          "name": "addsub_r",
+          "pct": 0.8
+        },
+        {
+          "id": 78,
+          "name": "tbz_x",
+          "pct": 0.8
+        },
+        {
+          "id": 37,
+          "name": "ldr8_w",
+          "pct": 0.8
+        },
+        {
+          "id": 18,
+          "name": "extr",
+          "pct": 0.7
+        },
+        {
+          "id": 49,
+          "name": "str8_w",
+          "pct": 0.6
+        },
+        {
+          "id": 82,
+          "name": "cbz",
+          "pct": 0.6
+        },
+        {
+          "id": 32,
+          "name": "adc",
+          "pct": 0.5
+        },
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 0.5
+        },
+        {
+          "id": 2,
+          "name": "movk",
+          "pct": 0.5
+        }
+      ]
+    },
+    {
+      "case": "bytecode_vm",
+      "backend": "cranelift",
+      "caps": 51187,
+      "instret": 102273540,
+      "mips": 854.7,
+      "exec_ms": 120.566875,
+      "compile_ms": 41.092666,
+      "jit_compiles": 17,
+      "jit_bytes": 100569,
+      "stats": {
+        "lookups_slow": 404,
+        "revalidated": 0,
+        "decoded": 398,
+        "resets": 1,
+        "blocks": 448293,
+        "block_insns": 4783176,
+        "single_steps": 336,
+        "walks_r": 14,
+        "walks_w": 11,
+        "walks_x": 12,
+        "generic": 10577
+      },
+      "jx": {
+        "entries": 120466,
+        "handbacks": 0,
+        "region_hops": 3924802,
+        "chained": 4943092,
+        "chain_left": 120466,
+        "v2_xfer": 0,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 19.8
+        },
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 14.5
+        },
+        {
+          "id": 44,
+          "name": "ldr64_r",
+          "pct": 13.2
+        },
+        {
+          "id": 8,
+          "name": "addsub_r",
+          "pct": 7.5
+        },
+        {
+          "id": 56,
+          "name": "str64_r",
+          "pct": 5.7
+        },
+        {
+          "id": 86,
+          "name": "br",
+          "pct": 5.5
+        },
+        {
+          "id": 35,
+          "name": "ldr32_i",
+          "pct": 3.4
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 3.3
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 2.5
+        },
+        {
+          "id": 84,
+          "name": "b",
+          "pct": 2.3
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 2.2
+        },
+        {
+          "id": 42,
+          "name": "ldr16_r",
+          "pct": 2
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 1.7
+        },
+        {
+          "id": 79,
+          "name": "b_f",
+          "pct": 1.6
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 1.5
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 1.3
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 1.2
+        },
+        {
+          "id": 49,
+          "name": "str8_w",
+          "pct": 1.2
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 1
+        },
+        {
+          "id": 47,
+          "name": "str32_i",
+          "pct": 1
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 1
+        },
+        {
+          "id": 77,
+          "name": "cbz_x",
+          "pct": 0.7
+        },
+        {
+          "id": 2,
+          "name": "movk",
+          "pct": 0.6
+        },
+        {
+          "id": 7,
+          "name": "ands_i",
+          "pct": 0.5
+        },
+        {
+          "id": 22,
+          "name": "rorv",
+          "pct": 0.5
+        },
+        {
+          "id": 31,
+          "name": "rev1",
+          "pct": 0.4
+        },
+        {
+          "id": 43,
+          "name": "ldr32_r",
+          "pct": 0.3
+        },
+        {
+          "id": 88,
+          "name": "goto",
+          "pct": 0.3
+        },
+        {
+          "id": 89,
+          "name": "generic",
+          "pct": 0.2
+        },
+        {
+          "id": 191,
+          "name": "op_191",
+          "pct": 0.2
+        },
+        {
+          "id": 25,
+          "name": "madd",
+          "pct": 0.2
+        },
+        {
+          "id": 55,
+          "name": "str32_r",
+          "pct": 0.2
+        },
+        {
+          "id": 27,
+          "name": "umulh",
+          "pct": 0.2
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 0.1
+        },
+        {
+          "id": 65,
+          "name": "ldr_v",
+          "pct": 0.1
+        },
+        {
+          "id": 37,
+          "name": "ldr8_w",
+          "pct": 0.1
+        },
+        {
+          "id": 41,
+          "name": "ldr8_r",
+          "pct": 0
+        },
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 0
+        },
+        {
+          "id": 160,
+          "name": "op_160",
+          "pct": 0
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 0
+        }
+      ]
+    },
+    {
+      "case": "bytecode_vm",
+      "backend": "winch",
+      "caps": 45619,
+      "instret": 102273540,
+      "mips": 429.6,
+      "exec_ms": 239.117833,
+      "compile_ms": 5.680374,
+      "jit_compiles": 24,
+      "jit_bytes": 110363,
+      "stats": {
+        "lookups_slow": 404,
+        "revalidated": 0,
+        "decoded": 398,
+        "resets": 1,
+        "blocks": 154370,
+        "block_insns": 1510700,
+        "single_steps": 336,
+        "walks_r": 14,
+        "walks_w": 11,
+        "walks_x": 12,
+        "generic": 5721
+      },
+      "jx": {
+        "entries": 47665,
+        "handbacks": 0,
+        "region_hops": 5263203,
+        "chained": 3900504,
+        "chain_left": 47665,
+        "v2_xfer": 0,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 20.3
+        },
+        {
+          "id": 44,
+          "name": "ldr64_r",
+          "pct": 13.8
+        },
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 13.3
+        },
+        {
+          "id": 8,
+          "name": "addsub_r",
+          "pct": 6.4
+        },
+        {
+          "id": 56,
+          "name": "str64_r",
+          "pct": 5.7
+        },
+        {
+          "id": 86,
+          "name": "br",
+          "pct": 4.7
+        },
+        {
+          "id": 84,
+          "name": "b",
+          "pct": 3.3
+        },
+        {
+          "id": 35,
+          "name": "ldr32_i",
+          "pct": 3.3
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 3.1
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 2.5
+        },
+        {
+          "id": 1,
+          "name": "movi",
+          "pct": 2
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 1.7
+        },
+        {
+          "id": 42,
+          "name": "ldr16_r",
+          "pct": 1.7
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 1.7
+        },
+        {
+          "id": 79,
+          "name": "b_f",
+          "pct": 1.3
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 1.3
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 1.2
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 1.2
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 1.1
+        },
+        {
+          "id": 49,
+          "name": "str8_w",
+          "pct": 0.9
+        },
+        {
+          "id": 77,
+          "name": "cbz_x",
+          "pct": 0.8
+        },
+        {
+          "id": 2,
+          "name": "movk",
+          "pct": 0.7
+        },
+        {
+          "id": 47,
+          "name": "str32_i",
+          "pct": 0.7
+        },
+        {
+          "id": 7,
+          "name": "ands_i",
+          "pct": 0.7
+        },
+        {
+          "id": 22,
+          "name": "rorv",
+          "pct": 0.7
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 0.6
+        },
+        {
+          "id": 89,
+          "name": "generic",
+          "pct": 0.5
+        },
+        {
+          "id": 191,
+          "name": "op_191",
+          "pct": 0.5
+        },
+        {
+          "id": 88,
+          "name": "goto",
+          "pct": 0.4
+        },
+        {
+          "id": 25,
+          "name": "madd",
+          "pct": 0.4
+        },
+        {
+          "id": 37,
+          "name": "ldr8_w",
+          "pct": 0.3
+        },
+        {
+          "id": 27,
+          "name": "umulh",
+          "pct": 0.2
+        },
+        {
+          "id": 65,
+          "name": "ldr_v",
+          "pct": 0.2
+        },
+        {
+          "id": 31,
+          "name": "rev1",
+          "pct": 0.2
+        },
+        {
+          "id": 55,
+          "name": "str32_r",
+          "pct": 0.1
+        },
+        {
+          "id": 43,
+          "name": "ldr32_r",
+          "pct": 0.1
+        },
+        {
+          "id": 41,
+          "name": "ldr8_r",
+          "pct": 0.1
+        },
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 0
+        },
+        {
+          "id": 160,
+          "name": "op_160",
+          "pct": 0
+        },
+        {
+          "id": 36,
+          "name": "ldr64_i",
+          "pct": 0
+        }
+      ]
+    },
+    {
+      "case": "q8_matmul",
+      "backend": "cranelift",
+      "caps": 51187,
+      "instret": 55632998,
+      "mips": 1292.5,
+      "exec_ms": 43.919584,
+      "compile_ms": 24.636209,
+      "jit_compiles": 10,
+      "jit_bytes": 68272,
+      "stats": {
+        "lookups_slow": 348,
+        "revalidated": 0,
+        "decoded": 342,
+        "resets": 1,
+        "blocks": 9397,
+        "block_insns": 397073,
+        "single_steps": 1101,
+        "walks_r": 53,
+        "walks_w": 130,
+        "walks_x": 12,
+        "generic": 238902
+      },
+      "jx": {
+        "entries": 1537,
+        "handbacks": 26,
+        "region_hops": 1183794,
+        "chained": 203,
+        "chain_left": 1537,
+        "v2_xfer": 0,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 89,
+          "name": "generic",
+          "pct": 23.5
+        },
+        {
+          "id": 191,
+          "name": "op_191",
+          "pct": 13.5
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 7.4
+        },
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 6.5
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 5.5
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 4.7
+        },
+        {
+          "id": 68,
+          "name": "ldr_q_r",
+          "pct": 4.7
+        },
+        {
+          "id": 65,
+          "name": "ldr_v",
+          "pct": 4
+        },
+        {
+          "id": 25,
+          "name": "madd",
+          "pct": 3.4
+        },
+        {
+          "id": 66,
+          "name": "ldr_q_i",
+          "pct": 2.8
+        },
+        {
+          "id": 167,
+          "name": "op_167",
+          "pct": 2.6
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 1.8
+        },
+        {
+          "id": 53,
+          "name": "str8_r",
+          "pct": 1.6
+        },
+        {
+          "id": 189,
+          "name": "op_189",
+          "pct": 1.5
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 1.5
+        },
+        {
+          "id": 186,
+          "name": "op_186",
+          "pct": 1.5
+        },
+        {
+          "id": 171,
+          "name": "op_171",
+          "pct": 1.5
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 1.4
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 1.4
+        },
+        {
+          "id": 175,
+          "name": "op_175",
+          "pct": 1.4
+        },
+        {
+          "id": 185,
+          "name": "op_185",
+          "pct": 1.2
+        },
+        {
+          "id": 72,
+          "name": "ldp_q",
+          "pct": 0.6
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 0.6
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 0.5
+        },
+        {
+          "id": 182,
+          "name": "op_182",
+          "pct": 0.5
+        },
+        {
+          "id": 188,
+          "name": "op_188",
+          "pct": 0.4
+        },
+        {
+          "id": 170,
+          "name": "op_170",
+          "pct": 0.4
+        },
+        {
+          "id": 177,
+          "name": "op_177",
+          "pct": 0.4
+        },
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 0.3
+        },
+        {
+          "id": 61,
+          "name": "stp32",
+          "pct": 0.2
+        },
+        {
+          "id": 88,
+          "name": "goto",
+          "pct": 0.2
+        },
+        {
+          "id": 55,
+          "name": "str32_r",
+          "pct": 0.2
+        },
+        {
+          "id": 173,
+          "name": "op_173",
+          "pct": 0.1
+        },
+        {
+          "id": 190,
+          "name": "op_190",
+          "pct": 0.1
+        },
+        {
+          "id": 74,
+          "name": "stp_q",
+          "pct": 0
+        },
+        {
+          "id": 69,
+          "name": "str_q_i",
+          "pct": 0
+        },
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 0
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 0
+        },
+        {
+          "id": 160,
+          "name": "op_160",
+          "pct": 0
+        },
+        {
+          "id": 49,
+          "name": "str8_w",
+          "pct": 0
+        }
+      ]
+    },
+    {
+      "case": "q8_matmul",
+      "backend": "winch",
+      "caps": 45619,
+      "instret": 55632998,
+      "mips": 733.1,
+      "exec_ms": 76.936084,
+      "compile_ms": 3.273374,
+      "jit_compiles": 12,
+      "jit_bytes": 54315,
+      "stats": {
+        "lookups_slow": 348,
+        "revalidated": 0,
+        "decoded": 342,
+        "resets": 1,
+        "blocks": 9334,
+        "block_insns": 396708,
+        "single_steps": 1101,
+        "walks_r": 52,
+        "walks_w": 131,
+        "walks_x": 12,
+        "generic": 216805
+      },
+      "jx": {
+        "entries": 1644,
+        "handbacks": 27,
+        "region_hops": 1183794,
+        "chained": 267,
+        "chain_left": 1644,
+        "v2_xfer": 0,
+        "split": 0,
+        "fill": 0
+      },
+      "top_ops": [
+        {
+          "id": 89,
+          "name": "generic",
+          "pct": 25.9
+        },
+        {
+          "id": 191,
+          "name": "op_191",
+          "pct": 15.3
+        },
+        {
+          "id": 5,
+          "name": "adds_i",
+          "pct": 6.3
+        },
+        {
+          "id": 4,
+          "name": "add_i",
+          "pct": 5.2
+        },
+        {
+          "id": 65,
+          "name": "ldr_v",
+          "pct": 4.5
+        },
+        {
+          "id": 12,
+          "name": "logic_r",
+          "pct": 4
+        },
+        {
+          "id": 81,
+          "name": "bcond",
+          "pct": 3.9
+        },
+        {
+          "id": 66,
+          "name": "ldr_q_i",
+          "pct": 3.5
+        },
+        {
+          "id": 167,
+          "name": "op_167",
+          "pct": 3.2
+        },
+        {
+          "id": 25,
+          "name": "madd",
+          "pct": 3
+        },
+        {
+          "id": 161,
+          "name": "op_161",
+          "pct": 1.9
+        },
+        {
+          "id": 171,
+          "name": "op_171",
+          "pct": 1.8
+        },
+        {
+          "id": 23,
+          "name": "csel",
+          "pct": 1.8
+        },
+        {
+          "id": 10,
+          "name": "add_rr",
+          "pct": 1.6
+        },
+        {
+          "id": 185,
+          "name": "op_185",
+          "pct": 1.5
+        },
+        {
+          "id": 68,
+          "name": "ldr_q_r",
+          "pct": 1.5
+        },
+        {
+          "id": 189,
+          "name": "op_189",
+          "pct": 1.5
+        },
+        {
+          "id": 186,
+          "name": "op_186",
+          "pct": 1.4
+        },
+        {
+          "id": 53,
+          "name": "str8_r",
+          "pct": 1.3
+        },
+        {
+          "id": 175,
+          "name": "op_175",
+          "pct": 1.3
+        },
+        {
+          "id": 15,
+          "name": "ubfm",
+          "pct": 1.2
+        },
+        {
+          "id": 72,
+          "name": "ldp_q",
+          "pct": 0.8
+        },
+        {
+          "id": 6,
+          "name": "logic_i",
+          "pct": 0.8
+        },
+        {
+          "id": 76,
+          "name": "bcond_x",
+          "pct": 0.7
+        },
+        {
+          "id": 182,
+          "name": "op_182",
+          "pct": 0.7
+        },
+        {
+          "id": 188,
+          "name": "op_188",
+          "pct": 0.5
+        },
+        {
+          "id": 170,
+          "name": "op_170",
+          "pct": 0.5
+        },
+        {
+          "id": 177,
+          "name": "op_177",
+          "pct": 0.5
+        },
+        {
+          "id": 3,
+          "name": "mov",
+          "pct": 0.4
+        },
+        {
+          "id": 61,
+          "name": "stp32",
+          "pct": 0.3
+        },
+        {
+          "id": 88,
+          "name": "goto",
+          "pct": 0.3
+        },
+        {
+          "id": 55,
+          "name": "str32_r",
+          "pct": 0.2
+        },
+        {
+          "id": 173,
+          "name": "op_173",
+          "pct": 0.2
+        },
+        {
+          "id": 190,
+          "name": "op_190",
+          "pct": 0.1
+        },
+        {
+          "id": 74,
+          "name": "stp_q",
+          "pct": 0
+        },
+        {
+          "id": 69,
+          "name": "str_q_i",
+          "pct": 0
+        },
+        {
+          "id": 33,
+          "name": "ldr8_i",
+          "pct": 0
+        },
+        {
+          "id": 11,
+          "name": "adds_rr",
+          "pct": 0
+        },
+        {
+          "id": 160,
+          "name": "op_160",
+          "pct": 0
+        },
+        {
+          "id": 49,
+          "name": "str8_w",
+          "pct": 0
+        }
+      ]
+    }
+  ]
+}

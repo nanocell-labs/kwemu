@@ -66,9 +66,11 @@ const pte_d: u64 = 1 << 7;
 const pte_resv: u64 = 1 << 8; // software: reserved, not yet populated
 const prot_bits = pte_r | pte_w | pte_x;
 
-const stack_top: u64 = 0x3f_ffff_0000;
+const default_stack_top: u64 = 0x3f_ffff_0000;
 const stack_size: u64 = 8 << 20;
-const mmap_base: u64 = 0x3f_0000_0000;
+const default_mmap_base: u64 = 0x3f_0000_0000;
+const hw_stack_top: u64 = 0xf000_0000;
+const hw_mmap_base: u64 = 0xc000_0000;
 
 // errno
 const ENOENT = 2;
@@ -98,7 +100,11 @@ pub const Machine = struct {
     regs: kw.struct_kw_regs = std.mem.zeroes(kw.struct_kw_regs),
     brk_start: u64 = 0,
     brk: u64 = 0,
-    mmap_top: u64 = mmap_base,
+    stack_top: u64 = default_stack_top,
+    mmap_top: u64 = default_mmap_base,
+    hw_gran: u32 = 0,
+    frag_cur: u64 = 0,
+    frag_end: u64 = 0,
     exit_code: ?u8 = null,
     rng: u64 = 0x9e37_79b9_7f4a_7c15,
     stats: Stats = .{},
@@ -112,6 +118,20 @@ pub const Machine = struct {
         return m;
     }
 
+    /// Enable 4 GiB VA layout + `gran`-aligned contiguous folio allocation for `CAP_HW_MMU`.
+    pub fn setHwMmu(m: *Machine, gran: u32) void {
+        if (gran == 0) return;
+        m.hw_gran = gran;
+        m.stack_top = hw_stack_top;
+        m.mmap_top = hw_mmap_base;
+        // Keep `next_frame` `gran`-aligned (m.root already consumed the first 4 KiB).
+        if (gran > page and m.next_frame < gran) {
+            m.frag_cur = m.next_frame;
+            m.frag_end = gran;
+            m.next_frame = gran;
+        }
+    }
+
     fn print(m: *Machine, comptime fmt: []const u8, args: anytype) void {
         var buf: [512]u8 = undefined;
         m.host.write(2, std.fmt.bufPrint(&buf, fmt, args) catch return);
@@ -119,7 +139,28 @@ pub const Machine = struct {
 
     // ---- physical memory / page tables ------------------------------------------
 
+    fn allocFolio(m: *Machine, gran: u64) u64 {
+        const aligned = (m.next_frame + gran - 1) & ~(gran - 1);
+        if (aligned + gran > m.mem.len) {
+            m.print("harness: out of physical memory\n", .{});
+            @panic("oom");
+        }
+        const pa = pa_base + aligned;
+        m.next_frame = aligned + gran;
+        return pa;
+    }
+
     fn allocFrame(m: *Machine) u64 {
+        if (m.hw_gran > page) {
+            if (m.frag_cur >= m.frag_end) {
+                const folio = m.allocFolio(m.hw_gran);
+                m.frag_cur = folio - pa_base;
+                m.frag_end = m.frag_cur + m.hw_gran;
+            }
+            const pa = pa_base + m.frag_cur;
+            m.frag_cur += page;
+            return pa;
+        }
         if (m.next_frame + page > m.mem.len) {
             m.print("harness: out of physical memory\n", .{});
             @panic("oom");
@@ -188,8 +229,52 @@ pub const Machine = struct {
         kw.kw_flush_tlb_range(m.cpu, start, end);
     }
 
-    /// Give a reserved page a frame. New PTEs have A=0, D=0.
-    fn populate(m: *Machine, s: *u64) void {
+    /// Give a reserved page a frame (or a contiguous `hw_gran`-aligned folio when
+    /// `hw_gran > 4096` and `va < 4 GiB`, including partial ELF `.rodata`/`.data`/`.bss`
+    /// slots so every valid sub-page maps cleanly into `memory 1` while unreserved
+    /// neighbor sub-pages stay `V=0`). New PTEs have A=0, D=0.
+    fn populate(m: *Machine, va: u64, s: *u64) void {
+        if (m.hw_gran > page and va < (@as(u64, 1) << 32)) {
+            const g: u64 = m.hw_gran;
+            const n_pages: usize = @intCast(g / page);
+            const va_base = va & ~(g - 1);
+            const sub_k: usize = @intCast((va - va_base) / page);
+            if (m.slot(va_base, false)) |s0| {
+                const slots: [*]u64 = @ptrCast(s0);
+                // If any sibling sub-page in this `hw_gran` VA slot is already
+                // backed by a `hw_gran`-aligned folio, place `va` at its exact
+                // contiguous offset within that folio (zeroing in case of munmap+remap).
+                for (0..n_pages) |j| {
+                    const pte = slots[j];
+                    if (pte & pte_v == 0) continue;
+                    const j_pa = ((pte >> 10) & ((1 << 44) - 1)) << 12;
+                    const j_off = @as(u64, j) * page;
+                    if (j_pa >= pa_base + j_off) {
+                        const folio = j_pa - j_off;
+                        if (((folio - pa_base) & (g - 1)) == 0 and (folio - pa_base) + g <= m.mem.len) {
+                            const frame = folio + @as(u64, sub_k) * page;
+                            @memset(m.hostPtr(frame)[0..page], 0);
+                            s.* = ((frame >> 12) << 10) | (s.* & prot_bits) | pte_v | pte_u;
+                            m.stats.demand_faults += 1;
+                            return;
+                        }
+                    }
+                    break;
+                }
+                // Fresh `hw_gran` slot: allocate one `hw_gran`-aligned contiguous
+                // folio and populate every currently-reserved sub-page at its exact
+                // offset `folio + k * 4096` (unreserved neighbors stay `V=0`).
+                const folio = m.allocFolio(g);
+                for (0..n_pages) |k| {
+                    if (slots[k] & pte_v == 0 and slots[k] & pte_resv != 0) {
+                        const frame = folio + @as(u64, k) * page;
+                        slots[k] = ((frame >> 12) << 10) | (slots[k] & prot_bits) | pte_v | pte_u;
+                    }
+                }
+                m.stats.demand_faults += 1;
+                return;
+            }
+        }
         const frame = m.allocFrame();
         s.* = ((frame >> 12) << 10) | (s.* & prot_bits) | pte_v | pte_u;
         m.stats.demand_faults += 1;
@@ -201,7 +286,7 @@ pub const Machine = struct {
         const s = m.slot(va, false) orelse return null;
         if (s.* & pte_v == 0) {
             if (s.* & pte_resv == 0) return null;
-            m.populate(s);
+            m.populate(va, s);
         }
         const off: usize = @intCast(va & (page - 1));
         return m.hostPtr(((s.* >> 10) & ((1 << 44) - 1)) << 12)[off..page];
@@ -261,6 +346,8 @@ pub const Machine = struct {
 
         var phdr_va: u64 = 0;
         var max_end: u64 = 0;
+        // Pass 1: reserve all PT_LOAD segments (merging shared-page permissions)
+        // so contiguous folio allocation sees full `hw_gran` slots across segments.
         for (0..phnum) |i| {
             const ph = phoff + i * phentsize;
             const ptype = rd(u32, image, ph);
@@ -279,25 +366,34 @@ pub const Machine = struct {
             if (pflags & 4 != 0) prot |= 1;
             if (pflags & 2 != 0) prot |= 2;
             if (pflags & 1 != 0) prot |= 4;
-            // Segments may share a page: merge permissions.
             var va = start;
             while (va < end) : (va += page) {
                 const s = m.slot(va, true).?;
                 s.* |= protPte(prot);
                 if (s.* & pte_v == 0) s.* |= pte_resv;
             }
-            if (!m.copyOut(vaddr, image[@intCast(off)..][0..@intCast(filesz)])) return error.BadElf;
             max_end = @max(max_end, end);
+        }
+        // Pass 2: copy segment file contents into the reserved pages.
+        for (0..phnum) |i| {
+            const ph = phoff + i * phentsize;
+            const ptype = rd(u32, image, ph);
+            const off = rd(u64, image, ph + 8);
+            const vaddr = rd(u64, image, ph + 16) + bias;
+            const filesz = rd(u64, image, ph + 32);
+            const memsz = rd(u64, image, ph + 40);
+            if (ptype != 1 or memsz == 0) continue;
+            if (!m.copyOut(vaddr, image[@intCast(off)..][0..@intCast(filesz)])) return error.BadElf;
         }
         m.brk_start = max_end;
         m.brk = max_end;
 
         // Stack: reserve, then argv/envp/auxv at the top.
-        m.reserve(stack_top - stack_size, stack_top, 3);
+        m.reserve(m.stack_top - stack_size, m.stack_top, 3);
         // Like Linux, keep the strings off the very top (it puts the exec
         // file name and a null word there): libc may read a few bytes past
         // a string's end (aarch64 memchr loads 16 bytes at a time).
-        var sp = stack_top - 16;
+        var sp = m.stack_top - 16;
         if (argv.len + envp.len > max_args) return error.TooManyArgs;
         var ptrs: [max_args]u64 = undefined;
         var n: usize = 0;
@@ -458,7 +554,7 @@ pub const Machine = struct {
         const pte = s.*;
         if (pte & pte_v == 0) {
             if (pte & pte_resv == 0) return m.die(11, "segfault at 0x{x} pc=0x{x}", .{ va, m.pc() });
-            m.populate(s);
+            m.populate(va, s);
             return; // retry: will fault again for A (and D)
         }
         const need: u64 = switch (access) {
@@ -600,6 +696,9 @@ pub const Machine = struct {
             m.unmap(va, va + len);
         } else {
             m.mmap_top -= len;
+            if (m.hw_gran > page and len >= m.hw_gran) {
+                m.mmap_top &= ~@as(u64, m.hw_gran - 1);
+            }
             va = m.mmap_top;
         }
         m.reserve(va, va + len, prot);

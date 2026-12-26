@@ -4,10 +4,11 @@
 // Scientific Wasm JIT Codegen Inspector (`tools/wasm-audit.mjs`).
 //
 // Parses every dumped JIT `.wasm` module in a directory with a zero-dependency
-// Wasm binary decoder (MVP + SIMD + Relaxed-SIMD + Wide-Arithmetic + Tail-Call
-// + Memory64 + Bulk-Memory + Atomics + Branch-Hinting), computes opcode
-// histograms, local-type distributions, branch-hint audits, and validates every
-// module against Winch-aarch64, Cranelift, and V8 feature profiles via
+// Wasm binary decoder (MVP + Multi-Memory + SIMD + Relaxed-SIMD +
+// Wide-Arithmetic + Tail-Call + Memory64 + Bulk-Memory + Atomics +
+// Branch-Hinting), computes opcode histograms, mem0 vs mem1 op splits,
+// local-type distributions, branch-hint audits, and validates every module
+// against Winch-aarch64, Cranelift, and V8 feature profiles via
 // `wasm-tools validate`.
 
 import { readdirSync, readFileSync, statSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
@@ -132,27 +133,27 @@ const VALTYPES = {
 const FEATURE_PROFILES = [
   {
     id: "winch-aarch64",
-    label: "Winch-aarch64 (Wasmtime 52+: mem64+simd, no relaxed-simd/tail/wide-mul/threads)",
+    label: "Winch-aarch64 (Wasmtime 52+: mem64+multi-mem+simd, no relaxed-simd/tail/wide-mul/threads)",
     features:
-      "mvp,mutable-global,sign-extension,saturating-float-to-int,bulk-memory,reference-types,multi-value,memory64,simd,-relaxed-simd,-tail-call,-wide-arithmetic,-threads",
+      "mvp,mutable-global,sign-extension,saturating-float-to-int,bulk-memory,reference-types,multi-value,multi-memory,memory64,simd,-relaxed-simd,-tail-call,-wide-arithmetic,-threads",
   },
   {
     id: "winch-aarch64-mem32",
-    label: "Winch-aarch64 (mem32+simd, no mem64/relaxed-simd/tail/wide-mul/threads)",
+    label: "Winch-aarch64 (mem32+multi-mem+simd, no mem64/relaxed-simd/tail/wide-mul/threads)",
     features:
-      "mvp,mutable-global,sign-extension,saturating-float-to-int,bulk-memory,reference-types,multi-value,simd,-memory64,-relaxed-simd,-tail-call,-wide-arithmetic,-threads",
+      "mvp,mutable-global,sign-extension,saturating-float-to-int,bulk-memory,reference-types,multi-value,multi-memory,simd,-memory64,-relaxed-simd,-tail-call,-wide-arithmetic,-threads",
   },
   {
     id: "cranelift",
-    label: "Cranelift (Wasmtime 52+ full)",
+    label: "Cranelift (Wasmtime 52+ full + multi-memory)",
     features:
-      "mvp,mutable-global,sign-extension,saturating-float-to-int,bulk-memory,reference-types,multi-value,simd,relaxed-simd,tail-call,wide-arithmetic,memory64,threads",
+      "mvp,mutable-global,sign-extension,saturating-float-to-int,bulk-memory,reference-types,multi-value,multi-memory,simd,relaxed-simd,tail-call,wide-arithmetic,memory64,threads",
   },
   {
     id: "v8",
-    label: "V8 (Node 24)",
+    label: "V8 (Node 24 + multi-memory)",
     features:
-      "mvp,mutable-global,sign-extension,saturating-float-to-int,bulk-memory,reference-types,multi-value,simd,relaxed-simd,tail-call,wide-arithmetic,memory64,threads",
+      "mvp,mutable-global,sign-extension,saturating-float-to-int,bulk-memory,reference-types,multi-value,multi-memory,simd,relaxed-simd,tail-call,wide-arithmetic,memory64,threads",
   },
 ];
 
@@ -217,10 +218,11 @@ class Reader {
     }
     throw new Error(`invalid sleb64 at ${this.pos}`);
   }
-  skipMemarg() {
+  readMemarg() {
     const align = this.uleb32();
-    if (align & 0x40) this.uleb32(); // multi-memory index
-    this.uleb64(); // offset (handles both mem32 and mem64)
+    const memidx = (align & 0x40) !== 0 ? this.uleb32() : 0; // multi-memory index
+    const offset = this.uleb64(); // offset (handles both mem32 and mem64)
+    return { align: align & 0x3f, memidx, offset };
   }
   skipBlockType() {
     const first = this.b[this.pos];
@@ -277,6 +279,18 @@ function parseWasmModule(bytes, relPath) {
     funcCount: 0,
     isMemory64: false,
     isSharedMemory: false,
+    importedMemories: [],
+    memStats: {
+      mem0_ops: 0,
+      mem0_loads: 0,
+      mem0_stores: 0,
+      mem0_simd_ops: 0,
+      mem1_ops: 0,
+      mem1_loads: 0,
+      mem1_stores: 0,
+      mem1_simd_ops: 0,
+      mem_other_ops: 0,
+    },
     locals: { i32: 0, i64: 0, f32: 0, f64: 0, v128: 0, other: 0 },
     perFuncLocals: [],
     opcodes: Object.create(null),
@@ -302,6 +316,9 @@ function parseWasmModule(bytes, relPath) {
       wide_mul_ops: 0,
       tail_call_ops: 0,
       br_table_ops: 0,
+      mem0_ops: 0,
+      mem1_ops: 0,
+      mem1_simd_ops: 0,
       mem32_addr_wraps: 0,
       total_i32_wraps: 0,
       atomic_ops: 0,
@@ -377,8 +394,10 @@ function parseWasmModule(bytes, relPath) {
       const nImp = r.uleb32();
       for (let i = 0; i < nImp; i++) {
         const modLen = r.uleb32();
+        const modName = DEC.decode(bytes.subarray(r.pos, r.pos + modLen));
         r.skip(modLen);
         const nmLen = r.uleb32();
+        const impName = DEC.decode(bytes.subarray(r.pos, r.pos + nmLen));
         r.skip(nmLen);
         const kind = r.u8();
         if (kind === 0x00) {
@@ -394,12 +413,20 @@ function parseWasmModule(bytes, relPath) {
         } else if (kind === 0x02) {
           const flags = r.u8();
           const is64 = (flags & 0x04) !== 0;
+          const shared = (flags & 0x02) !== 0;
           if (is64) mod.isMemory64 = true;
-          if (flags & 0x02) mod.isSharedMemory = true;
-          if (is64) r.uleb64(); else r.uleb32();
-          if (flags & 0x01) {
-            if (is64) r.uleb64(); else r.uleb32();
-          }
+          if (shared) mod.isSharedMemory = true;
+          const min = is64 ? r.uleb64() : BigInt(r.uleb32());
+          const max = flags & 0x01 ? (is64 ? r.uleb64() : BigInt(r.uleb32())) : null;
+          mod.importedMemories.push({
+            index: mod.importedMemories.length,
+            module: modName,
+            name: impName,
+            is64,
+            shared,
+            min: Number(min),
+            max: max === null ? null : Number(max),
+          });
         } else if (kind === 0x03) {
           r.u8(); // valtype
           r.u8(); // mut
@@ -451,6 +478,26 @@ function parseWasmModule(bytes, relPath) {
         }
 
         // Decode every instruction in the function body
+        const recordMemOp = (ma, isLoad, isStore, isSimd) => {
+          if (ma.memidx === 0) {
+            mod.memStats.mem0_ops++;
+            mod.features.mem0_ops++;
+            if (isLoad) mod.memStats.mem0_loads++;
+            if (isStore) mod.memStats.mem0_stores++;
+            if (isSimd) mod.memStats.mem0_simd_ops++;
+          } else if (ma.memidx === 1) {
+            mod.memStats.mem1_ops++;
+            mod.features.mem1_ops++;
+            if (isLoad) mod.memStats.mem1_loads++;
+            if (isStore) mod.memStats.mem1_stores++;
+            if (isSimd) {
+              mod.memStats.mem1_simd_ops++;
+              mod.features.mem1_simd_ops++;
+            }
+          } else {
+            mod.memStats.mem_other_ops++;
+          }
+        };
         let prevOpName = "";
         try {
           while (!fr.eof()) {
@@ -474,14 +521,19 @@ function parseWasmModule(bytes, relPath) {
               prefix = 0xfd;
               sub = fr.uleb32();
               name = FD_OPS[sub] ?? (sub >= 0x100 ? `relaxed_simd.0x${sub.toString(16)}` : `simd.0x${sub.toString(16)}`);
-              if ((sub >= 0x00 && sub <= 0x0b) || sub === 0x5c || sub === 0x5d) {
-                fr.skipMemarg();
+              if ((sub >= 0x00 && sub <= 0x0a) || sub === 0x5c || sub === 0x5d) {
+                recordMemOp(fr.readMemarg(), true, false, true);
+              } else if (sub === 0x0b) {
+                recordMemOp(fr.readMemarg(), false, true, true);
               } else if (sub === 0x0c || sub === 0x0d) {
                 fr.skip(16);
               } else if (sub >= 0x15 && sub <= 0x22) {
                 fr.u8();
-              } else if (sub >= 0x54 && sub <= 0x5b) {
-                fr.skipMemarg();
+              } else if (sub >= 0x54 && sub <= 0x57) {
+                recordMemOp(fr.readMemarg(), true, false, true);
+                fr.u8();
+              } else if (sub >= 0x58 && sub <= 0x5b) {
+                recordMemOp(fr.readMemarg(), false, true, true);
                 fr.u8();
               }
               if (sub >= 0x100) mod.features.relaxed_simd_ops++;
@@ -491,7 +543,7 @@ function parseWasmModule(bytes, relPath) {
               sub = fr.uleb32();
               name = `atomic.0x${sub.toString(16)}`;
               if (sub === 0x03) fr.u8();
-              else fr.skipMemarg();
+              else recordMemOp(fr.readMemarg(), false, false, false);
               mod.features.atomic_ops++;
             } else {
               name = SINGLE_BYTE_OPS[op] ?? `op.0x${op.toString(16)}`;
@@ -513,8 +565,10 @@ function parseWasmModule(bytes, relPath) {
               } else if (op === 0x1c) {
                 const n = fr.uleb32();
                 fr.skip(n);
-              } else if (op >= 0x28 && op <= 0x3e) {
-                fr.skipMemarg();
+              } else if (op >= 0x28 && op <= 0x35) {
+                recordMemOp(fr.readMemarg(), true, false, false);
+              } else if (op >= 0x36 && op <= 0x3e) {
+                recordMemOp(fr.readMemarg(), false, true, false);
               } else if (op === 0x41) {
                 fr.sleb32();
               } else if (op === 0x42) {
@@ -664,6 +718,20 @@ function renderMarkdown(report) {
   lines.push(`- **Functions**: ${report.functions.count} (code section: ${fmtBytes(report.functions.code_section_bytes)})`);
   lines.push(`- **Total decoded Wasm instructions**: ${report.opcodes.total.toLocaleString("en-US")}`);
   lines.push(`- **Memory mode**: ${report.memory.memory64_modules} memory64 / ${report.memory.memory32_modules} memory32 (${report.memory.shared_modules} shared)`);
+  const mm = report.memory;
+  const importedSummary = Object.entries(mm.imported_memories ?? {})
+    .map(([k, v]) => `\`${k}\` (${v})`)
+    .join(", ");
+  lines.push(
+    `- **Imported memories**: ${(mm.memories_imported_total ?? 0).toLocaleString("en-US")} across ${report.modules.count} modules (${mm.multi_memory_modules ?? 0} multi-memory${importedSummary ? `: ${importedSummary}` : ""})`,
+  );
+  const totalMemOps = (mm.mem0_ops ?? 0) + (mm.mem1_ops ?? 0) + (mm.mem_other_ops ?? 0);
+  if (totalMemOps > 0) {
+    const m1Pct = ((mm.mem1_ops ?? 0) / totalMemOps) * 100;
+    lines.push(
+      `- **Multi-memory ops**: \`mem0\` = ${(mm.mem0_ops ?? 0).toLocaleString("en-US")} (${(mm.mem0_loads ?? 0).toLocaleString("en-US")} loads / ${(mm.mem0_stores ?? 0).toLocaleString("en-US")} stores, ${(mm.mem0_simd_ops ?? 0).toLocaleString("en-US")} SIMD) | \`mem1\` = ${(mm.mem1_ops ?? 0).toLocaleString("en-US")} (${fmt(m1Pct, 1)}% — ${(mm.mem1_loads ?? 0).toLocaleString("en-US")} loads / ${(mm.mem1_stores ?? 0).toLocaleString("en-US")} stores, ${(mm.mem1_simd_ops ?? 0).toLocaleString("en-US")} SIMD)`,
+    );
+  }
   if (report.decode_errors.length) {
     lines.push(`- **Decode warnings**: ${report.decode_errors.length}`);
   }
@@ -783,17 +851,27 @@ async function main() {
   };
   const aggFeatures = {
     simd_ops: 0, relaxed_simd_ops: 0, wide_mul_ops: 0, tail_call_ops: 0,
-    br_table_ops: 0, mem32_addr_wraps: 0, total_i32_wraps: 0, atomic_ops: 0,
+    br_table_ops: 0, mem0_ops: 0, mem1_ops: 0, mem1_simd_ops: 0,
+    mem32_addr_wraps: 0, total_i32_wraps: 0, atomic_ops: 0,
   };
   const aggFeatureMods = {
     simd_ops: 0, relaxed_simd_ops: 0, wide_mul_ops: 0, tail_call_ops: 0,
-    br_table_ops: 0, mem32_addr_wraps: 0, total_i32_wraps: 0, atomic_ops: 0,
+    br_table_ops: 0, mem0_ops: 0, mem1_ops: 0, mem1_simd_ops: 0,
+    mem32_addr_wraps: 0, total_i32_wraps: 0, atomic_ops: 0,
   };
+  const aggMemStats = {
+    mem0_ops: 0, mem0_loads: 0, mem0_stores: 0, mem0_simd_ops: 0,
+    mem1_ops: 0, mem1_loads: 0, mem1_stores: 0, mem1_simd_ops: 0,
+    mem_other_ops: 0,
+  };
+  const importedMemCounts = new Map();
   const aggLocals = { i32: 0, i64: 0, f32: 0, f64: 0, v128: 0, other: 0 };
   const perFuncLocalArrays = { i32: [], i64: [], f32: [], f64: [], v128: [], other: [] };
 
   let mem64Mods = 0;
   let sharedMods = 0;
+  let multiMemMods = 0;
+  let memoriesImportedTotal = 0;
   let bhMods = 0;
   let bhTotal = 0;
   let bhOverhead = 0;
@@ -804,6 +882,13 @@ async function main() {
   for (const m of parsed) {
     if (m.isMemory64) mem64Mods++;
     if (m.isSharedMemory) sharedMods++;
+    if (m.importedMemories.length >= 2) multiMemMods++;
+    memoriesImportedTotal += m.importedMemories.length;
+    for (const im of m.importedMemories) {
+      const key = `${im.module}.${im.name}`;
+      importedMemCounts.set(key, (importedMemCounts.get(key) ?? 0) + 1);
+    }
+    for (const k of Object.keys(aggMemStats)) aggMemStats[k] += m.memStats[k];
     if (m.branchHints.sections > 0) bhMods++;
     bhTotal += m.branchHints.count;
     bhOverhead += m.branchHints.overheadBytes;
@@ -883,6 +968,12 @@ async function main() {
       memory64_modules: mem64Mods,
       memory32_modules: parsed.length - mem64Mods,
       shared_modules: sharedMods,
+      multi_memory_modules: multiMemMods,
+      memories_imported_total: memoriesImportedTotal,
+      imported_memories: Object.fromEntries(
+        [...importedMemCounts.entries()].sort((a, b) => b[1] - a[1]),
+      ),
+      ...aggMemStats,
     },
     locals: {
       totals: aggLocals,

@@ -1,0 +1,20 @@
+[package]
+name = "fast-profile-bench"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Phase 4 Track B standalone stock wasmtime 52.0.1 proof & benchmark harness"
+
+[dependencies]
+wasm-encoder = { version = "0.264.0", default-features = false, features = ["std"] }
+wasmtime = { version = "52.0.1", default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+    "winch",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

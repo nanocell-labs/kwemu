@@ -5208,3 +5208,116 @@ test "a64 jit: v7 W32 BFM/EXTR/SBFIZ/CLS/REV, safe UDIV/SDIV, and tee-into-test_
         try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
     }
 }
+
+test "a64 jit: cap_hw_mmu emits valid multi-memory memidx=1 scalar, SIMD, coalesced, and ivPlan codegen" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // Block 1: scalar coalesced (.head/.use), literal (hwPermCheckConst), pairs, Q, LD1/ST1.
+    const mixed_words = [_]u32{
+        0xf940_0281, // ldr x1, [x20]
+        0xf900_0681, // str x1, [x20, #8]
+        0x3940_4282, // ldrb w2, [x20, #16]
+        0xa940_12a3, // ldp x3, x4, [x21]
+        0xa901_12a3, // stp x3, x4, [x21, #16]
+        0x5800_0105, // ldr x5, +32 (literal)
+        0x3dc0_02c0, // ldr q0, [x22]
+        0x3d80_06c0, // str q0, [x22, #16]
+        0xad41_0ac1, // ldp q1, q2, [x22, #32]
+        0x4c40_72c3, // ld1 {v3.16b}, [x22]
+        0x4c00_72c3, // st1 {v3.16b}, [x22]
+        svc,
+    };
+    // Block 2: strided self-loop exercising invHoist + ivPlan + loopHead (hwPermProbe) + .iv_use.
+    const loop_words = [_]u32{
+        0xf940_02c8, // ldr x8, [x22]              (loop-invariant -> invHoist)
+        0x3ce2_6a80, // ldr q0, [x20, x2]          (strided -> ivPlan .iv_use)
+        0x3ca2_6aa0, // str q0, [x21, x2]          (strided -> ivPlan .iv_use)
+        0x9100_4042, // add x2, x2, #16
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_ff61, // b.ne loop
+        svc,
+    };
+
+    var m1 = try Machine.init(t.allocator);
+    defer m1.deinit();
+    var m2 = try Machine.init(t.allocator);
+    defer m2.deinit();
+    for ([_]*Machine{ &m1, &m2 }) |m| {
+        m.code(0x10000, &mixed_words);
+        m.code(0x11000, &loop_words);
+    }
+
+    const b1_mixed = try m1.cpu.lookupIn(tier.Blocks, 0x10000);
+    const b2_mixed = try m2.cpu.lookupIn(tier.Blocks, 0x10000);
+    const b1_loop = try m1.cpu.lookupIn(tier.Blocks, 0x11000);
+    const b2_loop = try m2.cpu.lookupIn(tier.Blocks, 0x11000);
+
+    const hw_caps = jc.cap_available | jc.cap_mem32 | jc.cap_simd | jc.cap_hw_mmu | jc.cap_relocatable;
+    const sw_caps = jc.cap_available | jc.cap_mem32 | jc.cap_simd | jc.cap_relocatable;
+
+    // 1. Mixed scalar + SIMD + coalesced + literal + LD1/ST1 block:
+    m1.cpu.priv.jit.caps = hw_caps;
+    m2.cpu.priv.jit.caps = hw_caps;
+    var lim1: usize = b1_mixed.n;
+    var lim2: usize = b2_mixed.n;
+    const len1 = try emit.C.emitModule(m1.cpu, b1_mixed, null, &lim1);
+    const len2 = try emit.C.emitModule(m2.cpu, b2_mixed, null, &lim2);
+    const w1 = m1.cpu.priv.jit.buf[0..len1];
+    const w2 = m2.cpu.priv.jit.buf[0..len2];
+    // Relocatable hw_mmu modules must be byte-for-byte identical across CPUs.
+    try t.expectEqualSlices(u8, w1, w2);
+    // Valid Wasm header + env.guest_va import.
+    try t.expectEqualSlices(u8, "\x00asm\x01\x00\x00\x00", w1[0..8]);
+    try t.expect(std.mem.indexOf(u8, w1, "guest_va") != null);
+    // Contains memidx=1 scalar load/store (align|0x40, memidx=1) and SIMD v128.load/store memidx=1.
+    try t.expect(std.mem.indexOf(u8, w1, &[_]u8{ jc.W.i64_load, 0x40, 0x01 }) != null);
+    try t.expect(std.mem.indexOf(u8, w1, &[_]u8{ jc.W.i64_store, 0x40, 0x01 }) != null);
+    try t.expect(std.mem.indexOf(u8, w1, &[_]u8{ 0xfd, 0x00, 0x40, 0x01 }) != null);
+    try t.expect(std.mem.indexOf(u8, w1, &[_]u8{ 0xfd, 0x0b, 0x40, 0x01 }) != null);
+    // Software D-TLB fallback must NOT import guest_va or emit memidx=1 loads.
+    m2.cpu.priv.jit.caps = sw_caps;
+    lim2 = b2_mixed.n;
+    const sw_len = try emit.C.emitModule(m2.cpu, b2_mixed, null, &lim2);
+    try t.expect(sw_len > 0);
+    try t.expect(std.mem.indexOf(u8, m2.cpu.priv.jit.buf[0..sw_len], "guest_va") == null);
+    try t.expect(std.mem.indexOf(u8, m2.cpu.priv.jit.buf[0..sw_len], &[_]u8{ jc.W.i64_load, 0x40, 0x01 }) == null);
+
+    // 2. Strided self-loop (invHoist + ivPlan + loopHead hwPermProbe + .iv_use):
+    m1.cpu.priv.jit.caps = hw_caps;
+    m2.cpu.priv.jit.caps = hw_caps;
+    lim1 = b1_loop.n;
+    lim2 = b2_loop.n;
+    const loop_len1 = try emit.C.emitModule(m1.cpu, b1_loop, null, &lim1);
+    const loop_len2 = try emit.C.emitModule(m2.cpu, b2_loop, null, &lim2);
+    const lw1 = m1.cpu.priv.jit.buf[0..loop_len1];
+    try t.expectEqualSlices(u8, lw1, m2.cpu.priv.jit.buf[0..loop_len2]);
+    try t.expect(std.mem.indexOf(u8, lw1, "guest_va") != null);
+    try t.expect(std.mem.indexOf(u8, lw1, &[_]u8{ jc.W.i64_load, 0x40, 0x01 }) != null);
+    try t.expect(std.mem.indexOf(u8, lw1, &[_]u8{ 0xfd, 0x00, 0x40, 0x01 }) != null);
+    try t.expect(std.mem.indexOf(u8, lw1, &[_]u8{ 0xfd, 0x0b, 0x40, 0x01 }) != null);
+
+    // 3. Bulk memset / memcpy self-loop intrinsics (memory.fill 1 / memory.copy 1 1):
+    const memset_words = [_]u32{
+        0x3800_1401, // strb w1, [x0], #1
+        0xf100_0442, // subs x2, x2, #1
+        0x54ff_ffc1, // b.ne -8
+        svc,
+    };
+    const memcpy_words = [_]u32{
+        0x3cc1_0420, // ldr q0, [x1], #16
+        0x3c81_0400, // str q0, [x0], #16
+        0xf100_4042, // subs x2, x2, #16
+        0x54ff_ffa1, // b.ne -12
+        svc,
+    };
+    m1.code(0x12000, &memset_words);
+    m1.code(0x13000, &memcpy_words);
+    const b_ms = try m1.cpu.lookupIn(tier.Blocks, 0x12000);
+    const b_mc = try m1.cpu.lookupIn(tier.Blocks, 0x13000);
+    m1.cpu.priv.jit.caps = hw_caps;
+    lim1 = b_ms.n;
+    const ms_len = try emit.C.emitModule(m1.cpu, b_ms, null, &lim1);
+    try t.expect(std.mem.indexOf(u8, m1.cpu.priv.jit.buf[0..ms_len], &[_]u8{ 0xfc, 0x0b, 0x01 }) != null); // memory.fill 1
+    lim1 = b_mc.n;
+    const mc_len = try emit.C.emitModule(m1.cpu, b_mc, null, &lim1);
+    try t.expect(std.mem.indexOf(u8, m1.cpu.priv.jit.buf[0..mc_len], &[_]u8{ 0xfc, 0x0a, 0x01, 0x01 }) != null); // memory.copy 1 1
+}

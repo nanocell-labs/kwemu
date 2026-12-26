@@ -85,30 +85,60 @@ fn mask(o: Op) u16 {
     return @as(u16, o.d) | (@as(u16, o.e) << 8);
 }
 
+/// Wasm MVP i32 opcodes not re-exported in `jc.W`.
+const i32_lt_s: u8 = 0x48;
+const i32_lt_u: u8 = 0x49;
+
 /// Push an i32, nonzero when conditional branch o (either form) is taken
-/// (opexec.zig: B.cond, CBZ/CBNZ, TBZ/TBNZ).
-fn taken(e: *Emit, o: Op) void {
+/// (or not taken when `invert` is true) (opexec.zig: B.cond, CBZ/CBNZ, TBZ/TBNZ).
+fn takenInv(e: *Emit, o: Op, invert: bool) void {
     switch (o.h) {
         .bcond, .bcond_x => {
             // AL and NV (all 16 bits): taken whatever the flags.
-            if (mask(o) == 0xffff) e.k32(1) else alu.cond(e, mask(o));
+            const m = if (invert) ~mask(o) else mask(o);
+            if (m == 0xffff) e.k32(1) else if (m == 0) e.k32(0) else alu.cond(e, m);
         },
         .cbz, .cbz_x => {
             // taken = (a & (~0 >> e)) == 0, inverted by d (CBNZ); e = 32: W
+            const nz = (o.d != 0) != invert;
             cm.get(e, o.a);
             if (o.e == 32) {
                 e.op(W.i32_wrap);
-                e.op(W.i32_eqz);
-            } else e.op(W.i64_eqz);
-            if (o.d != 0) e.op(W.i32_eqz);
+                if (!nz) e.op(W.i32_eqz);
+            } else if (nz) {
+                e.k64(0);
+                e.op(W.i64_ne);
+            } else {
+                e.op(W.i64_eqz);
+            }
         },
         .tbz, .tbz_x => {
             // taken = bit d of a == e (TBZ: 0, TBNZ: 1)
+            const nz = (o.e != 0) != invert;
+            const bit: u6 = @intCast(o.d & 63);
             cm.get(e, o.a);
-            e.k64(@as(u64, 1) << @intCast(o.d & 63));
-            e.op(W.i64_and);
-            e.op(W.i64_eqz);
-            if (o.e != 0) e.op(W.i32_eqz);
+            if (bit == 31) {
+                e.op(W.i32_wrap);
+                e.k32(0);
+                e.op(if (nz) i32_lt_s else W.i32_ge_s);
+            } else if (bit == 63) {
+                e.k64(0);
+                e.op(if (nz) W.i64_lt_s else W.i64_ge_s);
+            } else if (bit < 32) {
+                e.op(W.i32_wrap);
+                e.k32(@bitCast(@as(u32, 1) << @intCast(bit)));
+                e.op(W.i32_and);
+                if (!nz) e.op(W.i32_eqz);
+            } else {
+                e.k64(@as(u64, 1) << bit);
+                e.op(W.i64_and);
+                if (nz) {
+                    e.k64(0);
+                    e.op(W.i64_ne);
+                } else {
+                    e.op(W.i64_eqz);
+                }
+            }
         },
         else => unreachable,
     }
@@ -117,7 +147,7 @@ fn taken(e: *Emit, o: Op) void {
 pub fn emit(e: *Emit, o: Op, at: At) void {
     switch (o.h) {
         .bcond_x, .cbz_x, .tbz_x => {
-            taken(e, o);
+            takenInv(e, o, false);
             e.open(W.@"if", W.void_t);
             if (e.rg) |rg| e.regionSide(rg, o.imm, at.k, at.b) else {
                 e.exit(o.imm, jc.code_side + at.k);
@@ -127,7 +157,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .bcond, .cbz, .tbz => {
             if (at.self_loop) {
-                taken(e, o);
+                takenInv(e, o, false);
                 e.open(W.@"if", W.void_t);
                 e.backEdge(at.b);
                 e.close();
@@ -147,7 +177,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     jit.sync(e);
                     e.k64(o.imm);
                     e.k64(at.b.end_pc);
-                    taken(e, o);
+                    takenInv(e, o, false);
                     e.op(W.select);
                     e.set(cm.l_npc);
                     e.k64(jc.code_done);
@@ -159,28 +189,26 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     const pos_tk: usize = if (e.v2) rg.pos[t_taken.?] else t_taken.?;
                     const same_cl_tk = !e.v2 or rg.cl[t_taken.?] == rg.cl[rg.cur];
                     if (same_cl_tk and pos_tk == pos_cur + 1) {
-                        taken(e, o);
-                        e.op(W.i32_eqz);
+                        takenInv(e, o, true);
                         e.open(W.@"if", W.void_t);
                         e.toMember(rg, t_fall.?);
                         e.close();
                         e.toMember(rg, t_taken.?);
                     } else {
-                        taken(e, o);
+                        takenInv(e, o, false);
                         e.open(W.@"if", W.void_t);
                         e.toMember(rg, t_taken.?);
                         e.close();
                         e.toMember(rg, t_fall.?);
                     }
                 } else if (t_taken) |t| {
-                    taken(e, o);
+                    takenInv(e, o, false);
                     e.open(W.@"if", W.void_t);
                     e.toMember(rg, t);
                     e.close();
                     e.exit(at.b.end_pc, jc.code_done);
                 } else {
-                    taken(e, o);
-                    e.op(W.i32_eqz);
+                    takenInv(e, o, true);
                     e.open(W.@"if", W.void_t);
                     e.toMember(rg, t_fall.?);
                     e.close();
@@ -190,7 +218,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 jit.sync(e);
                 e.k64(o.imm);
                 e.k64(at.b.end_pc);
-                taken(e, o);
+                takenInv(e, o, false);
                 e.op(W.select);
                 e.set(cm.l_npc);
                 e.k64(jc.code_done);
@@ -232,7 +260,6 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 e.k64(at.b.end_pc);
                 cm.set(e, 30);
             }
-            jit.syncDw(e);
             e.k64(jc.code_done);
             e.set(cm.l_code);
         },
@@ -300,7 +327,7 @@ pub fn isCallReturnSite(tb: *const Block) bool {
 /// Emit a balanced binary-search dispatch over `cands` (sorted by ascending pc).
 fn dispatchRange(e: *Emit, rg: *Region, cands: []const u8) void {
     if (cands.len == 0) return;
-    if (cands.len <= 2) {
+    if (cands.len <= 3) {
         for (cands) |t| e.targetIf(rg, t);
         return;
     }
@@ -316,10 +343,48 @@ fn dispatchRange(e: *Emit, rg: *Region, cands: []const u8) void {
     e.close();
 }
 
+/// Emit a balanced binary-search dispatch using precomputed `i32` delta
+/// `cm.l_e32 = (u32)((l_npc - min_pc) >> shift)` (tiny ARM64 imm12 constants,
+/// zero 64-bit PC materializations, and `<= 3`-way flat leaves).
+/// When `top_on_stack` is true, `cm.l_e32` is already on the Wasm stack (from
+/// `e.tee(cm.l_e32)`), avoiding a redundant `local.set` + `local.get` pair.
+fn dispatchRangeDelta32(e: *Emit, rg: *Region, min_pc: u64, shift: u2, cands: []const u8, top_on_stack: bool) void {
+    if (cands.len == 0) return;
+    if (cands.len <= 3) {
+        for (cands, 0..) |t, ci| {
+            const off32: u32 = @truncate((rg.block(t).pc - min_pc) >> shift);
+            if (!(top_on_stack and ci == 0)) e.get(cm.l_e32);
+            if (off32 == 0) {
+                e.op(W.i32_eqz);
+            } else {
+                e.k32(@bitCast(off32));
+                e.op(W.i32_eq);
+            }
+            e.open(W.@"if", W.void_t);
+            e.toMember(rg, t);
+            e.close();
+        }
+        return;
+    }
+    const mid = cands.len / 2;
+    const mid_off: u32 = @truncate((rg.block(cands[mid]).pc - min_pc) >> shift);
+    if (!top_on_stack) e.get(cm.l_e32);
+    e.k32(@bitCast(mid_off));
+    e.op(i32_lt_u);
+    e.open(W.@"if", W.void_t);
+    dispatchRangeDelta32(e, rg, min_pc, shift, cands[0..mid], false);
+    e.op(W.@"else");
+    dispatchRangeDelta32(e, rg, min_pc, shift, cands[mid..], false);
+    e.close();
+}
+
 /// Dispatch an indirect jump (`BR`/`BLR`/`RET`) to any matching candidate
 /// member: for 3+ candidates, guard with a single unsigned range check
 /// `(l_npc - min_pc) <= (max_pc - min_pc)` so leaving jumps (`BLR`/`RET`
-/// outside the region) skip all comparisons in one branch, then binary-search.
+/// outside the region) skip all comparisons in one branch, then binary-search
+/// using the already-computed 32-bit delta (eliminating per-target 64-bit PC
+/// constants and `MOVZ+MOVK` loads; using `rotr64(delta, 2)` when `span` is
+/// 4–16 KiB so word offsets still fit in ARM64 12-bit immediates).
 fn dispatchIndirect(e: *Emit, rg: *Region, ret_only: bool) void {
     var cands: [jc.max_members]u8 = undefined;
     var nc: usize = 0;
@@ -346,13 +411,37 @@ fn dispatchIndirect(e: *Emit, rg: *Region, ret_only: bool) void {
     }
     const min_pc = rg.block(cands[0]).pc;
     const max_pc = rg.block(cands[nc - 1]).pc;
+    const span = max_pc - min_pc;
+    const use_delta32 = e.hasPtrs() and span <= 0xffff_ffff;
+    var use_rotr = false;
+    if (use_delta32 and span > 4095 and span <= 16380 and (min_pc & 3) == 0 and (max_pc & 3) == 0) {
+        use_rotr = true;
+        for (cands[0..nc]) |t| {
+            if ((rg.block(t).pc & 3) != 0) {
+                use_rotr = false;
+                break;
+            }
+        }
+    }
     e.get(cm.l_npc);
     e.k64(min_pc);
     e.op(W.i64_sub);
-    e.k64(max_pc - min_pc);
+    if (use_rotr) {
+        e.k64(2);
+        e.op(W.i64_rotr);
+    }
+    if (use_delta32) e.tee(cm.l_e);
+    e.k64(if (use_rotr) span >> 2 else span);
     e.op(W.i64_le_u);
     e.open(W.@"if", W.void_t);
-    dispatchRange(e, rg, cands[0..nc]);
+    if (use_delta32) {
+        e.get(cm.l_e);
+        e.op(W.i32_wrap);
+        e.tee(cm.l_e32);
+        dispatchRangeDelta32(e, rg, min_pc, if (use_rotr) 2 else 0, cands[0..nc], true);
+    } else {
+        dispatchRange(e, rg, cands[0..nc]);
+    }
     e.close();
 }
 
@@ -1025,5 +1114,91 @@ test "a64 jit branch: compiled loops leave when another CPU rewrites their code 
         if (l.p0.len > 4) try tt.expect(regionFormed(&m));
         // The new SVC runs compiled (jitcore.zig, code_syscall).
         try tt.expectEqual(@as(u64, 0), m.cpu.priv.jit.handbacks);
+    }
+}
+
+test "a64 jit branch: indirect dispatch delta32 (<=4KiB) and rotr64 word-delta (4-16KiB)" {
+    var p = try Pair.init();
+    defer p.deinit();
+    // Map two extra code pages at 0x11000 and 0x12000 so a region spanning
+    // 0x10000..0x12100 has span = 0x2100 (8448 B), exercising the `use_rotr`
+    // (4096..16380 B) word-delta path alongside the <=4095 B byte-delta path.
+    for (&p.m) |*m| {
+        m.map(0x11000, m.frame(), R | X);
+        m.map(0x12000, m.frame(), R | X);
+        @memset(std.mem.bytesAsSlice(u32, m.at(0x11000)[0..4096]), svc);
+        @memset(std.mem.bytesAsSlice(u32, m.at(0x12000)[0..4096]), svc);
+    }
+
+    // 1) Same-page 6-member indirect switch (span = 0x500 <= 4095 -> byte delta32):
+    //    Dispatch at 0x10000: subs x1, x1, #1; b.eq exit(0x10010); br x20
+    //    5 target blocks at 0x10100, 0x10200, 0x10300, 0x10400, 0x10500:
+    //    movz x0, #(1..5); b 0x10000.
+    {
+        var page0: [0x160]u32 = @splat(svc);
+        page0[0] = 0xf100_0421; // subs x1, x1, #1
+        page0[1] = encBcond(0, 0x10004, 0x10010); // b.eq 0x10010 (svc)
+        page0[2] = encBr(20);
+        const targets_p0 = [_]u64{ 0x10100, 0x10200, 0x10300, 0x10400, 0x10500 };
+        for (targets_p0, 0..) |tpc, idx| {
+            const wi: usize = @intCast((tpc - 0x10000) >> 2);
+            page0[wi] = movz(0, @intCast(idx + 1));
+            page0[wi + 1] = encB(tpc + 4, 0x10000);
+        }
+        p.load(&page0, &.{});
+        // Warm up every target into the region.
+        for (targets_p0, 0..) |tpc, idx| {
+            var regs: Regs = .{ .pc = 0x10000 };
+            regs.x[1] = 20;
+            regs.x[20] = tpc;
+            try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(regs, 10_000));
+            try tt.expectEqual(@as(u64, idx + 1), p.m[0].regs.x[0]);
+        }
+        if (jc.enabled) try tt.expect(regionFormed(&p.m[0]));
+        // Test hits, in-range aligned miss (0x10180 -> svc), misaligned in-range
+        // misses (must fault identically to reference!), and out-of-range misses.
+        const probes = [_]u64{ 0x10100, 0x10300, 0x10500, 0x10180, 0x10001, 0x10002, 0x10003, 0x10202, 0x20000 };
+        for (probes) |tpc| {
+            var regs: Regs = .{ .pc = 0x10000 };
+            regs.x[1] = 3;
+            regs.x[20] = tpc;
+            _ = try p.go(regs, 1000);
+        }
+    }
+
+    // 2) Multi-page 4-member indirect switch (0x10000..0x12100, span = 0x2100 -> rotr64 word-delta):
+    {
+        var page0: [0x60]u32 = @splat(svc);
+        page0[0] = 0xf100_0421; // subs x1, x1, #1
+        page0[1] = encBcond(0, 0x10004, 0x10010);
+        page0[2] = encBr(20);
+        page0[0x40] = movz(0, 11);
+        page0[0x41] = encB(0x10104, 0x10000);
+        p.load(&page0, &.{});
+        for (&p.m) |*m| {
+            const p2: []align(1) u32 = std.mem.bytesAsSlice(u32, m.at(0x12000)[0..4096]);
+            @memset(p2, svc);
+            p2[0] = movz(0, 22);
+            p2[1] = encB(0x12004, 0x10000);
+            p2[0x40] = movz(0, 33);
+            p2[0x41] = encB(0x12104, 0x10000);
+            m.cpu.resetCache();
+            m.cpu.flushAll();
+        }
+        const targets_mp = [_]u64{ 0x10100, 0x12000, 0x12100 };
+        for (targets_mp) |tpc| {
+            var regs: Regs = .{ .pc = 0x10000 };
+            regs.x[1] = 20;
+            regs.x[20] = tpc;
+            try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(regs, 10_000));
+        }
+        if (jc.enabled) try tt.expect(regionFormed(&p.m[0]));
+        const probes_mp = [_]u64{ 0x10100, 0x12000, 0x12100, 0x11000, 0x10001, 0x10002, 0x10003, 0x12002, 0x20000 };
+        for (probes_mp) |tpc| {
+            var regs: Regs = .{ .pc = 0x10000 };
+            regs.x[1] = 3;
+            regs.x[20] = tpc;
+            _ = try p.go(regs, 1000);
+        }
     }
 }

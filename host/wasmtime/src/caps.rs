@@ -9,7 +9,7 @@
 
 use crate::engine::atomic_write;
 use serde::{Deserialize, Serialize};
-use wasmtime::{Engine, Instance, Module, Store};
+use wasmtime::{Engine, Extern, Instance, Memory, MemoryType, Module, Store};
 
 // Shared capability bitmask contract with `src/emu/jitcore.zig` (KW_ABI_VERSION 9).
 pub const CAP_AVAILABLE: u32 = 1 << 0; // 1
@@ -28,10 +28,11 @@ pub const CAP_RELOCATABLE: u32 = 1 << 11; // 2048
 pub const CAP_FAST_JIT: u32 = 1 << 12; // 4096
 pub const CAP_NO_BRANCH_HINT: u32 = 1 << 13; // 8192
 pub const CAP_SDOT: u32 = 1 << 14; // 16384
+pub const CAP_HW_MMU: u32 = 1 << 15; // 32768
 
 /// Bump whenever `ProbedCaps` fields or probe semantics change so stale cached
 /// probe files under temp dir automatically re-probe.
-const CAPS_CACHE_VERSION: u32 = 2;
+const CAPS_CACHE_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureProbe {
@@ -65,6 +66,7 @@ impl FeatureProbe {
 pub struct ProbedCaps {
     pub memory64: FeatureProbe,
     pub table64: FeatureProbe,
+    pub multi_memory: FeatureProbe,
     pub simd: FeatureProbe,
     pub fma: FeatureProbe,
     pub sdot: FeatureProbe,
@@ -102,6 +104,7 @@ impl ProbedCaps {
     pub fn probe(engine: &Engine, is_winch: bool) -> Self {
         let memory64 = probe_memory64(engine);
         let table64 = probe_table64(engine);
+        let multi_memory = probe_multi_memory(engine);
         let simd = probe_simd(engine);
         let fma = if simd.supported {
             probe_fma(engine)
@@ -123,6 +126,7 @@ impl ProbedCaps {
         Self {
             memory64,
             table64,
+            multi_memory,
             simd,
             fma,
             sdot,
@@ -135,10 +139,19 @@ impl ProbedCaps {
 
     /// Compute the base capability bitmask from probed capabilities alone
     /// (before applying CLI overrides like `--eager`, `--v2`, `--no-simd`, etc.).
-    pub fn base_caps(&self, mem32: bool, is_winch: bool, relocatable: bool) -> u32 {
+    pub fn base_caps(
+        &self,
+        mem32: bool,
+        is_winch: bool,
+        relocatable: bool,
+        hw_mmu: bool,
+    ) -> u32 {
         let mut caps = CAP_AVAILABLE | CAP_TABLE;
         if mem32 {
             caps |= CAP_MEM32;
+        }
+        if mem32 && hw_mmu && self.multi_memory.supported {
+            caps |= CAP_HW_MMU;
         }
         if self.simd.supported {
             caps |= CAP_SIMD;
@@ -186,6 +199,7 @@ pub fn cap_names(caps: u32) -> Vec<&'static str> {
         (CAP_FAST_JIT, "fast_jit"),
         (CAP_NO_BRANCH_HINT, "no_branch_hint"),
         (CAP_SDOT, "sdot"),
+        (CAP_HW_MMU, "hw_mmu"),
     ];
     table
         .iter()
@@ -657,6 +671,93 @@ fn probe_branch_hint(engine: &Engine) -> FeatureProbe {
     let bytes = build_branch_hint_probe();
     match Module::new(engine, &bytes) {
         Ok(_) => FeatureProbe::ok(),
+        Err(e) => FeatureProbe::fail_err(&e),
+    }
+}
+
+/// Multi-memory probe: imports `("env", "m0")` (mem 0) and `("env", "m1")` (mem 1),
+/// stores `0x10` into mem 0, loads `i64` from mem 1 (`align=3|0x40, memidx=1`),
+/// adds `i64.load` from mem 0, and returns the sum.
+fn build_multi_memory_probe() -> Vec<u8> {
+    let mut imp = vec![0x02];
+    for name in [b"m0", b"m1"] {
+        imp.push(3);
+        imp.extend_from_slice(b"env");
+        imp.push(2);
+        imp.extend_from_slice(name);
+        imp.extend_from_slice(&[0x02, 0x00, 0x01]); // memory min=1
+    }
+    // body:
+    //   i32.const 0; i64.const 16; i64.store align=3 offset=0 (mem 0)
+    //   i32.const 0; i64.load align=3|0x40 memidx=1 offset=0  (mem 1)
+    //   i32.const 0; i64.load align=3 offset=0                (mem 0)
+    //   i64.add; end
+    let body: [u8; 20] = [
+        0x00, // 0 locals
+        0x41, 0x00, 0x42, 0x10, 0x37, 0x03, 0x00,
+        0x41, 0x00, 0x29, 0x43, 0x01, 0x00,
+        0x41, 0x00, 0x29, 0x03, 0x00,
+        0x7c, // i64.add
+    ];
+    let mut full_body = body.to_vec();
+    full_body.push(0x0b); // end
+
+    let mut wasm = vec![
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        // type 0: () -> i64
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7e,
+    ];
+    wasm.push(0x02); // import section
+    push_uleb(&mut wasm, imp.len() as u32);
+    wasm.extend_from_slice(&imp);
+    // func 0: type 0
+    wasm.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+    // export "f" func 0
+    wasm.extend_from_slice(&[0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00]);
+    // code section
+    let mut code = vec![0x01];
+    push_uleb(&mut code, full_body.len() as u32);
+    code.extend_from_slice(&full_body);
+    wasm.push(0x0a);
+    push_uleb(&mut wasm, code.len() as u32);
+    wasm.extend_from_slice(&code);
+    wasm
+}
+
+fn probe_multi_memory(engine: &Engine) -> FeatureProbe {
+    let bytes = build_multi_memory_probe();
+    let module = match Module::new(engine, &bytes) {
+        Ok(m) => m,
+        Err(e) => return FeatureProbe::fail_err(&e),
+    };
+    let mut store = Store::new(engine, ());
+    let mem_ty = match MemoryType::new(1, None) {
+        Ok(t) => t,
+        Err(e) => return FeatureProbe::fail_err(&e),
+    };
+    let m0 = match Memory::new(&mut store, mem_ty.clone()) {
+        Ok(m) => m,
+        Err(e) => return FeatureProbe::fail_err(&e),
+    };
+    let m1 = match Memory::new(&mut store, mem_ty) {
+        Ok(m) => m,
+        Err(e) => return FeatureProbe::fail_err(&e),
+    };
+    let sentinel: i64 = 0x1122_3344_5566_7700;
+    m1.data_mut(&mut store)[0..8].copy_from_slice(&sentinel.to_le_bytes());
+
+    let inst = match Instance::new(&mut store, &module, &[Extern::Memory(m0), Extern::Memory(m1)]) {
+        Ok(i) => i,
+        Err(e) => return FeatureProbe::fail_err(&e),
+    };
+    let f = match inst.get_typed_func::<(), i64>(&mut store, "f") {
+        Ok(f) => f,
+        Err(e) => return FeatureProbe::fail_err(&e),
+    };
+    let want = sentinel + 16;
+    match f.call(&mut store, ()) {
+        Ok(v) if v == want => FeatureProbe::ok(),
+        Ok(other) => FeatureProbe::fail(format!("unexpected result {other:#x}, expected {want:#x}")),
         Err(e) => FeatureProbe::fail_err(&e),
     }
 }

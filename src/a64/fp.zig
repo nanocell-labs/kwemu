@@ -69,7 +69,10 @@ inline fn fpcr(s: c.St) u32 {
     return s.r.fpcr;
 }
 inline fn raise(s: c.St, fl: u32) void {
-    s.r.fpsr |= fl;
+    if (fl != 0) s.r.fpsr |= fl;
+}
+inline fn ixcKnown(s: c.St) bool {
+    return (s.r.fpsr & c.FPSR_IXC) != 0;
 }
 /// FPCR.RMode, for instructions that round as the FPCR says.
 inline fn rmode(s: c.St) fa.Rounding {
@@ -158,8 +161,9 @@ fn fixedConv(s: c.St, inst: u32) c.Error!c.Exit {
 fn toInt(s: c.St, ft: Ft, sf: bool, d: u32, n: u32, fbits: u32, unsigned: bool, rnd: fa.Rounding) void {
     var fl: u32 = 0;
     const size: u7 = if (sf) 64 else 32;
+    const ixc = ixcKnown(s);
     const r = switch (ft) {
-        inline else => |f| fa.toFixed(Bits(f), get(Bits(f), s, n), fbits, unsigned, size, rnd, fpcr(s), &fl),
+        inline else => |f| fa.toFixedFast(Bits(f), get(Bits(f), s, n), fbits, unsigned, size, rnd, fpcr(s), ixc, &fl),
     };
     c.setX(s, d, r); // zero-extended from 32 bits for Wd
     raise(s, fl);
@@ -171,8 +175,9 @@ fn fromInt(s: c.St, ft: Ft, sf: bool, d: u32, n: u32, fbits: u32, unsigned: bool
     var fl: u32 = 0;
     const size: u7 = if (sf) 64 else 32;
     const v = c.xr(s, n);
+    const ixc = ixcKnown(s);
     switch (ft) {
-        inline else => |f| put(Bits(f), s, d, fa.fromFixed(Bits(f), v, size, fbits, unsigned, rmode(s), fpcr(s), &fl)),
+        inline else => |f| put(Bits(f), s, d, fa.fromFixedFast(Bits(f), v, size, fbits, unsigned, rmode(s), fpcr(s), ixc, &fl)),
     }
     raise(s, fl);
 }
@@ -192,10 +197,11 @@ fn dp1(s: c.St, inst: u32) c.Error!c.Exit {
         var fl: u32 = 0;
         const fc = fpcr(s);
         const rnd = rmode(s);
+        const ixc = ixcKnown(s);
         switch (ftype << 2 | opc) {
-            0b00_01 => put(u64, s, d, fa.convert(u64, u32, get(u32, s, n), rnd, fc, &fl)),
+            0b00_01 => put(u64, s, d, fa.convertFast(u64, u32, get(u32, s, n), rnd, fc, ixc, &fl)),
             0b00_11 => put(u16, s, d, fa.convert(u16, u32, get(u32, s, n), rnd, fc, &fl)),
-            0b01_00 => put(u32, s, d, fa.convert(u32, u64, get(u64, s, n), rnd, fc, &fl)),
+            0b01_00 => put(u32, s, d, fa.convertFast(u32, u64, get(u64, s, n), rnd, fc, ixc, &fl)),
             0b01_11 => put(u16, s, d, fa.convert(u16, u64, get(u64, s, n), rnd, fc, &fl)),
             0b11_00 => put(u32, s, d, fa.convert(u32, u16, get(u16, s, n), rnd, fc, &fl)),
             0b11_01 => put(u64, s, d, fa.convert(u64, u16, get(u16, s, n), rnd, fc, &fl)),
@@ -213,11 +219,12 @@ fn dp1T(comptime B: type, s: c.St, inst: u32, opcode: u32, d: u32, n: u32) c.Exi
     const a = get(B, s, n);
     const fc = fpcr(s);
     var fl: u32 = 0;
+    const ixc = ixcKnown(s);
     const r: B = switch (opcode) {
         0b000000 => a, // FMOV
         0b000001 => fa.abs(B, a),
         0b000010 => fa.neg(B, a),
-        0b000011 => fa.sqrt(B, a, fc, &fl),
+        0b000011 => fa.sqrtFast(B, a, fc, ixc, &fl),
         0b001000 => fa.roundInt(B, a, .tieeven, false, fc, &fl), // FRINTN
         0b001001 => fa.roundInt(B, a, .posinf, false, fc, &fl), // FRINTP
         0b001010 => fa.roundInt(B, a, .neginf, false, fc, &fl), // FRINTM
@@ -307,17 +314,18 @@ fn dp2T(comptime B: type, s: c.St, inst: u32, opcode: u32) c.Exit {
     const a = get(B, s, c.rn(inst));
     const b = get(B, s, c.rm(inst));
     const fc = fpcr(s);
+    const ixc = ixcKnown(s);
     var fl: u32 = 0;
     const r: B = switch (opcode) {
-        0 => fa.mul(B, a, b, fc, &fl),
-        1 => fa.div(B, a, b, fc, &fl),
-        2 => fa.add(B, a, b, fc, &fl),
-        3 => fa.sub(B, a, b, fc, &fl),
+        0 => fa.mulFast(B, a, b, fc, ixc, &fl),
+        1 => fa.divFast(B, a, b, fc, ixc, &fl),
+        2 => fa.addFast(B, a, b, fc, ixc, &fl),
+        3 => fa.subFast(B, a, b, fc, ixc, &fl),
         4 => fa.max(B, a, b, fc, &fl),
         5 => fa.min(B, a, b, fc, &fl),
         6 => fa.maxNum(B, a, b, fc, &fl),
         7 => fa.minNum(B, a, b, fc, &fl),
-        8 => fa.neg(B, fa.mul(B, a, b, fc, &fl)), // FNMUL: a NaN result is negated too
+        8 => fa.neg(B, fa.mulFast(B, a, b, fc, ixc, &fl)), // FNMUL: a NaN result is negated too
         else => unreachable,
     };
     put(B, s, c.rd(inst), r);
@@ -342,7 +350,7 @@ fn dp3T(comptime B: type, s: c.St, inst: u32) c.Exit {
     if (o1) a = fa.neg(B, a); // FNMADD, FNMSUB
     if (o0 != o1) x = fa.neg(B, x); // FMSUB, FNMADD
     var fl: u32 = 0;
-    put(B, s, c.rd(inst), fa.mulAdd(B, a, x, y, fpcr(s), &fl));
+    put(B, s, c.rd(inst), fa.mulAddFast(B, a, x, y, fpcr(s), ixcKnown(s), &fl));
     raise(s, fl);
     return .next;
 }

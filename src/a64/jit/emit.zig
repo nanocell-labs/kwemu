@@ -49,6 +49,7 @@ const crc = @import("crc.zig");
 const locals_mod = @import("locals.zig");
 const ir_mod = @import("ir.zig");
 const lower = @import("lower.zig");
+const intrinsic = @import("intrinsic.zig");
 const Cpu = kwemu.Cpu;
 const Block = kwemu.Block;
 const H = O.H;
@@ -361,6 +362,12 @@ pub inline fn lIrq32() u32 {
 pub inline fn lE32() u32 {
     return cm.l_e32;
 }
+pub inline fn hasPerm32(e: *const Emit) bool {
+    return e.hw_mmu and e.x.lm.active and e.x.lm.map[cm.l_perm32] != locals_mod.invalid;
+}
+pub inline fn lPerm32() u32 {
+    return cm.l_perm32;
+}
 pub inline fn mapLocal(e: *const Emit, l: u32) u32 {
     return e.x.lm.resolve(l);
 }
@@ -375,6 +382,11 @@ pub fn initPtrs(e: *Emit) void {
     e.get(jc.l_irq);
     e.op(W.i32_wrap);
     e.set(cm.l_irq32);
+    if (hasPerm32(e)) {
+        e.ptrCpu();
+        e.mem(W.i32_load, 2, jc.hw_perm_base_off);
+        e.set(cm.l_perm32);
+    }
 }
 
 pub fn ops(cpu: *Cpu, b: *const Block) []const Op {
@@ -753,6 +765,8 @@ pub fn syncToMember(e: *Emit, t: usize) void {
 }
 
 pub fn loopPreheader(e: *Emit, b: *const Block, o: []const Op) void {
+    e.x.mem.n_iv = 0;
+    if (intrinsic.tryEmitLoopPreheaderWith(@This(), e, b, o)) return;
     mem.loopPreheader(e, b, o);
 }
 pub const loopHead = mem.loopHead;
@@ -1008,6 +1022,10 @@ fn scanMemberDemand(e: *Emit, slice: []const Op, dem: *Demand) void {
                         dem.need_u = true;
                         dem.need_w = true;
                         dem.n_q = cm.n_q;
+                        if (vec.isMem(v)) {
+                            dem.has_mem = true;
+                            mem_ops += 1;
+                        }
                     } else if (e.table) {
                         dem.n_t = @max(dem.n_t, 1);
                     }
@@ -1068,7 +1086,7 @@ pub fn locals(e: *Emit, region: bool) void {
         dem.n_t = @max(dem.n_t, 5);
         dem.need_alu = true;
     }
-    if (dem.has_self_loop and e.simd and dem.has_mem) {
+    if (dem.has_self_loop and dem.has_mem and (e.simd or e.hw_mmu)) {
         dem.n_t = @max(dem.n_t, 2);
     }
     const need_flags = use.flags_read or use.flags_write;
@@ -1078,6 +1096,7 @@ pub fn locals(e: *Emit, region: bool) void {
 
     e.x.lm.build(use, .{
         .mem32 = e.mem32,
+        .need_perm = e.hw_mmu and dem.has_mem,
         .simd = e.simd,
         .need_region = region or e.chain,
         .need_flags = need_flags,

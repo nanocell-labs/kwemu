@@ -244,9 +244,11 @@ function parseCli(argv) {
     else if (a === "--chain") opts.extraFlags.push("--chain");
     else if (a === "--v2") opts.extraFlags.push("--v2");
     else if (a === "--mem32") opts.extraFlags.push("--mem32");
+    else if (a === "--hw-mmu") opts.extraFlags.push("--hw-mmu");
+    else if (a === "--no-hw-mmu") opts.extraFlags.push("--no-hw-mmu");
     else if (a === "--wasmtime-flags") opts.extraFlags.push(...argv[++i].split(/\s+/).filter(Boolean));
-    else if (a === "--json") opts.json = resolve(argv[++i]);
-    else if (a === "--md") opts.md = resolve(argv[++i]);
+    else if (a === "--json" || a === "--out-json") opts.json = resolve(argv[++i]);
+    else if (a === "--md" || a === "--out-md") opts.md = resolve(argv[++i]);
     else if (a === "--help" || a === "-h") {
       console.log(
         "usage: node tools/stats-profile.mjs [--targets a,b] [--backends cranelift,winch,native] [--verify-args] [--chain] [--v2] [--mem32] [--rebuild] [--json out.json] [--md out.md]",

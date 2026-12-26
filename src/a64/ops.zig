@@ -261,7 +261,7 @@ pub inline fn isSide(h: H) bool {
     return h == .bcond_x or h == .cbz_x or h == .tbz_x;
 }
 /// The side-exit form of a conditional-branch terminator, or null.
-pub fn sideExit(h: H) ?H {
+pub inline fn sideExit(h: H) ?H {
     return switch (h) {
         .bcond => .bcond_x,
         .cbz => .cbz_x,
@@ -380,6 +380,39 @@ pub fn decode(inst: u32, pc: u64) Decoded {
     };
 }
 
+/// Replication multipliers for element sizes 2, 4, 8, 16, 32, 64 bits.
+const rep_mul = [7]u64{
+    0,
+    0x5555_5555_5555_5555,
+    0x1111_1111_1111_1111,
+    0x0101_0101_0101_0101,
+    0x0001_0001_0001_0001,
+    0x0000_0001_0000_0001,
+    0x0000_0000_0000_0001,
+};
+
+/// Fast DecodeBitMasks wmask-only path for logical immediates (avoids computing
+/// tmask and replaces the variable-iteration replicate loop with one multiply).
+inline fn decodeWmask(sf: bool, n: u1, imms: u6, immr: u6) ?u64 {
+    if (n == 1) {
+        if (!sf or imms == 63) return null;
+        const welem = (@as(u64, 1) << @intCast(@as(u7, imms) + 1)) - 1;
+        return std.math.rotr(u64, welem, immr);
+    }
+    const combined: u7 = @as(u7, ~imms);
+    if (combined <= 1) return null;
+    const len: u3 = @intCast(6 - @as(u32, @clz(combined)));
+    const esize: u7 = @as(u7, 1) << len;
+    const levels: u6 = @intCast(esize - 1);
+    if (imms & levels == levels) return null;
+    const S = imms & levels;
+    const R = immr & levels;
+    const ones_s = (@as(u64, 1) << @intCast(@as(u7, S) + 1)) - 1;
+    const welem = if (R == 0) ones_s else ((ones_s >> R) | (ones_s << @intCast(esize - R))) & ((@as(u64, 1) << @intCast(esize)) - 1);
+    const rep = welem *% rep_mul[len];
+    return if (sf) rep else rep & 0xffff_ffff;
+}
+
 fn dpImm(inst: u32, pc: u64) Decoded {
     const sf = bit(inst, 31);
     const rd = c.rd(inst);
@@ -400,10 +433,8 @@ fn dpImm(inst: u32, pc: u64) Decoded {
         },
         0b100 => { // AND, ORR, EOR, ANDS (immediate)
             const n: u1 = @intFromBool(bit(inst, 22));
-            if (!sf and n == 1) return generic(inst, pc, false);
-            const m = c.decodeBitMasks(n, @intCast(bits(inst, 15, 10)), @intCast(bits(inst, 21, 16)), true, if (sf) 64 else 32) orelse
+            const imm = decodeWmask(sf, n, @intCast(bits(inst, 15, 10)), @intCast(bits(inst, 21, 16))) orelse
                 return generic(inst, pc, false);
-            const imm = m.wmask;
             const opc = bits(inst, 30, 29);
             if (opc == 3) return mk(.ands_i, xz(rd), xz(rn), 0, w32(sf), 0, @intFromBool(rd != 31), 0, imm);
             if (rn == 31) return movi(xs(rd), if (opc == 0) 0 else imm); // MOV (bitmask immediate)
@@ -435,7 +466,8 @@ fn dpImm(inst: u32, pc: u64) Decoded {
             const imms: u32 = bits(inst, 15, 10);
             if (opc == 3 or sf != n) return generic(inst, pc, false);
             if (!sf and (immr >= 32 or imms >= 32)) return generic(inst, pc, false);
-            _ = c.decodeBitMasks(@intFromBool(n), @intCast(imms), @intCast(immr), false, if (sf) 64 else 32) orelse return generic(inst, pc, false);
+            // With sf == n and (!sf => imms < 32), DecodeBitMasks(..., immediate=false)
+            // always succeeds (len is 6 for sf=1 and 5 for sf=0).
             if (rd == 31) return nop();
             const ds: u32 = if (sf) 64 else 32;
             const s1: u8 = @intCast(63 - imms);
@@ -574,64 +606,70 @@ fn dpReg(inst: u32, pc: u64) Decoded {
 }
 
 fn branch(inst: u32, pc: u64) Decoded {
-    if (inst & 0x7c00_0000 == 0x1400_0000) { // B, BL
-        const target = pc +% c.sextN(@as(u64, bits(inst, 25, 0)) << 2, 28);
-        return ends(mk(if (bit(inst, 31)) .bl else .b, 0, 0, 0, 0, 0, 0, 0, target));
+    // Caller (`decode`) already guarantees bits<28:26> == 0b101.
+    switch (bits(inst, 30, 29)) {
+        0b00 => { // B, BL (inst & 0x7c00_0000 == 0x1400_0000)
+            const target = pc +% c.sextN(@as(u64, bits(inst, 25, 0)) << 2, 28);
+            return ends(mk(if (bit(inst, 31)) .bl else .b, 0, 0, 0, 0, 0, 0, 0, target));
+        },
+        0b01 => { // CBZ/CBNZ (bit 25 = 0), TBZ/TBNZ (bit 25 = 1)
+            if (!bit(inst, 25)) {
+                const target = pc +% c.sextN(@as(u64, bits(inst, 23, 5)) << 2, 21);
+                return ends(mk(.cbz, xz(c.rd(inst)), 0, 0, @intFromBool(bit(inst, 24)), w32(bit(inst, 31)), 0, 0, target));
+            }
+            const b: u8 = @intCast((bits(inst, 31, 31) << 5) | bits(inst, 23, 19));
+            const target = pc +% c.sextN(@as(u64, bits(inst, 18, 5)) << 2, 16);
+            return ends(mk(.tbz, xz(c.rd(inst)), 0, 0, b, @intFromBool(bit(inst, 24)), 0, 0, target));
+        },
+        0b10 => {
+            if (!bit(inst, 31)) { // B.cond (0x5400_0000, bit 25=0, bit 24=0, bit 4=0)
+                if (inst & 0x0300_0010 != 0) return generic(inst, pc, true);
+                const target = pc +% c.sextN(@as(u64, bits(inst, 23, 5)) << 2, 21);
+                const m = condMask(@intCast(inst & 15));
+                return ends(mk(.bcond, 0, 0, 0, @truncate(m), @truncate(m >> 8), 0, 0, target));
+            }
+            if (bit(inst, 25)) { // BR, BLR, RET (0xd600_0000)
+                if (inst & 0x001f_fc1f != 0x001f_0000) return generic(inst, pc, true);
+                return switch (bits(inst, 24, 21)) {
+                    0 => ends(mk(.br, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),
+                    2 => ends(mk(.br, 0, xz(c.rn(inst)), 0, 1, 0, 0, 0, 0)), // RET (d = 1)
+                    1 => ends(mk(.blr, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),
+                    else => generic(inst, pc, true),
+                };
+            }
+            if (bit(inst, 24)) { // system (0xd500_0000, bits 23:22 == 0)
+                if (bits(inst, 23, 22) != 0) return generic(inst, pc, true);
+                const l = bit(inst, 21);
+                const op0 = bits(inst, 20, 19);
+                const op1 = bits(inst, 18, 16);
+                const crn = bits(inst, 15, 12);
+                const crm = bits(inst, 11, 8);
+                const op2 = bits(inst, 7, 5);
+                const rt = c.rd(inst);
+                if (op0 == 0 and !l and op1 == 3 and rt == 31) {
+                    if (crn == 2) return nop(); // hints
+                    if (crn == 3 and op2 == 6) return generic(inst, pc, true); // ISB: a context synchronisation point
+                    if (crn == 3 and (op2 == 4 or op2 == 5) and !c.smp) return nop(); // DSB, DMB on one CPU
+                }
+                // MRS/MSR TPIDR_EL0
+                if (op0 == 3 and op1 == 3 and crn == 13 and crm == 0 and op2 == 2) {
+                    if (l) return if (rt == 31) nop() else mov(xz(rt), tpidr_slot, std.math.maxInt(u64));
+                    return mov(tpidr_slot, xz(rt), std.math.maxInt(u64));
+                }
+                return generic(inst, pc, false);
+            }
+            return generic(inst, pc, true); // SVC, BRK, HVC, ... (0xd400_0000)
+        },
+        else => return generic(inst, pc, true),
     }
-    if (inst & 0x7e00_0000 == 0x3400_0000) { // CBZ, CBNZ
-        const target = pc +% c.sextN(@as(u64, bits(inst, 23, 5)) << 2, 21);
-        return ends(mk(.cbz, xz(c.rd(inst)), 0, 0, @intFromBool(bit(inst, 24)), w32(bit(inst, 31)), 0, 0, target));
-    }
-    if (inst & 0x7e00_0000 == 0x3600_0000) { // TBZ, TBNZ
-        const b: u8 = @intCast((bits(inst, 31, 31) << 5) | bits(inst, 23, 19));
-        const target = pc +% c.sextN(@as(u64, bits(inst, 18, 5)) << 2, 16);
-        return ends(mk(.tbz, xz(c.rd(inst)), 0, 0, b, @intFromBool(bit(inst, 24)), 0, 0, target));
-    }
-    if (inst & 0xff00_0010 == 0x5400_0000) { // B.cond
-        if (bit(inst, 24)) return generic(inst, pc, true);
-        const target = pc +% c.sextN(@as(u64, bits(inst, 23, 5)) << 2, 21);
-        const m = condMask(@intCast(inst & 15));
-        return ends(mk(.bcond, 0, 0, 0, @truncate(m), @truncate(m >> 8), 0, 0, target));
-    }
-    if (inst & 0xff00_0000 == 0xd400_0000) return generic(inst, pc, true); // SVC, BRK, HVC, ...
-    if (inst & 0xffc0_0000 == 0xd500_0000) { // system
-        const l = bit(inst, 21);
-        const op0 = bits(inst, 20, 19);
-        const op1 = bits(inst, 18, 16);
-        const crn = bits(inst, 15, 12);
-        const crm = bits(inst, 11, 8);
-        const op2 = bits(inst, 7, 5);
-        const rt = c.rd(inst);
-        if (op0 == 0 and !l and op1 == 3 and rt == 31) {
-            if (crn == 2) return nop(); // hints
-            if (crn == 3 and op2 == 6) return generic(inst, pc, true); // ISB: a context synchronisation point
-            if (crn == 3 and (op2 == 4 or op2 == 5) and !c.smp) return nop(); // DSB, DMB on one CPU
-        }
-        // MRS/MSR TPIDR_EL0
-        if (op0 == 3 and op1 == 3 and crn == 13 and crm == 0 and op2 == 2) {
-            if (l) return if (rt == 31) nop() else mov(xz(rt), tpidr_slot, std.math.maxInt(u64));
-            return mov(tpidr_slot, xz(rt), std.math.maxInt(u64));
-        }
-        return generic(inst, pc, false);
-    }
-    if (inst & 0xfe00_0000 == 0xd600_0000) { // BR, BLR, RET
-        if (inst & 0x001f_fc1f != 0x001f_0000) return generic(inst, pc, true);
-        return switch (bits(inst, 24, 21)) {
-            0 => ends(mk(.br, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),
-            2 => ends(mk(.br, 0, xz(c.rn(inst)), 0, 1, 0, 0, 0, 0)), // RET (d = 1)
-            1 => ends(mk(.blr, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),
-            else => generic(inst, pc, true),
-        };
-    }
-    return generic(inst, pc, true);
 }
 
 fn ldst(inst: u32, pc: u64) Decoded {
-    if (inst & 0xbe00_0000 == 0x0c00_0000) return generic(inst, pc, false); // AdvSIMD structures
-    if (inst & 0x3f00_0000 == 0x0800_0000) return generic(inst, pc, false); // exclusive, ordered
-    if (inst & 0x3b00_0000 == 0x1800_0000) return literal(inst, pc);
-    if (inst & 0x3800_0000 == 0x2800_0000) return pair(inst, pc);
+    // Disjoint on bits<29:27>: single (111), pair (101), literal (011);
+    // AdvSIMD structures & exclusives (001) fall through to generic.
     if (inst & 0x3800_0000 == 0x3800_0000) return single(inst, pc);
+    if (inst & 0x3800_0000 == 0x2800_0000) return pair(inst, pc);
+    if (inst & 0x3b00_0000 == 0x1800_0000) return literal(inst, pc);
     return generic(inst, pc, false);
 }
 
@@ -721,13 +759,27 @@ fn single(inst: u32, pc: u64) Decoded {
     return singleZ(inst, pc, false);
 }
 fn singleZ(inst: u32, pc: u64, comptime zr_ok: bool) Decoded {
+    if (bit(inst, 25)) return generic(inst, pc, false);
+    // Fast path: unsigned immediate-offset integer LDR/STR (~80% of single ldst).
+    if (bit(inst, 24) and !bit(inst, 26)) {
+        const scale: u5 = @intCast(bits(inst, 31, 30));
+        const opc = bits(inst, 23, 22);
+        const off = @as(u64, bits(inst, 21, 10)) << scale;
+        const t = c.rd(inst);
+        const n = xs(c.rn(inst));
+        return switch (opc) {
+            0 => mk(st_i[scale], xz(t), n, 0, 0, 0, 0, 0, off),
+            1 => if (t == 31 and !zr_ok) generic(inst, pc, false) else mk(ld_i[scale], xz(t), n, 0, 0, 0, 0, 0, off),
+            2 => if (scale == 3) nop() else if (t == 31 and !zr_ok) generic(inst, pc, false) else mk(ld_i[scale], xz(t), n, 0, @as(u8, 64) - (@as(u8, 8) << @intCast(scale)), 0, 0, 0, off),
+            else => if (scale > 1 or (t == 31 and !zr_ok)) generic(inst, pc, false) else mk(ld_i[scale], xz(t), n, 0, @as(u8, 64) - (@as(u8, 8) << @intCast(scale)), 0, 0, 1, off),
+        };
+    }
     const Mode = enum { imm, post, pre, regoff };
     const mode: Mode = if (bit(inst, 24)) .imm else if (!bit(inst, 21)) switch (bits(inst, 11, 10)) {
         1 => .post,
         3 => .pre,
         else => .imm, // unscaled, unprivileged
     } else if (bits(inst, 11, 10) == 2) .regoff else return generic(inst, pc, false);
-    if (bit(inst, 25)) return generic(inst, pc, false);
     const unpriv = !bit(inst, 24) and !bit(inst, 21) and bits(inst, 11, 10) == 2;
     const size = bits(inst, 31, 30);
     const opc = bits(inst, 23, 22);

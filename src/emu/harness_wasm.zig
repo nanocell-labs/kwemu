@@ -9,10 +9,13 @@
 
 const std = @import("std");
 const kw = @import("kw_h");
+const kw_options = @import("kwemu_options");
 const harness = @import("harness.zig");
 
 extern "env" fn host_write(fd: i32, ptr: [*]const u8, len: usize) void;
 extern "env" fn host_now_ns() f64;
+extern fn kw_set_hw_mmu(cpu: *kw.struct_kw_cpu, perm_ptr: [*]u8, va_limit: u64) void;
+extern fn kw_get_hw_mmu_gran(cpu: *const kw.struct_kw_cpu) u32;
 
 pub const panic = std.debug.FullPanic(struct {
     fn f(msg: []const u8, _: ?usize) noreturn {
@@ -32,7 +35,8 @@ fn nowNs() u64 {
 
 var cpu_block: [kw.KW_CPU_SIZE]u8 align(8) = undefined;
 var scratch: [48 << 20]u8 = undefined;
-var phys: ?[]align(4096) u8 = null;
+var hw_perm: if (kw_options.jit) [(1 << 20) + 2]u8 else [0]u8 align(4096) = undefined;
+var phys: ?[]align(65536) u8 = null;
 var phys_used: usize = 0; // bytes handed out by the previous run
 const phys_size = 512 << 20;
 
@@ -46,8 +50,8 @@ export fn kwh_run(elf_len: usize, args_len: usize, flags: u32) i32 {
         const pages = phys_size / 65536;
         const old = @wasmMemoryGrow(0, pages + 1);
         if (old < 0) return -1;
-        const start = std.mem.alignForward(usize, @as(usize, @intCast(old)) * 65536, 4096);
-        phys = @as([*]align(4096) u8, @ptrFromInt(start))[0..phys_size];
+        const start = std.mem.alignForward(usize, @as(usize, @intCast(old)) * 65536, 65536);
+        phys = @as([*]align(65536) u8, @ptrFromInt(start))[0..phys_size];
     }
     var argv: [harness.max_args - 3][]const u8 = undefined;
     var argc: usize = 0;
@@ -63,6 +67,12 @@ export fn kwh_run(elf_len: usize, args_len: usize, flags: u32) i32 {
         .verbose = flags & 2 != 0,
         .ref = flags & 4 != 0,
     }, phys.?, &cpu_block);
+    if (kw_options.jit) {
+        @memset(&hw_perm, 0);
+        kw_set_hw_mmu(m.cpu, &hw_perm, @as(u64, 1) << 32);
+        const gran = kw_get_hw_mmu_gran(m.cpu);
+        if (gran != 0) m.setHwMmu(gran);
+    }
     m.load(scratch[0..elf_len], argv[0..argc], &.{ "HOME=/", "PATH=/bin", "TERM=dumb" }) catch |e| {
         hostWrite(2, @errorName(e));
         hostWrite(2, ": cannot load guest\n");

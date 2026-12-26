@@ -63,6 +63,12 @@ fn routeSimdFp(inst: u32) Group {
     const top = inst >> 28;
     // x0x1: scalar FP (conversions, 1/2/3-source, compare, select, imm).
     if (top & 0b0101 == 0b0001) return .fp;
+    // Fast path for the two hottest vector classes (disjoint from crypto &
+    // all other simd_move masks): three same (incl. logical) & three same extra (SDOT/UDOT).
+    if (inst & 0x9f20_0400 == 0x0e20_0400) {
+        return if (inst & 0x0000_f800 == 0x0000_1800) .simd_move else .simd_arith;
+    }
+    if (inst & 0x9f20_8400 == 0x0e00_8400) return .simd_arith;
     // 1100: SHA512, SHA3 (EOR3, BCAX, RAX1, XAR), SM3, SM4.
     if (top == 0b1100) return .crypto;
     if (top & 0b1000 != 0) return .unallocated;
@@ -81,7 +87,6 @@ fn routeSimdFp(inst: u32) Group {
     if (inst & 0xbf20_8c00 == 0x0e00_0800) return .simd_move; // permute: UZP, TRN, ZIP
     if (inst & 0xbf20_8400 == 0x2e00_0000) return .simd_move; // extract: EXT
     if (inst & 0x9ff8_0400 == 0x0f00_0400) return .simd_move; // modified immediate: MOVI, MVNI, ORR, BIC, FMOV
-    if (inst & 0x9f20_fc00 == 0x0e20_1c00) return .simd_move; // three same, logical: AND, BIC, ORR, ORN, EOR, BSL, BIT, BIF
     return .simd_arith;
 }
 

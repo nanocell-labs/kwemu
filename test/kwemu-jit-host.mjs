@@ -88,6 +88,7 @@ export function createJitHost({ available = true, eager = false, mem32 = false, 
       saved.delete(slot);
       stats.frees++;
     },
+    kw_host_jit_mmu: () => 0,
   };
   return {
     imports,

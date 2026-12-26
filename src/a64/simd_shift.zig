@@ -52,6 +52,31 @@ fn shOp(comptime T: type, op: ShOp, a: T, d: T, k: u32, qc: *bool) T {
 }
 
 fn mapSh(comptime T: type, op: ShOp, n: u128, d: u128, k: u32, nl: usize, qc: *bool) u128 {
+    const L = 16 / @sizeOf(T);
+    const bits = @bitSizeOf(T);
+    const Sh = std.math.Log2Int(T);
+    const V = @Vector(L, T);
+    const VS = @Vector(L, si.Sgn(T));
+    const va: V = @bitCast(n);
+    const vd: V = @bitCast(d);
+    const res: ?V = switch (op) {
+        .shl => va << @splat(@as(Sh, @intCast(k))),
+        .ushr => if (k >= bits) @splat(0) else va >> @splat(@as(Sh, @intCast(k))),
+        .sshr => blk: {
+            const sa: VS = @bitCast(va);
+            const sh: Sh = if (k >= bits) bits - 1 else @intCast(k);
+            break :blk @bitCast(sa >> @splat(sh));
+        },
+        .usra => if (k >= bits) vd else vd +% (va >> @splat(@as(Sh, @intCast(k)))),
+        .ssra => blk: {
+            const sa: VS = @bitCast(va);
+            const sh: Sh = if (k >= bits) bits - 1 else @intCast(k);
+            break :blk vd +% @as(V, @bitCast(sa >> @splat(sh)));
+        },
+        else => null,
+    };
+    if (res) |rv| return si.maskLanes(T, @bitCast(rv), nl);
+
     const a = c.lanes(T, n);
     const acc = c.lanes(T, d);
     var r: [a.len]T = undefined;
@@ -65,8 +90,14 @@ const NarrowSh = struct { src_signed: bool, round: bool, sat: bool, dst_signed: 
 
 fn narrowSh(comptime T: type, how: NarrowSh, n: u128, k: u32, nl: usize, qc: *bool) u64 {
     const W = si.Wide(T);
+    const L = 8 / @sizeOf(T);
+    if (!how.sat and !how.round and nl == L) {
+        const vw: @Vector(L, W) = @bitCast(n);
+        const vt: @Vector(L, T) = @truncate(vw >> @splat(@as(std.math.Log2Int(W), @intCast(k))));
+        return @bitCast(vt);
+    }
     const a = c.lanes(W, n);
-    var r: [8 / @sizeOf(T)]T = undefined;
+    var r: [L]T = undefined;
     for (&r, 0..) |*y, i| {
         const x = si.shr(W, a[i], k, how.src_signed, how.round);
         y.* = if (i >= nl) 0 else if (how.sat) si.narrowSat(T, W, x, how.src_signed, how.dst_signed, qc) else @truncate(x);
@@ -77,10 +108,18 @@ fn narrowSh(comptime T: type, how: NarrowSh, n: u128, k: u32, nl: usize, qc: *bo
 /// SSHLL, USHLL: a half of n widened (sign or zero) and shifted left by k.
 fn longSh(comptime T: type, n: u128, part: bool, signed: bool, k: u32) u128 {
     const W = si.Wide(T);
-    const a = si.half(T, n, part);
-    var r: [a.len]W = undefined;
-    for (&r, a) |*x, e| x.* = si.trunc(W, si.int(T, e, signed)) << @as(std.math.Log2Int(W), @intCast(k));
-    return c.fromLanes(W, r);
+    const L = 8 / @sizeOf(T);
+    const Sh = std.math.Log2Int(W);
+    const sh: Sh = @intCast(k);
+    if (signed) {
+        const va: @Vector(L, si.Sgn(T)) = @bitCast(si.half(T, n, part));
+        const vw: @Vector(L, si.Sgn(W)) = va;
+        const vu: @Vector(L, W) = @bitCast(vw);
+        return @bitCast(vu << @splat(sh));
+    }
+    const va: @Vector(L, T) = si.half(T, n, part);
+    const vw: @Vector(L, W) = va;
+    return @bitCast(vw << @splat(sh));
 }
 
 pub fn shiftImm(s: c.St, inst: u32, sc: bool) c.Exit {

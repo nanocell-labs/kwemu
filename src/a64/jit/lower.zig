@@ -579,11 +579,16 @@ const LiftState = struct {
             .movk => {
                 const piece: u64 = (@as(u64, o.e) | (@as(u64, o.f) << 8)) << @intCast(o.d);
                 const cur = self.getX(o.a);
+                if (self.ir.constVal(cur)) |kv| {
+                    self.setX(o.a, self.ir.k64((kv & o.imm) | piece));
+                    return;
+                }
                 const masked = self.ir.bin(.and64, .i64, cur, self.ir.k64(o.imm));
                 self.setX(o.a, self.ir.bin(.or64, .i64, masked, self.ir.k64(piece)));
             },
             .mov => {
                 if (o.a == O.zr) return;
+                if (o.a == o.b and o.imm == u64_all) return;
                 const src = self.getX(o.b);
                 const src32 = if (isTrackedX(o.b)) self.reg_val32[o.b] else no_val;
                 const src_zm = if (isTrackedX(o.b)) self.slot_zmask[o.b] else u64_all;
@@ -592,10 +597,16 @@ const LiftState = struct {
                     self.reg_val32[o.a] = src32;
                     self.slot_zmask[o.a] = src_zm;
                 } else if (o.imm == u32_mask) {
+                    if (self.ir.constVal(src)) |kv| {
+                        self.setX(o.a, self.ir.k64(kv & u32_mask));
+                        return;
+                    }
                     if (src32 != no_val and self.ir.insts[src].op == .zext32 and self.ir.insts[src].a == src32) {
+                        if (o.a == o.b) return;
                         self.setX(o.a, src);
                         self.reg_val32[o.a] = src32;
                     } else if (src_zm <= u32_mask and self.ir.insts[src].op == .get_x) {
+                        if (o.a == o.b) return;
                         self.setX(o.a, src);
                         self.reg_val32[o.a] = src32;
                         self.slot_zmask[o.a] = src_zm;
@@ -610,6 +621,10 @@ const LiftState = struct {
                 if (o.d == 32) {
                     const b32 = self.getW(o.b);
                     const k32_u: u32 = @truncate(o.imm);
+                    if (self.ir.constVal(b32)) |kv| {
+                        self.setW(o.a, self.ir.k32(@bitCast(@as(u32, @truncate(kv)) +% k32_u)));
+                        return;
+                    }
                     const prev = self.ir.insts[b32];
                     if (prev.op == .add32) {
                         if (self.ir.constVal(prev.b)) |k1| {
@@ -621,6 +636,10 @@ const LiftState = struct {
                     self.setW(o.a, self.ir.bin(.add32, .i32, b32, self.ir.k32(@bitCast(k32_u))));
                 } else if (o.d == 0) {
                     const b64 = self.getX(o.b);
+                    if (self.ir.constVal(b64)) |kv| {
+                        self.setX(o.a, self.ir.k64(kv +% o.imm));
+                        return;
+                    }
                     const prev = self.ir.insts[b64];
                     if (prev.op == .add64) {
                         if (self.ir.constVal(prev.b)) |k1| {
@@ -1314,6 +1333,21 @@ const LiftState = struct {
                 else => false,
             };
         }
+        if (e.simd) {
+            if (vec.decode(o.aux())) |v| {
+                if (vec.enabled(e, v)) {
+                    return switch (v.k) {
+                        .bin, .shlreg, .mla, .cmtst, .cmhu64, .bsl, .un, .cmz, .shift, .sra, .ins_shift,
+                        .shll, .narrow, .shuf, .tbl, .across, .pair, .paird, .dot, .long, .immlog,
+                        .smov, .insx, .aese, .aesd, .aesmc, .aesimc, .pmull,
+                        .sha1h, .sha1c, .sha1p, .sha1m, .sha1su0, .sha1su1,
+                        .sha256h, .sha256h2, .sha256su0, .sha256su1,
+                        .sha512h, .sha512h2, .sha512su0, .sha512su1 => true,
+                        else => false,
+                    };
+                }
+            }
+        }
         if (atomic.decode(o.aux())) |a| {
             return atomic.enabled(e, a) and (a.kind == .isb or a.kind == .clrex);
         }
@@ -1332,8 +1366,8 @@ const LiftState = struct {
 
         var lazy_f: Val = no_val;
         if (is_pure) {
-            // Pure non-exiting op (CRC32, FMOV, MOVI, DUP, MRS, etc.): only flush
-            // X registers this op actually reads; keep all other SSA values & lazy flags!
+            // Pure non-exiting op (CRC32, FMOV, MOVI, DUP, MRS, pure SIMD integer/crypto, etc.):
+            // only flush X registers this op actually reads; keep all other SSA values & lazy flags!
             var rmask: u64 = u.read;
             if (u.tpidr_read) rmask |= @as(u64, 1) << O.tpidr_slot;
             self.flushRegsMask(rmask);
@@ -1346,6 +1380,7 @@ const LiftState = struct {
             self.flushRegs();
             if (self.flags_dirty) self.flushFlagsExact();
         }
+        self.ir.op_rmask[k] = if (is_call) 0xffff_ffff else u.read;
         self.ir.op_wmask[k] = if (is_call) 0xffff_ffff else u.write;
         _ = self.ir.append(.{
             .op = .legacy_op,
@@ -1408,7 +1443,25 @@ const LiftState = struct {
             },
             else => {
                 if (fam == .none and !is_call) {
-                    if (crc.decode(o.aux())) |x| if (crc.enabled(self.e, x)) {
+                    if (gen.decode(o.aux())) |f| {
+                        switch (f.kind) {
+                            .to_x => if (f.d < 31) {
+                                self.slot_zmask[f.d] = f.mask;
+                            },
+                            .mrs_fp, .fjcvtzs => if (f.d < 31) {
+                                self.slot_zmask[f.d] = u32_mask;
+                            },
+                            .cvtz, .cvta, .cvtr => if (!f.q and !f.vr and f.d < 31) {
+                                self.slot_zmask[f.d] = u32_mask;
+                            },
+                            else => {},
+                        }
+                    } else if (self.e.simd and vec.decode(o.aux()) != null) {
+                        const v = vec.decode(o.aux()).?;
+                        if (vec.enabled(self.e, v) and v.k == .smov and v.x == 0 and v.d < 31) {
+                            self.slot_zmask[v.d] = u32_mask;
+                        }
+                    } else if (crc.decode(o.aux())) |x| if (crc.enabled(self.e, x)) {
                         var cw = u.write;
                         while (cw != 0) : (cw &= cw - 1) {
                             const s: u8 = @intCast(@ctz(cw));
@@ -1653,7 +1706,62 @@ const LowerState = struct {
         return false;
     }
 
-    fn canTeeToNext(self: *const LowerState, cur_i: usize, loc_i: u32) bool {
+    fn isCommutativeBin(op: ir_mod.Op) bool {
+        return switch (op) {
+            .add32, .mul32, .and32, .or32, .xor32, .add64, .mul64, .and64, .or64, .xor64 => true,
+            else => false,
+        };
+    }
+
+    /// Try to align `target` as the leftmost pushed operand of `root` (or of a
+    /// single-use treeified commutative/compare op on its left spine) so the
+    /// preceding producer can emit `local.tee` instead of `local.set` + `local.get`!
+    /// `root_is_stmt` is true iff `root` itself is the non-tree instruction being
+    /// lowered next (so we inspect its operands even though `!root.fl.tree`);
+    /// false when `root` is an operand value of a void statement (`set_x`/`side_exit`/etc.).
+    fn alignLeftmostForTee(ir: *IrBuf, root: Val, target: Val, inv: bool, root_is_stmt: bool) bool {
+        if (root == no_val) return false;
+        if (root == target) return true;
+        if (!root_is_stmt) {
+            if (leftmostIs(ir, root, target, inv)) return true;
+            if (!ir.insts[root].fl.tree) return false;
+        }
+        var cur = root;
+        var is_root = true;
+        while (cur != no_val) {
+            if (cur == target) return true;
+            const inst = &ir.insts[cur];
+            if (!is_root and !inst.fl.tree) return false;
+            const can_swap = if (is_root) (root_is_stmt or ir.uses[cur] == 1) else (inst.fl.tree and ir.uses[cur] == 1);
+            if (can_swap) {
+                if (isCommutativeBin(inst.op) and leftmostIs(ir, inst.b, target, false)) {
+                    const tmp = inst.a;
+                    inst.a = inst.b;
+                    inst.b = tmp;
+                    return true;
+                }
+                if ((inst.op == .cmp32 or inst.op == .cmp64) and leftmostIs(ir, inst.b, target, false)) {
+                    const tmp = inst.a;
+                    inst.a = inst.b;
+                    inst.b = tmp;
+                    inst.aux = @intFromEnum(@as(Cmp, @enumFromInt(inst.aux)).swap());
+                    return true;
+                }
+            }
+            switch (inst.op) {
+                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .ctz32, .eqz32, .cmp32, .sel32,
+                .add64, .sub64, .mul64, .mulhu64, .mulhs64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .ctz64, .eqz64, .cmp64, .sel64,
+                .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64, .rev1 => {
+                    cur = inst.a;
+                    is_root = false;
+                },
+                else => return false,
+            }
+        }
+        return false;
+    }
+
+    fn canTeeToNext(self: *LowerState, cur_i: usize, loc_i: u32) bool {
         const target: Val = @intCast(cur_i);
         const n: usize = self.ir.len;
         var j = cur_i + 1;
@@ -1666,16 +1774,16 @@ const LowerState = struct {
                     // Coalesced `set_x` emits 0 Wasm bytes: skip past it to the real next consumer!
                     if (ni.a == target and loc_i == cm.local(ni.aux)) continue;
                     if (ni.a != no_val and !self.ir.insts[ni.a].fl.tree and self.ir.loc[ni.a] == cm.local(ni.aux)) continue;
-                    return leftmostIs(self.ir, ni.a, target, false);
+                    return alignLeftmostForTee(self.ir, ni.a, target, false, false);
                 }
                 return switch (ni.op) {
-                    .set_nzcv => leftmostIs(self.ir, ni.a, target, false),
+                    .set_nzcv => alignLeftmostForTee(self.ir, ni.a, target, false, false),
                     .side_exit => blk: {
                         const always = if (self.ir.constVal(ni.a)) |kc| @as(u32, @truncate(kc)) != 0 else false;
-                        break :blk !always and leftmostIs(self.ir, ni.a, target, false);
+                        break :blk !always and alignLeftmostForTee(self.ir, ni.a, target, false, false);
                     },
                     .term_cond => blk: {
-                        if (ni.fl.sub) break :blk leftmostIs(self.ir, ni.a, target, false);
+                        if (ni.fl.sub) break :blk alignLeftmostForTee(self.ir, ni.a, target, false, false);
                         const rg = self.e.rg orelse break :blk false;
                         const target_pc = self.ir.immOf(ni);
                         const t_taken = rg.memberAt(target_pc);
@@ -1687,14 +1795,16 @@ const LowerState = struct {
                             const same_cl_tk = !self.e.v2 or rg.cl[t_taken.?] == rg.cl[rg.cur];
                             break :inv_blk same_cl_tk and pos_tk == pos_cur + 1;
                         } else (t_taken == null and t_fall != null);
-                        break :blk leftmostIs(self.ir, ni.a, target, inv);
+                        break :blk alignLeftmostForTee(self.ir, ni.a, target, inv, false);
                     },
                     else => false,
                 };
             }
             return switch (ni.op) {
                 .test_cond => leftmostIs(self.ir, testCondFirstVal(self.ir, ni.a, ni.aux16), target, false),
-                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .ctz32, .eqz32, .cmp32, .sel32, .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .ctz64, .eqz64, .cmp64, .sel64, .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64 => leftmostIs(self.ir, ni.a, target, false),
+                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .ctz32, .eqz32, .cmp32, .sel32,
+                .add64, .sub64, .mul64, .mulhu64, .mulhs64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .ctz64, .eqz64, .cmp64, .sel64,
+                .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64, .rev1 => alignLeftmostForTee(self.ir, @intCast(j), target, false, true),
                 .udiv32 => leftmostIs(self.ir, if (divSafe32(self.ir, ni.b, false)) ni.a else ni.b, target, false),
                 .sdiv32 => leftmostIs(self.ir, if (divSafe32(self.ir, ni.b, true)) ni.a else ni.b, target, false),
                 .udiv64 => leftmostIs(self.ir, if (divSafe64(self.ir, ni.b, false)) ni.a else ni.b, target, false),
@@ -1858,6 +1968,10 @@ const LowerState = struct {
                 const always = if (self.ir.constVal(inst.a)) |kc| @as(u32, @truncate(kc)) != 0 else false;
                 if (!always) {
                     self.pushCond(inst.a);
+                    if (inst.b != no_val and self.packed_flags_val != inst.b and self.flagsAlwaysExitPacked(v, inst.b)) {
+                        self.syncFlagsForExit(inst.b);
+                        self.packed_flags_val = inst.b;
+                    }
                     e.open(W.@"if", W.void_t);
                 } else {
                     self.releaseVal(inst.a);
@@ -3471,40 +3585,56 @@ const LowerState = struct {
                 }
                 if (f.fl.w32) {
                     // Pack N and Z directly in native i32, with a single i64.extend_i32_u.
-                    self.peekVal(f.a);
-                    e.k32(@bitCast(@as(u32, 0x8000_0000)));
-                    e.op(W.i32_and);
-                    self.peekVal(f.a);
-                    e.op(W.i32_eqz);
-                    e.k32(30);
-                    e.op(W.i32_shl);
-                    e.op(W.i32_or);
-                    e.op(W.i64_ext_u);
-                } else {
-                    // Pack N and Z in native i32, with a single trailing i64.extend_i32_u.
-                    const ai = self.ir.insts[f.a];
-                    const direct = !ai.fl.tree or ai.op == .get_x;
-                    if (direct) {
+                    if ((self.ir.zmask[f.a] & 0x8000_0000) == 0) {
                         self.peekVal(f.a);
-                        e.k64(0);
-                        e.op(W.i64_lt_s);
-                        e.k32(31);
+                        e.op(W.i32_eqz);
+                        e.k32(30);
                         e.op(W.i32_shl);
-                        self.peekVal(f.a);
+                        e.op(W.i64_ext_u);
                     } else {
                         self.peekVal(f.a);
-                        e.tee(cm.l_t);
-                        e.k64(0);
-                        e.op(W.i64_lt_s);
-                        e.k32(31);
+                        e.k32(@bitCast(@as(u32, 0x8000_0000)));
+                        e.op(W.i32_and);
+                        self.peekVal(f.a);
+                        e.op(W.i32_eqz);
+                        e.k32(30);
                         e.op(W.i32_shl);
-                        e.get(cm.l_t);
+                        e.op(W.i32_or);
+                        e.op(W.i64_ext_u);
                     }
-                    e.op(W.i64_eqz);
-                    e.k32(30);
-                    e.op(W.i32_shl);
-                    e.op(W.i32_or);
-                    e.op(W.i64_ext_u);
+                } else {
+                    // Pack N and Z in native i32, with a single trailing i64.extend_i32_u.
+                    if ((self.ir.zmask[f.a] >> 63) == 0) {
+                        self.peekVal(f.a);
+                        e.op(W.i64_eqz);
+                        e.k32(30);
+                        e.op(W.i32_shl);
+                        e.op(W.i64_ext_u);
+                    } else {
+                        const ai = self.ir.insts[f.a];
+                        const direct = !ai.fl.tree or ai.op == .get_x;
+                        if (direct) {
+                            self.peekVal(f.a);
+                            e.k64(0);
+                            e.op(W.i64_lt_s);
+                            e.k32(31);
+                            e.op(W.i32_shl);
+                            self.peekVal(f.a);
+                        } else {
+                            self.peekVal(f.a);
+                            e.tee(cm.l_t);
+                            e.k64(0);
+                            e.op(W.i64_lt_s);
+                            e.k32(31);
+                            e.op(W.i32_shl);
+                            e.get(cm.l_t);
+                        }
+                        e.op(W.i64_eqz);
+                        e.k32(30);
+                        e.op(W.i32_shl);
+                        e.op(W.i32_or);
+                        e.op(W.i64_ext_u);
+                    }
                 }
                 return;
             },
@@ -3537,18 +3667,41 @@ const LowerState = struct {
                     const b_zero = kb != null and @as(u32, @truncate(kb.?)) == 0;
                     if (b_zero) {
                         // R == a (already i32): pack N, Z, and constant C directly without cm.l_t!
-                        self.peekVal(f.a);
-                        e.k32(@bitCast(@as(u32, 0x8000_0000)));
-                        e.op(W.i32_and);
-                        self.peekVal(f.a);
-                        e.op(W.i32_eqz);
-                        e.k32(30);
-                        e.op(W.i32_shl);
-                        e.op(W.i32_or);
+                        if ((self.ir.zmask[f.a] & 0x8000_0000) == 0) {
+                            self.peekVal(f.a);
+                            e.op(W.i32_eqz);
+                            e.k32(30);
+                            e.op(W.i32_shl);
+                        } else {
+                            self.peekVal(f.a);
+                            e.k32(@bitCast(@as(u32, 0x8000_0000)));
+                            e.op(W.i32_and);
+                            self.peekVal(f.a);
+                            e.op(W.i32_eqz);
+                            e.k32(30);
+                            e.op(W.i32_shl);
+                            e.op(W.i32_or);
+                        }
                         if (sub) {
                             e.k32(1 << 29);
                             e.op(W.i32_or);
                         }
+                        e.op(W.i64_ext_u);
+                        return;
+                    }
+                    const add_max32: u64 = (self.ir.zmask[f.a] & u32_mask) + (self.ir.zmask[f.b] & u32_mask);
+                    if (!sub and add_max32 <= 0x7fff_ffff) {
+                        // Provably N=0, C=0, V=0 (and Z=0 too when adding a non-zero constant!).
+                        if (kb != null and @as(u32, @truncate(kb.?)) != 0) {
+                            e.k64(0);
+                            return;
+                        }
+                        self.peekVal(f.a);
+                        self.peekVal(f.b);
+                        e.op(W.i32_add);
+                        e.op(W.i32_eqz);
+                        e.k32(30);
+                        e.op(W.i32_shl);
                         e.op(W.i64_ext_u);
                         return;
                     }
@@ -3566,40 +3719,56 @@ const LowerState = struct {
                     e.op(W.i32_shl);
                     e.op(W.i32_or);
                     // C (bit 29) in i32
-                    if (sub) {
-                        self.peekVal(f.a);
-                        self.peekVal(f.b);
-                        e.op(0x4f); // i32.ge_u
-                    } else {
-                        self.getTmp32();
-                        self.peekVal(f.a);
-                        e.op(0x49); // i32.lt_u
+                    if (sub or add_max32 > u32_mask) {
+                        if (sub) {
+                            self.peekVal(f.a);
+                            self.peekVal(f.b);
+                            e.op(0x4f); // i32.ge_u
+                        } else {
+                            self.getTmp32();
+                            self.peekVal(f.a);
+                            e.op(0x49); // i32.lt_u
+                        }
+                        e.k32(29);
+                        e.op(W.i32_shl);
+                        e.op(W.i32_or);
                     }
-                    e.k32(29);
-                    e.op(W.i32_shl);
-                    e.op(W.i32_or);
                     // V (bit 28) in i32: provably 0 for non-negative sub operands,
                     // 1 compare when b is constant, else (ovf >> 3) & (1 << 28).
-                    if (kb) |kv| {
-                        const kv32: u32 = @truncate(kv);
-                        const no_ovf = sub and kv32 <= 0x7fff_ffff and (self.ir.zmask[f.a] & 0x8000_0000) == 0;
-                        if (!no_ovf) {
-                            self.emitConstOverflow32Bool(f.a, sub, kv32);
+                    const no_ovf32 = sub and (self.ir.zmask[f.a] & 0x8000_0000) == 0 and (self.ir.zmask[f.b] & 0x8000_0000) == 0;
+                    if (!no_ovf32) {
+                        if (kb) |kv| {
+                            self.emitConstOverflow32Bool(f.a, sub, @truncate(kv));
                             e.k32(28);
                             e.op(W.i32_shl);
                             e.op(W.i32_or);
+                        } else {
+                            self.emitOverflow32WithTmp(f, sub);
+                            e.k32(3);
+                            e.op(W.i32_shr_u);
+                            e.k32(1 << 28);
+                            e.op(W.i32_and);
+                            e.op(W.i32_or);
                         }
-                    } else {
-                        self.emitOverflow32WithTmp(f, sub);
-                        e.k32(3);
-                        e.op(W.i32_shr_u);
-                        e.k32(1 << 28);
-                        e.op(W.i32_and);
-                        e.op(W.i32_or);
                     }
                     e.op(W.i64_ext_u);
                 } else {
                     const b_zero = kb != null and kb.? == 0;
+                    const add_max64: u128 = @as(u128, self.ir.zmask[f.a]) + @as(u128, self.ir.zmask[f.b]);
+                    if (!sub and !b_zero and add_max64 <= 0x7fff_ffff_ffff_ffff) {
+                        if (kb != null and kb.? != 0) {
+                            e.k64(0);
+                            return;
+                        }
+                        self.peekVal(f.a);
+                        self.peekVal(f.b);
+                        e.op(W.i64_add);
+                        e.op(W.i64_eqz);
+                        e.k32(30);
+                        e.op(W.i32_shl);
+                        e.op(W.i64_ext_u);
+                        return;
+                    }
                     // Pack all 4 NZCV bits in native i32 with a single trailing i64.extend_i32_u!
                     self.peekVal(f.a);
                     if (!b_zero) {
@@ -3625,29 +3794,35 @@ const LowerState = struct {
                         }
                     } else {
                         // C (bit 29) in i32
-                        if (sub) {
-                            self.peekVal(f.a);
-                            self.peekVal(f.b);
-                            e.op(W.i64_ge_u);
-                        } else {
-                            e.get(cm.l_t);
-                            self.peekVal(f.a);
-                            e.op(W.i64_lt_u);
+                        if (sub or add_max64 > u64_all) {
+                            if (sub) {
+                                self.peekVal(f.a);
+                                self.peekVal(f.b);
+                                e.op(W.i64_ge_u);
+                            } else {
+                                e.get(cm.l_t);
+                                self.peekVal(f.a);
+                                e.op(W.i64_lt_u);
+                            }
+                            e.k32(29);
+                            e.op(W.i32_shl);
+                            e.op(W.i32_or);
                         }
-                        e.k32(29);
-                        e.op(W.i32_shl);
-                        e.op(W.i32_or);
-                        // V (bit 28) in i32: 1 compare when b is constant!
-                        if (kb) |kv| {
-                            self.emitConstOverflow64Bool(f.a, sub, kv);
-                        } else {
-                            self.emitOverflow64WithR(f, sub, cm.l_t);
-                            e.k64(0);
-                            e.op(W.i64_lt_s);
+                        // V (bit 28) in i32: provably 0 for non-negative sub operands,
+                        // 1 compare when b is constant!
+                        const no_ovf64 = sub and (self.ir.zmask[f.a] >> 63) == 0 and (self.ir.zmask[f.b] >> 63) == 0;
+                        if (!no_ovf64) {
+                            if (kb) |kv| {
+                                self.emitConstOverflow64Bool(f.a, sub, kv);
+                            } else {
+                                self.emitOverflow64WithR(f, sub, cm.l_t);
+                                e.k64(0);
+                                e.op(W.i64_lt_s);
+                            }
+                            e.k32(28);
+                            e.op(W.i32_shl);
+                            e.op(W.i32_or);
                         }
-                        e.k32(28);
-                        e.op(W.i32_shl);
-                        e.op(W.i32_or);
                     }
                     e.op(W.i64_ext_u);
                 }

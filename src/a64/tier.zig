@@ -54,9 +54,12 @@ pub const Blocks = struct {
         const o = arena[at..][0..b.ninsn];
         const raw: [*]const u32 = @ptrCast(arena + at + b.n);
         var pc = b.pc;
-        for (o, 0..) |op, k| {
-            if (Cpu.hostRead(u32, page + (pc & page_mask)) != raw[k]) return false;
-            pc = ops.nextPc(op, pc);
+        for (o, 0..) |*op, k| {
+            if (Cpu.hostRead(u32, page + (pc & page_mask)) != raw[k]) {
+                @branchHint(.unlikely);
+                return false;
+            }
+            pc = ops.nextPc(op.*, pc);
         }
         return true;
     }
@@ -65,18 +68,20 @@ pub const Blocks = struct {
         const start: u32 = @intCast(cpu.priv.ops_used);
         const arena = cpu.opArena(Op);
         const o = arena[start..][0 .. max_block + 1];
-        var raw: [max_block]u32 = undefined;
+        var raw: [max_block]u32 align(8) = undefined;
         const page = host & ~page_mask;
         const vpage = pc & ~page_mask;
         var n: usize = 0;
         var cur = pc;
         var end = false;
+        var last_h: ops.H = .nop;
         var mask: u64 = 0;
         while (n < max_block) {
-            const inst = Cpu.hostRead(u32, page + (cur & page_mask));
+            const off = cur & page_mask;
+            const inst = Cpu.hostRead(u32, page + off);
             var d = ops.decode(inst, cur);
             raw[n] = inst;
-            mask |= @as(u64, 1) << @intCast((cur & page_mask) >> 6);
+            mask |= @as(u64, 1) << @intCast(off >> 6);
             const next = cur +% 4;
             cur = next;
             end = d.ends;
@@ -85,15 +90,17 @@ pub const Blocks = struct {
             // the block's own start: those end it, so a loop re-enters it
             // without a lookup (see `run`).
             if (end and n + 1 < max_block) {
-                if (ops.sideExit(d.h())) |hx| {
+                @branchHint(.unlikely);
+                const dh = d.h();
+                if (ops.sideExit(dh)) |hx| {
                     if (d.imm != pc) {
                         d.lo = (d.lo & ~@as(u64, 0xff)) | @intFromEnum(hx);
                         end = false;
                     }
-                } else if (d.h() == .b or d.h() == .bl) {
+                } else if (dh == .b or dh == .bl) {
                     const t = d.imm;
                     if (t & ~page_mask == vpage and t != pc) {
-                        if (d.h() == .bl) {
+                        if (dh == .bl) {
                             const link = (next -% vpage); // 4..4096: may be the next page
                             d.lo = ops.opLo(.bl_f, 0, 0, 0, @truncate(link), @truncate(link >> 8), 0, 0);
                         } else d.lo = @intFromEnum(ops.H.b_f);
@@ -102,6 +109,7 @@ pub const Blocks = struct {
                     }
                 }
             }
+            last_h = d.h();
             // Two 8-byte stores (assigning an Op stores it byte by byte).
             const slot: *[2]u64 = @ptrCast(&o[n]);
             slot.* = .{ d.lo, d.imm };
@@ -109,13 +117,21 @@ pub const Blocks = struct {
             if (end or cur & page_mask == 0 or cur & ~page_mask != vpage) break;
         }
         const ninsn = n;
-        if (!end or o[n - 1].h == .generic) {
+        if (!end or last_h == .generic) {
             o[n] = .{ .h = .goto, .imm = cur };
             n += 1;
         }
-        // Volatile: a plain copy loop becomes a memcpy call (an import).
-        const words: [*]volatile u32 = @ptrCast(arena + start + n);
-        for (0..ninsn) |k| words[k] = raw[k];
+        // On native, plain @memcpy vectorizes cleanly; on wasm, volatile u64
+        // copies halve loop iterations without introducing a memcpy import.
+        if (comptime !builtin.cpu.arch.isWasm()) {
+            const words: [*]u32 = @ptrCast(arena + start + n);
+            @memcpy(words[0..ninsn], raw[0..ninsn]);
+        } else {
+            if (ninsn & 1 != 0) raw[ninsn] = 0;
+            const src64: [*]const u64 = @ptrCast(&raw);
+            const dst64: [*]volatile u64 = @ptrCast(arena + start + n);
+            for (0..(ninsn + 1) / 2) |k| dst64[k] = src64[k];
+        }
         cpu.priv.ops_used += n + (ninsn + 3) / 4;
         ar(cpu, Ar.dec_slots, n + (ninsn + 3) / 4);
         b.* = .{
@@ -304,6 +320,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     var xb: *const Block = undefined;
     while (true) {
         if (left == 0) {
+            @branchHint(.unlikely);
             if (jc.enabled) jit.C.fpSample(cpu, xs);
             return stopEvent(cpu, .budget, .budget, 0);
         }
@@ -319,6 +336,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
             if (jit.C.noteExit(cpu, xs, b)) continue;
         }
         if (b.ninsn > left) {
+            @branchHint(.unlikely);
             // Single-step: the budget ends inside this block.
             kwemu.count(cpu, "single_steps", 1);
             const e = decode.step(s) catch {
@@ -438,24 +456,49 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
             }
         }
         x[ops.zr] = 0; // XZR while the ops run (compiled code left pc there)
-        // Self-loop passes that fit `cap` run inside runOps.
-        const r = opexec.runOps(o, x, cpu, blk.end_pc, blk.pc, blk.ninsn, cap);
-        const passes = cap - r.left;
-        left -= passes;
-        if (jc.enabled and passes != 0) {
-            if (jc.simd_ok and blk.jx.st != jc.never and blk.jx.st < jc.compiled and blk.jx.hits != jc.iv_not_loop) jc.ivCount(blk, 0, passes);
-            jc.loopDone(blk, passes);
-        }
-        if (kwemu.stats_on and jc.enabled) countdownHist(cpu, blk, passes);
-        if (r.next == .done or r.next == .side) {
-            if (r.next == .side) {
-                // Side exit after k + 1 instructions: refund the rest.
-                const k = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
-                left += blk.ninsn - (k + 1);
+        // Self-loop passes (and, without JIT, cached block transitions) that
+        // fit `cap` run inside runOps.
+        const r = opexec.runOps(o, x, cpu, blk, cap);
+        if (comptime !jc.enabled) {
+            left = r.left;
+            blk = @constCast(r.blk);
+            if (r.next == .done or r.next == .side) {
+                @branchHint(.likely);
+                if (r.next == .side) {
+                    first = arena + cpu.opIndex(blk.op);
+                    const k = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
+                    left += blk.ninsn - (k + 1);
+                }
+                if (irq) |p| if (p.* != 0) {
+                    @branchHint(.unlikely);
+                    return stopEvent(cpu, .interrupt, .decoded, blk.pc);
+                };
+                _ = epochCheck(cpu);
+                continue;
             }
-            if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .decoded, blk.pc);
-            _ = epochCheck(cpu);
-            continue;
+            first = arena + cpu.opIndex(blk.op);
+        } else {
+            const passes = cap - r.left;
+            left -= passes;
+            if (passes != 0) {
+                if (jc.simd_ok and blk.jx.st != jc.never and blk.jx.st < jc.compiled and blk.jx.hits != jc.iv_not_loop) jc.ivCount(blk, 0, passes);
+                jc.loopDone(blk, passes);
+            }
+            if (kwemu.stats_on) countdownHist(cpu, blk, passes);
+            if (r.next == .done or r.next == .side) {
+                @branchHint(.likely);
+                if (r.next == .side) {
+                    // Side exit after k + 1 instructions: refund the rest.
+                    const k = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
+                    left += blk.ninsn - (k + 1);
+                }
+                if (irq) |p| if (p.* != 0) {
+                    @branchHint(.unlikely);
+                    return stopEvent(cpu, .interrupt, .decoded, blk.pc);
+                };
+                _ = epochCheck(cpu);
+                continue;
+            }
         }
         // Left the block early: k instructions before r.op retired.
         const k: usize = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);

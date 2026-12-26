@@ -4602,6 +4602,56 @@ fn sigmaV(e: *Emit, l: u32, k: [3]u8, wide: bool) void {
     vop(e, v128_xor);
 }
 
+/// Whether `v` accesses guest memory (used by `emit.zig:scanMemberDemand` to
+/// allocate `l_perm32` and `l_mem32` under `CAP_HW_MMU`).
+pub fn isMem(v: V) bool {
+    return switch (v.k) {
+        .ld1, .st1, .ldn, .stn, .ldpv, .stpv, .ldlane, .stlane, .ldrep => true,
+        else => false,
+    };
+}
+
+inline fn guestMem(e: *Emit, opc: u8, alignment: u8, off: u64) void {
+    if (e.hw_mmu) e.mem1(opc, alignment, off) else e.mem(opc, alignment, off);
+}
+
+inline fn guestVmem(e: *Emit, code: u32, off: u64) void {
+    if (e.hw_mmu) {
+        e.vmem1(code, 0, off);
+    } else {
+        e.vop(code);
+        e.uleb(0);
+        e.uleb(off);
+    }
+}
+
+fn vecAddrCheck(e: *Emit, at: At, load: bool, total: u64, keep: bool) void {
+    if (e.hw_mmu) {
+        e.hwPermCheck(at.k, at.pc, !load, total, total);
+        if (keep) {
+            if (e.hasPtrs()) e.set(cm.l_mem32) else {
+                e.op(W.i64_ext_u);
+                e.set(lu);
+            }
+        }
+    } else {
+        if (load) e.tlbCheckSplit(at.k, at.pc, total) else e.tlbCheck(at.k, at.pc, jc.tlb_w_off, total);
+        if (keep) {
+            if (e.mem32) e.op(W.i64_ext_u);
+            e.set(lu);
+        }
+    }
+}
+
+fn pushVecAddr(e: *Emit) void {
+    if (e.hw_mmu and e.hasPtrs()) {
+        e.get(cm.l_mem32);
+    } else {
+        e.get(lu);
+        e.addr();
+    }
+}
+
 // ---- LD1, ST1 (multiple structures) ---------------------------------------------------
 
 fn ldst1(e: *Emit, v: V, at: At) void {
@@ -4609,23 +4659,16 @@ fn ldst1(e: *Emit, v: V, at: At) void {
     const load = v.k == .ld1;
     cm.get(e, v.n);
     e.set(cm.l_va);
-    if (load) e.tlbCheckSplit(at.k, at.pc, per * v.sh) else e.tlbCheck(at.k, at.pc, jc.tlb_w_off, per * v.sh);
-    if (e.mem32) e.op(W.i64_ext_u);
-    e.set(lu);
+    vecAddrCheck(e, at, load, per * v.sh, v.sh > 1);
     for (0..v.sh) |j| {
         const r: u8 = @intCast((v.d + j) & 31);
-        e.get(lu);
-        e.addr();
+        if (v.sh > 1) pushVecAddr(e);
         if (load) {
-            e.vop(if (v.q) cm.S.v128_load else cm.S.v128_load64_zero);
-            e.uleb(0);
-            e.uleb(per * j);
+            guestVmem(e, if (v.q) cm.S.v128_load else cm.S.v128_load64_zero, per * j);
             cm.setV(e, r);
         } else {
             get(e, r);
-            e.vop(if (v.q) cm.S.v128_store else cm.S.v128_store64_lane);
-            e.uleb(0);
-            e.uleb(per * j);
+            guestVmem(e, if (v.q) cm.S.v128_store else cm.S.v128_store64_lane, per * j);
             if (!v.q) e.op(0); // lane
         }
     }
@@ -4648,20 +4691,11 @@ fn ldstN(e: *Emit, v: V, at: At) void {
     const load = v.k == .ldn;
     cm.get(e, v.n);
     e.set(cm.l_va);
-    if (load) e.tlbCheckSplit(at.k, at.pc, total) else e.tlbCheck(at.k, at.pc, jc.tlb_w_off, total);
-    if (e.mem32) e.op(W.i64_ext_u);
-    e.set(lu);
+    vecAddrCheck(e, at, load, total, true);
     if (load) {
         for (0..chunks) |ci| {
-            e.get(lu);
-            e.addr();
-            if (16 * ci + 16 <= total) {
-                e.vop(cm.S.v128_load);
-            } else {
-                e.vop(cm.S.v128_load64_zero);
-            }
-            e.uleb(0);
-            e.uleb(16 * ci);
+            pushVecAddr(e);
+            guestVmem(e, if (16 * ci + 16 <= total) cm.S.v128_load else cm.S.v128_load64_zero, 16 * ci);
             e.set(lq + @as(u32, @intCast(ci)));
         }
         for (0..selem) |r| {
@@ -4721,8 +4755,7 @@ fn ldstN(e: *Emit, v: V, at: At) void {
         for (0..chunks) |ci| {
             const base_b = 16 * ci;
             const clen = @min(16, total - base_b);
-            e.get(lu);
-            e.addr();
+            pushVecAddr(e);
             if (selem == 2) {
                 var idx: [16]u8 = @splat(0);
                 for (0..clen) |j| {
@@ -4781,13 +4814,9 @@ fn ldstN(e: *Emit, v: V, at: At) void {
                 shuffle(e, idx3);
             }
             if (clen == 16) {
-                e.vop(cm.S.v128_store);
-                e.uleb(0);
-                e.uleb(16 * ci);
+                guestVmem(e, cm.S.v128_store, 16 * ci);
             } else {
-                e.vop(cm.S.v128_store64_lane);
-                e.uleb(0);
-                e.uleb(16 * ci);
+                guestVmem(e, cm.S.v128_store64_lane, 16 * ci);
                 e.op(0);
             }
         }
@@ -4800,7 +4829,7 @@ fn ldstN(e: *Emit, v: V, at: At) void {
     }
 }
 
-/// LDP/STP of S, D, Q registers: one TLB check over both, loads zero the
+/// LDP/STP of S, D, Q registers: one TLB/perm check over both, loads zero the
 /// rest of each register; the writeback after the accesses (the base is
 /// an X register, the data V registers: no overlap); Rt2 written after Rt.
 fn pairEmit(e: *Emit, v: V, at: At) void {
@@ -4812,46 +4841,39 @@ fn pairEmit(e: *Emit, v: V, at: At) void {
         e.op(W.i64_add);
     }
     e.set(cm.l_va);
-    if (load) e.tlbCheckSplit(at.k, at.pc, 2 * n) else e.tlbCheck(at.k, at.pc, jc.tlb_w_off, 2 * n);
-    if (e.mem32) e.op(W.i64_ext_u);
-    e.set(lu);
+    vecAddrCheck(e, at, load, 2 * n, true);
     for (0..2) |j| {
         const r = if (j == 0) v.d else v.m;
-        e.get(lu);
-        e.addr();
+        pushVecAddr(e);
         if (load) {
             if (v.size == 3 and cm.isDOnly(e, r)) {
-                e.mem(0x2b, 0, n * j); // f64.load
+                guestMem(e, 0x2b, 0, n * j); // f64.load
                 e.set(cm.vloc(r));
             } else if (v.size == 2 and cm.isSOnly(e, r)) {
-                e.mem(0x2a, 0, n * j); // f32.load
+                guestMem(e, 0x2a, 0, n * j); // f32.load
                 e.set(cm.vloc(r));
             } else {
-                e.vop(switch (v.size) {
+                guestVmem(e, switch (v.size) {
                     2 => cm.S.v128_load32_zero,
                     3 => cm.S.v128_load64_zero,
                     else => cm.S.v128_load,
-                });
-                e.uleb(0);
-                e.uleb(n * j);
+                }, n * j);
                 cm.setV(e, r);
             }
         } else {
             if (v.size == 3 and cm.isDOnly(e, r)) {
                 e.get(cm.vloc(r));
-                e.mem(0x39, 0, n * j); // f64.store
+                guestMem(e, 0x39, 0, n * j); // f64.store
             } else if (v.size == 2 and cm.isSOnly(e, r)) {
                 e.get(cm.vloc(r));
-                e.mem(0x38, 0, n * j); // f32.store
+                guestMem(e, 0x38, 0, n * j); // f32.store
             } else {
                 get(e, r);
-                e.vop(switch (v.size) {
+                guestVmem(e, switch (v.size) {
                     2 => cm.S.v128_store32_lane,
                     3 => cm.S.v128_store64_lane,
                     else => cm.S.v128_store,
-                });
-                e.uleb(0);
-                e.uleb(n * j);
+                }, n * j);
                 if (v.size != 4) e.op(0);
             }
         }
@@ -4864,32 +4886,23 @@ fn pairEmit(e: *Emit, v: V, at: At) void {
     }
 }
 
-/// LD1-LD4/ST1-ST4 of one lane, LD1R-LD4R: one TLB check over the
+/// LD1-LD4/ST1-ST4 of one lane, LD1R-LD4R: one TLB/perm check over the
 /// structure's elements, then one access of 1 << size bytes per register.
 fn ldstSingle(e: *Emit, v: V, at: At) void {
     const n: u64 = @as(u64, 1) << v.size;
     const total = n * v.sh; // 1..32
     cm.get(e, v.n);
     e.set(cm.l_va);
-    if (v.k == .stlane) e.tlbCheck(at.k, at.pc, jc.tlb_w_off, total) else e.tlbCheckSplit(at.k, at.pc, total);
-    if (v.sh > 1) {
-        if (e.mem32) e.op(W.i64_ext_u);
-        e.set(lu);
-    }
+    vecAddrCheck(e, at, v.k != .stlane, total, v.sh > 1);
     for (0..v.sh) |j| {
         const r: u8 = @intCast((v.d + j) & 31);
-        if (v.sh > 1) {
-            e.get(lu);
-            e.addr();
-        }
+        if (v.sh > 1) pushVecAddr(e);
         if (v.k != .ldrep) get(e, r);
-        e.vop(@as(u32, switch (v.k) {
+        guestVmem(e, @as(u32, switch (v.k) {
             .ldlane => 0x54, // v128.load{8,16,32,64}_lane
             .stlane => 0x58, // v128.store{8,16,32,64}_lane
             else => 0x07, // v128.load{8,16,32,64}_splat
-        }) + v.size);
-        e.uleb(0);
-        e.uleb(n * j);
+        }) + v.size, n * j);
         if (v.k != .ldrep) e.op(v.idx[0]);
         switch (v.k) {
             .ldlane => cm.setV(e, r),
@@ -5103,7 +5116,7 @@ fn segBeforeVec(e: *Emit, at: At) bool {
             saves_flags = seen_flags;
         }
     }
-    const allow_two = (vec_fps >= 1 and (seg_size == @as(?u2, 3) or bc_cnt >= 2)) or gen_fmas >= 2;
+    const allow_two = (!saves_flags and vec_fps >= 1 and seg_size == @as(?u2, 3)) or gen_fmas >= 2;
     const min_ops: usize = if (allow_two) 2 else seg_min;
     if (fps < min_ops) {
         if (!stopped_on_flags and fps > 0) s.end = end;

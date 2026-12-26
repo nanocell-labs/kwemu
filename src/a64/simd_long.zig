@@ -27,39 +27,51 @@ const crypto = @import("crypto.zig");
 /// sources: n and m narrow (one 64-bit half), except n wide for ADDW/SUBW.
 const LOp = enum { addl, subl, addw, subw, abal, abdl, mlal, mlsl, mull, sqdmlal, sqdmlsl, sqdmull, pmull };
 
-fn mulw(comptime T: type, a: T, b: T, signed: bool) si.Wide(T) {
-    if (signed) {
-        const p: i64 = @as(i64, si.sx(T, a)) * si.sx(T, b); // T <= 32 bits: exact
-        return @truncate(@as(u64, @bitCast(p)));
-    }
-    return @as(si.Wide(T), a) * b;
-}
-
 /// `nl` wide result lanes from the half `part` of n and m (T u8, u16, u32).
 fn longOp(comptime T: type, op: LOp, n: u128, m: u128, d: u128, part: bool, nl: usize, signed: bool, qc: *bool) u128 {
     const W = si.Wide(T);
+    const SW = si.Sgn(W);
+    const S = si.Sgn(T);
+    const L = 8 / @sizeOf(T);
+    const VW = @Vector(L, W);
+    const VSW = @Vector(L, SW);
     const a = si.half(T, n, part);
     const b = si.half(T, m, part);
-    const aw = c.lanes(W, n);
+    const va_w: VW = if (signed) @bitCast(@as(VSW, @as(@Vector(L, S), @bitCast(a)))) else @as(@Vector(L, T), a);
+    const vb_w: VW = if (signed) @bitCast(@as(VSW, @as(@Vector(L, S), @bitCast(b)))) else @as(@Vector(L, T), b);
+    const vaw: VW = @bitCast(n);
+    const vd: VW = @bitCast(d);
+    const res: ?VW = switch (op) {
+        .addl => va_w +% vb_w,
+        .subl => va_w -% vb_w,
+        .addw => vaw +% vb_w,
+        .subw => vaw -% vb_w,
+        .mull => va_w *% vb_w,
+        .mlal => vd +% (va_w *% vb_w),
+        .mlsl => vd -% (va_w *% vb_w),
+        .abdl => if (signed) blk: {
+            const sa: VSW = @bitCast(va_w);
+            const sb: VSW = @bitCast(vb_w);
+            break :blk @bitCast(@max(sa, sb) -% @min(sa, sb));
+        } else @max(va_w, vb_w) -% @min(va_w, vb_w),
+        .abal => if (signed) blk: {
+            const sa: VSW = @bitCast(va_w);
+            const sb: VSW = @bitCast(vb_w);
+            break :blk vd +% @as(VW, @bitCast(@max(sa, sb) -% @min(sa, sb)));
+        } else vd +% (@max(va_w, vb_w) -% @min(va_w, vb_w)),
+        else => null,
+    };
+    if (res) |rv| return si.maskLanes(W, @bitCast(rv), nl);
+
     const acc = c.lanes(W, d);
     var r: [a.len]W = undefined;
     for (&r, 0..) |*z, i| {
-        const x = si.int(T, a[i], signed);
-        const y = si.int(T, b[i], signed);
         z.* = if (i >= nl) 0 else switch (op) {
-            .addl => si.trunc(W, x + y),
-            .subl => si.trunc(W, x - y),
-            .addw => si.trunc(W, si.int(W, aw[i], signed) + y),
-            .subw => si.trunc(W, si.int(W, aw[i], signed) - y),
-            .abal => acc[i] +% si.trunc(W, si.absDiff(T, a[i], b[i], signed)),
-            .abdl => si.trunc(W, si.absDiff(T, a[i], b[i], signed)),
-            .mlal => acc[i] +% mulw(T, a[i], b[i], signed),
-            .mlsl => acc[i] -% mulw(T, a[i], b[i], signed),
-            .mull => mulw(T, a[i], b[i], signed),
             .sqdmlal => if (comptime T != u8) si.sqdmlal(T, acc[i], a[i], b[i], false, qc) else unreachable,
             .sqdmlsl => if (comptime T != u8) si.sqdmlal(T, acc[i], a[i], b[i], true, qc) else unreachable,
             .sqdmull => if (comptime T != u8) si.sqdmull(T, a[i], b[i], qc) else unreachable,
             .pmull => if (comptime T == u8) si.clmul8(a[i], b[i]) else unreachable,
+            else => unreachable,
         };
     }
     return c.fromLanes(W, r);

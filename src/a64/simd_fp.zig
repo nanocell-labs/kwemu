@@ -100,6 +100,41 @@ fn un(comptime B: type, op: Un, a: B, fc: u32, fl: *u32) B {
     };
 }
 
+/// Fast SIMD vector path for `add`/`sub`/`mul`/`div`/`mla`/`mls` when FPSR.IXC
+/// is already set and FPCR is default RNE+no-FZ: executes all lanes in `@Vector`
+/// and checks every active lane's exponent is in `[2, emaxf-2]`. Returns null if
+/// any lane needs exact flag/NaN/subnormal handling.
+fn mapBinVecFast(comptime B: type, op: Bin, n: u128, m: u128, d: u128, elem: ?B, q: bool, fc: u32, ixc_known: bool) ?u128 {
+    if (comptime B == u16) return null;
+    if (!ixc_known or !fa.isDefaultRne(B, fc)) return null;
+    const L = 16 / @sizeOf(B);
+    const H = c.fpu.Fmt(B).H;
+    const Vf = @Vector(L, H);
+    const Vu = @Vector(L, B);
+    const va: Vf = @bitCast(n);
+    const vb: Vf = if (elem) |e| @splat(@as(H, @bitCast(e))) else @bitCast(m);
+    const vr: Vf = switch (op) {
+        .add => va + vb,
+        .sub => va - vb,
+        .mul => va * vb,
+        .div => va / vb,
+        .mla => if (comptime fa.has_hw_fma) @mulAdd(Vf, va, vb, @as(Vf, @bitCast(d))) else return null,
+        .mls => if (comptime fa.has_hw_fma) @mulAdd(Vf, -va, vb, @as(Vf, @bitCast(d))) else return null,
+        else => return null,
+    };
+    const rb: Vu = @bitCast(vr);
+    const F = c.fpu.Fmt(B);
+    const exp = rb & @as(Vu, @splat(F.inf));
+    const ok = (exp -% @as(Vu, @splat(@as(B, 2) << F.mb))) < @as(Vu, @splat(@as(B, F.emaxf - 3) << F.mb));
+    const all_ok = if (q or B == u64) @reduce(.And, ok) else (ok[0] and ok[1]);
+    if (!all_ok) {
+        @branchHint(.unlikely);
+        return null;
+    }
+    const raw: u128 = @bitCast(rb);
+    return if (q) raw else raw & std.math.maxInt(u64);
+}
+
 /// `bin` over the low `nl` lanes of n and m (d the accumulator); the other
 /// lanes are zero. A by-element op passes `elem`, the Vm element, instead
 /// of m's lanes.
@@ -142,7 +177,10 @@ inline fn fpcr(s: c.St) u32 {
     return s.r.fpcr;
 }
 inline fn raise(s: c.St, fl: u32) void {
-    s.r.fpsr |= fl;
+    if (fl != 0) s.r.fpsr |= fl;
+}
+inline fn ixcKnown(s: c.St) bool {
+    return (s.r.fpsr & c.FPSR_IXC) != 0;
 }
 
 // ---- three same ----------------------------------------------------------------
@@ -194,11 +232,15 @@ fn threeSameAny(s: c.St, inst: u32, sc: bool) c.Exit {
     const m = c.vq(s, c.rm(inst));
     const d = c.rd(inst);
     const fc = fpcr(s);
+    const ixc = ixcKnown(s);
     var fl: u32 = 0;
     const r = switch (sz) {
         inline else => |dbl| blk: {
             const B = if (dbl) u64 else u32;
             const nl: usize = if (sc) 1 else @as(usize, if (q) 16 else 8) / @sizeOf(B);
+            if (!sc and !info.pair) {
+                if (mapBinVecFast(B, info.op, n, m, c.vq(s, d), null, q, fc, ixc)) |fast| break :blk fast;
+            }
             break :blk if (info.pair) mapPair(B, info.op, n, m, nl, fc, &fl) else mapBin(B, info.op, n, m, c.vq(s, d), null, nl, fc, &fl);
         },
     };
@@ -336,6 +378,30 @@ pub fn twoRegMisc(s: c.St, inst: u32) c.Exit {
     }
     const info = miscFp(u, a, opcode, fc) orelse return c.ill(s, inst);
     if (info.where == .scalar or (sz and !q)) return c.ill(s, inst);
+    // Bitwise FABS / FNEG never depend on FPCR or raise flags.
+    if (info.op == .abs) {
+        const mask: u128 = if (sz) 0x7fff_ffff_ffff_ffff_7fff_ffff_ffff_ffff else 0x7fff_ffff_7fff_ffff_7fff_ffff_7fff_ffff;
+        c.setVec(s, d, q, n & mask);
+        return .next;
+    }
+    if (info.op == .neg) {
+        const mask: u128 = if (sz) 0x8000_0000_0000_0000_8000_0000_0000_0000 else 0x8000_0000_8000_0000_8000_0000_8000_0000;
+        c.setVec(s, d, q, n ^ mask);
+        return .next;
+    }
+    if (ixcKnown(s) and (fc & (3 << c.FPCR_RMODE_SHIFT)) == 0) {
+        if (info.op == .from_int) {
+            const unsigned = info.op.from_int.unsigned;
+            if (sz) {
+                const vf: @Vector(2, f64) = if (unsigned) @floatFromInt(@as(@Vector(2, u64), @bitCast(n))) else @floatFromInt(@as(@Vector(2, i64), @bitCast(n)));
+                c.setVq(s, d, @bitCast(vf));
+            } else {
+                const vf: @Vector(4, f32) = if (unsigned) @floatFromInt(@as(@Vector(4, u32), @bitCast(n))) else @floatFromInt(@as(@Vector(4, i32), @bitCast(n)));
+                c.setVec(s, d, q, @bitCast(vf));
+            }
+            return .next;
+        }
+    }
     const r = if (sz) mapUn(u64, info.op, n, if (q) 2 else 1, fc, &fl) else mapUn(u32, info.op, n, if (q) 4 else 2, fc, &fl);
     c.setVq(s, d, r);
     raise(s, fl);
@@ -514,16 +580,25 @@ pub fn indexed(s: c.St, inst: u32) c.Exit {
     const m = c.vq(s, c.bits(inst, 20, 16));
     const d = c.rd(inst);
     const fc = fpcr(s);
+    const ixc = ixcKnown(s);
     var fl: u32 = 0;
     // a lane by a run-time index becomes a variable u128 shift (__lshrti3
     // on wasm): select the 64-bit half with a mask, then shift that
     const hm = c.lanes(u64, m);
     const sel: u64 = 0 -% @as(u64, h);
     const half = (hm[0] & ~sel) | (hm[1] & sel);
-    const r = if (dbl)
-        mapBin(u64, op, n, 0, c.vq(s, d), half, if (sc) 1 else 2, fc, &fl)
-    else
-        mapBin(u32, op, n, 0, c.vq(s, d), @truncate(half >> @intCast(32 * l)), if (sc) 1 else if (q) 4 else 2, fc, &fl);
+    const r = if (dbl) blk: {
+        if (!sc) {
+            if (mapBinVecFast(u64, op, n, 0, c.vq(s, d), half, q, fc, ixc)) |fast| break :blk fast;
+        }
+        break :blk mapBin(u64, op, n, 0, c.vq(s, d), half, if (sc) 1 else 2, fc, &fl);
+    } else blk: {
+        const e32: u32 = @truncate(half >> @intCast(32 * l));
+        if (!sc) {
+            if (mapBinVecFast(u32, op, n, 0, c.vq(s, d), e32, q, fc, ixc)) |fast| break :blk fast;
+        }
+        break :blk mapBin(u32, op, n, 0, c.vq(s, d), e32, if (sc) 1 else if (q) 4 else 2, fc, &fl);
+    };
     c.setVq(s, d, r);
     raise(s, fl);
     return .next;

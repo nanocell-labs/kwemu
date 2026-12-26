@@ -65,6 +65,21 @@ pub const Cmp = enum(u8) {
             .ge_u => .lt_u,
         };
     }
+
+    pub fn swap(self: Cmp) Cmp {
+        return switch (self) {
+            .eq => .eq,
+            .ne => .ne,
+            .lt_s => .gt_s,
+            .lt_u => .gt_u,
+            .gt_s => .lt_s,
+            .gt_u => .lt_u,
+            .le_s => .ge_s,
+            .le_u => .ge_u,
+            .ge_s => .le_s,
+            .ge_u => .le_u,
+        };
+    }
 };
 
 pub const InstFlags = packed struct(u8) {
@@ -225,8 +240,9 @@ pub const IrBuf = struct {
     uses: [max_inst]u16 = undefined,
     /// Assigned Wasm local index, `loc_tree`, or `loc_none` (populated by lowerer).
     loc: [max_inst]u16 = undefined,
-    /// Per-op X0..X30/SP write bitmask for `.legacy_op` (indexed by `inst.aux`),
-    /// enabling `safeToSink` and coalescing across non-clobbering loads/stores.
+    /// Per-op X0..X30/SP read & write bitmasks for `.legacy_op` (indexed by `inst.aux`),
+    /// enabling `safeToSink` and coalescing across non-clobbering loads/stores/pure SIMD ops.
+    op_rmask: [66]u32 = undefined,
     op_wmask: [66]u32 = undefined,
 
     pub inline fn reset(self: *IrBuf) void {

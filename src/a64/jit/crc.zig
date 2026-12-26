@@ -8,10 +8,15 @@
 //! Slicing-by-8 over the tables in `jc.CrcTab` (cpu-relative, filled by
 //! `jitcore.init`): with x = Wn ^ the data (zero-extended), byte j of x of
 //! n = 1 << sz bytes contributes t[poly][n - 1 - j][byte], and for B and H
-//! x >> 8n is XORed in. One i64.load32_u per data byte, all independent of
-//! each other. Module bytes (memory64): B 44, H 64, W 91, X 167; an Rd of
-//! XZR emits nothing. Not constant-time on the host (the loads are indexed
-//! by data; a64/isa.md, Crypto).
+//! x >> 8n is XORed in. One i32.load per data byte, balanced XOR trees,
+//! and for CRC32X the upper 32 bits of Xm (which do not depend on the
+//! loop-carried Wn accumulator) are looked up and XORed first so OoO hosts
+//! overlap them with the previous iteration. On `mem32` (`hasPtrs`) all
+//! indexing, loads, and XORs run in native `i32` using `cm.l_e32`, and
+//! when `!relocatable` and `< 2 GiB`, `cpu + tab` is baked into the load
+//! offset immediate (eliminating per-byte `cpu` additions). An Rd of XZR
+//! emits nothing; Rn = Rm = XZR emits 0. Not constant-time on the host
+//! (the loads are indexed by data; a64/isa.md, Crypto).
 //!
 //! Measured (2026-12-05, Node 24 on an i7-10700K, a wasm loop
 //! of dependent CRC32X steps): slicing-by-8 127M steps/s, carry-less
@@ -83,54 +88,291 @@ pub fn usage(x: Crc) Use {
 
 const crc_off: u64 = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "jit") + @offsetOf(jc.State, "crc");
 
+fn crcCpuInOffset(e: *const Emit, tab: u64) bool {
+    return !e.relocatable and @intFromPtr(e.cpu()) + tab + @sizeOf([8][256]u32) < (@as(usize, 1) << 31);
+}
+
+/// Emit one 32-bit table lookup `t[poly][k][byte(lx, byte_i)]` using native
+/// `i32` indexing (`e.hasPtrs()`, `lx == cm.l_e32`). Leaves `i32` on stack.
+fn lookup32(e: *Emit, lx: u32, byte_i: u2, tab_base: u64, add_cpu: bool, k: u32) void {
+    e.get(lx);
+    if (byte_i == 0) {
+        e.k32(2);
+        e.op(W.i32_shl);
+    } else {
+        e.k32(@as(i32, 8) * byte_i - 2);
+        e.op(W.i32_shr_u);
+    }
+    e.k32(0x3fc);
+    e.op(W.i32_and);
+    if (add_cpu) {
+        e.ptrCpu();
+        e.op(W.i32_add);
+    }
+    e.mem(W.i32_load, 2, tab_base + @as(u64, k) * @sizeOf([256]u32));
+}
+
+/// Balanced XOR tree over the 4 bytes of `lx` (`i32`) into tables
+/// `top_k, top_k-1, top_k-2, top_k-3`. Leaves `i32` on stack.
+fn chunk4_32(e: *Emit, lx: u32, tab_base: u64, add_cpu: bool, top_k: u32) void {
+    lookup32(e, lx, 0, tab_base, add_cpu, top_k);
+    lookup32(e, lx, 1, tab_base, add_cpu, top_k - 1);
+    e.op(W.i32_xor);
+    lookup32(e, lx, 2, tab_base, add_cpu, top_k - 2);
+    lookup32(e, lx, 3, tab_base, add_cpu, top_k - 3);
+    e.op(W.i32_xor);
+    e.op(W.i32_xor);
+}
+
+/// Emit one 32-bit table lookup `t[poly][k][byte(lx, byte_i)]` using `i64`
+/// indexing (`!e.hasPtrs()`, `lx == cm.l_t`). Leaves `i32` on stack.
+fn lookup64(e: *Emit, lx: u32, byte_i: u2, tab_base: u64, add_cpu: bool, k: u32) void {
+    e.get(lx);
+    if (byte_i == 0) {
+        e.k64(2);
+        e.op(W.i64_shl);
+    } else {
+        e.k64(@as(u64, 8) * byte_i - 2);
+        e.op(W.i64_shr_u);
+    }
+    e.k64(0x3fc);
+    e.op(W.i64_and);
+    if (add_cpu) {
+        e.get(jc.l_cpu);
+        e.op(W.i64_add);
+    }
+    e.addr();
+    e.mem(W.i32_load, 2, tab_base + @as(u64, k) * @sizeOf([256]u32));
+}
+
+/// Balanced XOR tree over the low 4 bytes of `lx` (`i64`) into tables
+/// `top_k, top_k-1, top_k-2, top_k-3`. Leaves `i32` on stack.
+fn chunk4_64(e: *Emit, lx: u32, tab_base: u64, add_cpu: bool, top_k: u32) void {
+    lookup64(e, lx, 0, tab_base, add_cpu, top_k);
+    lookup64(e, lx, 1, tab_base, add_cpu, top_k - 1);
+    e.op(W.i32_xor);
+    lookup64(e, lx, 2, tab_base, add_cpu, top_k - 2);
+    lookup64(e, lx, 3, tab_base, add_cpu, top_k - 3);
+    e.op(W.i32_xor);
+    e.op(W.i32_xor);
+}
+
+fn pushXorLo32(e: *Emit, n: u8, m: u8) void {
+    if (n == ops.zr) {
+        cm.get(e, m);
+        e.op(W.i32_wrap);
+    } else if (m == ops.zr) {
+        cm.get(e, n);
+        e.op(W.i32_wrap);
+    } else {
+        cm.get(e, n);
+        e.op(W.i32_wrap);
+        cm.get(e, m);
+        e.op(W.i32_wrap);
+        e.op(W.i32_xor);
+    }
+}
+
 pub fn emit(e: *Emit, x: Crc, at: At) void {
     _ = at;
     if (builtin.is_test) emitted += 1;
     if (x.d == ops.zr) return; // nothing to write, nothing can fail
-    const lx = cm.l_t;
-    const nb: u32 = @as(u32, 1) << x.sz;
-    // x = Wn ^ data, zero-extended (B, H: the bits above the data are Wn's)
-    cm.get(e, x.n);
-    if (x.sz == 3) {
-        e.k64(0xffff_ffff);
-        e.op(W.i64_and);
+    if (x.n == ops.zr and x.m == ops.zr) {
+        e.k64(0);
+        cm.set(e, x.d);
+        return;
     }
-    cm.get(e, x.m);
-    if (x.sz < 2) {
-        e.k64(if (x.sz == 0) 0xff else 0xffff);
-        e.op(W.i64_and);
-    }
-    e.op(W.i64_xor);
-    if (x.sz != 3) {
-        e.k64(0xffff_ffff);
-        e.op(W.i64_and);
-    }
-    e.set(lx);
     const tab = crc_off + @as(u64, @intFromBool(x.castagnoli)) * @sizeOf([8][256]u32);
-    for (0..nb) |j| {
-        // the byte's table offset (4 * byte) plus cpu
-        e.get(lx);
-        if (j == 0) {
-            e.k64(2);
-            e.op(W.i64_shl);
-        } else {
-            e.k64(8 * j - 2);
-            e.op(W.i64_shr_u);
+    const add_cpu = !crcCpuInOffset(e, tab);
+    const tab_base: u64 = if (add_cpu) tab else @intFromPtr(e.cpu()) + tab;
+
+    if (e.hasPtrs()) {
+        const lx = cm.l_e32;
+        switch (x.sz) {
+            0 => {
+                if (x.n == ops.zr) {
+                    // Upper 24 bits of x are 0: single lookup, no >> 8 XOR.
+                    cm.get(e, x.m);
+                    e.op(W.i32_wrap);
+                    e.k32(2);
+                    e.op(W.i32_shl);
+                    e.k32(0x3fc);
+                    e.op(W.i32_and);
+                    if (add_cpu) {
+                        e.ptrCpu();
+                        e.op(W.i32_add);
+                    }
+                    e.mem(W.i32_load, 2, tab_base);
+                } else {
+                    cm.get(e, x.n);
+                    e.op(W.i32_wrap);
+                    if (x.m != ops.zr) {
+                        cm.get(e, x.m);
+                        e.op(W.i32_wrap);
+                        e.k32(0xff);
+                        e.op(W.i32_and);
+                        e.op(W.i32_xor);
+                    }
+                    e.set(lx);
+                    lookup32(e, lx, 0, tab_base, add_cpu, 0);
+                    e.get(lx);
+                    e.k32(8);
+                    e.op(W.i32_shr_u);
+                    e.op(W.i32_xor);
+                }
+            },
+            1 => {
+                if (x.n == ops.zr) {
+                    cm.get(e, x.m);
+                    e.op(W.i32_wrap);
+                    e.set(lx);
+                } else {
+                    cm.get(e, x.n);
+                    e.op(W.i32_wrap);
+                    if (x.m != ops.zr) {
+                        cm.get(e, x.m);
+                        e.op(W.i32_wrap);
+                        e.k32(0xffff);
+                        e.op(W.i32_and);
+                        e.op(W.i32_xor);
+                    }
+                    e.set(lx);
+                }
+                lookup32(e, lx, 0, tab_base, add_cpu, 1);
+                lookup32(e, lx, 1, tab_base, add_cpu, 0);
+                e.op(W.i32_xor);
+                if (x.n != ops.zr) {
+                    e.get(lx);
+                    e.k32(16);
+                    e.op(W.i32_shr_u);
+                    e.op(W.i32_xor);
+                }
+            },
+            2 => {
+                pushXorLo32(e, x.n, x.m);
+                e.set(lx);
+                chunk4_32(e, lx, tab_base, add_cpu, 3);
+            },
+            3 => {
+                // High 32 bits of Xm do not depend on the loop-carried Wn accumulator:
+                // look them up first so OoO cores overlap them with the previous CRC step.
+                if (x.m != ops.zr) {
+                    cm.get(e, x.m);
+                    e.k64(32);
+                    e.op(W.i64_shr_u);
+                    e.op(W.i32_wrap);
+                    e.set(lx);
+                    chunk4_32(e, lx, tab_base, add_cpu, 3);
+                }
+                pushXorLo32(e, x.n, x.m);
+                e.set(lx);
+                chunk4_32(e, lx, tab_base, add_cpu, 7);
+                if (x.m != ops.zr) e.op(W.i32_xor);
+            },
         }
-        e.k64(0x3fc);
-        e.op(W.i64_and);
-        e.get(jc.l_cpu);
-        e.op(W.i64_add);
-        e.addr();
-        e.mem(W.i64_load32_u, 2, tab + @as(u64, nb - 1 - @as(u32, @intCast(j))) * @sizeOf([256]u32));
-        if (j > 0) e.op(W.i64_xor);
+        e.op(W.i64_ext_u);
+        cm.set(e, x.d);
+        return;
     }
-    if (x.sz < 2) {
-        e.get(lx);
-        e.k64(8 * nb);
-        e.op(W.i64_shr_u);
-        e.op(W.i64_xor);
+
+    // mem64 / non-LocalMap path: i64 local cm.l_t, i32.load + balanced i32.xor trees.
+    const lx = cm.l_t;
+    switch (x.sz) {
+        0 => {
+            if (x.n == ops.zr) {
+                cm.get(e, x.m);
+                e.k64(2);
+                e.op(W.i64_shl);
+                e.k64(0x3fc);
+                e.op(W.i64_and);
+                if (add_cpu) {
+                    e.get(jc.l_cpu);
+                    e.op(W.i64_add);
+                }
+                e.addr();
+                e.mem(W.i32_load, 2, tab_base);
+            } else {
+                cm.get(e, x.n);
+                if (x.m != ops.zr) {
+                    cm.get(e, x.m);
+                    e.k64(0xff);
+                    e.op(W.i64_and);
+                    e.op(W.i64_xor);
+                }
+                e.op(W.i32_wrap);
+                e.op(W.i64_ext_u);
+                e.set(lx);
+                lookup64(e, lx, 0, tab_base, add_cpu, 0);
+                e.get(lx);
+                e.k64(8);
+                e.op(W.i64_shr_u);
+                e.op(W.i32_wrap);
+                e.op(W.i32_xor);
+            }
+        },
+        1 => {
+            if (x.n == ops.zr) {
+                cm.get(e, x.m);
+                e.set(lx);
+            } else {
+                cm.get(e, x.n);
+                if (x.m != ops.zr) {
+                    cm.get(e, x.m);
+                    e.k64(0xffff);
+                    e.op(W.i64_and);
+                    e.op(W.i64_xor);
+                }
+                e.op(W.i32_wrap);
+                e.op(W.i64_ext_u);
+                e.set(lx);
+            }
+            lookup64(e, lx, 0, tab_base, add_cpu, 1);
+            lookup64(e, lx, 1, tab_base, add_cpu, 0);
+            e.op(W.i32_xor);
+            if (x.n != ops.zr) {
+                e.get(lx);
+                e.k64(16);
+                e.op(W.i64_shr_u);
+                e.op(W.i32_wrap);
+                e.op(W.i32_xor);
+            }
+        },
+        2 => {
+            if (x.n == ops.zr) {
+                cm.get(e, x.m);
+            } else if (x.m == ops.zr) {
+                cm.get(e, x.n);
+            } else {
+                cm.get(e, x.n);
+                cm.get(e, x.m);
+                e.op(W.i64_xor);
+            }
+            e.set(lx);
+            chunk4_64(e, lx, tab_base, add_cpu, 3);
+        },
+        3 => {
+            if (x.m != ops.zr) {
+                cm.get(e, x.m);
+                e.k64(32);
+                e.op(W.i64_shr_u);
+                e.set(lx);
+                chunk4_64(e, lx, tab_base, add_cpu, 3);
+            }
+            if (x.n == ops.zr) {
+                cm.get(e, x.m);
+            } else if (x.m == ops.zr) {
+                cm.get(e, x.n);
+            } else {
+                cm.get(e, x.n);
+                cm.get(e, x.m);
+                e.op(W.i64_xor);
+            }
+            e.set(lx);
+            chunk4_64(e, lx, tab_base, add_cpu, 7);
+            if (x.m != ops.zr) e.op(W.i32_xor);
+        },
     }
+    e.op(W.i64_ext_u);
     cm.set(e, x.d);
 }
 

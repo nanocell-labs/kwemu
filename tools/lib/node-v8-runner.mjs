@@ -159,6 +159,7 @@ const imports = {
   },
   unkernel: {
     kw_host_jit_caps: () => caps,
+    kw_host_jit_mmu: () => 0,
     kw_host_jit_compile(ptr, len, slot, flags) {
       try {
         if (!table) throw new Error("missing __indirect_function_table export");

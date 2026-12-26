@@ -26,6 +26,7 @@ const f32_t: u8 = 0x7d;
 
 pub const Spec = struct {
     mem32: bool,
+    need_perm: bool = false,
     simd: bool,
     need_region: bool = true,
     need_flags: bool,
@@ -138,6 +139,7 @@ pub const LocalMap = struct {
             self.assign(cm.l_cpu32, &next);
             self.assign(cm.l_irq32, &next);
             self.assign(cm.l_e32, &next);
+            if (spec.need_perm) self.assign(cm.l_perm32, &next);
             if (spec.n_mem > 0) self.assignRange(cm.l_mem32, spec.n_mem, &next);
             if (spec.need_hoist) self.assignRange(cm.l_hoist32, cm.n_hoist, &next);
             if (spec.has_self_loop and spec.need_iv) self.assignRange(cm.l_iv32, 6, &next);

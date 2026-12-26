@@ -174,6 +174,9 @@ pub const cap_no_branch_hint: u32 = 8192;
 /// exact full signed `i8 * i8` (verified by a host runtime probe; never set
 /// on Winch / `winch-compat`).
 pub const cap_sdot: u32 = 16384;
+/// Hardware 4 KiB-protected multi-memory guest VA aperture (`env.guest_va`,
+/// memory 1, `memory32` 4 GiB, only with `cap_mem32`).
+pub const cap_hw_mmu: u32 = 32768;
 /// Modest region limit for `cap_fast_jit` single-pass backends.
 pub const fast_jit_max_members: u32 = 15;
 /// Exits that stay in compiled code (`chainOut`) cost little, so a region
@@ -199,6 +202,8 @@ pub var simd_ok: bool = false;
 pub var fma_ok: bool = false;
 /// The host's `relaxed_dot_i8x16_i7x16_add_s` is exact full signed i8*i8 (cap_sdot, with cap_simd).
 pub var sdot_ok: bool = false;
+/// The host provides multi-memory hardware MMU aperture (cap_hw_mmu, with cap_mem32).
+pub var hw_mmu_ok: bool = false;
 /// FP guard hoisting (the ISA's `fpBegin`/`fpEntry`; A64: emit.zig): a
 /// module is compiled a level lower after this many failed checks within
 /// 2^fp_window_shift retired instructions (of the CPU, not of the module:
@@ -356,6 +361,14 @@ extern "unkernel" fn kw_host_jit_compile(ptr: [*]const u8, len: usize, slot: u32
 /// with cpu = 0 (see `emitModule`).
 const compile_warm: u32 = 1;
 extern "unkernel" fn kw_host_jit_free(slot: u32) void;
+extern "unkernel" fn kw_host_jit_mmu(op: u32, a: u64, b: u64, c: u64) i32;
+
+/// Call the host hardware-MMU aperture import (`unkernel.kw_host_jit_mmu`).
+/// Compiled out completely when `!enabled` so non-JIT `kwemu.o` keeps 0 imports.
+pub inline fn hostMmu(op: u32, a: u64, b: u64, c: u64) i32 {
+    if (enabled) return kw_host_jit_mmu(op, a, b, c);
+    return 0;
+}
 
 /// Per-block fields. Empty without the JIT, so the default build keeps the
 /// block layout it always had.
@@ -604,6 +617,7 @@ pub fn applyCaps(cpu: *Cpu, caps: u32) void {
     simd_ok = st.caps & cap_available != 0 and st.caps & cap_simd != 0;
     fma_ok = simd_ok and st.caps & cap_fma != 0;
     sdot_ok = simd_ok and st.caps & cap_sdot != 0;
+    hw_mmu_ok = st.caps & cap_available != 0 and st.caps & cap_mem32 != 0 and st.caps & cap_hw_mmu != 0;
     st.threshold = if (st.caps & cap_available == 0)
         never
     else if (st.caps & cap_eager != 0)
@@ -1443,6 +1457,8 @@ pub const W = struct {
     pub const i64_store32 = 0x3e;
     pub const f64_const = 0x44;
     pub const i32_ne = 0x47;
+    pub const i32_lt_u = 0x49;
+    pub const i32_gt_u = 0x4b;
     pub const i64_gt_s = 0x55;
     pub const i64_gt_u = 0x56;
     pub const i64_le_s = 0x57;
@@ -1505,6 +1521,8 @@ pub const l_jl = 3;
 pub const priv_off = @offsetOf(Cpu, "priv");
 pub const tlb_r_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_r");
 pub const tlb_w_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_w");
+pub const hw_perm_base_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "hw_perm_base");
+pub const hw_va_limit_off = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "hw_va_limit");
 /// Data-TLB index mask applied to (va >> 8) ^ ((va >> 15) & dtlb_hi_mask): (entries - 1) * 16-byte entries.
 const dtlb_len = @typeInfo(@FieldType(@FieldType(Cpu, "priv"), "tlb_r")).array.len;
 const dtlb_mask: u64 = (dtlb_len - 1) << 4;
@@ -1735,6 +1753,8 @@ pub fn Jit(comptime I: type) type {
             fast_jit: bool = false,
             /// Skip emitting `metadata.code.branch_hint` (cap_no_branch_hint).
             no_branch_hint: bool = false,
+            /// Multi-memory hardware MMU guest VA aperture (`memory 1`, cap_hw_mmu & cap_mem32).
+            hw_mmu: bool = false,
             /// The module's register usage (what its prologue loads), from
             /// before the prologue on.
             use: ?*const Use = null,
@@ -1794,6 +1814,7 @@ pub fn Jit(comptime I: type) type {
                     .relocatable = st.caps & cap_relocatable != 0,
                     .fast_jit = st.caps & cap_fast_jit != 0,
                     .no_branch_hint = st.caps & cap_no_branch_hint != 0,
+                    .hw_mmu = st.caps & cap_mem32 != 0 and st.caps & cap_hw_mmu != 0,
                     .rg = region,
                     .chain = st.chain,
                     .tail = st.caps & cap_tail != 0,
@@ -1945,6 +1966,59 @@ pub fn Jit(comptime I: type) type {
                 e.op(opc);
                 e.uleb(alignment);
                 e.uleb(off);
+            }
+            /// Memory load/store on memory 1 (`env.guest_va`, Wasm multi-memory memarg).
+            pub fn mem1(e: *Emit, opc: u8, alignment: u8, off: u64) void {
+                std.debug.assert(e.hw_mmu);
+                e.op(opc);
+                e.uleb(alignment | 0x40);
+                e.uleb(1);
+                e.uleb(off);
+            }
+            /// SIMD memory load/store on memory 1 (`env.guest_va`, Wasm multi-memory memarg).
+            /// For lane load/store ops (`v128.{load,store}*_lane`), caller appends `e.op(lane)`.
+            pub fn vmem1(e: *Emit, subop: u32, alignment: u8, off: u64) void {
+                std.debug.assert(e.hw_mmu);
+                e.op(0xfd);
+                e.uleb(subop);
+                e.uleb(alignment | 0x40);
+                e.uleb(1);
+                e.uleb(off);
+            }
+            /// Push the `i32` base pointer of `Cpu.priv.hw_perm` in memory 0.
+            /// Uses cached `I.lPerm32()` when available (100% relocatable), else
+            /// loads `cpu.priv.hw_perm_base` (or folds constant when !relocatable).
+            pub fn ptrPerm32(e: *Emit) void {
+                if (e.hasPtrs() and @hasDecl(I, "hasPerm32") and I.hasPerm32(e)) {
+                    e.get(I.lPerm32());
+                } else if (!e.relocatable and e.cpu().priv.hw_perm_base != 0 and e.cpu().priv.hw_perm_base < (@as(u64, 1) << 31)) {
+                    e.k32(@bitCast(@as(u32, @truncate(e.cpu().priv.hw_perm_base))));
+                } else {
+                    e.ptrCpu();
+                    e.mem(W.i32_load, 2, hw_perm_base_off);
+                }
+            }
+            /// Emit the import section: `env.memory` (mem 0), optional `env.guest_va`
+            /// (mem 1, memory32 65536..65536 = 4 GiB), optional `env.table` (table 0).
+            fn emitImports(e: *Emit) void {
+                const table_len: u8 = 14;
+                const guest_va_len: u8 = 21;
+                const mem_len: u8 = if (e.shared) 0x12 else 0x0f;
+                const total_len: u8 = mem_len + (if (e.hw_mmu) guest_va_len else 0) + (if (e.table) table_len else 0);
+                const n_imports: u8 = 1 + @as(u8, @intFromBool(e.hw_mmu)) + @as(u8, @intFromBool(e.table));
+                e.ops(&.{ 0x02, total_len, n_imports });
+                e.ops(&.{ 0x03, 'e', 'n', 'v', 0x06, 'm', 'e', 'm', 'o', 'r', 'y', 0x02 });
+                if (e.shared)
+                    e.ops(&.{ if (e.mem32) 0x03 else 0x07, 0x00, 0x80, 0x80, if (e.mem32) 0x04 else 0x10 })
+                else
+                    e.ops(&.{ if (e.mem32) 0x00 else 0x04, 0x00 });
+                if (e.hw_mmu) {
+                    e.ops(&.{ 0x03, 'e', 'n', 'v', 0x08, 'g', 'u', 'e', 's', 't', '_', 'v', 'a', 0x02, 0x01, 0x80, 0x80, 0x04, 0x80, 0x80, 0x04 });
+                }
+                if (e.table) {
+                    e.ops(&.{ 0x03, 'e', 'n', 'v', 0x05, 't', 'a', 'b', 'l', 'e', 0x01, 0x70 });
+                    e.ops(&.{ if (e.mem32) 0x00 else 0x04, 0x00 });
+                }
             }
             /// Push *irqp (the CPU's word of pending interrupts). With a shared
             /// memory another CPU sets it (an IPI: a TLB shootdown waits for the
@@ -2389,6 +2463,197 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.@"else");
                 e.tlbHost(tlb_r_off);
                 e.close();
+            }
+
+            /// Push `perm_base + (va32 >> 12)` (`i32` address in memory 0), caching
+            /// `va32 = i32.wrap_i64(I.l_va)` in `I.lE32()` when `hasPtrs()`.
+            /// `(va32 >> 12)` is unsigned 20-bit `[0, 0xfffff]` — always in bounds of
+            /// `hw_perm[(1<<20)+2]` with zero `& 0xfffff` mask and zero 64-bit shift.
+            fn hwPermAddrFromVa32(e: *Emit) void {
+                if (e.hasPtrs()) {
+                    e.get(I.l_va);
+                    e.op(W.i32_wrap);
+                    e.tee(I.lE32());
+                } else {
+                    e.get(I.l_va);
+                    e.op(W.i32_wrap);
+                }
+                e.k32(12);
+                e.op(W.i32_shr_u);
+                e.ptrPerm32();
+                e.op(W.i32_add);
+            }
+
+            fn hwGetVa32(e: *Emit) void {
+                if (e.hasPtrs()) {
+                    e.get(I.lE32());
+                } else {
+                    e.get(I.l_va);
+                    e.op(W.i32_wrap);
+                }
+            }
+
+            fn hwPermHi32(e: *Emit) void {
+                e.get(I.l_va);
+                e.k64(32);
+                e.op(W.i64_shr_u);
+                e.op(W.i32_wrap);
+            }
+
+            fn hwPermCheckImpl(e: *Emit, k: usize, pc: u64, is_write: bool, size: u64, span: u64, set_span_flag: bool) void {
+                std.debug.assert(e.hw_mmu);
+                const len = @max(size, span);
+                std.debug.assert(len >= 1 and len <= 4096);
+                const bit: i32 = if (is_write) 2 else 1;
+                // Hot path: single-byte `i32.load8_u(perm + (va32 >> 12))` — never touches
+                // `perm[vpn + 1]` on non-straddling accesses (0% false cold trips on stack
+                // top page `0xeffff` or mapping end pages before unmapped guard pages!).
+                e.hwPermAddrFromVa32();
+                e.mem(W.i32_load8_u, 0, 0);
+                e.k32(bit);
+                e.op(W.i32_and);
+                e.k32(bit);
+                e.op(W.i32_xor);
+                e.hwPermHi32();
+                e.op(W.i32_or);
+                if (len > 1) {
+                    e.hwGetVa32();
+                    e.k32(4095);
+                    e.op(W.i32_and);
+                    e.k32(@intCast(4096 - len));
+                    e.op(W.i32_gt_u);
+                    e.op(W.i32_or);
+                }
+                e.hintUnlikely();
+                e.open(W.@"if", W.void_t);
+                // Inline cross-page straddle recovery for SIMD/vector accesses (`size >= 16`)
+                // and coalesced multi-access spans (`span > size` or `set_span_flag`).
+                // Plain scalar accesses (`size <= 8`, non-coalesced) hand back directly with
+                // 0 extra cold-arm bytes (keeps hot regions compact under the 32 KiB cap!).
+                const inline_straddle = len > 1 and (size >= 16 or span > size or set_span_flag);
+                if (inline_straddle) {
+                    const both: i32 = if (is_write) 0x0202 else 0x0101;
+                    e.hwGetVa32();
+                    e.k32(12);
+                    e.op(W.i32_shr_u);
+                    e.ptrPerm32();
+                    e.op(W.i32_add);
+                    e.mem(W.i32_load16_u, 0, 0);
+                    e.k32(both);
+                    e.op(W.i32_and);
+                    e.k32(both);
+                    e.op(W.i32_xor);
+                    e.hwPermHi32();
+                    e.op(W.i32_or);
+                    e.open(W.@"if", W.void_t);
+                    if (set_span_flag) {
+                        e.ptrCpu();
+                        e.hwGetVa32();
+                        e.k32(4095);
+                        e.op(W.i32_and);
+                        e.k32(@intCast(len - 1));
+                        e.op(W.i32_add);
+                        e.k32(12);
+                        e.op(W.i32_shr_u);
+                        e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "span_flag"));
+                    }
+                    e.handBack(k, pc);
+                    e.close();
+                } else {
+                    e.handBack(k, pc);
+                }
+                e.close();
+                e.hwGetVa32();
+            }
+
+            /// Hardware-MMU permission check for `[I.l_va, I.l_va + max(size, span))`
+            /// (`memory 1`). Hands back op `k` at `pc` on miss and leaves `(i32)I.l_va`
+            /// on the stack (1:1 contract with `tlbCheck`).
+            pub fn hwPermCheck(e: *Emit, k: usize, pc: u64, is_write: bool, size: u64, span: u64) void {
+                e.hwPermCheckImpl(k, pc, is_write, size, span, false);
+            }
+
+            /// Coalesced span variant of `hwPermCheck`: sets `span_flag` on a
+            /// page-crossing miss so `jc.spanHandBack` can narrow repeated guard-page straddles.
+            pub fn hwPermCheckSpan(e: *Emit, k: usize, pc: u64, is_write: bool, span: u64) void {
+                e.hwPermCheckImpl(k, pc, is_write, span, span, true);
+            }
+
+            /// Compile-time constant VA hardware-MMU permission check: no `I.l_va`
+            /// needed, leaves `i32.const (u32)va` on the stack (1:1 with `tlbCheckConst`).
+            pub fn hwPermCheckConst(e: *Emit, k: usize, pc: u64, is_write: bool, va: u64, span: u64) void {
+                std.debug.assert(e.hw_mmu);
+                std.debug.assert(span >= 1 and span <= 4096);
+                const limit: u64 = @as(u64, 1) << 32;
+                if (va >= limit or va + span > limit) {
+                    e.handBack(k, pc);
+                    e.k32(0);
+                    return;
+                }
+                const vpn = va >> 12;
+                const crosses = (va & 4095) + span > 4096;
+                e.ptrPerm32();
+                if (!crosses) {
+                    const bit: i32 = if (is_write) 2 else 1;
+                    e.mem(W.i32_load8_u, 0, vpn);
+                    e.k32(bit);
+                    e.op(W.i32_and);
+                    e.op(W.i32_eqz);
+                } else {
+                    const both: i32 = if (is_write) 0x0202 else 0x0101;
+                    e.mem(W.i32_load16_u, 0, vpn);
+                    e.k32(both);
+                    e.op(W.i32_and);
+                    e.k32(both);
+                    e.op(W.i32_ne);
+                }
+                e.hintUnlikely();
+                e.open(W.@"if", W.void_t);
+                e.handBack(k, pc);
+                e.close();
+                e.k32(@bitCast(@as(u32, @truncate(va))));
+            }
+
+            /// Non-exiting hardware-MMU permission probe for `[I.l_va, I.l_va + span)`:
+            /// pushes `i32` (`0` = permitted in `memory 1`, nonzero = miss; 1:1 with `tlbProbe`).
+            pub fn hwPermProbe(e: *Emit, is_write: bool, span: u64) void {
+                std.debug.assert(e.hw_mmu);
+                std.debug.assert(span >= 1 and span <= 4096);
+                const bit: i32 = if (is_write) 2 else 1;
+                e.hwPermAddrFromVa32();
+                e.mem(W.i32_load8_u, 0, 0);
+                e.k32(bit);
+                e.op(W.i32_and);
+                e.k32(bit);
+                e.op(W.i32_xor);
+                e.hwPermHi32();
+                e.op(W.i32_or);
+                if (span > 1) {
+                    e.hwGetVa32();
+                    e.k32(4095);
+                    e.op(W.i32_and);
+                    e.k32(@intCast(4096 - span));
+                    e.op(W.i32_gt_u);
+                    e.op(W.i32_or);
+                    e.hintUnlikely();
+                    e.open(W.@"if", W.i32_t);
+                    const both: i32 = if (is_write) 0x0202 else 0x0101;
+                    e.hwGetVa32();
+                    e.k32(12);
+                    e.op(W.i32_shr_u);
+                    e.ptrPerm32();
+                    e.op(W.i32_add);
+                    e.mem(W.i32_load16_u, 0, 0);
+                    e.k32(both);
+                    e.op(W.i32_and);
+                    e.k32(both);
+                    e.op(W.i32_xor);
+                    e.hwPermHi32();
+                    e.op(W.i32_or);
+                    e.op(W.@"else");
+                    e.k32(0);
+                    e.close();
+                }
             }
 
             /// The test of `tlbCheck` without leaving: pushes an i32, nonzero
@@ -3514,24 +3779,7 @@ pub fn Jit(comptime I: type) type {
             // type 0: (i64 i64 i64 i64) -> i64 (f); type 1: (i64 i64 i64) -> i64 (the helpers)
             e.ops(&.{ 0x01, 0x10, 0x02, 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
             e.ops(&.{ 0x60, 0x03, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
-            // import env.memory: memory64 (flags 4) or memory32, min 0; a shared
-            // memory (flags | 3) needs a maximum, which an import matches when the
-            // memory's is not larger: 65536 pages (4 GiB) for memory32, 262144
-            // (16 GiB, the kernel's --max-memory) for memory64.
-            // With cap_table also env.table: funcref, min 0, table64 unless the
-            // kernel was lowered (memory64 and table64 lowering go together).
-            const table_len = 14; // the entry below
-            const mem_len: u8 = if (e.shared) 0x12 else 0x0f;
-            e.ops(&.{ 0x02, mem_len + (if (e.table) @as(u8, table_len) else 0), if (e.table) 0x02 else 0x01 });
-            e.ops(&.{ 0x03, 'e', 'n', 'v', 0x06, 'm', 'e', 'm', 'o', 'r', 'y', 0x02 });
-            if (e.shared)
-                e.ops(&.{ if (e.mem32) 0x03 else 0x07, 0x00, 0x80, 0x80, if (e.mem32) 0x04 else 0x10 })
-            else
-                e.ops(&.{ if (e.mem32) 0x00 else 0x04, 0x00 });
-            if (e.table) {
-                e.ops(&.{ 0x03, 'e', 'n', 'v', 0x05, 't', 'a', 'b', 'l', 'e', 0x01, 0x70 });
-                e.ops(&.{ if (e.mem32) 0x00 else 0x04, 0x00 });
-            }
+            e.emitImports();
             // functions: f (type 0), then the helpers (type 1)
             e.ops(&.{ 0x03, @intCast(1 + nfn), @intCast(nfn), 0x00 });
             for (1..nfn) |_| e.op(0x01);
@@ -3744,19 +3992,7 @@ pub fn Jit(comptime I: type) type {
             e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
             // type 0: (i64 i64 i64 i64) -> i64: f, the clusters, env.table's kwemu functions
             e.ops(&.{ 0x01, 0x09, 0x01, 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
-            // imports: as emitModule
-            const table_len = 14;
-            const mem_len: u8 = if (e.shared) 0x12 else 0x0f;
-            e.ops(&.{ 0x02, mem_len + (if (e.table) @as(u8, table_len) else 0), if (e.table) 0x02 else 0x01 });
-            e.ops(&.{ 0x03, 'e', 'n', 'v', 0x06, 'm', 'e', 'm', 'o', 'r', 'y', 0x02 });
-            if (e.shared)
-                e.ops(&.{ if (e.mem32) 0x03 else 0x07, 0x00, 0x80, 0x80, if (e.mem32) 0x04 else 0x10 })
-            else
-                e.ops(&.{ if (e.mem32) 0x00 else 0x04, 0x00 });
-            if (e.table) {
-                e.ops(&.{ 0x03, 'e', 'n', 'v', 0x05, 't', 'a', 'b', 'l', 'e', 0x01, 0x70 });
-                e.ops(&.{ if (e.mem32) 0x00 else 0x04, 0x00 });
-            }
+            e.emitImports();
             // functions: f and the clusters, all type 0
             e.op(0x03);
             const fsec = e.reserve();

@@ -6,8 +6,10 @@
 mod bg_aot;
 mod caps;
 mod engine;
+mod hw_mmu;
 mod jit_host;
 mod runner;
+mod super_aot;
 
 use bg_aot::BgQos;
 use caps::{ProbedCaps, cap_names};
@@ -44,6 +46,8 @@ enum Commands {
     Probe(ProbeArgs),
     /// Precompile a .wasm module to a .cwasm AOT artifact
     Precompile(PrecompileArgs),
+    /// Link a directory of relocatable JIT .wasm modules into 1 unified Super-Module (.wasm + .cwasm + manifest)
+    SuperLink(SuperLinkArgs),
 }
 
 #[derive(Args, Debug)]
@@ -169,8 +173,16 @@ struct CommonJitArgs {
     mem32: bool,
 
     /// Force 64-bit memory64/table64 (overrides any mem32 default)
-    #[arg(long)]
+    #[arg(long, alias = "mem64")]
     no_mem32: bool,
+
+    /// Enable safe hardware MMU (`CAP_HW_MMU`, 4 GiB `env.guest_va` aperture; default ON for `run` with `mem32`)
+    #[arg(long)]
+    hw_mmu: bool,
+
+    /// Disable safe hardware MMU (force software D-TLB fallback)
+    #[arg(long)]
+    no_hw_mmu: bool,
 
     /// Explicit path to wasm-opt binary (for --mem32)
     #[arg(long)]
@@ -251,6 +263,26 @@ struct CommonJitArgs {
     /// Dump every JIT-emitted .wasm module into this directory as NNNN.wasm
     #[arg(long)]
     dump_jit: Option<PathBuf>,
+
+    /// Enable Super-Module AOT linking, caching, and single-instance loading (compatible with --hw-mmu and --no-hw-mmu)
+    #[arg(long)]
+    super_aot: bool,
+
+    /// Load a pre-linked Super-Module directory (`super.cwasm` + `super.manifest.json` from `super-link`)
+    #[arg(long)]
+    super_aot_dir: Option<PathBuf>,
+
+    /// Disable Tarjan SCC + Pettis-Hansen PGO layout when building a Super-Module
+    #[arg(long)]
+    super_aot_no_pgo: bool,
+
+    /// Disable direct `return_call` rewiring when building a Super-Module
+    #[arg(long)]
+    super_aot_no_direct: bool,
+
+    /// Maximum direct `return_call` guards per `chainOut` site in a Super-Module
+    #[arg(long, default_value_t = 4)]
+    super_aot_max_targets: usize,
 
     /// Emit a single JSON object to stdout (suppresses guest output on stdout)
     #[arg(long)]
@@ -335,6 +367,65 @@ struct PrecompileArgs {
     out: PathBuf,
 }
 
+#[derive(Args, Debug)]
+struct SuperLinkArgs {
+    /// Directory containing dumped relocatable JIT `.wasm` modules
+    #[arg(long)]
+    in_dir: PathBuf,
+
+    /// Output directory for `super.wasm`, `super.cwasm`, and `super.manifest.json`
+    #[arg(long)]
+    out_dir: PathBuf,
+
+    /// Base filename prefix for output artifacts (default: `super`)
+    #[arg(long, default_value = "super")]
+    name: String,
+
+    /// Compiler backend for `.cwasm` precompilation
+    #[arg(long, value_enum, default_value_t = CompilerKind::Cranelift)]
+    backend: CompilerKind,
+
+    /// Cranelift optimization level
+    #[arg(long, value_enum, default_value_t = OptLevelArg::Speed)]
+    opt_level: OptLevelArg,
+
+    /// Cranelift register allocator algorithm
+    #[arg(long, value_enum, default_value_t = RegallocArg::Backtracking)]
+    regalloc: RegallocArg,
+
+    /// Cranelift Wasm function inlining mode
+    #[arg(long, value_enum, default_value_t = InliningArg::No)]
+    inlining: InliningArg,
+
+    /// Disable Cranelift branch hinting during precompilation
+    #[arg(long)]
+    no_branch_hint: bool,
+
+    /// Disable Tarjan SCC + Pettis-Hansen PGO module ordering
+    #[arg(long)]
+    no_pgo: bool,
+
+    /// Disable direct `return_call` rewiring
+    #[arg(long)]
+    no_direct_calls: bool,
+
+    /// Maximum direct `return_call` guards per `chainOut` site
+    #[arg(long, default_value_t = 4)]
+    max_direct_targets: usize,
+
+    /// Recorded capability mask stored in the manifest (0 = wildcard for `--super-aot-dir`)
+    #[arg(long, default_value_t = 0)]
+    caps: u32,
+
+    /// Skip `.cwasm` compilation (emit only `.wasm` + `.manifest.json`)
+    #[arg(long)]
+    wasm_only: bool,
+
+    /// Emit JSON summary report to stdout
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Serialize)]
 struct ProbeReport {
     tool: &'static str,
@@ -347,6 +438,7 @@ struct ProbeReport {
     opt_level: String,
     engine_fingerprint: String,
     default_mem32: bool,
+    hw_mmu_granularity: u32,
     default_caps: u32,
     default_cap_names: Vec<&'static str>,
     probes: ProbedCaps,
@@ -417,6 +509,7 @@ fn common_to_run_options(
     // - `v2` (Cranelift/AOT): per-member functions slash regalloc2 compile time (-26% to -60%) & boost E2E MIPS.
     // For `unit` tests, keep mem64 + v1 defaults unless explicitly requested so strict unit assertions stay intact.
     let default_mem32 = !is_unit;
+    let default_hw_mmu = !is_unit;
     let default_chain = !is_unit;
     let default_v2 = !is_unit && is_cranelift && c.aot_profile == AotProfileArg::Full;
     let default_bg_threads = std::thread::available_parallelism()
@@ -456,6 +549,7 @@ fn common_to_run_options(
         adaptive_cost: c.adaptive_cost,
         wasm_path,
         mem32: (c.mem32 || default_mem32) && !c.no_mem32,
+        hw_mmu: (c.hw_mmu || default_hw_mmu) && !c.no_hw_mmu,
         wasm_opt: c.wasm_opt.clone(),
         aot_cache: c.aot_cache.clone(),
         jit_mode: c.jit_mode,
@@ -476,6 +570,11 @@ fn common_to_run_options(
         no_branch_hint: c.no_branch_hint,
         branch_hint: c.branch_hint,
         dump_jit: c.dump_jit.clone(),
+        super_aot: c.super_aot,
+        super_aot_dir: c.super_aot_dir.clone(),
+        super_aot_pgo: !c.super_aot_no_pgo,
+        super_aot_direct_calls: !c.super_aot_no_direct,
+        super_aot_max_targets: c.super_aot_max_targets,
         quiet_guest: c.quiet_guest || c.json,
         strict,
     }
@@ -486,6 +585,7 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Probe(args) => cmd_probe(args),
         Commands::Precompile(args) => cmd_precompile(args),
+        Commands::SuperLink(args) => cmd_super_link(args),
         Commands::Run(args) => cmd_run(args),
         Commands::Unit(args) => cmd_unit(args),
     }
@@ -515,8 +615,16 @@ fn cmd_probe(args: ProbeArgs) -> Result<()> {
     let fp = engine_fingerprint(&engine, compiler, tuning, None);
     let is_winch = compiler == CompilerKind::Winch;
     let probes = ProbedCaps::probe(&engine, is_winch);
+    let hw_mmu_granularity = hw_mmu::HwMmuController::new()
+        .map(|c| c.granularity())
+        .unwrap_or(0);
     let default_mem32 = !probes.memory64.supported || !probes.table64.supported;
-    let default_caps = probes.base_caps(default_mem32, is_winch, args.backend == BackendKind::Aot);
+    let default_caps = probes.base_caps(
+        default_mem32,
+        is_winch,
+        args.backend == BackendKind::Aot,
+        hw_mmu_granularity > 0,
+    );
     let report = ProbeReport {
         tool: "kwemu-wasmtime",
         tool_version: env!("CARGO_PKG_VERSION"),
@@ -528,6 +636,7 @@ fn cmd_probe(args: ProbeArgs) -> Result<()> {
         opt_level: args.opt_level.as_str().to_string(),
         engine_fingerprint: fp,
         default_mem32,
+        hw_mmu_granularity,
         default_caps,
         default_cap_names: cap_names(default_caps),
         probes,
@@ -562,6 +671,8 @@ fn cmd_probe(args: ProbeArgs) -> Result<()> {
         };
         fmt_probe("memory64", &report.probes.memory64);
         fmt_probe("table64", &report.probes.table64);
+        fmt_probe("multi_memory", &report.probes.multi_memory);
+        println!("  {:<22}: {} bytes", "hw_mmu_granularity", report.hw_mmu_granularity);
         fmt_probe("simd (v128)", &report.probes.simd);
         fmt_probe("fma (relaxed_madd)", &report.probes.fma);
         fmt_probe("sdot (relaxed_dot)", &report.probes.sdot);
@@ -613,6 +724,138 @@ fn cmd_precompile(args: PrecompileArgs) -> Result<()> {
         args.backend.as_str(),
         args.opt_level.as_str()
     );
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct SuperLinkReport {
+    in_dir: String,
+    out_dir: String,
+    super_wasm: String,
+    super_cwasm: Option<String>,
+    manifest: String,
+    engine_fingerprint: String,
+    compile_ms: f64,
+    cwasm_bytes: usize,
+    stats: super_aot::SuperLinkStats,
+}
+
+fn cmd_super_link(args: SuperLinkArgs) -> Result<()> {
+    let inputs = super_aot::load_wasm_dir(&args.in_dir)?;
+    if inputs.is_empty() {
+        bail!("no .wasm modules found in {}", args.in_dir.display());
+    }
+
+    let link_opts = super_aot::SuperLinkOptions {
+        max_direct_targets: args.max_direct_targets,
+        pgo_layout: !args.no_pgo,
+        direct_calls: !args.no_direct_calls,
+    };
+    let linked = super_aot::link_super_module(&inputs, &link_opts)?;
+
+    std::fs::create_dir_all(&args.out_dir)?;
+    let wasm_path = args.out_dir.join(format!("{}.wasm", args.name));
+    let cwasm_path = args.out_dir.join(format!("{}.cwasm", args.name));
+    let manifest_path = args.out_dir.join(format!("{}.manifest.json", args.name));
+
+    atomic_write(&wasm_path, &linked.super_wasm)?;
+
+    let tuning = EngineTuning {
+        opt_level: args.opt_level,
+        regalloc: args.regalloc,
+        inlining: args.inlining,
+        enable_branch_hinting: args.backend == CompilerKind::Cranelift && !args.no_branch_hint,
+        unwind_info: false,
+        address_map: true,
+        table_lazy_init: false,
+        guard_before_memory: true,
+        memory_init_cow: true,
+        alias_analysis: true,
+        licm: true,
+        func_align_log2: 0,
+        spectre_mitigations: false,
+        pauth: true,
+        parallel_compilation: true,
+        pooling: false,
+    };
+    let engine = build_engine(args.backend, tuning)?;
+    let fp = engine_fingerprint(&engine, args.backend, tuning, None);
+
+    let (compile_ms, cwasm_bytes, cwasm_str) = if args.wasm_only {
+        (0.0, 0usize, None)
+    } else {
+        let t_comp = Instant::now();
+        let cwasm = engine
+            .precompile_module(&linked.super_wasm)
+            .context("precompile_module failed for linked super-module")?;
+        let ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+        let len = cwasm.len();
+        atomic_write(&cwasm_path, &cwasm)?;
+        (ms, len, Some(cwasm_path.to_string_lossy().to_string()))
+    };
+
+    let manifest = super_aot::SuperAotManifest {
+        version: super_aot::SUPER_MANIFEST_VERSION,
+        caps: args.caps,
+        is_mem32: linked.is_mem32,
+        has_guest_va: linked.has_guest_va,
+        has_table: linked.has_table,
+        engine_fingerprint: fp.clone(),
+        hashes: linked.ordered_hashes,
+        stats: linked.stats.clone(),
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    atomic_write(&manifest_path, &manifest_bytes)?;
+
+    let report = SuperLinkReport {
+        in_dir: args.in_dir.to_string_lossy().to_string(),
+        out_dir: args.out_dir.to_string_lossy().to_string(),
+        super_wasm: wasm_path.to_string_lossy().to_string(),
+        super_cwasm: cwasm_str,
+        manifest: manifest_path.to_string_lossy().to_string(),
+        engine_fingerprint: fp,
+        compile_ms,
+        cwasm_bytes,
+        stats: linked.stats,
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let s = &report.stats;
+        eprintln!(
+            "super-link: {} -> {} merged mods ({} funcs, types {}->{}, hints {}->{}, sccs={} [{} cyclic], edges={}, rewritten={}, guards={})",
+            s.input_modules,
+            s.merged_modules,
+            s.total_functions,
+            s.types_raw,
+            s.types_dedup,
+            s.branch_hints_in,
+            s.branch_hints_out,
+            s.scc_count,
+            s.multi_node_sccs,
+            s.resolved_edges,
+            s.rewritten_chain_sites,
+            s.direct_call_guards,
+        );
+        eprintln!(
+            "  layout: mean_span {:.0}->{:.0} B, <=64KiB {:.1}%->{:.1}%, adj {}->{}",
+            s.naive_mean_span_bytes,
+            s.pgo_mean_span_bytes,
+            s.naive_within_64k_pct,
+            s.pgo_within_64k_pct,
+            s.naive_adjacent_edges,
+            s.pgo_adjacent_edges,
+        );
+        eprintln!(
+            "  artifacts: raw {:.1} KiB -> super.wasm {:.1} KiB (link {:.1} ms) -> super.cwasm {:.1} KiB (compile {:.1} ms)",
+            s.raw_wasm_bytes as f64 / 1024.0,
+            s.super_wasm_bytes as f64 / 1024.0,
+            s.link_ms,
+            report.cwasm_bytes as f64 / 1024.0,
+            report.compile_ms,
+        );
+    }
     Ok(())
 }
 

@@ -5,9 +5,11 @@
 //! a64/run.zig, on top of the MMU in emu/kwemu.zig.
 
 const a64 = @import("a64/run.zig");
+const kwemu = @import("emu/kwemu.zig");
 
 comptime {
     a64.exportAbi();
+    kwemu.exportHwMmu();
 }
 
 /// Safety checks are compiled out in release builds; anything that still

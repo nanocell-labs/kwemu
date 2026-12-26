@@ -5,22 +5,28 @@
 
 use crate::bg_aot::{AotPrefetcher, BgAotPool, BgQos};
 use crate::caps::{
-    CAP_CHAIN, CAP_EAGER, CAP_FAST_JIT, CAP_FMA, CAP_NO_BRANCH_HINT, CAP_RELOCATABLE, CAP_SDOT,
-    CAP_SIMD, CAP_TAIL, CAP_V2, CAP_WIDE_MUL, ProbedCaps,
+    CAP_CHAIN, CAP_EAGER, CAP_FAST_JIT, CAP_FMA, CAP_HW_MMU, CAP_NO_BRANCH_HINT, CAP_RELOCATABLE,
+    CAP_SDOT, CAP_SIMD, CAP_TAIL, CAP_V2, CAP_WIDE_MUL, ProbedCaps,
 };
 use crate::engine::{
     AotProfileArg, BackendKind, CompilerKind, EngineTuning, InliningArg, OptLevelArg, RegallocArg,
-    atomic_write, build_engine, effective_compiler, engine_fingerprint, file_stat_key,
-    find_wasm_opt, lower_to_mem32,
+    atomic_write, build_engine, build_engine_with_memory_creator, effective_compiler,
+    engine_fingerprint, file_stat_key, find_wasm_opt, lower_to_mem32,
 };
+use crate::hw_mmu::{APERTURE_PAGES, HwMmuController, HwMmuMemoryCreator};
 use crate::jit_host::{HostState, JitConfig, JitStats, TimingStats, register_host_imports};
+use crate::super_aot::{
+    SUPER_MANIFEST_VERSION, SuperAotManifest, SuperLinkOptions, SuperModuleRuntime,
+    link_super_module,
+};
 use clap::ValueEnum;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 use wasmtime::error::Context;
-use wasmtime::{Engine, Linker, Module, Result, Store, bail};
+use wasmtime::{Engine, Linker, Memory, MemoryType, Module, Result, Store, bail};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum JitModePreset {
@@ -66,6 +72,7 @@ pub struct RunOptions {
     pub adaptive_cost: bool,
     pub wasm_path: PathBuf,
     pub mem32: bool,
+    pub hw_mmu: bool,
     pub wasm_opt: Option<PathBuf>,
     pub aot_cache: Option<PathBuf>,
     pub jit_mode: Option<JitModePreset>,
@@ -86,6 +93,11 @@ pub struct RunOptions {
     pub no_branch_hint: bool,
     pub branch_hint: bool,
     pub dump_jit: Option<PathBuf>,
+    pub super_aot: bool,
+    pub super_aot_dir: Option<PathBuf>,
+    pub super_aot_pgo: bool,
+    pub super_aot_direct_calls: bool,
+    pub super_aot_max_targets: usize,
     pub quiet_guest: bool,
     pub strict: bool,
 }
@@ -95,6 +107,7 @@ pub struct RunReport {
     pub backend: String,
     pub opt_level: String,
     pub mem32: bool,
+    pub hw_mmu: bool,
     pub caps: u32,
     pub guest: String,
     pub exit_status: i32,
@@ -122,7 +135,12 @@ pub struct UnitReport {
 }
 
 /// Resolve final `kw_host_jit_caps` bitmask from probed features + CLI flags.
-pub fn compute_caps(opts: &RunOptions, probed: &ProbedCaps, actual_mem32: bool) -> u32 {
+pub fn compute_caps(
+    opts: &RunOptions,
+    probed: &ProbedCaps,
+    actual_mem32: bool,
+    hw_mmu_ready: bool,
+) -> u32 {
     if opts.jit_off || opts.jit_mode == Some(JitModePreset::Off) {
         return 0;
     }
@@ -133,9 +151,17 @@ pub fn compute_caps(opts: &RunOptions, probed: &ProbedCaps, actual_mem32: bool) 
         || opts.backend == BackendKind::Aot
         || opts.aot_cache.is_some()
         || opts.winch_to_aot.is_some()
+        || opts.super_aot
+        || opts.super_aot_dir.is_some()
         || opts.jit_mode == Some(JitModePreset::Relocatable);
+    let enable_hw_mmu = actual_mem32 && opts.hw_mmu && hw_mmu_ready && !opts.pooling;
 
-    let mut caps = probed.base_caps(actual_mem32, is_winch || winch_compat, reloc);
+    let mut caps = probed.base_caps(
+        actual_mem32,
+        is_winch || winch_compat,
+        reloc,
+        enable_hw_mmu,
+    );
     if winch_compat {
         // Match the exact capability mask Winch emits on aarch64 so `--backend aot
         // --aot-profile winch-compat` achieves 100% cache hits on `.cwasm` files
@@ -315,7 +341,25 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
         parallel_compilation: true,
         pooling: opts.pooling,
     };
-    let engine = build_engine(compiler, tuning)?;
+    let hw_ctrl = if opts.hw_mmu
+        && !opts.pooling
+        && !opts.jit_off
+        && opts.jit_mode != Some(JitModePreset::Off)
+    {
+        HwMmuController::new()
+            .ok()
+            .filter(|c| c.granularity() > 0)
+            .map(Arc::new)
+    } else {
+        None
+    };
+    let mem_creator = hw_ctrl.as_ref().map(|ctrl| {
+        Arc::new(HwMmuMemoryCreator::new(
+            Arc::clone(ctrl),
+            opts.guard_before_memory,
+        )) as Arc<dyn wasmtime::MemoryCreator>
+    });
+    let engine = build_engine_with_memory_creator(compiler, tuning, mem_creator)?;
     let wopt_lvl = if opts.aot_wasm_opt {
         Some(opts.aot_wasm_opt_level.as_str())
     } else {
@@ -357,8 +401,8 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
         load_harness_module(&engine, &effective_opts, cache_subdir.as_deref())?;
 
     let has_unkernel = module.imports().any(|i| i.module() == "unkernel");
-    let caps = if has_unkernel {
-        compute_caps(&effective_opts, &probed, actual_mem32)
+    let mut caps = if has_unkernel {
+        compute_caps(&effective_opts, &probed, actual_mem32, hw_ctrl.is_some())
     } else {
         0
     };
@@ -366,7 +410,63 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     // Per-guest index filename `<dir>/guest-<elf_stat_key>-<caps>.idx` for
     // parallel warm-AOT prefetching (works in both per-guest and shared caches!).
     let guest_key = file_stat_key(guest_elf).ok();
-    let idx_filename = guest_key.map(|k| format!("guest-{k}-{caps}.idx"));
+    let idx_filename = guest_key.as_ref().map(|k| format!("guest-{k}-{caps}.idx"));
+
+    // Resolve optional Super-Module AOT paths (`--super-aot` / `--super-aot-dir`).
+    let want_super_aot = effective_opts.super_aot || effective_opts.super_aot_dir.is_some();
+    let super_load_paths: Option<(PathBuf, PathBuf, bool)> = if let Some(ref explicit_dir) =
+        effective_opts.super_aot_dir
+    {
+        let cwasm = explicit_dir.join("super.cwasm");
+        let manifest = explicit_dir.join("super.manifest.json");
+        if cwasm.exists() && manifest.exists() {
+            Some((cwasm, manifest, true))
+        } else {
+            None
+        }
+    } else if effective_opts.super_aot && effective_opts.winch_to_aot.is_none() {
+        let base_dir = cache_subdir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("kwemu-super-aot-cache").join(&fp));
+        let key = guest_key.as_deref().unwrap_or("guest");
+        let cwasm = base_dir.join(format!("super-{key}-{caps}.cwasm"));
+        let manifest = base_dir.join(format!("super-{key}-{caps}.json"));
+        if cwasm.exists() && manifest.exists() {
+            Some((cwasm, manifest, false))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Validate Super-Module manifest upfront before spawning per-module prefetcher.
+    let validated_super: Option<(PathBuf, SuperAotManifest)> =
+        super_load_paths.and_then(|(cwasm_path, manifest_path, is_explicit)| {
+            let text = std::fs::read_to_string(&manifest_path).ok()?;
+            let manifest: SuperAotManifest = serde_json::from_str(&text).ok()?;
+            if manifest.version != SUPER_MANIFEST_VERSION {
+                return None;
+            }
+            if manifest.engine_fingerprint != fp {
+                return None;
+            }
+            if !is_explicit && manifest.caps != caps {
+                return None;
+            }
+            if manifest.is_mem32 != actual_mem32 {
+                return None;
+            }
+            let want_hw = (caps & CAP_HW_MMU) != 0 && hw_ctrl.is_some();
+            if manifest.has_guest_va && !want_hw {
+                return None;
+            }
+            Some((cwasm_path, manifest))
+        });
+
+    let need_super_build = want_super_aot
+        && validated_super.is_none()
+        && effective_opts.super_aot_dir.is_none();
 
     // Set up optional background AOT precompiler / super-optimizer pool.
     let (winch_to_aot_subdir, bg_pool, guest_idx_path, prefetcher) =
@@ -433,7 +533,11 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
             (Some(dir), Some(pool), idx_path, None)
         } else if let Some(ref cdir) = cache_subdir {
             let idx_path = idx_filename.as_ref().map(|n| cdir.join(n));
-            let pf = if effective_opts.prefetch_cache && effective_opts.mmap_cache {
+            // Skip spawning per-module prefetcher when a Super-Module `.cwasm` will load cleanly!
+            let pf = if validated_super.is_none()
+                && effective_opts.prefetch_cache
+                && effective_opts.mmap_cache
+            {
                 idx_path
                     .as_deref()
                     .and_then(|p| AotPrefetcher::spawn(engine.clone(), cdir.clone(), p))
@@ -466,6 +570,20 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
             (None, None, None, None)
         };
 
+    let super_build_dir = if need_super_build {
+        if let Some(ref dir) = winch_to_aot_subdir {
+            Some(dir.clone())
+        } else if let Some(ref dir) = cache_subdir {
+            Some(dir.clone())
+        } else {
+            let d = std::env::temp_dir().join("kwemu-super-aot-cache").join(&fp);
+            let _ = std::fs::create_dir_all(&d);
+            Some(d)
+        }
+    } else {
+        None
+    };
+
     let jit_cfg = JitConfig {
         caps,
         strict: effective_opts.strict,
@@ -477,6 +595,7 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
         mmap_cache: effective_opts.mmap_cache,
         adaptive_cost: effective_opts.adaptive_cost,
         dump_jit_dir: effective_opts.dump_jit.clone(),
+        super_aot_collect: need_super_build,
     };
 
     let mut store = Store::new(
@@ -489,10 +608,18 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     let mut linker = Linker::new(&engine);
     register_host_imports(&mut linker, has_unkernel)?;
 
+    let want_hw_mmu = (caps & CAP_HW_MMU) != 0 && hw_ctrl.is_some();
+    if want_hw_mmu {
+        if let Some(ref ctrl) = hw_ctrl {
+            ctrl.arm_mem0();
+        }
+    }
     let t_inst = Instant::now();
-    let instance = linker
-        .instantiate(&mut store, &module)
-        .context("failed to instantiate harness module")?;
+    let inst_res = linker.instantiate(&mut store, &module);
+    if let Some(ref ctrl) = hw_ctrl {
+        ctrl.disarm();
+    }
+    let instance = inst_res.context("failed to instantiate harness module")?;
     store.data_mut().timing.harness_instantiate_ns = t_inst.elapsed().as_nanos() as u64;
 
     let memory = instance
@@ -501,6 +628,63 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     let table = instance.get_table(&mut store, "__indirect_function_table");
     store.data_mut().memory = Some(memory);
     store.data_mut().table = table;
+
+    if want_hw_mmu {
+        if let Some(ref ctrl) = hw_ctrl {
+            ctrl.arm_mem1();
+            let mem1_res = MemoryType::new(APERTURE_PAGES, Some(APERTURE_PAGES))
+                .and_then(|ty| Memory::new(&mut store, ty));
+            ctrl.disarm();
+            match mem1_res {
+                Ok(mem1) if ctrl.is_ready() => {
+                    let st = store.data_mut();
+                    st.guest_va = Some(mem1);
+                    st.hw_mmu = Some(Arc::clone(ctrl));
+                }
+                _ => {
+                    // Graceful fallback to software D-TLB if 4 GiB aperture allocation fails.
+                    caps &= !CAP_HW_MMU;
+                    store.data_mut().jit_cfg.caps = caps;
+                }
+            }
+        }
+    }
+
+    // Warm Super-Module AOT path: deserialize ONCE (`mmap`) and instantiate ONCE against
+    // the harness's `memory`, optional `guest_va` (mem 1), and `table`.
+    if let Some((super_cwasm_path, manifest)) = validated_super {
+        let guest_va = store.data().guest_va;
+        if !manifest.has_guest_va || guest_va.is_some() {
+            let t_load = Instant::now();
+            let cwasm_len = std::fs::metadata(&super_cwasm_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let loaded_mod = if effective_opts.mmap_cache {
+                // SAFETY: Engine-fingerprinted Super-Module `.cwasm` written atomically by this host.
+                unsafe { Module::deserialize_file(&engine, &super_cwasm_path) }.ok()
+            } else {
+                std::fs::read(&super_cwasm_path)
+                    .ok()
+                    .and_then(|b| unsafe { Module::deserialize(&engine, &b) }.ok())
+            };
+            let load_ns = t_load.elapsed().as_nanos() as u64;
+            if let Some(super_mod) = loaded_mod {
+                let t_inst = Instant::now();
+                if let Ok(rt) = SuperModuleRuntime::instantiate(
+                    &mut store, &super_mod, &manifest, memory, guest_va, table,
+                ) {
+                    let inst_ns = t_inst.elapsed().as_nanos() as u64;
+                    let st = store.data_mut();
+                    st.timing.super_aot_load_ns = load_ns;
+                    st.timing.super_aot_instantiate_ns = inst_ns;
+                    st.jit_stats.super_aot_loaded = true;
+                    st.jit_stats.super_aot_members = manifest.hashes.len() as u64;
+                    st.jit_stats.super_aot_cwasm_bytes = cwasm_len;
+                    st.super_rt = Some(rt);
+                }
+            }
+        }
+    }
 
     // Load guest ELF and NUL-separated argv into `kwh_buf`.
     let elf_bytes = std::fs::read(guest_elf)
@@ -543,6 +727,82 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     state.drain_bg_pool();
     state.jit_stats.installed_end = state.saved_slots.len() as u64;
 
+    // Cold `--super-aot` build: link all unique collected micro-modules into 1 unified
+    // Super-Module `.wasm`, compile ONCE across cores (`parallel_compilation: true`),
+    // and atomically persist `super-<guest>-<caps>.{cwasm,json}` for future warm runs.
+    if let Some(build_dir) = super_build_dir {
+        if !state.super_collected.is_empty() {
+            let t_build = Instant::now();
+            let link_opts = SuperLinkOptions {
+                max_direct_targets: effective_opts.super_aot_max_targets,
+                pgo_layout: effective_opts.super_aot_pgo,
+                direct_calls: effective_opts.super_aot_direct_calls,
+            };
+            if let Ok(linked) = link_super_module(&state.super_collected, &link_opts) {
+                let (compile_eng, target_fp) = if effective_opts.winch_to_aot.is_some() {
+                    let cl_tuning = EngineTuning {
+                        opt_level: effective_opts.opt_level,
+                        regalloc: effective_opts.regalloc,
+                        inlining: effective_opts.inlining,
+                        enable_branch_hinting: !effective_opts.no_branch_hint,
+                        unwind_info: effective_opts.unwind_info,
+                        address_map: effective_opts.address_map,
+                        table_lazy_init: effective_opts.table_lazy_init,
+                        guard_before_memory: effective_opts.guard_before_memory,
+                        memory_init_cow: effective_opts.memory_init_cow,
+                        alias_analysis: effective_opts.alias_analysis,
+                        licm: effective_opts.licm,
+                        func_align_log2: effective_opts.func_align_log2,
+                        spectre_mitigations: effective_opts.spectre_mitigations,
+                        pauth: effective_opts.pauth,
+                        parallel_compilation: true,
+                        pooling: false,
+                    };
+                    match build_engine(CompilerKind::Cranelift, cl_tuning) {
+                        Ok(eng) => {
+                            let cfp = engine_fingerprint(
+                                &eng,
+                                CompilerKind::Cranelift,
+                                cl_tuning,
+                                wopt_lvl,
+                            );
+                            (eng, cfp)
+                        }
+                        Err(_) => (engine.clone(), fp.clone()),
+                    }
+                } else {
+                    (engine.clone(), fp.clone())
+                };
+
+                if let Ok(cwasm) = compile_eng.precompile_module(&linked.super_wasm) {
+                    let key = guest_key.as_deref().unwrap_or("guest");
+                    let cwasm_path = build_dir.join(format!("super-{key}-{caps}.cwasm"));
+                    let manifest_path = build_dir.join(format!("super-{key}-{caps}.json"));
+                    let manifest = SuperAotManifest {
+                        version: SUPER_MANIFEST_VERSION,
+                        caps,
+                        is_mem32: linked.is_mem32,
+                        has_guest_va: linked.has_guest_va,
+                        has_table: linked.has_table,
+                        engine_fingerprint: target_fp,
+                        hashes: linked.ordered_hashes,
+                        stats: linked.stats,
+                    };
+                    if let Ok(manifest_json) = serde_json::to_vec_pretty(&manifest) {
+                        if atomic_write(&cwasm_path, &cwasm).is_ok()
+                            && atomic_write(&manifest_path, &manifest_json).is_ok()
+                        {
+                            state.jit_stats.super_aot_build_ms =
+                                t_build.elapsed().as_secs_f64() * 1000.0;
+                            state.jit_stats.super_aot_cwasm_bytes = cwasm.len() as u64;
+                            state.jit_stats.super_aot_members = manifest.hashes.len() as u64;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let stderr_str = String::from_utf8_lossy(&state.guest_stderr);
     let (instret, parsed_mips) = parse_kwemu_stats(&stderr_str);
     let mips = parsed_mips.unwrap_or_else(|| {
@@ -560,6 +820,7 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
         backend: opts.backend.as_str().to_string(),
         opt_level: opts.opt_level.as_str().to_string(),
         mem32: actual_mem32,
+        hw_mmu: (caps & CAP_HW_MMU) != 0,
         caps,
         guest: guest_str,
         exit_status,
@@ -594,7 +855,25 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
         parallel_compilation: true,
         pooling: opts.pooling,
     };
-    let engine = build_engine(compiler, tuning)?;
+    let hw_ctrl = if opts.hw_mmu
+        && !opts.pooling
+        && !opts.jit_off
+        && opts.jit_mode != Some(JitModePreset::Off)
+    {
+        HwMmuController::new()
+            .ok()
+            .filter(|c| c.granularity() > 0)
+            .map(Arc::new)
+    } else {
+        None
+    };
+    let mem_creator = hw_ctrl.as_ref().map(|ctrl| {
+        Arc::new(HwMmuMemoryCreator::new(
+            Arc::clone(ctrl),
+            opts.guard_before_memory,
+        )) as Arc<dyn wasmtime::MemoryCreator>
+    });
+    let engine = build_engine_with_memory_creator(compiler, tuning, mem_creator)?;
     let wopt_lvl = if opts.aot_wasm_opt {
         Some(opts.aot_wasm_opt_level.as_str())
     } else {
@@ -626,8 +905,8 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
         load_harness_module(&engine, &effective_opts, cache_subdir.as_deref())?;
 
     let has_unkernel = module.imports().any(|i| i.module() == "unkernel");
-    let caps = if has_unkernel {
-        compute_caps(&effective_opts, &probed, actual_mem32)
+    let mut caps = if has_unkernel {
+        compute_caps(&effective_opts, &probed, actual_mem32, hw_ctrl.is_some())
     } else {
         0
     };
@@ -649,6 +928,7 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
         mmap_cache: effective_opts.mmap_cache,
         adaptive_cost: effective_opts.adaptive_cost,
         dump_jit_dir: effective_opts.dump_jit.clone(),
+        super_aot_collect: false,
     };
 
     let mut store = Store::new(
@@ -661,10 +941,18 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
     let mut linker = Linker::new(&engine);
     register_host_imports(&mut linker, has_unkernel)?;
 
+    let want_hw_mmu = (caps & CAP_HW_MMU) != 0 && hw_ctrl.is_some();
+    if want_hw_mmu {
+        if let Some(ref ctrl) = hw_ctrl {
+            ctrl.arm_mem0();
+        }
+    }
     let t_inst = Instant::now();
-    let instance = linker
-        .instantiate(&mut store, &module)
-        .context("failed to instantiate unit-test module")?;
+    let inst_res = linker.instantiate(&mut store, &module);
+    if let Some(ref ctrl) = hw_ctrl {
+        ctrl.disarm();
+    }
+    let instance = inst_res.context("failed to instantiate unit-test module")?;
     store.data_mut().timing.harness_instantiate_ns = t_inst.elapsed().as_nanos() as u64;
 
     let memory = instance
@@ -684,6 +972,26 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
         st.table = table;
         st.compile_hook = compile_hook;
         st.compile_refuse = compile_refuse;
+    }
+
+    if want_hw_mmu {
+        if let Some(ref ctrl) = hw_ctrl {
+            ctrl.arm_mem1();
+            let mem1_res = MemoryType::new(APERTURE_PAGES, Some(APERTURE_PAGES))
+                .and_then(|ty| Memory::new(&mut store, ty));
+            ctrl.disarm();
+            match mem1_res {
+                Ok(mem1) if ctrl.is_ready() => {
+                    let st = store.data_mut();
+                    st.guest_va = Some(mem1);
+                    st.hw_mmu = Some(Arc::clone(ctrl));
+                }
+                _ => {
+                    caps &= !CAP_HW_MMU;
+                    store.data_mut().jit_cfg.caps = caps;
+                }
+            }
+        }
     }
 
     let run_tests = instance
