@@ -68,7 +68,7 @@ pub const IrDemand = struct {
     fallback: bool = false,
 };
 
-fn buildIr(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool, plan_known: bool, first_write_ir: *u16) bool {
+noinline fn buildIr(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool, plan_known: bool, first_write_ir: *u16) bool {
     const ir = &e.x.ir;
     ir.reset();
 
@@ -570,7 +570,7 @@ pub fn planRegion(e: *Emit, rg: *const jc.Region, cluster_filter: ?u8) IrDemand 
 
 /// Entry point called by `emit.zig` (`I.emitBody`) for every single-block
 /// module and every region member.
-pub fn emitBody(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool) void {
+pub noinline fn emitBody(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool) void {
     const start_pos = e.pos;
     const start_hints = e.nhints;
     const start_ok = e.ok;
@@ -613,7 +613,7 @@ pub fn emitBody(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, ful
     if (!full) e.handBack(ops.len, pc);
 }
 
-fn tryEmitIr(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool) bool {
+noinline fn tryEmitIr(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool) bool {
     const ir = &e.x.ir;
 
     var pcs: [66]u64 = undefined;
@@ -645,8 +645,9 @@ fn tryEmitIr(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: 
     const start_fill_exit = e.x.mem.fill_exit;
     const start_dw = e.x.dw_written;
 
-    // Lower optimized Flat IR to Wasm bytecode.
-    var lw = LowerState.init(e, ir, b, ops, &pcs, self_loop, first_write_ir);
+    // Lower optimized Flat IR to Wasm bytecode (single in-place LowerState to keep kernel stack tiny).
+    var lw: LowerState = undefined;
+    lw.initInPlace(e, ir, b, ops, &pcs, self_loop, first_write_ir);
     if (!lw.lowerAll()) {
         if (!used_plan_known) return false;
         // If `plan_known=true` (delayed non-faulting flushes) needed 1 more temp
@@ -662,8 +663,8 @@ fn tryEmitIr(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: 
         e.x.mem.fill_exit = start_fill_exit;
         e.x.dw_written = start_dw;
         if (!buildIr(e, b, ops, self_loop, full, false, &first_write_ir)) return false;
-        var lw2 = LowerState.init(e, ir, b, ops, &pcs, self_loop, first_write_ir);
-        if (!lw2.lowerAll()) return false;
+        lw.initInPlace(e, ir, b, ops, &pcs, self_loop, first_write_ir);
+        if (!lw.lowerAll()) return false;
     }
     if (!full) {
         e.handBack(ops.len, end_pc);
@@ -2295,27 +2296,32 @@ const LowerState = struct {
     pair_skip_hi: bool = false,
     failed: bool = false,
 
-    fn init(e: *Emit, ir: *IrBuf, b: *const Block, ops: []const Op, pcs: *const [66]u64, self_loop: bool, first_write_ir: u16) LowerState {
+    fn initInPlace(s: *LowerState, e: *Emit, ir: *IrBuf, b: *const Block, ops: []const Op, pcs: *const [66]u64, self_loop: bool, first_write_ir: u16) void {
         const cap64: u8 = cm.n_ir64;
         const cap32: u8 = cm.n_ir32;
         const n64: u8 = if (e.x.lm.active) @min(cap64, e.x.lm.n_ir64) else cap64;
         const n32: u8 = if (e.x.lm.active) @min(cap32, e.x.lm.n_ir32) else cap32;
-        var s: LowerState = .{
-            .e = e,
-            .ir = ir,
-            .b = b,
-            .ops = ops,
-            .pcs = pcs,
-            .self_loop = self_loop,
-            .first_write_ir = first_write_ir,
-            .alu_flags_val = no_val,
-            .packed_flags_val = no_val,
-            .free_locs = locals_mod.FreeLocals.init(n64, n32, 0, 0, 0),
-        };
+        s.e = e;
+        s.ir = ir;
+        s.b = b;
+        s.ops = ops;
+        s.pcs = pcs;
+        s.self_loop = self_loop;
+        s.first_write_ir = first_write_ir;
+        s.alu_flags_val = no_val;
+        s.packed_flags_val = no_val;
+        s.stack_len = 0;
+        s.consume_base = 0;
+        s.consume_pos = 0;
+        s.consume_end = 0;
+        s.free_locs = locals_mod.FreeLocals.init(n64, n32, 0, 0, 0);
+        s.pair_base_loc = cm.l_mem;
+        s.pair_off = 0;
+        s.pair_skip_hi = false;
+        s.failed = false;
         for (0..ir.len) |i| {
             s.rem_uses[i] = ir.uses[i];
         }
-        return s;
     }
 
     inline fn isNextConsume(self: *const LowerState, v: Val) bool {

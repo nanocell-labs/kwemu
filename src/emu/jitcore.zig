@@ -3755,7 +3755,7 @@ pub fn Jit(comptime I: type) type {
             /// modules (`cap_relocatable`), right after `roSection()` so code-section and
             /// `metadata.code.branch_hint` offsets stay 100% untouched. Never overflows
             /// `e.buf` or causes a compile failure.
-            fn fnSection(e: *Emit, b: *const Block, rg: ?*const Region, single_u: usize) void {
+            noinline fn fnSection(e: *Emit, b: *const Block, rg: ?*const Region, single_u: usize) void {
                 if (!e.relocatable) return;
                 const c_cpu = e.cpu();
                 const tr = c_cpu.priv.jit.fnTracker();
@@ -3803,8 +3803,16 @@ pub fn Jit(comptime I: type) type {
                 }
 
                 // Pass 2: collect outgoing control-flow edges and total covered instructions.
+                // Overlay `exits` onto `e.x.ir` (dead after code emission) to keep kernel stack small.
                 var total_insns: u32 = 0;
-                var exits: [128]fn_tag.ExitEdge = undefined;
+                const use_ir_for_exits = comptime @hasField(@TypeOf(e.x), "ir") and
+                    @sizeOf([128]fn_tag.ExitEdge) <= @sizeOf(@FieldType(@TypeOf(e.x), "ir")) and
+                    @alignOf([128]fn_tag.ExitEdge) <= @alignOf(@FieldType(@TypeOf(e.x), "ir"));
+                var exits_fallback: if (use_ir_for_exits) void else [128]fn_tag.ExitEdge = undefined;
+                const exits: *[128]fn_tag.ExitEdge = if (use_ir_for_exits) blk_ex: {
+                    if (comptime @hasField(@TypeOf(e.x), "ir_cached")) e.x.ir_cached = false;
+                    break :blk_ex @ptrCast(@alignCast(&e.x.ir));
+                } else &exits_fallback;
                 var n_exits: usize = 0;
                 const pushExit = struct {
                     fn add(buf: *[128]fn_tag.ExitEdge, n: *usize, edge: fn_tag.ExitEdge) void {
@@ -3834,10 +3842,10 @@ pub fn Jit(comptime I: type) type {
                         if (comptime @hasField(H, "bl")) {
                             if (o.h == .bl) {
                                 const ts = I.targets(o, blk);
-                                if (ts[0]) |callee| pushExit(&exits, &n_exits, .{ .target_pc = callee, .kind = .call });
+                                if (ts[0]) |callee| pushExit(exits, &n_exits, .{ .target_pc = callee, .kind = .call });
                                 if (ts[1]) |ret_pc| {
                                     if (!sliceHasPc(mslice, ret_pc)) {
-                                        pushExit(&exits, &n_exits, .{ .target_pc = ret_pc, .kind = .call_return });
+                                        pushExit(exits, &n_exits, .{ .target_pc = ret_pc, .kind = .call_return });
                                     }
                                 }
                                 pc = I.nextPc(o, pc);
@@ -3846,11 +3854,11 @@ pub fn Jit(comptime I: type) type {
                         }
                         if (comptime @hasField(H, "bl_f")) {
                             if (o.h == .bl_f) {
-                                if (o.imm != 0) pushExit(&exits, &n_exits, .{ .target_pc = o.imm, .kind = .call });
+                                if (o.imm != 0) pushExit(exits, &n_exits, .{ .target_pc = o.imm, .kind = .call });
                                 const ts = I.targets(o, blk);
                                 if (ts[0]) |ret_pc| {
                                     if (!sliceHasPc(mslice, ret_pc)) {
-                                        pushExit(&exits, &n_exits, .{ .target_pc = ret_pc, .kind = .call_return });
+                                        pushExit(exits, &n_exits, .{ .target_pc = ret_pc, .kind = .call_return });
                                     }
                                 }
                                 pc = I.nextPc(o, pc);
@@ -3862,7 +3870,7 @@ pub fn Jit(comptime I: type) type {
                                 const ts = I.targets(o, blk);
                                 if (ts[0]) |ret_pc| {
                                     if (!sliceHasPc(mslice, ret_pc)) {
-                                        pushExit(&exits, &n_exits, .{ .target_pc = ret_pc, .kind = .call_return });
+                                        pushExit(exits, &n_exits, .{ .target_pc = ret_pc, .kind = .call_return });
                                     }
                                 }
                                 pc = I.nextPc(o, pc);
@@ -3872,9 +3880,9 @@ pub fn Jit(comptime I: type) type {
                         if (comptime @hasField(H, "br")) {
                             if (o.h == .br) {
                                 if (o.d != 0) {
-                                    pushExit(&exits, &n_exits, .{ .target_pc = 0, .kind = .ret });
+                                    pushExit(exits, &n_exits, .{ .target_pc = 0, .kind = .ret });
                                 } else {
-                                    pushExit(&exits, &n_exits, .{ .target_pc = 0, .kind = .indirect_branch });
+                                    pushExit(exits, &n_exits, .{ .target_pc = 0, .kind = .indirect_branch });
                                 }
                                 pc = I.nextPc(o, pc);
                                 continue;
@@ -3883,7 +3891,7 @@ pub fn Jit(comptime I: type) type {
                         if (comptime @hasField(H, "generic")) {
                             if (o.h == .generic) {
                                 if ((o.aux() & 0xffe0_001f) == 0xd400_0001) {
-                                    pushExit(&exits, &n_exits, .{ .target_pc = 0, .kind = .syscall });
+                                    pushExit(exits, &n_exits, .{ .target_pc = 0, .kind = .syscall });
                                 }
                                 pc = I.nextPc(o, pc);
                                 continue;
@@ -3892,7 +3900,7 @@ pub fn Jit(comptime I: type) type {
                         for (I.targets(o, blk)) |t_opt| {
                             if (t_opt) |tpc| {
                                 if (!sliceHasPc(mslice, tpc)) {
-                                    pushExit(&exits, &n_exits, .{ .target_pc = tpc, .kind = .branch });
+                                    pushExit(exits, &n_exits, .{ .target_pc = tpc, .kind = .branch });
                                 }
                             }
                         }
@@ -3902,9 +3910,9 @@ pub fn Jit(comptime I: type) type {
                         const o = all[u];
                         const is_svc = (comptime @hasField(H, "generic")) and o.h == .generic and (o.aux() & 0xffe0_001f) == 0xd400_0001;
                         if (is_svc) {
-                            pushExit(&exits, &n_exits, .{ .target_pc = 0, .kind = .syscall });
+                            pushExit(exits, &n_exits, .{ .target_pc = 0, .kind = .syscall });
                         } else {
-                            pushExit(&exits, &n_exits, .{ .target_pc = pc, .kind = .branch });
+                            pushExit(exits, &n_exits, .{ .target_pc = pc, .kind = .branch });
                         }
                     }
                 }
@@ -4766,7 +4774,7 @@ pub fn Jit(comptime I: type) type {
         /// function (`transferV2`), which enters the member through its
         /// checked entry; jl carries the member's position (`v2_pos_shift`).
         /// A region that is a single cluster is emitted as v1 (null).
-        fn emitRegionV2(cpu: *Cpu, rg: *Region, closed: bool) Error!?usize {
+        noinline fn computeV2Clusters(cpu: *Cpu, rg: *Region) u8 {
             const n = rg.n;
             // Edges and their transitive closure (n <= max_members bits), plus
             // profile-weighted direct edge weights for hot-cold cluster coalescing.
@@ -4893,7 +4901,7 @@ pub fn Jit(comptime I: type) type {
                 }
                 nc -= 1;
             }
-            if (nc == 1) return null;
+            if (nc <= 1) return nc;
             // Recompute per-cluster positions in RPO member order.
             var next_pos: [max_members]u8 = @splat(0);
             for (0..n) |m| {
@@ -4901,6 +4909,269 @@ pub fn Jit(comptime I: type) type {
                 rg.pos[m] = next_pos[c];
                 next_pos[c] += 1;
             }
+            return nc;
+        }
+
+        noinline fn emitV2HeaderAndEntry(
+            e: *Emit,
+            rg: *const Region,
+            n: usize,
+            nc: u8,
+            cl_vmask: *const [max_members]u8,
+            code_at_out: *usize,
+            code_sec_out: *usize,
+            fn_hint_end0: *u16,
+        ) void {
+            // Build compact Wasm type table and deduplicated per-vmask entry groups
+            // in `f` so clusters sharing the same `cl_vmask` share ONE set of `v128.load`s!
+            var kv_type_idx: [9]u8 = @splat(0);
+            var n_types: u8 = 1;
+            var uniq_vm: [max_members]u8 = undefined;
+            var uniq_cnt: [max_members]u8 = @splat(0);
+            var uniq_cls: [max_members][max_members]u8 = undefined;
+            var cl_grp: [max_members]u8 = @splat(0);
+            var cl_grp_slot: [max_members]u8 = @splat(0);
+            var n_uniq_vm: usize = 0;
+            var max_shared_kv: u8 = 0;
+            for (0..nc) |c| {
+                const vm = cl_vmask[c];
+                const kv: usize = @popCount(vm);
+                if (kv > 0) {
+                    if (kv_type_idx[kv] == 0) {
+                        kv_type_idx[kv] = n_types;
+                        n_types += 1;
+                    }
+                    var gi: usize = 0;
+                    while (gi < n_uniq_vm) : (gi += 1) {
+                        if (uniq_vm[gi] == vm) break;
+                    }
+                    if (gi == n_uniq_vm) {
+                        uniq_vm[gi] = vm;
+                        uniq_cnt[gi] = 0;
+                        n_uniq_vm += 1;
+                    }
+                    cl_grp[c] = @intCast(gi);
+                    cl_grp_slot[c] = uniq_cnt[gi];
+                    uniq_cls[gi][uniq_cnt[gi]] = @intCast(c);
+                    uniq_cnt[gi] += 1;
+                    if (uniq_cnt[gi] >= 2 and kv > max_shared_kv) max_shared_kv = @intCast(kv);
+                }
+            }
+
+            e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+            // Type section: type 0 = (i64 i64 i64 i64) -> i64, plus any used v128 Reg-ABI types.
+            e.op(0x01);
+            const tsec = e.reserve();
+            e.uleb(n_types);
+            e.ops(&.{ 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
+            if (n_types > 1) {
+                var ti: u8 = 1;
+                while (ti < n_types) : (ti += 1) {
+                    for (1..9) |kv| {
+                        if (kv_type_idx[kv] == ti) {
+                            e.op(0x60);
+                            e.uleb(4 + kv);
+                            e.ops(&.{ W.i64_t, W.i64_t, W.i64_t, W.i64_t });
+                            for (0..kv) |_| e.op(0x7b); // v128
+                            e.ops(&.{ 0x01, W.i64_t });
+                            break;
+                        }
+                    }
+                }
+            }
+            e.patch(tsec);
+            e.emitImports();
+            // Function section: f (type 0) and clusters (type 0 or their KV Reg-ABI type).
+            e.op(0x03);
+            const fsec = e.reserve();
+            e.uleb(1 + @as(u64, nc));
+            e.op(0x00); // f
+            for (0..nc) |c| e.op(kv_type_idx[@popCount(cl_vmask[c])]);
+            e.patch(fsec);
+            // without tail calls: global 0, the nesting depth of cluster calls
+            if (!e.tail) e.ops(&.{ 0x06, 0x06, 0x01, 0x7f, 0x01, W.i32_const, 0x00, W.end });
+            e.ops(&.{ 0x07, 0x05, 0x01, 0x01, 'f', 0x00, 0x00 });
+            code_at_out.* = e.pos;
+            e.op(0x0a);
+            code_sec_out.* = e.reserve();
+            e.uleb(1 + @as(u64, nc));
+
+            // f: the cpu == 0 call (kw_host_jit_compile) calls every cluster
+            // the same way, so a lazy engine compiles all of them there.
+            if (comptime @hasField(@TypeOf(e.x), "lm")) e.x.lm.active = false;
+            const body = e.reserve();
+            e.body = e.pos;
+            e.last_if_nest = 0;
+            e.fn_hint_start = @intCast(e.nhints);
+            // Locals in `f`:
+            //   4 = l_f_jl (i64, when n_uniq_vm > 0)
+            //   5 = l_f_cl (i32, when max_shared_kv > 0)
+            //   6..6+max_shared_kv-1 = shared v128 loader temps
+            if (max_shared_kv > 0) {
+                e.ops(&.{ 0x03, 0x01, W.i64_t, 0x01, W.i32_t, max_shared_kv, 0x7b });
+            } else if (n_uniq_vm > 0) {
+                e.ops(&.{ 0x01, 0x01, W.i64_t });
+            } else {
+                e.op(0x00); // no locals
+            }
+            e.get(l_cpu);
+            e.op(W.i64_eqz);
+            e.hintUnlikely();
+            e.open(W.@"if", W.void_t);
+            for (0..nc) |c| {
+                for (0..4) |_| e.k64(0);
+                const kv: usize = @popCount(cl_vmask[c]);
+                for (0..kv) |_| {
+                    e.vop(0x0c); // v128.const 0
+                    for (0..16) |_| e.op(0);
+                }
+                e.call(@intCast(1 + c));
+                e.op(W.drop);
+            }
+            e.k64(0);
+            e.op(W.@"return");
+            e.close();
+            if (!e.tail) {
+                e.k32(0);
+                e.gset();
+            }
+            for (0..n_uniq_vm) |_| e.open(W.block, W.void_t);
+            for (0..n) |_| e.open(W.block, W.void_t);
+            // the entered member: byte 2 of cur.jx.st ((st >> 16) & 0xff)
+            e.get(l_cpu);
+            e.addr();
+            if (e.mem32) {
+                e.mem(W.i32_load, 2, jit_off + @offsetOf(State, "cur"));
+            } else {
+                e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
+            }
+            e.mem(W.i32_load8_u, 0, jst_off + 2);
+            e.op(W.br_table);
+            e.uleb(n);
+            for (0..n) |i| e.uleb(i);
+            e.uleb(n - 1);
+            for (0..n) |m| {
+                e.close();
+                const mc = rg.cl[m];
+                if (cl_vmask[mc] == 0) {
+                    e.get(l_x);
+                    e.get(l_cpu);
+                    e.get(l_irq);
+                    if (e.no_budget) {
+                        e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
+                    } else {
+                        e.get(l_jl);
+                        // unchecked, at its position
+                        e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
+                        e.op(W.i64_or);
+                    }
+                    if (e.tail) {
+                        e.op(W.return_call);
+                        e.uleb(1 + @as(u64, mc));
+                    } else {
+                        e.call(1 + @as(u32, mc));
+                        e.op(W.@"return");
+                    }
+                } else {
+                    const gi = cl_grp[mc];
+                    if (e.no_budget) {
+                        e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
+                    } else {
+                        e.get(l_jl);
+                        e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
+                        e.op(W.i64_or);
+                    }
+                    e.set(4);
+                    if (uniq_cnt[gi] >= 2) {
+                        e.k32(@intCast(cl_grp_slot[mc]));
+                        e.set(5);
+                    }
+                    e.op(W.br);
+                    e.uleb((n - 1 - m) + @as(usize, gi));
+                }
+            }
+            // Deduplicated per-vmask v128 Reg-ABI entry trampolines:
+            // emits ONE set of `v128.load`s per distinct `cl_vmask` across all clusters!
+            for (0..n_uniq_vm) |gi| {
+                e.close();
+                const vm = uniq_vm[gi];
+                const cnt = uniq_cnt[gi];
+                const kv: usize = @popCount(vm);
+                if (cnt == 1) {
+                    const kc = uniq_cls[gi][0];
+                    e.get(l_x);
+                    e.get(l_cpu);
+                    e.get(l_irq);
+                    e.get(4);
+                    if (comptime @hasField(@TypeOf(e.x), "lm")) {
+                        const locals_a64 = @import("../a64/jit/locals.zig");
+                        for (0..8) |vn| {
+                            if (vm & (@as(u8, 1) << @intCast(vn)) != 0) {
+                                e.get(l_x);
+                                e.addr();
+                                e.vop(0x00); // v128.load
+                                e.uleb(3);
+                                e.uleb(locals_a64.vOff(@intCast(vn)));
+                            }
+                        }
+                    }
+                    if (e.tail) {
+                        e.op(W.return_call);
+                        e.uleb(1 + @as(u64, kc));
+                    } else {
+                        e.call(1 + @as(u32, kc));
+                        e.op(W.@"return");
+                    }
+                } else {
+                    if (comptime @hasField(@TypeOf(e.x), "lm")) {
+                        const locals_a64 = @import("../a64/jit/locals.zig");
+                        var vi: u32 = 0;
+                        for (0..8) |vn| {
+                            if (vm & (@as(u8, 1) << @intCast(vn)) != 0) {
+                                e.get(l_x);
+                                e.addr();
+                                e.vop(0x00); // v128.load
+                                e.uleb(3);
+                                e.uleb(locals_a64.vOff(@intCast(vn)));
+                                e.set(6 + vi);
+                                vi += 1;
+                            }
+                        }
+                    }
+                    for (0..cnt) |_| e.open(W.block, W.void_t);
+                    e.get(5);
+                    e.op(W.br_table);
+                    e.uleb(cnt);
+                    for (0..cnt) |si| e.uleb(si);
+                    e.uleb(cnt - 1);
+                    for (0..cnt) |si| {
+                        e.close();
+                        const kc = uniq_cls[gi][si];
+                        e.get(l_x);
+                        e.get(l_cpu);
+                        e.get(l_irq);
+                        e.get(4);
+                        for (0..kv) |vi| e.get(6 + @as(u32, @intCast(vi)));
+                        if (e.tail) {
+                            e.op(W.return_call);
+                            e.uleb(1 + @as(u64, kc));
+                        } else {
+                            e.call(1 + @as(u32, kc));
+                            e.op(W.@"return");
+                        }
+                    }
+                }
+            }
+            e.op(W.end);
+            e.patch(body);
+            fn_hint_end0.* = @intCast(e.nhints);
+            e.body = 0;
+        }
+
+        fn emitRegionV2(cpu: *Cpu, rg: *Region, closed: bool) Error!?usize {
+            const n = rg.n;
+            const nc = computeV2Clusters(cpu, rg);
+            if (nc <= 1) return null;
 
             const e = newEmit(cpu, rg);
             if (e.hw_mmu and anyHwMmuDisabled(cpu, rg.block(0), rg)) {
@@ -4979,7 +5250,6 @@ pub fn Jit(comptime I: type) type {
             // Pure-integer clusters (`KV == 0`) keep unchanged `(i64*4)->i64` type 0.
             var cl_vmask: [max_members]u8 = @splat(0);
             var cl_force_v128: [max_members]u8 = @splat(0);
-            var cl_eff_use: [max_members]Use = cl_use;
             if (comptime @hasField(@TypeOf(e.x), "lm") and @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
                 if (e.simd) {
                     for (0..nc) |c| {
@@ -5016,8 +5286,8 @@ pub fn Jit(comptime I: type) type {
                         }
                     }
                     for (0..nc) |c| {
-                        cl_eff_use[c].vread |= cl_vmask[c];
-                        cl_eff_use[c].vwrite |= cl_vdirty_in[c];
+                        cl_use[c].vread |= cl_vmask[c];
+                        cl_use[c].vwrite |= cl_vdirty_in[c];
                         var fv: u8 = cl_vmask[c];
                         var om = cl_out[c];
                         while (om != 0) : (om &= om - 1) {
@@ -5029,253 +5299,10 @@ pub fn Jit(comptime I: type) type {
                 }
             }
 
-            // Build compact Wasm type table and deduplicated per-vmask entry groups
-            // in `f` so clusters sharing the same `cl_vmask` share ONE set of `v128.load`s!
-            var kv_type_idx: [9]u8 = @splat(0);
-            var n_types: u8 = 1;
-            var uniq_vm: [max_members]u8 = undefined;
-            var uniq_cnt: [max_members]u8 = @splat(0);
-            var uniq_cls: [max_members][max_members]u8 = undefined;
-            var cl_grp: [max_members]u8 = @splat(0);
-            var cl_grp_slot: [max_members]u8 = @splat(0);
-            var n_uniq_vm: usize = 0;
-            var max_shared_kv: u8 = 0;
-            for (0..nc) |c| {
-                const vm = cl_vmask[c];
-                const kv: usize = @popCount(vm);
-                if (kv > 0) {
-                    if (kv_type_idx[kv] == 0) {
-                        kv_type_idx[kv] = n_types;
-                        n_types += 1;
-                    }
-                    var gi: usize = 0;
-                    while (gi < n_uniq_vm) : (gi += 1) {
-                        if (uniq_vm[gi] == vm) break;
-                    }
-                    if (gi == n_uniq_vm) {
-                        uniq_vm[gi] = vm;
-                        uniq_cnt[gi] = 0;
-                        n_uniq_vm += 1;
-                    }
-                    cl_grp[c] = @intCast(gi);
-                    cl_grp_slot[c] = uniq_cnt[gi];
-                    uniq_cls[gi][uniq_cnt[gi]] = @intCast(c);
-                    uniq_cnt[gi] += 1;
-                    if (uniq_cnt[gi] >= 2 and kv > max_shared_kv) max_shared_kv = @intCast(kv);
-                }
-            }
-
-            e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
-            // Type section: type 0 = (i64 i64 i64 i64) -> i64, plus any used v128 Reg-ABI types.
-            e.op(0x01);
-            const tsec = e.reserve();
-            e.uleb(n_types);
-            e.ops(&.{ 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
-            if (n_types > 1) {
-                var ti: u8 = 1;
-                while (ti < n_types) : (ti += 1) {
-                    for (1..9) |kv| {
-                        if (kv_type_idx[kv] == ti) {
-                            e.op(0x60);
-                            e.uleb(4 + kv);
-                            e.ops(&.{ W.i64_t, W.i64_t, W.i64_t, W.i64_t });
-                            for (0..kv) |_| e.op(0x7b); // v128
-                            e.ops(&.{ 0x01, W.i64_t });
-                            break;
-                        }
-                    }
-                }
-            }
-            e.patch(tsec);
-            e.emitImports();
-            // Function section: f (type 0) and clusters (type 0 or their KV Reg-ABI type).
-            e.op(0x03);
-            const fsec = e.reserve();
-            e.uleb(1 + @as(u64, nc));
-            e.op(0x00); // f
-            for (0..nc) |c| e.op(kv_type_idx[@popCount(cl_vmask[c])]);
-            e.patch(fsec);
-            // without tail calls: global 0, the nesting depth of cluster calls
-            if (!e.tail) e.ops(&.{ 0x06, 0x06, 0x01, 0x7f, 0x01, W.i32_const, 0x00, W.end });
-            e.ops(&.{ 0x07, 0x05, 0x01, 0x01, 'f', 0x00, 0x00 });
-            const code_at = e.pos;
-            e.op(0x0a);
-            const code_sec = e.reserve();
-            e.uleb(1 + @as(u64, nc));
+            var code_at: usize = 0;
+            var code_sec: usize = 0;
             var fn_hint_end: [max_members + 1]u16 = @splat(0);
-
-            // f: the cpu == 0 call (kw_host_jit_compile) calls every cluster
-            // the same way, so a lazy engine compiles all of them there.
-            {
-                if (comptime @hasField(@TypeOf(e.x), "lm")) e.x.lm.active = false;
-                const body = e.reserve();
-                e.body = e.pos;
-                e.last_if_nest = 0;
-                e.fn_hint_start = @intCast(e.nhints);
-                // Locals in `f`:
-                //   4 = l_f_jl (i64, when n_uniq_vm > 0)
-                //   5 = l_f_cl (i32, when max_shared_kv > 0)
-                //   6..6+max_shared_kv-1 = shared v128 loader temps
-                if (max_shared_kv > 0) {
-                    e.ops(&.{ 0x03, 0x01, W.i64_t, 0x01, W.i32_t, max_shared_kv, 0x7b });
-                } else if (n_uniq_vm > 0) {
-                    e.ops(&.{ 0x01, 0x01, W.i64_t });
-                } else {
-                    e.op(0x00); // no locals
-                }
-                e.get(l_cpu);
-                e.op(W.i64_eqz);
-                e.hintUnlikely();
-                e.open(W.@"if", W.void_t);
-                for (0..nc) |c| {
-                    for (0..4) |_| e.k64(0);
-                    const kv: usize = @popCount(cl_vmask[c]);
-                    for (0..kv) |_| {
-                        e.vop(0x0c); // v128.const 0
-                        for (0..16) |_| e.op(0);
-                    }
-                    e.call(@intCast(1 + c));
-                    e.op(W.drop);
-                }
-                e.k64(0);
-                e.op(W.@"return");
-                e.close();
-                if (!e.tail) {
-                    e.k32(0);
-                    e.gset();
-                }
-                for (0..n_uniq_vm) |_| e.open(W.block, W.void_t);
-                for (0..n) |_| e.open(W.block, W.void_t);
-                // the entered member: byte 2 of cur.jx.st ((st >> 16) & 0xff)
-                e.get(l_cpu);
-                e.addr();
-                if (e.mem32) {
-                    e.mem(W.i32_load, 2, jit_off + @offsetOf(State, "cur"));
-                } else {
-                    e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
-                }
-                e.mem(W.i32_load8_u, 0, jst_off + 2);
-                e.op(W.br_table);
-                e.uleb(n);
-                for (0..n) |i| e.uleb(i);
-                e.uleb(n - 1);
-                for (0..n) |m| {
-                    e.close();
-                    const mc = rg.cl[m];
-                    if (cl_vmask[mc] == 0) {
-                        e.get(l_x);
-                        e.get(l_cpu);
-                        e.get(l_irq);
-                        if (e.no_budget) {
-                            e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
-                        } else {
-                            e.get(l_jl);
-                            // unchecked, at its position
-                            e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
-                            e.op(W.i64_or);
-                        }
-                        if (e.tail) {
-                            e.op(W.return_call);
-                            e.uleb(1 + @as(u64, mc));
-                        } else {
-                            e.call(1 + @as(u32, mc));
-                            e.op(W.@"return");
-                        }
-                    } else {
-                        const gi = cl_grp[mc];
-                        if (e.no_budget) {
-                            e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
-                        } else {
-                            e.get(l_jl);
-                            e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
-                            e.op(W.i64_or);
-                        }
-                        e.set(4);
-                        if (uniq_cnt[gi] >= 2) {
-                            e.k32(@intCast(cl_grp_slot[mc]));
-                            e.set(5);
-                        }
-                        e.op(W.br);
-                        e.uleb((n - 1 - m) + @as(usize, gi));
-                    }
-                }
-                // Deduplicated per-vmask v128 Reg-ABI entry trampolines:
-                // emits ONE set of `v128.load`s per distinct `cl_vmask` across all clusters!
-                for (0..n_uniq_vm) |gi| {
-                    e.close();
-                    const vm = uniq_vm[gi];
-                    const cnt = uniq_cnt[gi];
-                    const kv: usize = @popCount(vm);
-                    if (cnt == 1) {
-                        const kc = uniq_cls[gi][0];
-                        e.get(l_x);
-                        e.get(l_cpu);
-                        e.get(l_irq);
-                        e.get(4);
-                        if (comptime @hasField(@TypeOf(e.x), "lm")) {
-                            const locals_a64 = @import("../a64/jit/locals.zig");
-                            for (0..8) |vn| {
-                                if (vm & (@as(u8, 1) << @intCast(vn)) != 0) {
-                                    e.get(l_x);
-                                    e.addr();
-                                    e.vop(0x00); // v128.load
-                                    e.uleb(3);
-                                    e.uleb(locals_a64.vOff(@intCast(vn)));
-                                }
-                            }
-                        }
-                        if (e.tail) {
-                            e.op(W.return_call);
-                            e.uleb(1 + @as(u64, kc));
-                        } else {
-                            e.call(1 + @as(u32, kc));
-                            e.op(W.@"return");
-                        }
-                    } else {
-                        if (comptime @hasField(@TypeOf(e.x), "lm")) {
-                            const locals_a64 = @import("../a64/jit/locals.zig");
-                            var vi: u32 = 0;
-                            for (0..8) |vn| {
-                                if (vm & (@as(u8, 1) << @intCast(vn)) != 0) {
-                                    e.get(l_x);
-                                    e.addr();
-                                    e.vop(0x00); // v128.load
-                                    e.uleb(3);
-                                    e.uleb(locals_a64.vOff(@intCast(vn)));
-                                    e.set(6 + vi);
-                                    vi += 1;
-                                }
-                            }
-                        }
-                        for (0..cnt) |_| e.open(W.block, W.void_t);
-                        e.get(5);
-                        e.op(W.br_table);
-                        e.uleb(cnt);
-                        for (0..cnt) |si| e.uleb(si);
-                        e.uleb(cnt - 1);
-                        for (0..cnt) |si| {
-                            e.close();
-                            const kc = uniq_cls[gi][si];
-                            e.get(l_x);
-                            e.get(l_cpu);
-                            e.get(l_irq);
-                            e.get(4);
-                            for (0..kv) |vi| e.get(6 + @as(u32, @intCast(vi)));
-                            if (e.tail) {
-                                e.op(W.return_call);
-                                e.uleb(1 + @as(u64, kc));
-                            } else {
-                                e.call(1 + @as(u32, kc));
-                                e.op(W.@"return");
-                            }
-                        }
-                    }
-                }
-                e.op(W.end);
-                e.patch(body);
-                fn_hint_end[0] = @intCast(e.nhints);
-                e.body = 0;
-            }
+            emitV2HeaderAndEntry(e, rg, n, nc, &cl_vmask, &code_at, &code_sec, &fn_hint_end[0]);
 
             var list: [max_members]u8 = undefined;
             for (0..nc) |c| {
@@ -5284,7 +5311,7 @@ pub fn Jit(comptime I: type) type {
                     list[k] = @intCast(m);
                     k += 1;
                 };
-                var use = cl_eff_use[c];
+                var use = cl_use[c];
                 e.top = 0;
                 e.nest = 0;
                 e.v2_xfer_mask = 0;

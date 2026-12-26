@@ -346,49 +346,60 @@ pub fn reloadIfStale(e: *Emit) void {
     e.x.stale = false;
 }
 
-pub fn emitBody(e: *Emit, b: *const Block, body_ops: []const Op, self_loop: bool, full: bool) void {
+noinline fn emitLlscBody(
+    e: *Emit,
+    b: *const Block,
+    body_ops: []const Op,
+    self_loop: bool,
+    full: bool,
+    first_m: atomic.LlscMatch,
+) void {
+    alu.emitRoGuards(e, b);
+    var patched: [64]Op = undefined;
+    const eff_ops = alu.applyRoFolds(&e.x.ro, body_ops, &patched, false);
+    var pcs: [64]u64 = undefined;
+    var cur_pc = b.pc;
+    for (body_ops, 0..) |op, idx| {
+        pcs[idx] = cur_pc;
+        cur_pc = O.nextPc(op, cur_pc);
+    }
+    const end_pc = cur_pc;
+    var cursor: usize = 0;
+    var next_m: ?atomic.LlscMatch = first_m;
+    while (next_m) |m| {
+        if (m.k_start > cursor) {
+            for (cursor..m.k_start) |idx| {
+                emitOp(e, eff_ops[idx], idx, pcs[idx], b, false);
+            }
+            vec.flush(e);
+            reloadIfStale(e);
+            alu.sync(e);
+        }
+        e.x.alu.loop_lazy_active = false;
+        alu.exactNow(e);
+        atomic.emitLlscTail(e, b, m, self_loop and m.is_term);
+        cursor = @as(usize, m.k_end) + 1;
+        if (m.is_term) return;
+        next_m = atomic.findNextLlsc(e, b, body_ops, cursor);
+    }
+    if (cursor < body_ops.len) {
+        for (cursor..body_ops.len) |idx| {
+            emitOp(e, eff_ops[idx], idx, pcs[idx], b, self_loop);
+        }
+    }
+    if (!full) {
+        e.handBack(body_ops.len, end_pc);
+    } else if (body_ops.len == 0 or family(body_ops[body_ops.len - 1].h) != .branch) {
+        syncDw(e);
+    }
+}
+
+pub noinline fn emitBody(e: *Emit, b: *const Block, body_ops: []const Op, self_loop: bool, full: bool) void {
     // 1) Fuse classic ARMv8.0 LL/SC retry loops (both self-loop terminators AND
     //    interior superblock `.cbz_x`/`.bcond_x` loops!) into 1 Wasm
     //    `atomic.rmw`/`cmpxchg` (SMP) or plain non-atomic load+op+store (UP).
     if (atomic.findNextLlsc(e, b, body_ops, 0)) |first_m| {
-        alu.emitRoGuards(e, b);
-        var patched: [64]Op = undefined;
-        const eff_ops = alu.applyRoFolds(&e.x.ro, body_ops, &patched, false);
-        var pcs: [64]u64 = undefined;
-        var cur_pc = b.pc;
-        for (body_ops, 0..) |op, idx| {
-            pcs[idx] = cur_pc;
-            cur_pc = O.nextPc(op, cur_pc);
-        }
-        const end_pc = cur_pc;
-        var cursor: usize = 0;
-        var next_m: ?atomic.LlscMatch = first_m;
-        while (next_m) |m| {
-            if (m.k_start > cursor) {
-                for (cursor..m.k_start) |idx| {
-                    emitOp(e, eff_ops[idx], idx, pcs[idx], b, false);
-                }
-                vec.flush(e);
-                reloadIfStale(e);
-                alu.sync(e);
-            }
-            e.x.alu.loop_lazy_active = false;
-            alu.exactNow(e);
-            atomic.emitLlscTail(e, b, m, self_loop and m.is_term);
-            cursor = @as(usize, m.k_end) + 1;
-            if (m.is_term) return;
-            next_m = atomic.findNextLlsc(e, b, body_ops, cursor);
-        }
-        if (cursor < body_ops.len) {
-            for (cursor..body_ops.len) |idx| {
-                emitOp(e, eff_ops[idx], idx, pcs[idx], b, self_loop);
-            }
-        }
-        if (!full) {
-            e.handBack(body_ops.len, end_pc);
-        } else if (body_ops.len == 0 or family(body_ops[body_ops.len - 1].h) != .branch) {
-            syncDw(e);
-        }
+        emitLlscBody(e, b, body_ops, self_loop, full, first_m);
         return;
     }
     // 2) Emit once-per-page `.rodata` immutability guards (unless already hoisted into loopPreheader)
@@ -1602,6 +1613,33 @@ const ConstEntry = struct {
     local_idx: u16 = 0,
 };
 
+const PrefCand = struct {
+    start: u16,
+    end: u16,
+    outer: u8,
+    count: u16,
+    gain: i32,
+};
+
+const opt_max_sites = 224;
+const opt_max_nest = 80;
+const opt_max_sinks = 6;
+
+/// Scratch storage for `optimizeFnBody`, overlaid onto `e.x.ir` (which is dead
+/// once function emission reaches `emitHelpers`) so freestanding Linux kernels
+/// with 16 KiB `THREAD_SIZE` never overflow their thread stack.
+const OptScratch = struct {
+    sites: [opt_max_sites]ColdSite,
+    ctab: [96]ConstEntry,
+    win: [16]WasmInsn,
+    pcands: [32]PrefCand,
+    sinks: [opt_max_sinks]Sink,
+    prefix_buf: [512]u8,
+    blk_body_start: [opt_max_nest]u16,
+    blk_kind: [opt_max_nest]u8,
+    blk_straight: [opt_max_nest]bool,
+};
+
 /// Advance `pstart` past a per-site leading `l_jl` refund (4 ops) or
 /// `span_flag` store (9/10 ops) so that identical trailing architectural
 /// flushes (e.g. lazy NZCV materialization) after different refunds/spans
@@ -1706,10 +1744,18 @@ noinline fn optimizeFnBody(e: *Emit) void {
     if (total_locals > 400 or code_start >= fn_len) return;
 
     // Pass 1: Walk all instructions to find `$exit` (nest 1), cold exit sites,
-    // and maximum nesting depth.
-    const max_sites = 224;
-    const max_nest = 80;
-    var sites: [max_sites]ColdSite = undefined;
+    // and maximum nesting depth. Use `e.x.ir` as zero-stack scratch (IR is dead
+    // at `emitHelpers` time).
+    comptime {
+        std.debug.assert(@sizeOf(OptScratch) <= @sizeOf(ir_mod.IrBuf));
+        std.debug.assert(@alignOf(OptScratch) <= @alignOf(ir_mod.IrBuf));
+    }
+    e.x.ir_cached = false;
+    const sc: *OptScratch = @ptrCast(@alignCast(&e.x.ir));
+
+    const max_sites = opt_max_sites;
+    const max_nest = opt_max_nest;
+    const sites = &sc.sites;
     var n_sites: usize = 0;
 
     var exit_open: usize = 0;
@@ -1717,11 +1763,11 @@ noinline fn optimizeFnBody(e: *Emit) void {
     var max_seen_nest: u32 = 0;
 
     var nest: u32 = 0;
-    var blk_kind: [max_nest]u8 = undefined;
-    var blk_body_start: [max_nest]u16 = undefined;
-    var blk_straight: [max_nest]bool = undefined;
+    const blk_kind = &sc.blk_kind;
+    const blk_body_start = &sc.blk_body_start;
+    const blk_straight = &sc.blk_straight;
 
-    var win: [16]WasmInsn = undefined;
+    const win = &sc.win;
     var win_n: usize = 0;
 
     var span_cpu32: u32 = 0;
@@ -1936,13 +1982,13 @@ noinline fn optimizeFnBody(e: *Emit) void {
     if (exit_open == 0 or exit_close == 0) return;
 
     // Decide active shared cold exit sinks (up to 6, requiring max_seen_nest + 6 < 120).
-    const max_sinks = 6;
-    var sinks: [max_sinks]Sink = undefined;
+    const max_sinks = opt_max_sinks;
+    const sinks = &sc.sinks;
     var n_sinks: usize = 0;
     var hb_sink_idx: i8 = -1;
     var v2_sink_idx: i8 = -1;
     var span_sink_idx: i8 = -1;
-    var prefix_buf: [512]u8 = undefined;
+    const prefix_buf = &sc.prefix_buf;
     var prefix_buf_len: usize = 0;
 
     if (max_seen_nest + max_sinks < 120 and n_sites > 0) {
@@ -2047,8 +2093,7 @@ noinline fn optimizeFnBody(e: *Emit) void {
 
         // 4) Up to 3 duplicated straight-line cold-exit prefix sinks (`$sink_p0..p2`),
         //    chaining directly into `$sink_hb` or `$sink_v2_xfer`!
-        const PrefCand = struct { start: u16, end: u16, outer: u8, count: u16, gain: i32 };
-        var pcands: [32]PrefCand = undefined;
+        const pcands = &sc.pcands;
         var n_pcands: usize = 0;
         for (sites[0..n_sites]) |s| {
             if (s.prefix_start == 0 or s.sink_idx < 0) continue;
@@ -2110,20 +2155,20 @@ noinline fn optimizeFnBody(e: *Emit) void {
         }
     }
 
-    // Compact active redirected sites (already strictly sorted & non-overlapping).
-    var active_sites: [max_sites]ColdSite = undefined;
+    // Compact active redirected sites in place (already strictly sorted & non-overlapping).
     var n_active: usize = 0;
     for (sites[0..n_sites]) |s| {
         if (s.sink_idx >= 0) {
-            active_sites[n_active] = s;
+            sites[n_active] = s;
             n_active += 1;
         }
     }
+    const active_sites = sites[0..n_active];
 
     // Pass 1B: Count surviving large `i64.const` / `i32.const` (`|v| >= 8192`,
     // SLEB >= 3 bytes) from `exit_open` onwards (skipping redirected cold sites
     // and patched immediates, counting each active prefix sink ONCE).
-    var ctab: [96]ConstEntry = undefined;
+    const ctab = &sc.ctab;
     var n_ctab: usize = 0;
     const countConst = struct {
         fn add(tab: *[96]ConstEntry, n: *usize, val: i64, is_i32: bool) void {
@@ -2154,7 +2199,7 @@ noinline fn optimizeFnBody(e: *Emit) void {
             const insn = decodeInsn(fn_bytes, cp, fn_len) orelse break;
             cp = insn.end;
             if ((insn.op == W.i64_const or insn.op == W.i32_const) and !isPatchedOff(e, fn_start + insn.start + 1)) {
-                countConst(&ctab, &n_ctab, insn.val, insn.op == W.i32_const);
+                countConst(ctab, &n_ctab, insn.val, insn.op == W.i32_const);
             }
         }
         // Also count constants inside active prefix sinks (emitted once each).
@@ -2162,10 +2207,10 @@ noinline fn optimizeFnBody(e: *Emit) void {
             if (sk.kind != .prefix) continue;
             var pp: usize = sk.prefix_start;
             while (pp < sk.prefix_end) {
-                const insn = decodeInsn(&prefix_buf, pp, sk.prefix_end) orelse break;
+                const insn = decodeInsn(prefix_buf, pp, sk.prefix_end) orelse break;
                 pp = insn.end;
                 if (insn.op == W.i64_const or insn.op == W.i32_const) {
-                    countConst(&ctab, &n_ctab, insn.val, insn.op == W.i32_const);
+                    countConst(ctab, &n_ctab, insn.val, insn.op == W.i32_const);
                 }
             }
         }
@@ -2439,7 +2484,7 @@ noinline fn optimizeFnBody(e: *Emit) void {
                         // Stack: [i32: packed_arg] underneath straight-line void prefix.
                         var pp: usize = sk.prefix_start;
                         while (pp < sk.prefix_end) {
-                            const pi = decodeInsn(&prefix_buf, pp, sk.prefix_end).?;
+                            const pi = decodeInsn(prefix_buf, pp, sk.prefix_end).?;
                             pp = pi.end;
                             if (pi.op == W.i64_const or pi.op == W.i32_const) {
                                 if (findConst(pool64[0..n_pool64], pool32[0..n_pool32], pi.val, pi.op == W.i32_const)) |cloc| {

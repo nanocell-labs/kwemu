@@ -3625,7 +3625,7 @@ pub fn emitMemset(e: anytype, b: anytype, pat: MemsetPattern) void {
     emitMemsetWith(DefaultHooks, e, b, pat);
 }
 
-pub fn emitMemsetWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemsetPattern) void {
+pub noinline fn emitMemsetWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemsetPattern) void {
     if (!e.hw_mmu) return;
     const step: u64 = @abs(pat.stride);
     const backward = pat.stride < 0;
@@ -3768,7 +3768,7 @@ pub fn emitMemcpy(e: anytype, b: anytype, pat: MemcpyPattern) void {
     emitMemcpyWith(DefaultHooks, e, b, pat);
 }
 
-pub fn emitMemcpyWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemcpyPattern) void {
+pub noinline fn emitMemcpyWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemcpyPattern) void {
     if (!e.hw_mmu) return;
     const step: u64 = @abs(pat.stride);
     const backward = pat.stride < 0;
@@ -4150,7 +4150,7 @@ fn emitScanBudgetInit(e: anytype, ninsn: u64, ctrl_opt: ?LoopCtrl, pre_bound_pos
     }
 }
 
-fn emitStrScanWith(
+noinline fn emitStrScanWith(
     comptime Hooks: type,
     e: anytype,
     b: anytype,
@@ -4327,7 +4327,7 @@ fn emitStrScanWith(
     e.close(); // end $skip
 }
 
-fn emitStrCmpWith(
+noinline fn emitStrCmpWith(
     comptime Hooks: type,
     e: anytype,
     b: anytype,
@@ -4542,7 +4542,7 @@ pub fn emitStrcpy(e: anytype, b: anytype, pat: StrcpyPattern) void {
     emitStrcpyWith(DefaultHooks, e, b, pat);
 }
 
-pub fn emitStrcpyWith(comptime Hooks: type, e: anytype, b: anytype, pat: StrcpyPattern) void {
+pub noinline fn emitStrcpyWith(comptime Hooks: type, e: anytype, b: anytype, pat: StrcpyPattern) void {
     if (!e.hw_mmu or !e.simd) return;
     const ctrl_opt: ?LoopCtrl = if (pat.has_ctrl) pat.ctrl else null;
 
