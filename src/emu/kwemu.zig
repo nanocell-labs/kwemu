@@ -102,7 +102,11 @@ const Tlb = extern struct { tag: u64, add: u64 };
 /// first): hot code pages whose vpns collide would otherwise refill each
 /// other, and every refill gets a new generation, so all their blocks would
 /// be revalidated again and again.
-const XTlb = extern struct { tag: u64, add: u64, gen: u64, _pad: u64 = 0 };
+const XTlb = extern struct { tag: u64, add: u64, gen: u64, flags: u64 = 0 };
+/// XTlb.flags bit 0: this exec translation is RO-sealed (`CAP_RO_ZERO_SMC`).
+const xtlb_ro_sealed: u64 = 1;
+/// `hw_perm[vpn]` bit 2: guest 4 KiB VA page is currently RO-sealed code (`pte_x && !pte_w`).
+pub const hw_perm_ro_code: u8 = 0x04;
 
 const pte_v: u64 = 1 << 0;
 const pte_r: u64 = 1 << 1;
@@ -163,15 +167,26 @@ const nsets_default: u32 = 8192;
 /// compiled (`tenure`). A full nursery is reset without touching compiled
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
-const nops_default = 448 * 1024 - dtlb_extra_ops - xfer_extra_ops - fp_extra_ops - iv_extra_ops - pool_extra_ops - xtlb_extra_ops - members_extra_ops - emit_extra_ops - hw_mmu_extra_ops;
+const nops_default = 448 * 1024 - dtlb_extra_ops - xfer_extra_ops - fp_extra_ops - iv_extra_ops - pool_extra_ops - xtlb_extra_ops - members_extra_ops - emit_extra_ops - hw_mmu_extra_ops - slot_ref_extra_ops;
 /// Fast log of dirty 64 KiB VA chunks mapped into memory 1 (`CAP_HW_MMU`).
 const hw_log_cap = 128;
 /// Direct-mapped cache of active `memory 1` `hw_gran` mappings so A/D upgrades
 /// and sub-page `mprotect` updates refresh `hw_perm` in place without OS syscalls.
 const hw_cache_n = 2048;
-/// Ops given up for the hardware-MMU bookkeeping (`hw_perm_base`, `hw_dirty`,
-/// `hw_log`, `hw_w_phys`, `hw_map_cache`), so `KW_CPU_SIZE` stays unchanged.
-const hw_mmu_extra_ops = (24 + (if (jc.enabled) 1024 * 8 + hw_log_cap * 2 + 16 * 8 + hw_cache_n * 8 else 0) + @sizeOf(Slot) - 1) / @sizeOf(Slot);
+/// Exact 1-bit-per-PFN physical-frame bitmaps covering 2 GiB of linear memory
+/// (`524,288` × 4 KiB pages = 64 KiB per bitmap; pages >= 2 GiB fall back safely).
+const phys_bitmap_pages: usize = 512 * 1024;
+const phys_bitmap_words: usize = phys_bitmap_pages / 64;
+/// Exact 1-bit-per-block RO-sealed bitmap covering all `Layout.of(cpu_size_max).nblocks`
+/// (`65,536` blocks = 8 KiB).
+const block_bitmap_words: usize = (block_ways * (nsets_default << 1)) / 64;
+/// Ops given up for the hardware-MMU and RO-`.text` zero-SMC bookkeeping
+/// (`hw_perm_base`, `hw_dirty`, `hw_log`, `phys_ever_writable`, `phys_ro_sealed`,
+/// `block_ro_sealed`, `ro_vpn_bloom`, `hw_map_cache`), so `KW_CPU_SIZE` stays unchanged.
+const hw_mmu_extra_ops = (24 + 16 + (if (jc.enabled) 1024 * 8 + hw_log_cap * 2 + (2 * phys_bitmap_words + block_bitmap_words + 16) * 8 + hw_cache_n * 8 else 0) + @sizeOf(Slot) - 1) / @sizeOf(Slot);
+/// Ops given up for `jc.State.slot_ref` (4 KiB) + `last_svc_ret` + `ro_guest_slots`,
+/// so `KW_CPU_SIZE` stays unchanged.
+const slot_ref_extra_ops = if (jc.enabled) (jc.npool_max + 16 + @sizeOf(Slot) - 1) / @sizeOf(Slot) else 0;
 /// Ops given up for the expanded JIT EmitArea (Flat IR + LocalMap scratch)
 /// beyond its original 8 KiB, so `KW_CPU_SIZE` stays unchanged.
 const emit_extra_ops = if (jc.enabled and jc.emit_size > 8 * 1024) (jc.emit_size - 8 * 1024 + @sizeOf(Slot) - 1) / @sizeOf(Slot) else 0;
@@ -431,10 +446,20 @@ const Priv = extern struct {
     hw_gran: u32,
     hw_log_n: u32,
     /// Coarse 64 KiB dirty bitset (65,536 chunks across 4 GiB = 8 KiB) + fast log
-    /// + 1024-bit physical-page Bloom filter + active `memory 1` slot cache.
+    /// + exact per-PFN `phys_ever_writable` & `phys_ro_sealed` 1-bit bitmaps (2 GiB)
+    /// + per-block `block_ro_sealed` bitmap + VA Bloom filter + active `memory 1` slot cache.
+    ro_code_epoch: u64,
+    ro_has_sealed: u32,
+    hw_any_w_mapped: u8,
+    hw_jit_entered: u8,
+    hw_mapped_any: u8,
+    _hw_flags_pad: u8,
     hw_dirty: if (jc.enabled) [1024]u64 else [0]u64,
     hw_log: if (jc.enabled) [hw_log_cap]u16 else [0]u16,
-    hw_w_phys: if (jc.enabled) [16]u64 else [0]u64,
+    phys_ever_writable: if (jc.enabled) [phys_bitmap_words]u64 else [0]u64,
+    phys_ro_sealed: if (jc.enabled) [phys_bitmap_words]u64 else [0]u64,
+    block_ro_sealed: if (jc.enabled) [block_bitmap_words]u64 else [0]u64,
+    ro_vpn_bloom: if (jc.enabled) [16]u64 else [0]u64,
     hw_map_cache: if (jc.enabled) [hw_cache_n]u64 else [0]u64,
     /// JIT tier bookkeeping (-Dkwemu-jit); empty otherwise.
     jit: jc.State,
@@ -614,6 +639,7 @@ pub const Cpu = extern struct {
                 for (self.priv.tlb_x[2 * @as(usize, set) ..][0..2]) |*x| {
                     x.tag = invalid_tag;
                     x.gen = 0;
+                    x.flags = 0;
                 }
             }
         } else {
@@ -621,10 +647,16 @@ pub const Cpu = extern struct {
             for (0..2 * tlb_n) |i| {
                 x[i].tag = invalid_tag;
                 x[i].gen = 0;
+                x[i].flags = 0;
             }
         }
         xl.n = 0;
         if (jc.enabled) {
+            if (self.priv.ro_has_sealed != 0) {
+                jc.invalidateRoSealed(self);
+                self.clearRoSealedState();
+                self.priv.ro_code_epoch +%= 1;
+            }
             jc.clearXfer(self);
             self.hwFlushAll();
         }
@@ -641,6 +673,9 @@ pub const Cpu = extern struct {
         if (last - first >= flush_range_max) return self.flushAll();
         var vpn = first;
         var xhit = false;
+        var ro_hit = false;
+        const check_ro = jc.enabled and self.priv.ro_has_sealed != 0;
+        const perm_limit = self.priv.hw_va_limit >> page_shift;
         while (true) : (vpn += 1) {
             const i: usize = @intCast(vpn & (tlb_n - 1));
             const d: usize = dtlbIdx(vpn);
@@ -651,17 +686,294 @@ pub const Cpu = extern struct {
             }
             for (self.priv.tlb_x[2 * i ..][0..2]) |*x| {
                 if (x.tag == vpn) {
+                    if (x.flags & xtlb_ro_sealed != 0) ro_hit = true;
                     x.tag = invalid_tag;
                     x.gen = 0;
+                    x.flags = 0;
                     xhit = true;
+                }
+            }
+            if (check_ro and !ro_hit) {
+                if ((self.priv.hw_perm_base != 0 and vpn < perm_limit and
+                    (self.hwPerm()[@intCast(vpn)] & hw_perm_ro_code) != 0) or
+                    self.roVpnMaybeSealed(vpn))
+                {
+                    ro_hit = true;
                 }
             }
             if (jc.enabled and !xhit and jc.xferHasPage(self, vpn)) xhit = true;
             if (vpn == last) break;
         }
-        if (xhit and jc.enabled) jc.clearXfer(self);
+        if (ro_hit and jc.enabled) self.upgradeRoToSmcRange(first, last);
+        if (xhit and jc.enabled) self.dropXferByVpnRange(first, last);
         if (jc.enabled) self.hwFlushRange(start, end);
         if (rmap_check) self.rmapCheck();
+    }
+
+    /// Drop only `State.xfer` entries whose target virtual page lies in
+    /// `[first, last]` (page-scoped invalidation for `flushRange` / `mprotect`,
+    /// preserving hot RO-runtime transfer entries on unrelated pages).
+    fn dropXferByVpnRange(self: *Cpu, first: u64, last: u64) void {
+        if (!jc.enabled) return;
+        const st = &self.priv.jit;
+        const n = st.xfer_log_n;
+        if (n == 0) return;
+        if (n <= st.xfer_log.len) {
+            for (st.xfer_log[0..n]) |s| {
+                const epc: u64 = if (s == 0) std.math.maxInt(u64) ^ 4 else std.math.maxInt(u64);
+                const set = &st.xfer[s];
+                inline for (0..jc.xfer_ways) |w| {
+                    const pc = set[w].pc;
+                    if (pc != epc) {
+                        const vpn = pc >> page_shift;
+                        if (vpn >= first and vpn <= last) set[w].pc = epc;
+                    }
+                }
+            }
+        } else {
+            for (0..jc.xfer_sets) |s| {
+                const epc: u64 = if (s == 0) std.math.maxInt(u64) ^ 4 else std.math.maxInt(u64);
+                const set = &st.xfer[s];
+                inline for (0..jc.xfer_ways) |w| {
+                    const pc = set[w].pc;
+                    if (pc != epc) {
+                        const vpn = pc >> page_shift;
+                        if (vpn >= first and vpn <= last) set[w].pc = epc;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drop only `State.xfer` entries whose target block lives on physical
+    /// `host_page` (PIPT page-scoped invalidation for `codeStore`, `icInvalidate`,
+    /// and `upgradeRoToSmcPfn`, keeping unrelated RO-runtime entries hot).
+    fn dropXferByHostPage(self: *Cpu, host_page: u64) void {
+        if (!jc.enabled) return;
+        const st = &self.priv.jit;
+        const n = st.xfer_log_n;
+        if (n == 0) return;
+        const cpu_addr = @intFromPtr(self);
+        if (n <= st.xfer_log.len) {
+            for (st.xfer_log[0..n]) |s| {
+                const epc: u64 = if (s == 0) std.math.maxInt(u64) ^ 4 else std.math.maxInt(u64);
+                const set = &st.xfer[s];
+                inline for (0..jc.xfer_ways) |w| {
+                    const pc = set[w].pc;
+                    if (pc != epc) {
+                        const b: *const Block = @ptrFromInt(cpu_addr + (set[w].info & 0xffffff));
+                        if (b.pc != pc or (b.host & ~page_mask) == host_page) set[w].pc = epc;
+                    }
+                }
+            }
+        } else {
+            for (0..jc.xfer_sets) |s| {
+                const epc: u64 = if (s == 0) std.math.maxInt(u64) ^ 4 else std.math.maxInt(u64);
+                const set = &st.xfer[s];
+                inline for (0..jc.xfer_ways) |w| {
+                    const pc = set[w].pc;
+                    if (pc != epc) {
+                        const b: *const Block = @ptrFromInt(cpu_addr + (set[w].info & 0xffffff));
+                        if (b.pc != pc or (b.host & ~page_mask) == host_page) set[w].pc = epc;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- exact per-PFN RO `.text` zero-SMC state (`CAP_RO_ZERO_SMC`) --------
+
+    inline fn physEverWritable(self: *const Cpu, host_page: u64) bool {
+        if (!jc.enabled) return true;
+        const pfn = host_page >> page_shift;
+        if (pfn >= phys_bitmap_pages) return true;
+        return (self.priv.phys_ever_writable[@intCast(pfn >> 6)] & (@as(u64, 1) << @intCast(pfn & 63))) != 0;
+    }
+
+    inline fn physIsRoSealed(self: *const Cpu, host_page: u64) bool {
+        if (!jc.enabled) return false;
+        const pfn = host_page >> page_shift;
+        if (pfn >= phys_bitmap_pages) return false;
+        return (self.priv.phys_ro_sealed[@intCast(pfn >> 6)] & (@as(u64, 1) << @intCast(pfn & 63))) != 0;
+    }
+
+    inline fn roVpnMark(self: *Cpu, vpn: u64) void {
+        if (!jc.enabled) return;
+        self.priv.ro_vpn_bloom[@intCast((vpn >> 6) & 15)] |= @as(u64, 1) << @intCast(vpn & 63);
+    }
+
+    inline fn roVpnMaybeSealed(self: *const Cpu, vpn: u64) bool {
+        if (!jc.enabled) return false;
+        return (self.priv.ro_vpn_bloom[@intCast((vpn >> 6) & 15)] & (@as(u64, 1) << @intCast(vpn & 63))) != 0;
+    }
+
+    pub inline fn isBlockRoSealed(self: *const Cpu, b: *const Block) bool {
+        if (!jc.enabled) return false;
+        const idx: usize = @intCast((@intFromPtr(b) - @intFromPtr(self.blocks().ptr)) / @sizeOf(Block));
+        return (self.priv.block_ro_sealed[idx >> 6] & (@as(u64, 1) << @intCast(idx & 63))) != 0;
+    }
+
+    inline fn setBlockRoSealed(self: *Cpu, b: *const Block, sealed: bool) void {
+        if (!jc.enabled) return;
+        const idx: usize = @intCast((@intFromPtr(b) - @intFromPtr(self.blocks().ptr)) / @sizeOf(Block));
+        const bit = @as(u64, 1) << @intCast(idx & 63);
+        if (sealed) {
+            self.priv.block_ro_sealed[idx >> 6] |= bit;
+        } else {
+            self.priv.block_ro_sealed[idx >> 6] &= ~bit;
+        }
+    }
+
+    inline fn hwMarkDirtyChunk(self: *Cpu, va: u64) void {
+        if (!jc.enabled) return;
+        const ch: usize = @intCast(va >> 16);
+        const word = ch >> 6;
+        const bit = @as(u64, 1) << @intCast(ch & 63);
+        if (self.priv.hw_dirty[word] & bit == 0) {
+            self.priv.hw_dirty[word] |= bit;
+            if (self.priv.hw_log_n < hw_log_cap) self.priv.hw_log[self.priv.hw_log_n] = @intCast(ch);
+            self.priv.hw_log_n +|= 1;
+        }
+    }
+
+    inline fn markPhysRoSealed(self: *Cpu, host_page: u64, vpn: u64) void {
+        if (!jc.enabled) return;
+        const pfn = host_page >> page_shift;
+        if (pfn >= phys_bitmap_pages) return;
+        self.priv.phys_ro_sealed[@intCast(pfn >> 6)] |= @as(u64, 1) << @intCast(pfn & 63);
+        self.priv.ro_has_sealed = 1;
+        self.roVpnMark(vpn);
+        if (self.priv.hw_perm_base != 0 and (vpn << page_shift) < self.priv.hw_va_limit) {
+            self.hwMarkDirtyChunk(vpn << page_shift);
+            self.hwPerm()[@intCast(vpn)] |= hw_perm_ro_code;
+        }
+    }
+
+    /// Record that physical frame `host_page` has (or had) a writable mapping.
+    /// If it was previously RO-sealed, atomically upgrade it to full SMC tracking
+    /// BEFORE any store executes!
+    inline fn markPhysWritable(self: *Cpu, host_page: u64) void {
+        if (!jc.enabled) return;
+        const pfn = host_page >> page_shift;
+        if (pfn >= phys_bitmap_pages) return;
+        const w: usize = @intCast(pfn >> 6);
+        const bit = @as(u64, 1) << @intCast(pfn & 63);
+        self.priv.phys_ever_writable[w] |= bit;
+        if (self.priv.phys_ro_sealed[w] & bit != 0) {
+            self.upgradeRoToSmcPfn(host_page & ~page_mask);
+        }
+    }
+
+    /// Drop compiled JIT slots referencing `b` (an RO-sealed block transitioning
+    /// to SMC tracking) without touching unrelated RO-sealed runtime `.text` slots.
+    inline fn dropRoSealedBlock(self: *Cpu, b: *Block) void {
+        if (!jc.enabled) return;
+        const was_compiled = b.jx.st >= jc.compiled;
+        jc.drop(self, b);
+        if (was_compiled and self.priv.jit.threshold != jc.never) {
+            b.jx.st = self.priv.jit.threshold;
+            b.jx.hits = 0;
+        }
+    }
+
+    /// Atomic page-scoped trap-upgrade for a physical page `host_page` that
+    /// transitioned from RO-sealed to SMC-tracked (dual-mapped RW alias, COW
+    /// break, `mprotect`, or `IC IVAU`). Evicts ONLY RO-sealed JIT slots that
+    /// reference blocks on `host_page` — leaving all unrelated RO-sealed runtime
+    /// `.text` slots intact.
+    noinline fn upgradeRoToSmcPfn(self: *Cpu, host_page: u64) void {
+        @branchHint(.cold);
+        if (!jc.enabled) return;
+        const pfn = host_page >> page_shift;
+        if (pfn < phys_bitmap_pages) {
+            const w: usize = @intCast(pfn >> 6);
+            const bit = @as(u64, 1) << @intCast(pfn & 63);
+            self.priv.phys_ever_writable[w] |= bit;
+            self.priv.phys_ro_sealed[w] &= ~bit;
+        }
+        self.retireExecPage(host_page, true);
+        const perm_limit = self.priv.hw_va_limit >> page_shift;
+        const bs = self.blocks();
+        const nwords = bs.len >> 6;
+        var any_mark = false;
+        for (0..nwords) |bw| {
+            var bits = self.priv.block_ro_sealed[bw];
+            while (bits != 0) {
+                const bit_idx: u6 = @intCast(@ctz(bits));
+                bits &= bits - 1;
+                const idx = (bw << 6) | bit_idx;
+                const b = &bs[idx];
+                if (b.pc == std.math.maxInt(u64) or b.op == op_gone) {
+                    self.priv.block_ro_sealed[bw] &= ~(@as(u64, 1) << bit_idx);
+                    continue;
+                }
+                if ((b.host & ~page_mask) != host_page) continue;
+                self.priv.block_ro_sealed[bw] &= ~(@as(u64, 1) << bit_idx);
+                const bvpn = b.pc >> page_shift;
+                if (self.priv.hw_perm_base != 0 and bvpn < perm_limit) {
+                    self.hwPerm()[@intCast(bvpn)] &= ~hw_perm_ro_code;
+                }
+                self.dropRoSealedBlock(b);
+                if (self.markChunks(host_page, b.mask)) any_mark = true;
+            }
+        }
+        if (any_mark) {
+            self.rmapFlag(host_page);
+            if (self.priv.hw_perm_base != 0) self.hwMarkCode(host_page);
+            if (rmap_check) self.rmapCheck();
+        }
+        self.dropXferByHostPage(host_page);
+        self.priv.ro_code_epoch +%= 1;
+    }
+
+    /// Atomic page-scoped trap-upgrade for a VA range `[first, last]` flushed by
+    /// `mprotect` / `munmap` / `mmap` overwrite. False positives from the
+    /// `ro_vpn_bloom` filter do zero evictions and leave unrelated RO-sealed
+    /// runtime `.text` slots untouched.
+    noinline fn upgradeRoToSmcRange(self: *Cpu, first: u64, last: u64) void {
+        @branchHint(.cold);
+        if (!jc.enabled) return;
+        const perm_limit = self.priv.hw_va_limit >> page_shift;
+        if (self.priv.hw_perm_base != 0) {
+            const perm = self.hwPerm();
+            var vpn = first;
+            while (true) : (vpn += 1) {
+                if (vpn < perm_limit) perm[@intCast(vpn)] &= ~hw_perm_ro_code;
+                if (vpn == last) break;
+            }
+        }
+        const bs = self.blocks();
+        const nwords = bs.len >> 6;
+        for (0..nwords) |bw| {
+            var bits = self.priv.block_ro_sealed[bw];
+            while (bits != 0) {
+                const bit_idx: u6 = @intCast(@ctz(bits));
+                bits &= bits - 1;
+                const idx = (bw << 6) | bit_idx;
+                const b = &bs[idx];
+                if (b.pc == std.math.maxInt(u64) or b.op == op_gone) {
+                    self.priv.block_ro_sealed[bw] &= ~(@as(u64, 1) << bit_idx);
+                    continue;
+                }
+                const bvpn = b.pc >> page_shift;
+                if (bvpn < first or bvpn > last) continue;
+                // Re-check bit in case an earlier block on the same physical page
+                // already upgraded the whole PFN (and all its VA aliases).
+                if (self.priv.block_ro_sealed[bw] & (@as(u64, 1) << bit_idx) == 0) continue;
+                self.upgradeRoToSmcPfn(b.host & ~page_mask);
+            }
+        }
+    }
+
+    fn clearRoSealedState(self: *Cpu) void {
+        if (!jc.enabled) return;
+        const bs: [*]volatile u64 = &self.priv.block_ro_sealed;
+        for (0..block_bitmap_words) |i| bs[i] = 0;
+        const ps: [*]volatile u64 = &self.priv.phys_ro_sealed;
+        for (0..phys_bitmap_words) |i| ps[i] = 0;
+        const vb: [*]volatile u64 = &self.priv.ro_vpn_bloom;
+        for (0..16) |i| vb[i] = 0;
+        self.priv.ro_has_sealed = 0;
     }
 
     // ---- hardware MMU (`CAP_HW_MMU`, memory 1) ------------------------------
@@ -723,8 +1035,11 @@ pub const Cpu = extern struct {
             }
             var p: u8 = 0;
             if (e & (pte_r | pte_a) == (pte_r | pte_a)) p |= 1;
+            if (e & pte_w != 0) {
+                any_w = true;
+                self.markPhysWritable(host_p);
+            }
             if (e & (pte_w | pte_a | pte_d) == (pte_w | pte_a | pte_d) and !self.isMarked(host_p)) p |= 2;
-            if (e & pte_w != 0) any_w = true;
             sub_perm[k] = p;
         }
         if (!have_base) return null;
@@ -736,10 +1051,12 @@ pub const Cpu = extern struct {
         const vpn_base: usize = @intCast(va_base >> page_shift);
         for (0..n_pages) |k| {
             const p = sub_perm[k];
-            perm[vpn_base + k] = p;
+            const prev = perm[vpn_base + k];
+            const keep_ro: u8 = if (p & 2 == 0) (prev & hw_perm_ro_code) else 0;
+            perm[vpn_base + k] = p | keep_ro;
             if (p & 2 != 0) {
-                const pfn = (host_base + @as(u64, k) * page_size) >> page_shift;
-                self.priv.hw_w_phys[@intCast((pfn >> 6) & 15)] |= @as(u64, 1) << @intCast(pfn & 63);
+                self.priv.hw_any_w_mapped = 1;
+                self.markPhysWritable(host_base + @as(u64, k) * page_size);
             }
         }
     }
@@ -747,8 +1064,12 @@ pub const Cpu = extern struct {
     /// Clear all `memory 1` hardware mappings and dirty `hw_perm` bytes in O(mapped).
     fn hwFlushAll(self: *Cpu) void {
         if (!jc.enabled) return;
+        self.priv.hw_jit_entered = 0;
         if (self.priv.hw_perm_base == 0 or self.priv.hw_log_n == 0) return;
-        _ = jc.hostMmu(4, 0, 0, 0); // RESET
+        if (self.priv.hw_mapped_any != 0) {
+            _ = jc.hostMmu(4, 0, 0, 0); // RESET
+            self.priv.hw_mapped_any = 0;
+        }
         const perm = self.hwPerm();
         const dirty: [*]volatile u64 = &self.priv.hw_dirty;
         const n = self.priv.hw_log_n;
@@ -771,8 +1092,7 @@ pub const Cpu = extern struct {
                 }
             }
         }
-        const wp: [*]volatile u64 = &self.priv.hw_w_phys;
-        for (0..16) |i| wp[i] = 0;
+        self.priv.hw_any_w_mapped = 0;
         const mc: [*]volatile u64 = &self.priv.hw_map_cache;
         for (0..hw_cache_n) |i| mc[i] = 0;
         self.priv.hw_log_n = 0;
@@ -798,7 +1118,7 @@ pub const Cpu = extern struct {
             const vpn_base: usize = @intCast(va >> page_shift);
             var any = false;
             for (0..n_pages) |k| {
-                if (perm[vpn_base + k] != 0) {
+                if (perm[vpn_base + k] & 3 != 0) {
                     any = true;
                     break;
                 }
@@ -806,7 +1126,8 @@ pub const Cpu = extern struct {
             if (!any) continue;
             const cidx = self.hwCacheIdx(va);
             const cached = self.priv.hw_map_cache[cidx];
-            if (cached != 0) {
+            const owns_cache = cached != 0 and (cached >> 44) == (va >> page_shift);
+            if (owns_cache) {
                 if (self.hwInspectSlot(va)) |info| {
                     var any_new = false;
                     for (0..n_pages) |k| {
@@ -824,7 +1145,9 @@ pub const Cpu = extern struct {
                             continue;
                         }
                         if ((cached & ~@as(u64, 3)) == (want & ~@as(u64, 3))) {
-                            // Same physical folio, OS prot changed (R <-> RW): PROTECT in place.
+                            // Same physical folio, OS prot changed (R <-> RW, e.g. JIT
+                            // `mprotect(RW <-> RX)`): PROTECT in place without wiping
+                            // unrelated slots in `hw_map_cache`.
                             if (jc.hostMmu(3, va, g, info.block_prot) == 1) {
                                 self.priv.hw_map_cache[cidx] = want;
                                 self.hwWritePerms(va, info.host_base, info.sub_perm, n_pages);
@@ -835,8 +1158,9 @@ pub const Cpu = extern struct {
                 }
             }
             // Full unmap path (unmapped, remapped to new physical folio, or cache miss).
-            for (0..n_pages) |k| perm[vpn_base + k] = 0;
-            self.priv.hw_map_cache[cidx] = 0;
+            // Never wipe an unrelated colliding slot in `hw_map_cache`.
+            for (0..n_pages) |k| perm[vpn_base + k] &= hw_perm_ro_code;
+            if (owns_cache) self.priv.hw_map_cache[cidx] = 0;
             _ = jc.hostMmu(2, va, g, 0); // UNMAP
             for (0..n_pages) |k| {
                 const vpn = (va >> page_shift) + k;
@@ -851,19 +1175,25 @@ pub const Cpu = extern struct {
     }
 
     /// Physical page `host_page` just acquired decoded-code marks: clear bit 1
-    /// (`W`) on any `hw_perm` entry that may alias it (checked in O(1) via the
-    /// writable-physical Bloom filter `hw_w_phys`).
+    /// (`W`) ONLY on `hw_perm` entries that alias `host_page` — checked in O(1)
+    /// via `phys_ever_writable` and pinpointed via `hw_map_cache` so unrelated
+    /// writable data pages (stack, heap, globals) keep both `hw_perm` W and
+    /// their `tlb_w` entries intact. Falls back to slot-scoped clearing only on
+    /// `hw_map_cache` collisions.
     fn hwMarkCode(self: *Cpu, host_page: u64) void {
         if (!jc.enabled) return;
-        if (self.priv.hw_perm_base == 0 or self.priv.hw_log_n == 0) return;
-        const pfn = host_page >> page_shift;
-        if (self.priv.hw_w_phys[@intCast((pfn >> 6) & 15)] & (@as(u64, 1) << @intCast(pfn & 63)) == 0) return;
+        if (self.priv.hw_perm_base == 0 or self.priv.hw_gran == 0 or self.priv.hw_log_n == 0 or self.priv.hw_any_w_mapped == 0) return;
+        if (!self.physEverWritable(host_page)) return;
+        const pfn_exact = host_page >> (page_shift + 32) == 0;
+        const target_pfn = (host_page >> page_shift) & 0xffff_ffff;
+        const g: u64 = self.priv.hw_gran;
+        const n_pages: usize = @intCast(g >> page_shift);
         const perm = self.hwPerm();
+        var any_w_left = false;
         const n = self.priv.hw_log_n;
         if (n <= hw_log_cap) {
             for (self.priv.hw_log[0..n]) |ch| {
-                const base: usize = @as(usize, ch) << 4;
-                for (0..16) |k| perm[base + k] &= ~@as(u8, 2);
+                if (self.hwMarkCodeChunk(perm, ch, g, n_pages, target_pfn, pfn_exact)) any_w_left = true;
             }
         } else {
             for (0..1024) |w| {
@@ -871,19 +1201,88 @@ pub const Cpu = extern struct {
                 while (bits != 0) {
                     const b: u6 = @intCast(@ctz(bits));
                     bits &= bits - 1;
-                    const base: usize = (w * 64 + b) << 4;
-                    for (0..16) |k| perm[base + k] &= ~@as(u8, 2);
+                    if (self.hwMarkCodeChunk(perm, w * 64 + b, g, n_pages, target_pfn, pfn_exact)) any_w_left = true;
                 }
             }
         }
-        const wp: [*]volatile u64 = &self.priv.hw_w_phys;
-        for (0..16) |i| wp[i] = 0;
-        // Clear write TLB so subsequent stores to non-code data pages re-enter
-        // `translate` and restore bit 1 in `hw_perm`.
-        const p: [*]volatile Tlb = &self.priv.tlb_w;
-        for (0..dtlb_n) |i| p[i].tag = invalid_tag;
-        const h: [*]volatile u16 = &self.priv.wrmap.head;
-        for (0..dtlb_n) |i| h[i] = 0;
+        if (!any_w_left) self.priv.hw_any_w_mapped = 0;
+    }
+
+    fn hwMarkCodeChunk(self: *Cpu, perm: [*]volatile u8, ch: usize, g: u64, n_pages: usize, target_pfn: u64, pfn_exact: bool) bool {
+        const va_chunk: u64 = @as(u64, ch) << 16;
+        const chunk_end: u64 = @min(va_chunk + (1 << 16), self.priv.hw_va_limit);
+        var any_w_left = false;
+        var va = va_chunk;
+        while (va < chunk_end) : (va += g) {
+            const vpn_base: usize = @intCast(va >> page_shift);
+            var slot_has_w = false;
+            for (0..n_pages) |k| {
+                if (perm[vpn_base + k] & 2 != 0) {
+                    slot_has_w = true;
+                    break;
+                }
+            }
+            if (!slot_has_w) continue;
+            const cidx = self.hwCacheIdx(va);
+            const cached = self.priv.hw_map_cache[cidx];
+            if (pfn_exact and cached != 0 and (cached >> 44) == (va >> page_shift)) {
+                const host_base_pfn = (cached >> 12) & 0xffff_ffff;
+                if (target_pfn >= host_base_pfn and target_pfn < host_base_pfn + n_pages) {
+                    const k: usize = @intCast(target_pfn - host_base_pfn);
+                    perm[vpn_base + k] &= ~@as(u8, 2);
+                }
+                for (0..n_pages) |k| {
+                    if (perm[vpn_base + k] & 2 != 0) {
+                        any_w_left = true;
+                        break;
+                    }
+                }
+            } else {
+                // Collision in `hw_map_cache`: clear W only for this slot and
+                // unlink only its `tlb_w` entries so non-code pages refill cleanly.
+                for (0..n_pages) |k| {
+                    if (perm[vpn_base + k] & 2 != 0) {
+                        perm[vpn_base + k] &= ~@as(u8, 2);
+                        const vpn: u64 = vpn_base + k;
+                        const d: usize = dtlbIdx(vpn);
+                        if (self.priv.tlb_w[d].tag & ~code_flag == vpn) {
+                            self.rmapUnlink(d);
+                            self.priv.tlb_w[d].tag = invalid_tag;
+                        }
+                    }
+                }
+            }
+        }
+        return any_w_left;
+    }
+
+    /// Called once on the first JIT entry (`jc.enter` / `jc.enterXfer`) in this
+    /// `pgd`: enables lazy `hwMapBlock()` fills in `translate()` and clears only
+    /// the logged software data-TLB entries so hot pages touched during warmup
+    /// map into `memory 1` on their first JIT access instead of handing back.
+    /// Short interpreted `fork+exec` processes never enter JIT -> 0 OS remaps!
+    pub noinline fn hwOnFirstJitEnter(self: *Cpu) void {
+        if (!jc.enabled) return;
+        self.priv.hw_jit_entered = 1;
+        if (self.priv.hw_perm_base == 0 or self.priv.hw_gran == 0) return;
+        const d = &self.priv.dlog;
+        if (d.n <= dlog_len) {
+            for (d.e[0..@intCast(d.n)]) |x| {
+                const i: usize = x & 0x7fff;
+                if (x >> 15 != 0) {
+                    self.rmapEmpty(i);
+                    self.priv.tlb_w[i].tag = invalid_tag;
+                } else self.priv.tlb_r[i].tag = invalid_tag;
+            }
+        } else {
+            inline for (.{ &self.priv.tlb_r, &self.priv.tlb_w }) |tlb| {
+                const p: [*]volatile Tlb = tlb;
+                for (0..dtlb_n) |i| p[i].tag = invalid_tag;
+            }
+            const h: [*]volatile u16 = &self.priv.wrmap.head;
+            for (0..dtlb_n) |i| h[i] = 0;
+        }
+        d.n = 0;
     }
 
     /// Try to hardware-alias the `hw_gran`-aligned VA slot containing `va` into
@@ -906,20 +1305,14 @@ pub const Cpu = extern struct {
                 jc.hostMmu(3, va_base, g, info.block_prot) == 1;
             if (!prot_ok) {
                 if (jc.hostMmu(1, va_base, info.host_base, (g << 8) | info.block_prot) != 1) {
-                    self.priv.hw_map_cache[cidx] = 0;
+                    if ((cached >> 44) == (va_base >> page_shift)) self.priv.hw_map_cache[cidx] = 0;
                     return;
                 }
+                self.priv.hw_mapped_any = 1;
             }
             self.priv.hw_map_cache[cidx] = want;
         }
-        const ch: usize = @intCast(va_base >> 16);
-        const word = ch >> 6;
-        const bit = @as(u64, 1) << @intCast(ch & 63);
-        if (self.priv.hw_dirty[word] & bit == 0) {
-            self.priv.hw_dirty[word] |= bit;
-            if (self.priv.hw_log_n < hw_log_cap) self.priv.hw_log[self.priv.hw_log_n] = @intCast(ch);
-            self.priv.hw_log_n +|= 1;
-        }
+        self.hwMarkDirtyChunk(va_base);
         self.hwWritePerms(va_base, info.host_base, info.sub_perm, @intCast(g >> page_shift));
     }
 
@@ -935,44 +1328,50 @@ pub const Cpu = extern struct {
         if (jc.enabled) jc.clearXfer(self);
     }
 
+    /// Whether physical page `host_page` currently holds any trusted decoded
+    /// or compiled code on this CPU (either SMC-tracked marks or RO-sealed).
+    pub inline fn hasCodeOnPage(self: *Cpu, host_page: u64) bool {
+        if (jc.enabled and self.physIsRoSealed(host_page)) return true;
+        return self.isMarked(host_page);
+    }
+
     /// A64 IC IVAU (by VA, to the point of unification; the I-cache is PIPT
-    /// as CTR_EL0 says): retire the generations of every exec mapping of
-    /// the physical page that holds `va`, and end the running block
-    /// (`smc`). Cheap when that page holds no decoded code (the code-page
-    /// filter says so): new code written for the first time costs only the
-    /// two exec-TLB ways of va's own page. No permission check and no fault
-    /// (an unmapped va has no decoded code that could still be trusted: its
-    /// unmap was flushed).
+    /// as CTR_EL0 says): fine-grained 64-byte cache-line (`va & ~63`) and
+    /// page-scoped invalidation. Fast-skips in O(1) when the target page has
+    /// no trusted code (`!hasCodeOnPage`) or the cache line has no marked blocks
+    /// (e.g. fresh JIT buffer before first execution, already invalidated by
+    /// `codeStore`, or untouched neighbor lines in a flush loop). Never resets
+    /// the nursery and never evicts unrelated RO-sealed runtime `.text` blocks.
     pub fn icInvalidate(self: *Cpu, va: u64) void {
         gx(self, Gx.ic_inval, 1);
-        const vpn = va >> page_shift;
-        var xhit = false;
-        for (self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2]) |*e| {
-            if (e.tag == vpn and e.gen != 0) {
-                e.gen = self.newGen();
-                xhit = true;
-            }
+        const line_va = va & ~@as(u64, 63);
+        const page = self.hostPageOf(line_va) orelse return;
+        const line_bit = @as(u64, 1) << @intCast((line_va & page_mask) >> 6);
+        if (jc.enabled and self.physIsRoSealed(page)) {
+            self.upgradeRoToSmcPfn(page);
+            if (self.markOf(page)) |m| m.mask &= ~line_bit;
+            self.priv.smc = 1;
+            return;
         }
-        if (self.hostPageOf(va)) |page| {
-            if (self.isMarked(page)) {
-                xhit = true;
-                for (&self.priv.tlb_x) |*e| {
-                    if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) e.gen = self.newGen();
-                }
-            }
-        }
-        if (xhit and jc.enabled) jc.clearXfer(self);
+        const m = self.markOf(page) orelse return;
+        if (m.mask & line_bit == 0) return;
+        m.mask &= ~line_bit;
+        self.invalidateCodePage(page);
         self.priv.smc = 1;
     }
 
     /// Host address of the page mapped at `va` (any permission), without a
-    /// fault or a TLB fill; null if it is not mapped.
+    /// fault or a TLB fill; null if it is not mapped. Checks `tlb_x`, `tlb_r`,
+    /// and `tlb_w` (O(1) on freshly written JIT buffers) before walking `pgd`.
     fn hostPageOf(self: *Cpu, va: u64) ?u64 {
         const vpn = va >> page_shift;
         const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
         for (x) |e| if (e.tag == vpn) return (vpn << page_shift) +% e.add;
-        const r = self.priv.tlb_r[dtlbIdx(vpn)];
+        const d = dtlbIdx(vpn);
+        const r = self.priv.tlb_r[d];
         if (r.tag == vpn) return (vpn << page_shift) +% r.add;
+        const w = self.priv.tlb_w[d];
+        if (w.tag & ~code_flag == vpn) return (vpn << page_shift) +% w.add;
         if (va >> 48 != 0) return null;
         var table = self.pgd;
         var level: u6 = 3;
@@ -1062,10 +1461,11 @@ pub const Cpu = extern struct {
                 const d: u16 = @intCast(dtlbIdx(vpn));
                 self.priv.tlb_r[d] = .{ .tag = vpn, .add = add };
                 self.logFill(d);
-                if (jc.enabled and self.priv.hw_perm_base != 0 and self.priv.hw_gran != 0 and va < self.priv.hw_va_limit)
+                if (jc.enabled and self.priv.hw_jit_entered != 0 and self.priv.hw_perm_base != 0 and self.priv.hw_gran != 0 and va < self.priv.hw_va_limit)
                     self.hwMapBlock(va, .read);
             },
             .write => {
+                if (jc.enabled) self.markPhysWritable(host);
                 const d: u16 = @intCast(dtlbIdx(vpn));
                 if (self.priv.tlb_w[d].tag != invalid_tag) self.rmapUnlink(d);
                 const marked = self.isMarked(host);
@@ -1073,7 +1473,7 @@ pub const Cpu = extern struct {
                 self.rmapLink(d, host);
                 if (rmap_check) self.rmapCheck();
                 self.logFill(d | 0x8000);
-                if (jc.enabled and !marked and self.priv.hw_perm_base != 0 and self.priv.hw_gran != 0 and va < self.priv.hw_va_limit)
+                if (jc.enabled and !marked and self.priv.hw_jit_entered != 0 and self.priv.hw_perm_base != 0 and self.priv.hw_gran != 0 and va < self.priv.hw_va_limit)
                     self.hwMapBlock(va, .write);
             },
             .exec => {
@@ -1087,7 +1487,15 @@ pub const Cpu = extern struct {
                     if (xl.n < xlog_len) xl.e[@intCast(xl.n)] = @intCast(i);
                     if (xl.n <= xlog_len) xl.n += 1;
                 }
-                x[0] = .{ .tag = vpn, .add = add, .gen = self.newGen() };
+                const ro_seal = jc.enabled and (self.priv.jit.caps & jc.cap_ro_zero_smc != 0) and
+                    (pte & pte_w == 0) and !self.physEverWritable(host);
+                if (ro_seal) self.markPhysRoSealed(host, vpn);
+                x[0] = .{
+                    .tag = vpn,
+                    .add = add,
+                    .gen = self.newGen(),
+                    .flags = if (ro_seal) xtlb_ro_sealed else 0,
+                };
             },
         }
         return host;
@@ -1122,6 +1530,15 @@ pub const Cpu = extern struct {
         const vpn = pc >> page_shift;
         const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
         return if (x[0].tag == vpn) x[0].gen else if (x[1].tag == vpn) x[1].gen else 0;
+    }
+
+    /// Whether pc's exec-TLB entry is RO-sealed (`CAP_RO_ZERO_SMC`).
+    inline fn execRoSealed(self: *const Cpu, pc: u64) bool {
+        if (!jc.enabled) return false;
+        const vpn = pc >> page_shift;
+        const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
+        const f = if (x[0].tag == vpn) x[0].flags else if (x[1].tag == vpn) x[1].flags else 0;
+        return (f & xtlb_ro_sealed) != 0;
     }
 
     /// Generation of the exec-TLB entry of pc's page (0 if it has none).
@@ -1282,18 +1699,62 @@ pub const Cpu = extern struct {
         return true;
     }
 
-    /// Retire the exec-TLB generations of every mapping of host `page`: its
-    /// blocks are revalidated (same raw words) before they run again.
-    fn unmarkPage(self: *Cpu, page: u64) void {
-        for (&self.priv.tlb_x) |*e| {
-            if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) {
-                gx(self, Gx.cs_retired, 1);
-                e.gen = self.newGen();
+    /// Retire the exec-TLB generation of every live mapping of physical `page`
+    /// (scanning only `xlog` when it has not overflowed). When `clear_ro_seal`
+    /// is true, also clears `xtlb_ro_sealed` and `hw_perm_ro_code`.
+    fn retireExecPage(self: *Cpu, page: u64, clear_ro_seal: bool) void {
+        const cutoff = self.priv.gen;
+        const perm_limit = if (clear_ro_seal and jc.enabled and self.priv.hw_perm_base != 0)
+            self.priv.hw_va_limit >> page_shift
+        else
+            0;
+        const xl = &self.priv.xlog;
+        if (xl.n <= xlog_len) {
+            for (xl.e[0..@intCast(xl.n)]) |set| {
+                for (self.priv.tlb_x[2 * @as(usize, set) ..][0..2]) |*e| {
+                    if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) {
+                        if (clear_ro_seal) {
+                            e.flags &= ~xtlb_ro_sealed;
+                            if (perm_limit != 0 and e.tag < perm_limit) {
+                                self.hwPerm()[@intCast(e.tag)] &= ~hw_perm_ro_code;
+                            }
+                        }
+                        if (e.gen <= cutoff) {
+                            gx(self, Gx.cs_retired, 1);
+                            e.gen = self.newGen();
+                        }
+                    }
+                }
+            }
+        } else {
+            for (&self.priv.tlb_x) |*e| {
+                if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) {
+                    if (clear_ro_seal) {
+                        e.flags &= ~xtlb_ro_sealed;
+                        if (perm_limit != 0 and e.tag < perm_limit) {
+                            self.hwPerm()[@intCast(e.tag)] &= ~hw_perm_ro_code;
+                        }
+                    }
+                    gx(self, Gx.cs_retired, 1);
+                    e.gen = self.newGen();
+                }
             }
         }
-        // Unconditional: the transfer cache may name blocks of this page
-        // whose exec-TLB entry was already evicted.
-        if (jc.enabled) jc.clearXfer(self);
+    }
+
+    /// Page-scoped code invalidation for physical `page`: retires exec-TLB
+    /// generations for mappings of `page` and drops only `State.xfer` entries
+    /// pointing to `page`, leaving all unrelated pages (e.g. RO runtime `.text`)
+    /// hot and undisturbed.
+    fn invalidateCodePage(self: *Cpu, page: u64) void {
+        self.retireExecPage(page, false);
+        self.dropXferByHostPage(page);
+    }
+
+    /// Retire the exec-TLB generations of every mapping of host `page`: its
+    /// blocks are revalidated (same raw words) before they run again.
+    inline fn unmarkPage(self: *Cpu, page: u64) void {
+        self.invalidateCodePage(page);
     }
 
     /// A store of `len` bytes at host address `host` (in a code-flagged
@@ -1337,15 +1798,27 @@ pub const Cpu = extern struct {
     /// epoch covers those: a64/tier.md, Coherence).
     noinline fn staleMarks(self: *Cpu, m: *Mark, page: u64) void {
         gx(self, Gx.miss_checks, 1);
-        for (&self.priv.tlb_x) |*e| {
-            if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) {
-                m.key &= ~miss_bits;
-                return;
+        const xl = &self.priv.xlog;
+        if (xl.n <= xlog_len) {
+            for (xl.e[0..@intCast(xl.n)]) |set| {
+                for (self.priv.tlb_x[2 * @as(usize, set) ..][0..2]) |*e| {
+                    if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) {
+                        m.key &= ~miss_bits;
+                        return;
+                    }
+                }
+            }
+        } else {
+            for (&self.priv.tlb_x) |*e| {
+                if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) {
+                    m.key &= ~miss_bits;
+                    return;
+                }
             }
         }
         gx(self, Gx.mark_drops, 1);
         m.* = .{ .key = 0, .mask = 0 };
-        if (jc.enabled) jc.clearXfer(self);
+        self.dropXferByHostPage(page);
     }
 
     /// Drop every decoded block and all compiled code (kw_cpu_init,
@@ -1459,6 +1932,7 @@ pub const Cpu = extern struct {
             bs[i].tgen = no_tgen;
         }
         self.clearMarks();
+        self.clearRoSealedState();
         self.priv.ops_used = 0;
         self.priv.ten_head = self.priv.nursery;
         self.priv.ten_tail = self.priv.nursery;
@@ -1501,7 +1975,9 @@ pub const Cpu = extern struct {
                 bs[i].op = op_gone;
                 bs[i].tgen = no_tgen;
             } else if (bs[i].tgen != 0 and bs[i].tgen == self.execGen(bs[i].pc)) {
-                _ = self.markChunks(bs[i].host & ~page_mask, bs[i].mask);
+                if (!jc.enabled or !self.isBlockRoSealed(&self.blocks()[i])) {
+                    _ = self.markChunks(bs[i].host & ~page_mask, bs[i].mask);
+                }
             }
         }
         // Stores into the marked pages take the slow path (markCode does
@@ -1800,11 +2276,16 @@ pub const Cpu = extern struct {
         try D.check(pc);
         const host = try self.execHost(pc);
         const gen = self.execGen(pc);
+        const host_page = host & ~page_mask;
+        const ro_sealed = jc.enabled and (self.priv.jit.caps & jc.cap_ro_zero_smc != 0) and
+            self.execRoSealed(pc) and !self.physEverWritable(host_page);
+        if (ro_sealed) self.markPhysRoSealed(host_page, pc >> page_shift);
         const ways = self.blocks().ptr[set..][0..block_ways];
         for (ways) |*b| {
             if (b.pc == pc and b.host == host and b.op != op_gone and D.validate(self, b)) {
                 b.tgen = gen;
-                self.markCode(host & ~page_mask, b.mask);
+                self.setBlockRoSealed(b, ro_sealed);
+                if (!ro_sealed) self.markCode(host_page, b.mask);
                 count(self, "revalidated", 1);
                 return b;
             }
@@ -1832,7 +2313,8 @@ pub const Cpu = extern struct {
         b.tgen = gen;
         b.jx = if (jc.enabled) jc.newBlock(self) else .{};
         if (jc.enabled and heat != jc.never) b.jx.st = heat;
-        self.markCode(host & ~page_mask, b.mask);
+        self.setBlockRoSealed(b, ro_sealed);
+        if (!ro_sealed) self.markCode(host_page, b.mask);
         return b;
     }
 
@@ -1899,6 +2381,7 @@ pub fn cpuInit(cpu: *Cpu, size: usize) void {
     for (0..first / 8) |i| words[i] = 0;
     cpu.priv.hart = .{}; // no exclusive monitor open
     cpu.priv.gen = 1;
+    cpu.priv.ro_code_epoch = 1;
     cpu.priv.grow.max = size;
     cpu.setLayout(first);
     cpu.priv.dlog.n = dlog_len + 1; // every entry may hold anything
@@ -1924,6 +2407,10 @@ pub fn clearReservation(cpu: *Cpu) void {
 pub fn hostReset(cpu: *Cpu) void {
     if (jc.enabled) {
         cpu.hwFlushAll();
+        const ew: [*]volatile u64 = &cpu.priv.phys_ever_writable;
+        for (0..phys_bitmap_words) |i| ew[i] = 0;
+        cpu.clearRoSealedState();
+        cpu.priv.ro_code_epoch +%= 1;
         jc.forgetHost(cpu);
         if (cpu.priv.hw_perm_base != 0) {
             const perm: [*]u8 = @ptrFromInt(@as(usize, @intCast(cpu.priv.hw_perm_base)));
@@ -1943,7 +2430,10 @@ pub fn setHwMmu(cpu: *Cpu, perm_ptr: ?[*]u8, va_limit: u64) u32 {
     cpu.priv.hw_va_limit = 0;
     cpu.priv.hw_gran = 0;
     cpu.priv.hw_log_n = 0;
-    const p = perm_ptr orelse return 0;
+    const p = perm_ptr orelse {
+        jc.hw_mmu_ok = false;
+        return 0;
+    };
     const caps = cpu.priv.jit.caps;
     if (caps & jc.cap_hw_mmu == 0 or caps & jc.cap_mem32 == 0) return 0;
     const g_raw = jc.hostMmu(0, 0, 0, 0);
@@ -1953,6 +2443,7 @@ pub fn setHwMmu(cpu: *Cpu, perm_ptr: ?[*]u8, va_limit: u64) u32 {
     cpu.priv.hw_perm_base = @intFromPtr(p);
     cpu.priv.hw_va_limit = @min(va_limit, @as(u64, 1) << 32);
     cpu.priv.hw_gran = g;
+    jc.hw_mmu_ok = true;
     _ = jc.hostMmu(4, 0, 0, 0); // RESET
     return g;
 }
@@ -1996,4 +2487,465 @@ test "a64 jit: kw_debug_cpu_of_jit_buf finds the cpu of its emit buffer" {
     const cpu = try std.testing.allocator.create(Cpu);
     defer std.testing.allocator.destroy(cpu);
     try std.testing.expectEqual(@intFromPtr(cpu), kw_debug_cpu_of_jit_buf(@intFromPtr(&cpu.priv.jit.buf)));
+}
+
+test "a64 jit: CAP_RO_ZERO_SMC exact PFN sealing, mprotect trap-upgrade, writable alias, CAP_NO_BUDGET, and slot_ref clock" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const t = std.testing;
+    const a64_mach = @import("../a64/machine.zig");
+    const m = try t.allocator.create(a64_mach.Machine);
+    defer t.allocator.destroy(m);
+    m.* = try a64_mach.Machine.init(t.allocator);
+    defer m.deinit();
+
+    // Enable CAP_RO_ZERO_SMC explicitly on this CPU.
+    const orig_caps = m.cpu.priv.jit.caps;
+    jc.applyCaps(m.cpu, orig_caps | jc.cap_ro_zero_smc);
+
+    // 1. RO executable `.text` page (pte_r | pte_x, NO pte_w!) with a self-loop + SVC #0.
+    const text_va: u64 = 0x10000;
+    const text_pa = m.frame();
+    const prog = [_]u32{
+        0x9100_0400, // 0x10000: add x0, x0, #1
+        0xf100_0421, // 0x10004: subs x1, x1, #1
+        0x54ff_ffc1, // 0x10008: b.ne 0x10000 (self-loop!)
+        0xd400_0001, // 0x1000c: svc #0
+    };
+    @memcpy(m.bytes(text_pa)[0 .. prog.len * 4], std.mem.sliceAsBytes(&prog));
+    m.map(text_va, text_pa, pte_r | pte_x);
+
+    m.regs.pc = text_va;
+    m.regs.x[0] = 0;
+    m.regs.x[1] = 5;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(100_000));
+    try t.expectEqual(@as(u64, 5), m.regs.x[0]);
+
+    // Verify RO sealing: physical page is RO-sealed, NEVER marked in `marks`, and slot_ref set!
+    const host_page = @intFromPtr(m.bytes(text_pa).ptr);
+    try t.expect(m.cpu.physIsRoSealed(host_page));
+    try t.expect(!m.cpu.physEverWritable(host_page));
+    try t.expect(!m.cpu.isMarked(host_page));
+    const blk0 = try m.cpu.lookupIn(a64_tier.Blocks, text_va);
+    try t.expect(m.cpu.isBlockRoSealed(blk0));
+    try t.expect(blk0.jx.st >= jc.compiled);
+    try t.expectEqual(@as(u8, 1), m.cpu.priv.jit.slot_ref[jc.slotIndex(blk0)]);
+    const epoch_before = m.cpu.priv.ro_code_epoch;
+
+    // 2. Simulate `mprotect(text_va, 4096, PROT_READ|PROT_WRITE|PROT_EXEC)`:
+    // update PTE to add `pte_w` and call `flushRange` (NOT flushAll)!
+    const pte_ptr: *u64 = @ptrFromInt(m.cpu.phys_base +% blk_pte_pa: {
+        var tb = m.root;
+        var level: u6 = 3;
+        while (level > 0) : (level -= 1) {
+            const e = hostLoad(u64, m.cpu.phys_base +% tb +% ((text_va >> (12 + 9 * level)) & 511) * 8);
+            tb = ((e >> 10) & ppn_mask) << 12;
+        }
+        break :blk_pte_pa tb +% ((text_va >> 12) & 511) * 8;
+    });
+    pte_ptr.* |= pte_w;
+    m.cpu.flushRange(text_va, text_va + 4096);
+
+    // Trap-upgrade must have fired: epoch bumped, block unsealed, PFN marked ever_writable!
+    try t.expect(m.cpu.priv.ro_code_epoch > epoch_before);
+    try t.expect(!m.cpu.physIsRoSealed(host_page));
+    try t.expect(m.cpu.physEverWritable(host_page));
+    try t.expect(!m.cpu.isBlockRoSealed(blk0));
+
+    // Patch instruction in place: `add x0, x0, #3` (0x9100_0c00) via guest store!
+    try m.cpu.store(u32, text_va, 0x9100_0c00);
+    m.cpu.priv.smc = 0;
+
+    // Re-run and verify the patched immediate takes effect (5 * 3 = 15)!
+    m.regs.pc = text_va;
+    m.regs.x[0] = 0;
+    m.regs.x[1] = 5;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(100_000));
+    try t.expectEqual(@as(u64, 15), m.regs.x[0]);
+    try t.expect(!m.cpu.physIsRoSealed(host_page));
+
+    // 3. Writable-alias trap-upgrade WITHOUT `mprotect` on the RX VA!
+    const text2_va: u64 = 0x20000;
+    const alias_va: u64 = 0x30000;
+    const text2_pa = m.frame();
+    const prog2 = [_]u32{ 0x9100_0400, 0xd400_0001 }; // add x0, x0, #1; svc #0
+    @memcpy(m.bytes(text2_pa)[0 .. prog2.len * 4], std.mem.sliceAsBytes(&prog2));
+    m.map(text2_va, text2_pa, pte_r | pte_x);
+    m.map(alias_va, text2_pa, pte_r | pte_w);
+    const host_page2 = @intFromPtr(m.bytes(text2_pa).ptr);
+
+    m.regs.pc = text2_va;
+    m.regs.x[0] = 10;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(100_000));
+    try t.expectEqual(@as(u64, 11), m.regs.x[0]);
+    try t.expect(m.cpu.physIsRoSealed(host_page2));
+
+    // Write through the RW alias VA without flushing `text2_va`!
+    const epoch2 = m.cpu.priv.ro_code_epoch;
+    try m.cpu.store(u32, alias_va, 0x9100_1400); // add x0, x0, #5
+    m.cpu.priv.smc = 0;
+    try t.expect(m.cpu.priv.ro_code_epoch > epoch2);
+    try t.expect(!m.cpu.physIsRoSealed(host_page2));
+
+    // Re-execute `text2_va`: must see the patched `+5`!
+    m.regs.pc = text2_va;
+    m.regs.x[0] = 10;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(100_000));
+    try t.expectEqual(@as(u64, 15), m.regs.x[0]);
+
+    // 4. CAP_NO_BUDGET: self-loop executes cleanly with 0 l_jl countdown & exact regs!
+    m.cpu.resetCache();
+    jc.applyCaps(m.cpu, orig_caps | jc.cap_ro_zero_smc | jc.cap_no_budget);
+    m.regs.pc = text_va;
+    m.regs.x[0] = 0;
+    m.regs.x[1] = 20;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10)); // even tiny budget=10 completes loop!
+    try t.expectEqual(@as(u64, 60), m.regs.x[0]);
+}
+
+test "a64 jit: fine-grained IC IVAU O(1) fast-skip, page-scoped RO upgrade, and CAP_HW_MMU hwMarkCode / hwFlushRange" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const t = std.testing;
+    const a64_mach = @import("../a64/machine.zig");
+    const m = try t.allocator.create(a64_mach.Machine);
+    defer t.allocator.destroy(m);
+    m.* = try a64_mach.Machine.init(t.allocator);
+    defer m.deinit();
+
+    const orig_caps = m.cpu.priv.jit.caps;
+    jc.applyCaps(m.cpu, orig_caps | jc.cap_ro_zero_smc);
+
+    // 1. Two independent RO-sealed pages: runtime page A (0x10000) and page B (0x20000),
+    // plus an RWX JIT buffer page C (0x410000, colliding modulo 4 MiB with A in ro_vpn_bloom).
+    const va_a: u64 = 0x10000;
+    const va_b: u64 = 0x20000;
+    const va_c: u64 = 0x410000;
+    const pa_a = m.frame();
+    const pa_b = m.frame();
+    const pa_c = m.frame();
+    const prog_a = [_]u32{ 0x9100_0400, 0xd400_0001 }; // add x0, x0, #1; svc #0
+    const prog_b = [_]u32{ 0x9100_0800, 0xd400_0001 }; // add x0, x0, #2; svc #0
+    const prog_c = [_]u32{ 0x9100_0c00, 0xd400_0001 }; // add x0, x0, #3; svc #0
+    @memcpy(m.bytes(pa_a)[0..8], std.mem.sliceAsBytes(&prog_a));
+    @memcpy(m.bytes(pa_b)[0..8], std.mem.sliceAsBytes(&prog_b));
+    @memcpy(m.bytes(pa_c)[0..8], std.mem.sliceAsBytes(&prog_c));
+    m.map(va_a, pa_a, pte_r | pte_x);
+    m.map(va_b, pa_b, pte_r | pte_x);
+    m.map(va_c, pa_c, pte_r | pte_w | pte_x);
+
+    const host_a = @intFromPtr(m.bytes(pa_a).ptr);
+    const host_b = @intFromPtr(m.bytes(pa_b).ptr);
+    const host_c = @intFromPtr(m.bytes(pa_c).ptr);
+
+    // O(1) fast-skip on page C before it has any decoded/compiled code!
+    try t.expect(!m.cpu.hasCodeOnPage(host_c));
+    const gen_before_skip = m.cpu.priv.gen;
+    m.cpu.icInvalidate(va_c);
+    try t.expectEqual(gen_before_skip, m.cpu.priv.gen);
+    try t.expectEqual(@as(u32, 0), m.cpu.priv.smc);
+
+    // Execute A, B (both RO-sealed & compiled) and C (RWX SMC-tracked).
+    m.regs.pc = va_a;
+    m.regs.x[0] = 0;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(1000));
+    try t.expectEqual(@as(u64, 1), m.regs.x[0]);
+
+    m.regs.pc = va_b;
+    m.regs.x[0] = 0;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(1000));
+    try t.expectEqual(@as(u64, 2), m.regs.x[0]);
+
+    m.regs.pc = va_c;
+    m.regs.x[0] = 0;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(1000));
+    try t.expectEqual(@as(u64, 3), m.regs.x[0]);
+
+    const blk_a = try m.cpu.lookupIn(a64_tier.Blocks, va_a);
+    const blk_b = try m.cpu.lookupIn(a64_tier.Blocks, va_b);
+    const slot_a = jc.slotOf(blk_a);
+    const tgen_a = blk_a.tgen;
+    try t.expect(slot_a != 0);
+    try t.expect(jc.slotOf(blk_b) != 0);
+    try t.expect(m.cpu.isBlockRoSealed(blk_a));
+    try t.expect(m.cpu.isBlockRoSealed(blk_b));
+    try t.expect(m.cpu.hasCodeOnPage(host_a));
+    try t.expect(m.cpu.hasCodeOnPage(host_c));
+
+    // O(1) fast-skip on an untouched cache line (+64) of marked page C!
+    const gen_before_line1 = m.cpu.priv.gen;
+    m.cpu.icInvalidate(va_c + 64);
+    try t.expectEqual(gen_before_line1, m.cpu.priv.gen);
+    try t.expectEqual(@as(u32, 0), m.cpu.priv.smc);
+
+    // Flush range on C (colliding modulo 4 MiB with RO page A in ro_vpn_bloom!):
+    // must NOT evict A or bump ro_code_epoch!
+    const epoch_before_bloom = m.cpu.priv.ro_code_epoch;
+    m.cpu.flushRange(va_c, va_c + 4096);
+    try t.expectEqual(epoch_before_bloom, m.cpu.priv.ro_code_epoch);
+    try t.expectEqual(slot_a, jc.slotOf(blk_a));
+    try t.expectEqual(tgen_a, blk_a.tgen);
+    try t.expect(m.cpu.isBlockRoSealed(blk_a));
+
+    // Page-scoped IC IVAU on RO-sealed page B: evicts ONLY B's RO slot,
+    // leaving unrelated RO-sealed page A completely untouched!
+    const prog_b2 = [_]u32{ 0x9100_1c00, 0xd400_0001 }; // add x0, x0, #7; svc #0
+    @memcpy(m.bytes(pa_b)[0..8], std.mem.sliceAsBytes(&prog_b2));
+    m.cpu.icInvalidate(va_b);
+    m.cpu.priv.smc = 0;
+    try t.expect(!m.cpu.physIsRoSealed(host_b));
+    try t.expect(m.cpu.physIsRoSealed(host_a));
+    try t.expect(m.cpu.isBlockRoSealed(blk_a));
+    try t.expectEqual(slot_a, jc.slotOf(blk_a));
+    try t.expectEqual(tgen_a, blk_a.tgen);
+
+    m.regs.pc = va_b;
+    m.regs.x[0] = 0;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(1000));
+    try t.expectEqual(@as(u64, 7), m.regs.x[0]);
+    try t.expectEqual(slot_a, jc.slotOf(blk_a));
+
+    // 2. CAP_HW_MMU exact `hwMarkCode` & `hwFlushRange` collision preservation:
+    // Use a 4 KiB-aligned 2-page contiguous pair for a 16 KiB granule test.
+    const perm_buf = try t.allocator.alloc(u8, 4096);
+    defer t.allocator.free(perm_buf);
+    @memset(perm_buf, 0);
+
+    // Allocate a 16 KiB-aligned host region inside m.mem for two 16 KiB granules.
+    const data_va: u64 = 0x80000;
+    const jit_va: u64 = 0x84000;
+    const collide_va: u64 = jit_va + hw_cache_n * 16384; // same hwCacheIdx as jit_va!
+    // Map data_va (RW) and jit_va (RW) + jit_va+4096 (RW neighbor in same 16 KiB granule).
+    // Align m.next to 16 KiB so host_base is 16 KiB aligned.
+    m.next = std.mem.alignForward(u64, m.next, 16384);
+    const data_pa = m.frame();
+    _ = m.frame();
+    _ = m.frame();
+    _ = m.frame();
+    const jit_pa0 = m.frame();
+    const jit_pa1 = m.frame();
+    _ = m.frame();
+    _ = m.frame();
+    m.map(data_va, data_pa, pte_r | pte_w);
+    m.map(jit_va, jit_pa0, pte_r | pte_w);
+    m.map(jit_va + 4096, jit_pa1, pte_r | pte_w);
+
+    const data_host = @intFromPtr(m.bytes(data_pa).ptr);
+    const jit_host0 = @intFromPtr(m.bytes(jit_pa0).ptr);
+    // Only run the exact-PFN check when host addresses are 16 KiB aligned and < 2^44.
+    if (data_host & 16383 == 0 and jit_host0 & 16383 == 0 and data_host >> 44 == 0 and jit_host0 >> 44 == 0) {
+        m.cpu.priv.hw_perm_base = @intFromPtr(perm_buf.ptr);
+        m.cpu.priv.hw_va_limit = 4096 * page_size;
+        m.cpu.priv.hw_gran = 16384;
+        defer {
+            m.cpu.priv.hw_perm_base = 0;
+            m.cpu.priv.hw_va_limit = 0;
+            m.cpu.priv.hw_gran = 0;
+            m.cpu.priv.hw_log_n = 0;
+            m.cpu.priv.hw_any_w_mapped = 0;
+        }
+
+        // Prime tlb_w on data_va and simulate mapped memory-1 slots in hw_map_cache.
+        try m.cpu.store(u32, data_va, 0x1234);
+        try m.cpu.store(u32, jit_va, 0x5678);
+        m.cpu.hwMarkDirtyChunk(data_va);
+        m.cpu.hwMarkDirtyChunk(jit_va);
+        perm_buf[@intCast(data_va >> page_shift)] = 3; // R|W
+        perm_buf[@intCast(jit_va >> page_shift)] = 3; // R|W
+        perm_buf[@intCast((jit_va + 4096) >> page_shift)] = 3; // R|W neighbor
+        m.cpu.priv.hw_any_w_mapped = 1;
+        m.cpu.priv.hw_map_cache[m.cpu.hwCacheIdx(data_va)] = Cpu.hwCacheKey(data_va, data_host, 2);
+        m.cpu.priv.hw_map_cache[m.cpu.hwCacheIdx(jit_va)] = Cpu.hwCacheKey(jit_va, jit_host0, 2);
+
+        // hwMarkCode(jit_host0): clears ONLY jit_va's W bit, keeps data_va W,
+        // jit_va+4096 neighbor W, and data_va's tlb_w entry 100% intact!
+        m.cpu.hwMarkCode(jit_host0);
+        try t.expectEqual(@as(u8, 1), perm_buf[@intCast(jit_va >> page_shift)]);
+        try t.expectEqual(@as(u8, 3), perm_buf[@intCast((jit_va + 4096) >> page_shift)]);
+        try t.expectEqual(@as(u8, 3), perm_buf[@intCast(data_va >> page_shift)]);
+        try t.expectEqual(data_va >> page_shift, m.cpu.priv.tlb_w[dtlbIdx(data_va >> page_shift)].tag);
+        try t.expectEqual(@as(u8, 1), m.cpu.priv.hw_any_w_mapped);
+
+        // Flip jit_va PTE from RW -> RX (neighbor jit_va+4096 remains RW, so block_prot stays 2):
+        // hwFlushRange refreshes hw_perm[jit_va] = 1 in place with 0 OS syscalls and keeps cache!
+        const jit_pte: *u64 = @ptrFromInt(m.cpu.phys_base +% blk_pte_jit: {
+            var tb = m.root;
+            var level: u6 = 3;
+            while (level > 0) : (level -= 1) {
+                const e = hostLoad(u64, m.cpu.phys_base +% tb +% ((jit_va >> (12 + 9 * level)) & 511) * 8);
+                tb = ((e >> 10) & ppn_mask) << 12;
+            }
+            break :blk_pte_jit tb +% ((jit_va >> 12) & 511) * 8;
+        });
+        perm_buf[@intCast(jit_va >> page_shift)] = 3; // simulate pre-mprotect RW
+        jit_pte.* = (jit_pte.* & ~pte_w) | pte_x;
+        m.cpu.hwFlushRange(jit_va, jit_va + 4096);
+        try t.expectEqual(@as(u8, 1), perm_buf[@intCast(jit_va >> page_shift)]);
+        try t.expectEqual(@as(u8, 3), perm_buf[@intCast((jit_va + 4096) >> page_shift)]);
+        try t.expectEqual(Cpu.hwCacheKey(jit_va, jit_host0, 2), m.cpu.priv.hw_map_cache[m.cpu.hwCacheIdx(jit_va)]);
+
+        // Collision test: place an unrelated slot key (`collide_va`) in `hw_map_cache[cidx]`,
+        // then call `hwFlushRange(jit_va, jit_va + 4096)` -> MUST NOT wipe `collide_va`'s slot!
+        const other_key = Cpu.hwCacheKey(collide_va, data_host, 1);
+        m.cpu.priv.hw_map_cache[m.cpu.hwCacheIdx(jit_va)] = other_key;
+        m.cpu.hwFlushRange(jit_va, jit_va + 4096);
+        try t.expectEqual(other_key, m.cpu.priv.hw_map_cache[m.cpu.hwCacheIdx(jit_va)]);
+        try t.expectEqual(@as(u8, 0), perm_buf[@intCast(jit_va >> page_shift)]);
+    }
+}
+
+test "a64 jit: flushAll invalidates single-page multi-member RO-sealed slots and flushRange detects RO even with cleared hw_perm" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const t = std.testing;
+    const a64_mach = @import("../a64/machine.zig");
+    const m = try t.allocator.create(a64_mach.Machine);
+    defer t.allocator.destroy(m);
+    m.* = try a64_mach.Machine.init(t.allocator);
+    defer m.deinit();
+
+    const orig_caps = m.cpu.priv.jit.caps;
+    jc.applyCaps(m.cpu, orig_caps | jc.cap_ro_zero_smc);
+
+    // 1. Single RO page with two blocks: B0 at 0x10000 (`cbnz x2, +0x100; add x0, x0, #10; svc`)
+    // and B1 at 0x10100 (`add x0, x0, #1; svc`). Both compile into an RO-sealed single-page
+    // region (page_ro_sealed=1, page_ro_cross=0).
+    const va: u64 = 0x10000;
+    const pa = m.frame();
+    const b0_words = [_]u32{
+        0xb500_0802, // 0x10000: cbnz x2, +0x100 (64 words -> 0x10100)
+        0x9100_2800, // 0x10004: add x0, x0, #10
+        0xd400_0001, // 0x10008: svc #0
+    };
+    const b1_init = [_]u32{
+        0x9100_0400, // 0x10100: add x0, x0, #1
+        0xd400_0001, // 0x10104: svc #0
+    };
+    @memcpy(m.bytes(pa)[0 .. b0_words.len * 4], std.mem.sliceAsBytes(&b0_words));
+    @memcpy(m.bytes(pa)[0x100 .. 0x100 + b1_init.len * 4], std.mem.sliceAsBytes(&b1_init));
+    m.map(va, pa, pte_r | pte_x);
+    const host_page = @intFromPtr(m.bytes(pa).ptr);
+
+    // Run B1 directly first so it is decoded/compiled, then run B0 -> B1 so both are RO-sealed.
+    m.regs.pc = va + 0x100;
+    m.regs.x[0] = 0;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 1), m.regs.x[0]);
+
+    m.regs.pc = va;
+    m.regs.x[0] = 0;
+    m.regs.x[2] = 1;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 1), m.regs.x[0]);
+
+    const blk0 = try m.cpu.lookupIn(a64_tier.Blocks, va);
+    const blk1 = try m.cpu.lookupIn(a64_tier.Blocks, va + 0x100);
+    try t.expect(m.cpu.physIsRoSealed(host_page));
+    try t.expect(m.cpu.isBlockRoSealed(blk0));
+    try t.expect(m.cpu.isBlockRoSealed(blk1));
+    try t.expect(jc.slotOf(blk0) != 0);
+    try t.expect(jc.slotOf(blk1) != 0);
+
+    // Kernel C rewrites ONLY B1 (leaving B0 byte-identical!) and issues `flushAll()`.
+    const b1_v2 = [_]u32{ 0x9100_a800, 0xd400_0001 }; // add x0, x0, #42; svc #0
+    @memcpy(m.bytes(pa)[0x100 .. 0x100 + b1_v2.len * 4], std.mem.sliceAsBytes(&b1_v2));
+    const epoch0 = m.cpu.priv.ro_code_epoch;
+    m.cpu.flushAll();
+    try t.expect(m.cpu.priv.ro_code_epoch > epoch0);
+    try t.expectEqual(@as(u32, 0), m.cpu.priv.ro_has_sealed);
+    try t.expectEqual(@as(u32, 0), jc.slotOf(blk0));
+    try t.expectEqual(@as(u32, 0), jc.slotOf(blk1));
+    try t.expect(!m.cpu.isBlockRoSealed(blk0));
+    try t.expect(!m.cpu.isBlockRoSealed(blk1));
+    try t.expect(!m.cpu.physIsRoSealed(host_page));
+
+    // Re-running from unchanged B0 MUST execute updated B1 (42, NOT stale 1)!
+    m.regs.pc = va;
+    m.regs.x[0] = 0;
+    m.regs.x[2] = 1;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 42), m.regs.x[0]);
+    try t.expect(m.cpu.physIsRoSealed(host_page));
+    try t.expect(jc.slotOf(blk0) != 0);
+
+    // Same check for `flushRange` >= `flush_range_max` pages (delegates to `flushAll()`).
+    const b1_v3 = [_]u32{ 0x9101_3400, 0xd400_0001 }; // add x0, x0, #77; svc #0
+    @memcpy(m.bytes(pa)[0x100 .. 0x100 + b1_v3.len * 4], std.mem.sliceAsBytes(&b1_v3));
+    m.cpu.flushRange(va, va + (flush_range_max + 4) * page_size);
+    try t.expectEqual(@as(u32, 0), jc.slotOf(blk0));
+    try t.expectEqual(@as(u32, 0), jc.slotOf(blk1));
+    m.regs.pc = va;
+    m.regs.x[0] = 0;
+    m.regs.x[2] = 1;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 77), m.regs.x[0]);
+
+    // 2. Bug B regression: `flushRange` (< `flush_range_max`) MUST still detect and
+    // upgrade an RO-sealed page even when `hw_perm[vpn]` was cleared to 0 and `tlb_x`
+    // no longer holds the entry!
+    const perm_buf = try t.allocator.alloc(u8, 4096);
+    defer t.allocator.free(perm_buf);
+    @memset(perm_buf, 0);
+
+    const va2: u64 = 0x20000;
+    const pa2 = m.frame();
+    const prog2 = [_]u32{ 0x9100_1400, 0xd400_0001 }; // add x0, x0, #5; svc #0
+    @memcpy(m.bytes(pa2)[0 .. prog2.len * 4], std.mem.sliceAsBytes(&prog2));
+    m.map(va2, pa2, pte_r | pte_x);
+    const host2 = @intFromPtr(m.bytes(pa2).ptr);
+
+    m.cpu.priv.hw_perm_base = @intFromPtr(perm_buf.ptr);
+    m.cpu.priv.hw_va_limit = 4096 * page_size;
+    m.cpu.priv.hw_gran = 16384;
+    defer {
+        m.cpu.priv.hw_perm_base = 0;
+        m.cpu.priv.hw_va_limit = 0;
+        m.cpu.priv.hw_gran = 0;
+        m.cpu.priv.hw_log_n = 0;
+        m.cpu.priv.hw_any_w_mapped = 0;
+    }
+
+    m.regs.pc = va2;
+    m.regs.x[0] = 0;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 5), m.regs.x[0]);
+    const blk2 = try m.cpu.lookupIn(a64_tier.Blocks, va2);
+    try t.expect(m.cpu.physIsRoSealed(host2));
+    try t.expect(m.cpu.isBlockRoSealed(blk2));
+    try t.expect(jc.slotOf(blk2) != 0);
+    try t.expect((perm_buf[@intCast(va2 >> page_shift)] & hw_perm_ro_code) != 0);
+
+    // Clear `hw_perm[vpn]` and evict `tlb_x` for `va2` (simulating `hw_perm` clear + exec-TLB miss).
+    perm_buf[@intCast(va2 >> page_shift)] = 0;
+    const xset: usize = @intCast((va2 >> page_shift) & (tlb_n - 1));
+    for (m.cpu.priv.tlb_x[2 * xset ..][0..2]) |*x| {
+        if (x.tag == va2 >> page_shift) {
+            x.tag = invalid_tag;
+            x.gen = 0;
+            x.flags = 0;
+        }
+    }
+
+    // `mprotect(va2, 4096, R|W|X)` + small `flushRange`: must STILL detect via `roVpnMaybeSealed`!
+    const pte2: *u64 = @ptrFromInt(m.cpu.phys_base +% blk_pte2: {
+        var tb = m.root;
+        var level: u6 = 3;
+        while (level > 0) : (level -= 1) {
+            const e = hostLoad(u64, m.cpu.phys_base +% tb +% ((va2 >> (12 + 9 * level)) & 511) * 8);
+            tb = ((e >> 10) & ppn_mask) << 12;
+        }
+        break :blk_pte2 tb +% ((va2 >> 12) & 511) * 8;
+    });
+    pte2.* |= pte_w;
+    m.cpu.flushRange(va2, va2 + 4096);
+
+    try t.expect(!m.cpu.physIsRoSealed(host2));
+    try t.expect(m.cpu.physEverWritable(host2));
+    try t.expect(!m.cpu.isBlockRoSealed(blk2));
+    try t.expectEqual(@as(u32, 0), jc.slotOf(blk2));
+
+    // Patch in place and verify 0 stale code!
+    try m.cpu.store(u32, va2, 0x9100_2400); // add x0, x0, #9
+    m.cpu.priv.smc = 0;
+    m.regs.pc = va2;
+    m.regs.x[0] = 0;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 9), m.regs.x[0]);
 }

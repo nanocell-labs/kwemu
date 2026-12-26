@@ -125,7 +125,8 @@ pub const EmitExt = struct {
     member: []const Op = &.{},
     scalar_end: usize = 0,
     /// FP level of the module (`fpBegin`): 0 each op guarded, 1 FPCR
-    /// default and FPSR.IXC set, 2 also IOC, DZC, OFC, UFC set.
+    /// default and FPSR.IXC set, 2 also IOC, DZC, OFC, UFC set, 3 opt-in
+    /// `cap_fast_fp` (FPCR default, relaxed FPSR/NaN: bare native Wasm FP).
     fp_level: u8 = 0,
     /// True if any member has a checkable vector FP op (`vec.fpCheckable`):
     /// controls whether `l_fpk`, `l_seg` and `l_segx` are allocated.
@@ -790,13 +791,30 @@ fn fpChecked(o: Op) bool {
     return false;
 }
 
-/// The FP level that the FP state of the running guest allows: 2 if FPSR
-/// holds all five flags, 1 if it holds IXC, else 0; 0 under a rounding mode
-/// or FZ, or without SIMD.
+/// An op whose code benefits from the opt-in `cap_fast_fp` (`fp_level = 3`)
+/// FPCR-default entry check (direct native Wasm FP + saturating conversions).
+fn fpCheckedFast(o: Op) bool {
+    if (family(o.h) != .none) return false;
+    if (gen.decode(o.aux())) |f| return switch (f.kind) {
+        .farith, .fsqrt, .fmadd, .fcvt, .fminmax, .cvtf, .cvtz, .cvta, .cvtr, .fcmp, .fccmp, .frint => true,
+        else => false,
+    };
+    if (vec.decode(o.aux())) |v| return switch (v.k) {
+        .fp_bin, .fp_addp, .fp_mla, .fp_minmax, .fp_sqrt, .fp_cmp, .fp_cmp0, .fp_cvtf, .fp_cvtz, .fp_rint, .fp_cvti, .fp_cvtf2, .fp_cvtl, .fp_cvtn, .fp_across => true,
+        else => false,
+    };
+    return false;
+}
+
+/// The FP level that the FP state of the running guest allows: 3 under
+/// opt-in `cap_fast_fp` with default FPCR, 2 if FPSR holds all five flags,
+/// 1 if it holds IXC, else 0; 0 under a rounding mode or FZ, or without SIMD.
 pub fn fpStateLevel(cpu: *Cpu) u8 {
     if (!jc.simd_ok or cpu.priv.jit.run_regs == 0) return 0;
     const regs: *const state.Regs = @ptrFromInt(@as(usize, @intCast(cpu.priv.jit.run_regs)));
-    if (regs.fpcr & (c.FPCR_FZ | (3 << c.FPCR_RMODE_SHIFT)) != 0 or regs.fpsr & c.FPSR_IXC == 0) return 0;
+    if (regs.fpcr & (c.FPCR_FZ | (3 << c.FPCR_RMODE_SHIFT)) != 0) return 0;
+    if (cpu.priv.jit.caps & jc.cap_fast_fp != 0) return 3;
+    if (regs.fpsr & c.FPSR_IXC == 0) return 0;
     return if (regs.fpsr & c.FPSR_CUMULATIVE == c.FPSR_CUMULATIVE) 2 else 1;
 }
 
@@ -820,6 +838,7 @@ pub fn fpBegin(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*jc.Region) void {
         for (ops(cpu, blk)) |o| {
             if (writesFpEnv(o)) return;
             if (family(o.h) == .none) {
+                if (e.fast_fp and fpCheckedFast(o)) can = true;
                 if (gen.decode(o.aux())) |f| {
                     if (f.kind == .farith or f.kind == .fsqrt or f.kind == .fmadd) can = true;
                 } else if (vec.decode(o.aux())) |v| {
@@ -832,7 +851,8 @@ pub fn fpBegin(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*jc.Region) void {
         }
     }
     e.x.fp_level = level;
-    e.x.fp_has_vec = has_vec;
+    // Level 3 emits bare native FP with no check segments or level-1 masks.
+    e.x.fp_has_vec = if (level == 3) false else has_vec;
     st.fp_emit_level = level;
     st.fp_emit_can = can;
 }
@@ -843,6 +863,23 @@ pub fn fpBegin(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*jc.Region) void {
 pub fn fpEntry(e: *Emit, b: *const Block, o: []const Op) void {
     e.x.fp_checked = false;
     if (e.x.fp_level == 0) return;
+    if (e.x.fp_level == 3) {
+        for (o) |x| {
+            if (fpCheckedFast(x)) break;
+        } else return;
+        e.x.fp_checked = true;
+        e.x.fp_calls = false;
+        e.ptrX();
+        e.mem(W.i32_load, 2, gen.fpcr_off);
+        e.k32(@bitCast(c.FPCR_FZ | (3 << c.FPCR_RMODE_SHIFT)));
+        e.op(W.i32_and);
+        e.hintUnlikely();
+        e.open(W.@"if", W.void_t);
+        fpFail(e, jc.fp_fail_entry);
+        e.handBack(0, b.pc);
+        e.close();
+        return;
+    }
     for (o) |x| {
         if (fpChecked(x)) break;
     } else return;
@@ -875,7 +912,7 @@ pub fn fpFail(e: *Emit, what: i32) void {
 }
 
 pub fn hasFpTramp(e: *const Emit) bool {
-    return e.x.fp_level != 0;
+    return e.x.fp_level == 1 or e.x.fp_level == 2;
 }
 
 pub fn emitFpFailTramp(e: *Emit) void {
@@ -971,7 +1008,7 @@ fn scanMemberDemand(e: *Emit, slice: []const Op, dem: *Demand) void {
                             dem.n_t = @max(dem.n_t, 2);
                         },
                         .fcsel => {},
-                        .farith, .fsqrt => {
+                        .farith, .fsqrt => if (e.x.fp_level != 3) {
                             dem.n_t = 8;
                             if (e.simd) {
                                 dem.n_q = @max(dem.n_q, 1);
@@ -979,7 +1016,9 @@ fn scanMemberDemand(e: *Emit, slice: []const Op, dem: *Demand) void {
                                 if (f.h == 0 and cm.isSOnly(e, f.d)) dem.n_irf32 = @max(dem.n_irf32, 8);
                             }
                         },
-                        .fmadd => {
+                        .fmadd => if (e.x.fp_level == 3) {
+                            if (e.simd and jc.fma_ok and f.n == f.m) dem.n_q = @max(dem.n_q, 1);
+                        } else {
                             dem.n_t = 8;
                             dem.need_u = true;
                             if (e.simd) {
@@ -992,14 +1031,16 @@ fn scanMemberDemand(e: *Emit, slice: []const Op, dem: *Demand) void {
                             }
                         },
                         .fcmp, .fccmp => {
-                            dem.n_t = 8;
+                            if (e.x.fp_level != 3) dem.n_t = 8;
                             if (f.h == 1) dem.n_irf64 = @max(dem.n_irf64, 2) else dem.n_irf32 = @max(dem.n_irf32, 2);
                         },
-                        .cvtz, .cvta, .cvtr, .frint => {
+                        .cvtz, .cvta, .cvtr, .frint => if (e.x.fp_level == 3) {
+                            if (f.kind == .cvta or (f.kind == .frint and f.rnd == 4)) dem.n_irf64 = @max(dem.n_irf64, 3);
+                        } else {
                             dem.n_t = 8;
                             dem.n_irf64 = @max(dem.n_irf64, 3);
                         },
-                        .fcvt, .fminmax => {
+                        .fcvt, .fminmax => if (e.x.fp_level != 3) {
                             dem.n_t = 8;
                             dem.need_u = true;
                         },

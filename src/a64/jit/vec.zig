@@ -3113,7 +3113,7 @@ fn canGroup(v: V) bool {
 /// overflow, and rounding preserves the grid. Thus only IXC could be raised;
 /// the fast arm requires it already sticky.
 fn emitFpRun(e: *Emit, first: V, at: At) bool {
-    if (!canGroup(first)) return false;
+    if ((e.x.fp_checked and e.x.fp_level == 3) or !canGroup(first)) return false;
     const dbl = first.size == 3;
     var run: [16]V = undefined;
     var count: usize = 0;
@@ -3254,6 +3254,13 @@ fn notAllLanes(e: *Emit, dbl: bool) void {
 /// 2 everything but a NaN lane (Arm's payload) is exact. Any other result
 /// hands the op back.
 fn emitFpBinChecked(e: *Emit, v: V, at: At) void {
+    if (e.x.fp_level == 3) {
+        get(e, v.n);
+        getM(e, v);
+        vop(e, v.code);
+        cm.setV(e, v.d);
+        return;
+    }
     const dbl = v.size == 3;
     const r_loc = lq + 2;
     const mask_loc = lq + 3;
@@ -3317,6 +3324,29 @@ pub fn fpCheckable(v: V) bool {
 
 fn emitFpBin(e: *Emit, v: V, at: At) void {
     const dbl = v.size == 3;
+    if (e.x.fp_checked and e.x.fp_level == 3) {
+        if (v.k == .fp_addp) {
+            pairOperand(e, v, 0);
+            pairOperand(e, v, 1);
+        } else {
+            get(e, v.n);
+            getM(e, v);
+        }
+        if (v.x >= 5) {
+            const half = v.x == 6;
+            if (dbl) k64x2(e, if (half) 0x4008_0000_0000_0000 else 0x4000_0000_0000_0000) else k32x4(e, if (half) 0x4040_0000 else 0x4000_0000);
+            e.vop(if (dbl) cm.S.f64x2_relaxed_nmadd else cm.S.f32x4_relaxed_nmadd);
+            if (half) {
+                if (dbl) k64x2(e, 0x3fe0_0000_0000_0000) else k32x4(e, 0x3f00_0000);
+                e.vop(if (dbl) cm.S.f64x2_mul else cm.S.f32x4_mul);
+            }
+        } else {
+            vop(e, v.code);
+            if (v.x == 4) e.vop(if (dbl) cm.S.f64x2_abs else cm.S.f32x4_abs);
+        }
+        setFpRes(e, v);
+        return;
+    }
     if (e.x.fp_checked and fpCheckable(v)) return emitFpBinChecked(e, v, at);
     const a_loc = lq;
     const b_loc = lq + 1;
@@ -3401,6 +3431,12 @@ fn emitFpBin(e: *Emit, v: V, at: At) void {
 }
 
 fn emitFpSqrt(e: *Emit, v: V, at: At) void {
+    if (e.x.fp_checked and e.x.fp_level == 3) {
+        get(e, v.n);
+        vop(e, v.code);
+        cm.setVq(e, v.d, v.q);
+        return;
+    }
     const dbl = v.size == 3;
     const r_loc = lq + 1;
     const a_loc = lq + 2;
@@ -3424,6 +3460,13 @@ fn emitFpSqrt(e: *Emit, v: V, at: At) void {
 }
 
 fn emitFpMinmax(e: *Emit, v: V, at: At) void {
+    if (e.x.fp_checked and e.x.fp_level == 3) {
+        if (v.x == 1) pairOperand(e, v, 0) else get(e, v.n);
+        if (v.x == 1) pairOperand(e, v, 1) else getM(e, v);
+        vop(e, v.code);
+        setFpRes(e, v);
+        return;
+    }
     const dbl = v.size == 3;
     const r_loc = lq;
     if (v.x == 1) pairOperand(e, v, 0) else normOp(e, v, false, 0x4080_0000);
@@ -3447,10 +3490,19 @@ fn emitFpMinmax(e: *Emit, v: V, at: At) void {
 
 fn emitFpCmp(e: *Emit, v: V, at: At) void {
     const dbl = v.size == 3;
+    const abs: u32 = if (dbl) cm.S.f64x2_abs else cm.S.f32x4_abs;
+    if (e.x.fp_checked and e.x.fp_level == 3) {
+        get(e, v.n);
+        if (v.x == 1) e.vop(abs);
+        getM(e, v);
+        if (v.x == 1) e.vop(abs);
+        vop(e, v.code);
+        setFpRes(e, v);
+        return;
+    }
     const eq: u32 = if (dbl) cm.S.f64x2_eq else cm.S.f32x4_eq;
     const a_loc = lq;
     const b_loc = lq + 1;
-    const abs: u32 = if (dbl) cm.S.f64x2_abs else cm.S.f32x4_abs;
     normOp(e, v, false, 0x4080_0000);
     if (v.x == 1) e.vop(abs);
     e.set(a_loc);
@@ -3479,6 +3531,13 @@ fn emitFpCmp(e: *Emit, v: V, at: At) void {
 }
 
 fn emitFpCmp0(e: *Emit, v: V, at: At) void {
+    if (e.x.fp_checked and e.x.fp_level == 3) {
+        get(e, v.n);
+        k128(e, 0, 0);
+        vop(e, v.code);
+        setFpRes(e, v);
+        return;
+    }
     const dbl = v.size == 3;
     const eq: u32 = if (dbl) cm.S.f64x2_eq else cm.S.f32x4_eq;
     const a_loc = lq;
@@ -4004,6 +4063,27 @@ fn emitFpMlaD(e: *Emit, v: V, at: At) void {
 }
 
 fn emitFpMla(e: *Emit, v: V, at: At) void {
+    if (e.x.fp_checked and e.x.fp_level == 3) {
+        const dbl = v.size == 3;
+        if (jc.fma_ok) {
+            get(e, v.n);
+            getM(e, v);
+            get(e, v.d);
+            e.vop(if (dbl)
+                (if (v.x == 1) cm.S.f64x2_relaxed_nmadd else cm.S.f64x2_relaxed_madd)
+            else if (v.x == 1) cm.S.f32x4_relaxed_nmadd else cm.S.f32x4_relaxed_madd);
+        } else {
+            get(e, v.d);
+            get(e, v.n);
+            getM(e, v);
+            e.vop(if (dbl) cm.S.f64x2_mul else cm.S.f32x4_mul);
+            e.vop(if (dbl)
+                (if (v.x == 1) cm.S.f64x2_sub else cm.S.f64x2_add)
+            else if (v.x == 1) cm.S.f32x4_sub else cm.S.f32x4_add);
+        }
+        setFpRes(e, v);
+        return;
+    }
     if (jc.fma_ok) return emitFpMlaFused(e, v, at);
     if (v.size == 3) return emitFpMlaD(e, v, at);
     const sub = v.x == 1;
@@ -4126,6 +4206,12 @@ fn emitFpCvtf(e: *Emit, v: V, at: At) void {
 }
 
 fn emitFpCvtz(e: *Emit, v: V, at: At) void {
+    if (e.x.fp_checked and e.x.fp_level == 3) {
+        get(e, v.n);
+        vop(e, v.code);
+        cm.setVq(e, v.d, v.q);
+        return;
+    }
     const a_loc = lq;
     normOp(e, v, false, 0x4080_0000);
     e.set(a_loc);
@@ -4304,6 +4390,20 @@ fn roundV(e: *Emit, l: u32, dbl: bool, rnd: u8, t: u32) void {
 /// in IXC where a lane changed.
 fn emitFpRint(e: *Emit, v: V, at: At) void {
     const dbl = v.size == 3;
+    if (e.x.fp_checked and e.x.fp_level == 3) {
+        if (v.x != rnd_a) {
+            const r = if (v.x >= rnd_x) rnd_n else v.x;
+            const ops_r = if (dbl) [4]u32{ f64x2_nearest, f64x2_floor, f64x2_ceil, f64x2_trunc } else [4]u32{ f32x4_nearest, f32x4_floor, f32x4_ceil, f32x4_trunc };
+            get(e, v.n);
+            e.vop(ops_r[r]);
+        } else {
+            get(e, v.n);
+            e.set(lq);
+            roundV(e, lq, dbl, rnd_a, lq + 2);
+        }
+        cm.setVq(e, v.d, v.q);
+        return;
+    }
     const a_loc = lq;
     const r_loc = lq + 1;
     normOp(e, v, false, 0x4080_0000);
@@ -4337,6 +4437,31 @@ fn emitFpRint(e: *Emit, v: V, at: At) void {
 fn emitFpCvti(e: *Emit, v: V, at: At) void {
     const dbl = v.size == 3;
     const unsigned = v.code2 == 1;
+    if (e.x.fp_checked and e.x.fp_level == 3) {
+        const r_loc = lq + 1;
+        if (v.x == rnd_z) {
+            get(e, v.n);
+        } else {
+            get(e, v.n);
+            e.set(lq);
+            roundV(e, lq, dbl, v.x, lq + 2);
+        }
+        if (dbl) {
+            e.set(r_loc);
+            k128(e, 0, 0);
+            for (0..2) |i| {
+                e.get(r_loc);
+                e.vlane(cm.S.f64x2_extract_lane, @intCast(i));
+                e.op(0xfc);
+                e.op(if (unsigned) 0x07 else 0x06); // i64.trunc_sat_f64_u / _s
+                e.vlane(cm.S.i64x2_replace_lane, @intCast(i));
+            }
+        } else {
+            e.vop(if (unsigned) cm.S.i32x4_trunc_sat_f32x4_u else cm.S.i32x4_trunc_sat_f32x4_s);
+        }
+        cm.setVq(e, v.d, v.q);
+        return;
+    }
     const a_loc = lq;
     const r_loc = lq + 1;
     normOp(e, v, false, 0x4080_0000);
@@ -4450,6 +4575,16 @@ fn emitFpCvtf2(e: *Emit, v: V, at: At) void {
 /// denormals either), in any rounding mode.
 fn emitFpCvtl(e: *Emit, v: V, at: At) void {
     if (v.size == 2) return emitFpCvtlHalf(e, v, at);
+    if (e.x.fp_checked and e.x.fp_level == 3) {
+        get(e, v.n);
+        if (v.q) {
+            get(e, v.n);
+            shuffle(e, .{ 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7 });
+        }
+        e.vop(cm.S.f64x2_promote_low_f32x4);
+        cm.setV(e, v.d);
+        return;
+    }
     get(e, v.n);
     k128(e, 0, 0);
     shuffle(e, if (v.q) .{ 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23 } else .{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 });
@@ -4516,6 +4651,20 @@ fn emitFpCvtlHalf(e: *Emit, v: V, at: At) void {
 /// single with biased exponent 2..253 (not tiny, no overflow) or a zero
 /// from a zero input; IXC where it does not convert back exactly.
 fn emitFpCvtn(e: *Emit, v: V, at: At) void {
+    if (e.x.fp_checked and e.x.fp_level == 3) {
+        if (v.q) {
+            get(e, v.d);
+            get(e, v.n);
+            e.vop(cm.S.f32x4_demote_f64x2_zero);
+            shuffle(e, .{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 });
+            cm.setV(e, v.d);
+        } else {
+            get(e, v.n);
+            e.vop(cm.S.f32x4_demote_f64x2_zero);
+            cm.setV(e, v.d);
+        }
+        return;
+    }
     const a_loc = lq;
     const r_loc = lq + 1;
     get(e, v.n);
@@ -4577,6 +4726,12 @@ fn emitFpAcross(e: *Emit, v: V, at: At) void {
     e.get(lq);
     shuffle(e, .{ 4, 5, 6, 7, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15 });
     vop(e, v.code);
+    if (e.x.fp_checked and e.x.fp_level == 3) {
+        k128(e, 0xffff_ffff, 0);
+        e.vop(v128_and);
+        cm.setV(e, v.d);
+        return;
+    }
     e.set(lq);
     e.get(lq);
     e.get(lq);
@@ -5051,7 +5206,7 @@ const seg_min = 3;
 /// FP check segment here if enough checked ops follow in one run.
 pub fn segBefore(e: *Emit, at: At) void {
     const s = &e.x.vec.seg;
-    if (s.on or !e.x.fp_checked or e.x.fp_calls or at.k < s.end or at.k < e.x.vec.fp_end) return;
+    if (s.on or !e.x.fp_checked or e.x.fp_calls or e.x.fp_level == 3 or at.k < s.end or at.k < e.x.vec.fp_end) return;
     if (e.x.fp_has_vec and segBeforeVec(e, at)) return;
     if (at.k >= e.x.scalar_end) segBeforeScalar(e, at);
 }

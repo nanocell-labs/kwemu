@@ -172,6 +172,17 @@ pub fn build_engine_with_memory_creator(
     tuning: EngineTuning,
     mem_creator: Option<Arc<dyn MemoryCreator>>,
 ) -> Result<Engine> {
+    build_engine_with_options(compiler, tuning, mem_creator, false)
+}
+
+/// Build a Wasmtime `Engine` with an optional custom [`MemoryCreator`] and
+/// optional Wasmtime `epoch_interruption` for hard wall-clock sandbox timeouts.
+pub fn build_engine_with_options(
+    compiler: CompilerKind,
+    tuning: EngineTuning,
+    mem_creator: Option<Arc<dyn MemoryCreator>>,
+    epoch_interruption: bool,
+) -> Result<Engine> {
     let mut config = Config::new();
     // Enable Wasm Multi-Memory on both Cranelift and Winch for `memory 1` (`env.guest_va`).
     config.wasm_multi_memory(true);
@@ -190,6 +201,9 @@ pub fn build_engine_with_memory_creator(
     config.guard_before_linear_memory(tuning.guard_before_memory);
     config.memory_init_cow(tuning.memory_init_cow);
     config.parallel_compilation(tuning.parallel_compilation);
+    if epoch_interruption {
+        config.epoch_interruption(true);
+    }
     if tuning.pooling {
         let mut pool = PoolingAllocationConfig::new();
         pool.total_core_instances(8192)

@@ -36,8 +36,9 @@
 //! fails when another CPU changed the location, but an ABA change (back to
 //! the same value) goes unnoticed, as in QEMU. A W pair is one 64-bit
 //! access. An X pair has no 128-bit compare-and-swap in wasm: see
-//! `storePair128Shared` for the scheme (a lock shared by all CPUs that
-//! serialises every 128-bit STXP, two 64-bit compare-and-swaps inside it).
+//! `storePair128Shared` for the scheme (a 64-way cache-line-striped lock
+//! array indexed by `(pa >> 6) & 63` that serialises contending 128-bit
+//! STXP/CASP writers per cache line, two 64-bit compare-and-swaps inside it).
 
 const std = @import("std");
 const c = @import("common.zig");
@@ -297,41 +298,182 @@ fn storePair128(s: c.St, va: u64, old1: u64, old2: u64, v1: u64, v2: u64) c.Erro
     return storePair128Shared(host([2]u64, try s.m.rmwPtr([2]u64, va)), old1, old2, v1, v2);
 }
 
-/// Serialises every 128-bit write by an exclusive or atomic instruction of
-/// every CPU (SMP builds only): STXP and CASP (lse.zig) of two X registers.
-/// It lives in the module's linear memory, which all CPU threads share, and
-/// is never held across instructions, so a parked CPU or a snapshot never
-/// sees it taken. The one piece of global state in kwemu besides the code
-/// epoch (tier.zig).
-var pair_lock: u32 = 0;
+/// 64-way cache-line-striped spinlock table serialising 128-bit exclusive /
+/// atomic pair writes (SMP builds only): STXP and CASP (lse.zig) of two X
+/// registers. Indexed by `(pa >> 6) & 63` where `pa` is the host
+/// linear-memory address shared by all CPUs. Each stripe is padded to 128
+/// bytes so adjacent stripes never share a cache line on either 64-byte
+/// (x86-64 / standard ARM64) or 128-byte (Apple Silicon) hosts. Lives in
+/// `.bss` (zero-initialised, 0 imports) and is never held across
+/// instructions, so a parked CPU or a snapshot never sees a stripe taken.
+pub const pair_lock_ways = 64;
+const pair_lock_mask = pair_lock_ways - 1;
 
+const PairStripe = struct {
+    lock: u32 = 0,
+    _pad: [31]u32 = @splat(0),
+};
+comptime {
+    std.debug.assert(@sizeOf(PairStripe) == 128);
+}
+
+var pair_locks: [pair_lock_ways]PairStripe align(128) = @splat(.{});
+
+inline fn stripeIndex(pa: usize) usize {
+    return (pa >> 6) & pair_lock_mask;
+}
+
+inline fn lockStripe(idx: usize) void {
+    const p = &pair_locks[idx].lock;
+    while (true) {
+        if (@cmpxchgWeak(u32, p, 0, 1, .acquire, .monotonic) == null) return;
+        while (@atomicLoad(u32, p, .monotonic) != 0) std.atomic.spinLoopHint();
+    }
+}
+
+inline fn unlockStripe(idx: usize) void {
+    @atomicStore(u32, &pair_locks[idx].lock, 0, .release);
+}
+
+/// Acquire the stripe(s) covering the 16-byte pair at host address `pa`.
+/// Every 16-byte-aligned pair lies wholly within a single 64-byte cache line
+/// (`s0 == s1`: single stripe); an unaligned pair straddling a 64-byte
+/// boundary acquires `min(s0, s1)` then `max(s0, s1)` in strict ascending
+/// stripe order so deadlock is impossible even across the stripe 63 -> 0
+/// wrap-around.
+pub fn pairLockAddr(pa: usize) void {
+    const s0 = stripeIndex(pa);
+    const s1 = stripeIndex(pa +% 15);
+    if (s0 == s1) {
+        lockStripe(s0);
+    } else if (s0 < s1) {
+        lockStripe(s0);
+        lockStripe(s1);
+    } else {
+        lockStripe(s1);
+        lockStripe(s0);
+    }
+}
+
+/// Release the stripe(s) acquired by `pairLockAddr(pa)`.
+pub fn pairUnlockAddr(pa: usize) void {
+    const s0 = stripeIndex(pa);
+    const s1 = stripeIndex(pa +% 15);
+    if (s0 == s1) {
+        unlockStripe(s0);
+    } else if (s0 < s1) {
+        unlockStripe(s1);
+        unlockStripe(s0);
+    } else {
+        unlockStripe(s0);
+        unlockStripe(s1);
+    }
+}
+
+pub inline fn pairLockPtr(p: *const [2]u64) void {
+    pairLockAddr(@intFromPtr(p));
+}
+pub inline fn pairUnlockPtr(p: *const [2]u64) void {
+    pairUnlockAddr(@intFromPtr(p));
+}
+
+/// Legacy address-less lock: acquires all stripes in strict ascending order
+/// `0..63`, guaranteeing mutual exclusion with every `pairLockAddr` caller
+/// without deadlock. Prefer `pairLockAddr`/`pairLockPtr` for 64-way scaling.
 pub fn pairLock() void {
-    while (@cmpxchgWeak(u32, &pair_lock, 0, 1, .seq_cst, .monotonic) != null) std.atomic.spinLoopHint();
+    for (0..pair_lock_ways) |i| lockStripe(i);
 }
 pub fn pairUnlock() void {
-    @atomicStore(u32, &pair_lock, 0, .seq_cst);
+    var i: usize = pair_lock_ways;
+    while (i > 0) {
+        i -= 1;
+        unlockStripe(i);
+    }
 }
 
 /// The 128-bit STXP on shared memory. wasm has no 128-bit compare-and-swap,
-/// so: under `pair_lock`, compare-and-swap the low half, then the high half
-/// (undoing the low half if the high one changed).
+/// so: under the pair's `pair_locks` stripe, compare-and-swap the low half,
+/// then the high half (undoing the low half if the high one changed).
 ///
-/// Guarantee: 128-bit STXPs and CASPs of all CPUs are serialised and each STXP passes only
-/// if both halves still hold what its LDXP read (modulo ABA, as for STXR).
-/// A torn LDXP (two loads around another CPU's STXP) cannot pass its STXP.
-/// Plain loads may see a half-done STXP; the architecture allows that,
-/// since only LDXP+STXP is 128-bit atomic in ARMv8.0 (LDP is two 64-bit
-/// accesses). Not covered: another CPU writing one half with a plain or
-/// 64-bit exclusive store while an STXP runs (mixed-size racing writers);
-/// either may then win, and a failed STXP can briefly expose its low half.
-/// QEMU instead stops all other CPUs (or uses a host 128-bit cmpxchg).
+/// Guarantee: 128-bit STXPs and CASPs of all CPUs targeting the same cache
+/// line are serialised and each STXP passes only if both halves still hold
+/// what its LDXP read (modulo ABA, as for STXR). A torn LDXP (two loads
+/// around another CPU's STXP) cannot pass its STXP. Plain loads may see a
+/// half-done STXP; the architecture allows that, since only LDXP+STXP is
+/// 128-bit atomic in ARMv8.0 (LDP is two 64-bit accesses). Not covered:
+/// another CPU writing one half with a plain or 64-bit exclusive store while
+/// an STXP runs (mixed-size racing writers); either may then win, and a
+/// failed STXP can briefly expose its low half. QEMU instead stops all other
+/// CPUs (or uses a host 128-bit cmpxchg).
 pub fn storePair128Shared(p: *[2]u64, old1: u64, old2: u64, v1: u64, v2: u64) bool {
-    pairLock();
-    defer pairUnlock();
+    pairLockPtr(p);
+    defer pairUnlockPtr(p);
     if (@cmpxchgStrong(u64, &p[0], old1, v1, .seq_cst, .seq_cst) != null) return false;
     if (@cmpxchgStrong(u64, &p[1], old2, v2, .seq_cst, .seq_cst) != null) {
         _ = @cmpxchgStrong(u64, &p[0], v1, old1, .seq_cst, .seq_cst);
         return false;
     }
     return true;
+}
+
+test "a64 excl: 64-way striped pair_locks parallel stripes, cross-line & global order" {
+    const t = std.testing;
+    // Verify stripe mapping: 16B-aligned pairs never cross a 64B cache line.
+    for (0..pair_lock_ways) |s| {
+        const base = s * 64;
+        for ([_]usize{ 0, 16, 32, 48 }) |off| {
+            try t.expectEqual(s, stripeIndex(base + off));
+            try t.expectEqual(s, stripeIndex(base + off + 15));
+        }
+    }
+    // Cross-line including wrap-around from stripe 63 to stripe 0.
+    try t.expectEqual(@as(usize, 63), stripeIndex(63 * 64 + 56));
+    try t.expectEqual(@as(usize, 0), stripeIndex(63 * 64 + 56 + 15));
+    pairLockAddr(63 * 64 + 56);
+    pairUnlockAddr(63 * 64 + 56);
+
+    // Independent cache-line-spaced pairs run concurrently on distinct stripes
+    // while a background thread also exercises cross-line and global pairLock().
+    const n_cells = 8;
+    const per = 10_000;
+    const Cell = struct { pair: [2]u64 align(64) = .{ 0, 0 } };
+    var cells: [n_cells]Cell align(128) = @splat(.{});
+    // Ensure distinct stripes across all cells.
+    for (0..n_cells) |i| {
+        for (i + 1..n_cells) |j| {
+            try t.expect(stripeIndex(@intFromPtr(&cells[i].pair)) != stripeIndex(@intFromPtr(&cells[j].pair)));
+        }
+    }
+    var stop = std.atomic.Value(bool).init(false);
+    const Worker = struct {
+        fn inc(p: *[2]u64) void {
+            var i: usize = 0;
+            while (i < per) {
+                const lo = @atomicLoad(u64, &p[0], .seq_cst);
+                const hi = @atomicLoad(u64, &p[1], .seq_cst);
+                if (storePair128Shared(p, lo, hi, lo +% 1, hi +% 2)) i += 1;
+            }
+        }
+        fn globalBarrier(done: *std.atomic.Value(bool)) void {
+            while (!done.load(.acquire)) {
+                pairLock();
+                pairUnlock();
+                pairLockAddr(63 * 64 + 56);
+                pairUnlockAddr(63 * 64 + 56);
+                std.Thread.yield() catch {};
+            }
+        }
+    };
+    var th: [n_cells]std.Thread = undefined;
+    for (0..n_cells) |i| th[i] = try std.Thread.spawn(.{}, Worker.inc, .{&cells[i].pair});
+    const bg = try std.Thread.spawn(.{}, Worker.globalBarrier, .{&stop});
+    for (th) |h| h.join();
+    stop.store(true, .release);
+    bg.join();
+    for (0..n_cells) |i| {
+        try t.expectEqual(@as(u64, per), cells[i].pair[0]);
+        try t.expectEqual(@as(u64, per * 2), cells[i].pair[1]);
+    }
+    // Every stripe must be released (0).
+    for (0..pair_lock_ways) |i| try t.expectEqual(@as(u32, 0), pair_locks[i].lock);
 }

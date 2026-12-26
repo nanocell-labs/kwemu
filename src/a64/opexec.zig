@@ -21,6 +21,7 @@ const decode = @import("decode.zig");
 const tier = @import("tier.zig");
 const kwemu = @import("../emu/kwemu.zig");
 const jc = @import("../emu/jitcore.zig");
+const trace_prof = @import("jit/trace_prof.zig");
 const Op = ops.Op;
 const H = ops.H;
 const Cpu = kwemu.Cpu;
@@ -443,10 +444,10 @@ inline fn rev1(x: [*]u64, w: u64) void {
 /// Execute op `o` (kind `h`, comptime; `w` its first 8 bytes). `end_pc`: the
 /// block's fall-through.
 pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64) Next {
-    return doOpTlb(h, w, o, x, cpu, end_pc, &cpu.priv.tlb_r, &cpu.priv.tlb_w);
+    return doOpTlb(h, w, o, x, cpu, end_pc, &cpu.priv.tlb_r, &cpu.priv.tlb_w, 0, o, false);
 }
 
-inline fn doOpTlb(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64, tlb_r: [*]const Tlb, tlb_w: [*]const Tlb) Next {
+inline fn doOpTlb(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64, tlb_r: [*]const Tlb, tlb_w: [*]const Tlb, blk_pc: u64, first: [*]const Op, prof_on: bool) Next {
     const imm = o[0].imm;
     switch (h) {
         .nop => return .cont,
@@ -777,6 +778,16 @@ inline fn doOpTlb(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, e
                 .tbz, .tbz_x => (slot(x, w, 1).* >> sh(w, 4)) & 1 == fld(w, 5),
                 else => comptime unreachable,
             };
+            if (comptime jc.enabled) {
+                if (prof_on) {
+                    const is_term = comptime (h == .bcond or h == .cbz or h == .tbz);
+                    const key = if (is_term)
+                        end_pc -% 4
+                    else
+                        blk_pc +% ((@intFromPtr(o) - @intFromPtr(first)) >> 2);
+                    trace_prof.record(&cpu.priv.jit.branch_prof, key, taken);
+                }
+            }
             switch (h) {
                 .bcond, .cbz, .tbz => {
                     x[ops.zr] = if (taken) imm else end_pc;
@@ -877,6 +888,7 @@ pub fn runOps(o0: [*]const Op, x: [*]u64, cpu: *Cpu, blk0: *const Block, left0: 
     const blocks_ptr = if (comptime !jc.enabled) cpu.blocks().ptr else undefined;
     const set_mask = if (comptime !jc.enabled) cpu.priv.lay.set_mask else undefined;
     const irq = cpu.irq_pending;
+    const prof_on = if (comptime jc.enabled) (blk.jx.st != jc.never and blk.jx.st < jc.compiled) else false;
     if (comptime !builtin.cpu.arch.isWasm()) {
         // Direct-threaded dispatch on native CPUs via Zig's labeled switch:
         // every handler gets its own indirect jump in the BTB/ITTAGE predictor,
@@ -889,7 +901,7 @@ pub fn runOps(o0: [*]const Op, x: [*]u64, cpu: *Cpu, blk0: *const Block, left0: 
                         const g = &cpu.priv.stats.jit.hb_gen;
                         if (h != .goto) g[@intCast(g[tier.Ax.cur])] += 1;
                     }
-                    const res = doOpTlb(h, w, o, x, cpu, blk.end_pc, tlb_r, tlb_w);
+                    const res = doOpTlb(h, w, o, x, cpu, blk.end_pc, tlb_r, tlb_w, blk.pc, first, prof_on);
                     if (res == .cont) {
                         o += 1;
                         w = word(o);
@@ -963,7 +975,7 @@ pub fn runOps(o0: [*]const Op, x: [*]u64, cpu: *Cpu, blk0: *const Block, left0: 
                     const g = &cpu.priv.stats.jit.hb_gen;
                     if (h != .goto) g[@intCast(g[tier.Ax.cur])] += 1;
                 }
-                break :blk_arm doOpTlb(h, w, o, x, cpu, blk.end_pc, tlb_r, tlb_w);
+                break :blk_arm doOpTlb(h, w, o, x, cpu, blk.end_pc, tlb_r, tlb_w, blk.pc, first, prof_on);
             },
         };
         if (r != .cont) {

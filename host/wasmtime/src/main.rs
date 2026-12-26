@@ -184,6 +184,30 @@ struct CommonJitArgs {
     #[arg(long)]
     no_hw_mmu: bool,
 
+    /// Drop software `l_jl` instruction counting in compiled loops (`CAP_NO_BUDGET`)
+    #[arg(long)]
+    no_budget: bool,
+
+    /// Enable relaxed IEEE-754 fast-FP mode (`CAP_FAST_FP`, opt-in; default is ARMv8 bit-exact)
+    #[arg(long)]
+    fast_fp: bool,
+
+    /// Enable immutable RO `.text` zero-SMC sealing (`CAP_RO_ZERO_SMC`; default ON when `--hw-mmu` is active)
+    #[arg(long)]
+    ro_zero_smc: bool,
+
+    /// Disable RO `.text` zero-SMC sealing
+    #[arg(long)]
+    no_ro_zero_smc: bool,
+
+    /// Fast-profile preset: enables `--no-budget --fast-fp --ro-zero-smc`
+    #[arg(long)]
+    fast_profile: bool,
+
+    /// Optional hard wall-clock sandbox timeout in ms via Wasmtime `epoch_interruption` (0 = disabled)
+    #[arg(long, default_value_t = 0)]
+    epoch_timeout_ms: u64,
+
     /// Explicit path to wasm-opt binary (for --mem32)
     #[arg(long)]
     wasm_opt: Option<PathBuf>,
@@ -550,6 +574,11 @@ fn common_to_run_options(
         wasm_path,
         mem32: (c.mem32 || default_mem32) && !c.no_mem32,
         hw_mmu: (c.hw_mmu || default_hw_mmu) && !c.no_hw_mmu,
+        no_budget: c.no_budget || c.fast_profile,
+        fast_fp: c.fast_fp || c.fast_profile,
+        ro_zero_smc: (c.ro_zero_smc || c.fast_profile) && !c.no_ro_zero_smc,
+        no_ro_zero_smc: c.no_ro_zero_smc,
+        epoch_timeout_ms: c.epoch_timeout_ms,
         wasm_opt: c.wasm_opt.clone(),
         aot_cache: c.aot_cache.clone(),
         jit_mode: c.jit_mode,

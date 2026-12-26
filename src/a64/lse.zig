@@ -222,15 +222,15 @@ fn casPair128Plain(p: *allowzero align(1) [2]u64, s1: u64, s2: u64, t1: u64, t2:
 }
 
 /// CASP of two X registers on shared memory (SMP builds; the unit tests
-/// call it on host threads): under excl.zig's `pair_lock`, which every
-/// 128-bit STXP takes too, read both halves; if they match, compare-and-swap
-/// the low half, then the high half, undoing the low half if the high one
-/// changed meanwhile (only a racing 64-bit writer, which is not covered, can
-/// do that). Returns what memory held (on a lost race, what it held when the
-/// swap failed, which also differs from s1:s2).
+/// call it on host threads): under excl.zig's 64-way striped `pair_locks`
+/// (same stripe every 128-bit STXP to `p` takes), read both halves; if they
+/// match, compare-and-swap the low half, then the high half, undoing the low
+/// half if the high one changed meanwhile (only a racing 64-bit writer, which
+/// is not covered, can do that). Returns what memory held (on a lost race,
+/// what it held when the swap failed, which also differs from s1:s2).
 pub fn casPair128Shared(p: *[2]u64, s1: u64, s2: u64, t1: u64, t2: u64) [2]u64 {
-    excl.pairLock();
-    defer excl.pairUnlock();
+    excl.pairLockPtr(p);
+    defer excl.pairUnlockPtr(p);
     const o1 = @atomicLoad(u64, &p[0], .seq_cst);
     const o2 = @atomicLoad(u64, &p[1], .seq_cst);
     if (o1 != s1 or o2 != s2) return .{ o1, o2 };

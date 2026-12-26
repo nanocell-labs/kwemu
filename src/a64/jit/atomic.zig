@@ -37,8 +37,17 @@
 //!                                    interpreter's c.store also on SMP)
 //!
 //! 128-bit STXP/STLXP and 128-bit CASP on SMP builds (`c.smp`) stay
-//! interpreter calls because they take `excl.pair_lock` to serialise 128-bit
+//! interpreter calls because they take `excl.pair_locks` to serialise 128-bit
 //! writers across CPUs.
+//!
+//! Hardware MMU (`e.hw_mmu`, `env.guest_va` memory 1): every guest access
+//! validates `hw_perm[vpn]` via `e.hwPermCheck` (bit 0 = R, bit 1 = W+D+!code
+//! for SMC safety) and emits direct `memory 1` (`memidx = 1`) loads, stores,
+//! and multi-memory `0xfe` atomic RMW ops (`align | 0x40`, `memidx = 1`).
+//! Because every atomic/exclusive/DC ZVA access is naturally aligned (1..64
+//! bytes) it never crosses a 4 KiB page boundary, so a single-page `hw_perm`
+//! check is exact. CPU-state accesses (`resv*`, `excl_*`, `fence_word`) stay
+//! on `memory 0`.
 //!
 //! Faults: a misaligned address and every data-TLB miss (unmapped, no
 //! permission, a page holding decoded code: code_flag in the write TLB)
@@ -240,9 +249,10 @@ fn mask(size: u2) u64 {
 }
 
 /// l_va = Xn|SP (+ the LDAPUR/STLUR offset); hand back unless it is
-/// aligned to `bytes`; then the data TLB (write or read) over the access,
-/// leaving the host address on the stack as a memory operand (`i32` on
-/// `mem32`, `i64` on `mem64`).
+/// aligned to `bytes`; then the hardware-MMU permission check (`e.hw_mmu`,
+/// leaving `(i32)va` for `memory 1`) or the data TLB (write or read) over
+/// the access, leaving the address operand on the stack (`i32` on `mem32`,
+/// `i64` on `mem64`).
 fn address(e: *Emit, a: A, at: At, write: bool) void {
     const bytes = accessBytes(a);
     cm.get(e, a.n);
@@ -262,10 +272,16 @@ fn address(e: *Emit, a: A, at: At, write: bool) void {
     } else {
         e.set(cm.l_va);
     }
-    e.tlbCheck(at.k, at.pc, if (write) jc.tlb_w_off else jc.tlb_r_off, bytes);
+    if (e.hw_mmu) {
+        // Naturally aligned 1..16 byte accesses never cross a 4 KiB page
+        // boundary; `write == true` requires `hw_perm & 0x02` (W+D+!code).
+        e.hwPermCheck(at.k, at.pc, write, 1, 1);
+    } else {
+        e.tlbCheck(at.k, at.pc, if (write) jc.tlb_w_off else jc.tlb_r_off, bytes);
+    }
 }
 
-/// Save/load the host memory operand from `address`: stays native `i32` in
+/// Save/load the guest address operand from `address`: stays native `i32` in
 /// `cm.l_e32` on `e.hasPtrs()` (avoiding `i64.extend_i32_u` + per-use
 /// `i32.wrap_i64`), else `l_host`.
 fn hostSet(e: *Emit) void {
@@ -285,13 +301,32 @@ fn host(e: *Emit) void {
     }
 }
 
-/// A threads-proposal memory instruction (0xfe prefix) of 1 << size bytes.
-fn atom(e: *Emit, code: u8, size: u2) void {
-    atomAt(e, code, size, 0);
+/// Guest plain load/store: direct `memory 1` under `e.hw_mmu`, else `memory 0`.
+inline fn guestMem(e: *Emit, opc: u8, alignment: u8, off: u64) void {
+    if (e.hw_mmu) e.mem1(opc, alignment, off) else e.mem(opc, alignment, off);
 }
-fn atomAt(e: *Emit, code: u8, size: u2, off: u64) void {
+
+/// A threads-proposal memory instruction (0xfe prefix) on memory 0 (CPU state).
+fn atomAt0(e: *Emit, code: u8, size: u2, off: u64) void {
     e.ops(&.{ 0xfe, code });
     e.uleb(size); // atomics take exactly the natural alignment
+    e.uleb(off);
+}
+
+/// A threads-proposal memory instruction (0xfe prefix) on guest memory:
+/// direct `memory 1` (multi-memory memarg `align | 0x40`, `memidx = 1`)
+/// under `e.hw_mmu`, else `memory 0`.
+fn guestAtom(e: *Emit, code: u8, size: u2) void {
+    guestAtomAt(e, code, size, 0);
+}
+fn guestAtomAt(e: *Emit, code: u8, size: u2, off: u64) void {
+    e.ops(&.{ 0xfe, code });
+    if (e.hw_mmu) {
+        e.uleb(@as(u8, size) | 0x40);
+        e.uleb(1);
+    } else {
+        e.uleb(size); // atomics take exactly the natural alignment
+    }
     e.uleb(off);
 }
 
@@ -310,7 +345,7 @@ const pl_store = [4]u8{ W.i64_store8, W.i64_store16, W.i64_store32, W.i64_store 
 
 /// Load 1 << size bytes at the address operand on the stack + `off` (zero-extended).
 fn loadAt(e: *Emit, size: u2, off: u64) void {
-    if (c.smp) atomAt(e, at_load[size], size, off) else e.mem(pl_load[size], size, off);
+    if (c.smp) guestAtomAt(e, at_load[size], size, off) else guestMem(e, pl_load[size], size, off);
 }
 fn load(e: *Emit, size: u2) void {
     loadAt(e, size, 0);
@@ -318,7 +353,7 @@ fn load(e: *Emit, size: u2) void {
 /// Store the low 1 << size bytes of the i64 on the stack at the address
 /// operand under it.
 fn store(e: *Emit, size: u2) void {
-    if (c.smp) atom(e, at_store[size], size) else e.mem(pl_store[size], size, 0);
+    if (c.smp) guestAtom(e, at_store[size], size) else guestMem(e, pl_store[size], size, 0);
 }
 
 fn cpuAddr(e: *Emit) void {
@@ -451,7 +486,7 @@ pub fn emit(e: *Emit, a: A, at: At) void {
         .barrier => if (c.smp) {
             cpuAddr(e);
             e.k32(0);
-            atomAt(e, 0x1e, 2, fence_off); // i32.atomic.rmw.add
+            atomAt0(e, 0x1e, 2, fence_off); // i32.atomic.rmw.add (memory 0: Hart.fence_word)
             e.op(W.drop);
         },
         .clrex => {
@@ -464,13 +499,19 @@ pub fn emit(e: *Emit, a: A, at: At) void {
             e.k64(~@as(u64, zva - 1));
             e.op(W.i64_and);
             e.set(cm.l_va);
-            e.tlbCheck(at.k, at.pc, jc.tlb_w_off, zva);
+            if (e.hw_mmu) {
+                // 64-byte aligned block never crosses a 4 KiB page boundary;
+                // bit 1 enforces W+D+!code (SMC-safe).
+                e.hwPermCheck(at.k, at.pc, true, 1, 1);
+            } else {
+                e.tlbCheck(at.k, at.pc, jc.tlb_w_off, zva);
+            }
             hostSet(e);
             var off: u64 = 0;
             while (off < zva) : (off += 8) {
                 host(e);
                 e.k64(0);
-                e.mem(W.i64_store, 3, off);
+                guestMem(e, W.i64_store, 3, off);
             }
         },
         .ldar => {
@@ -480,9 +521,9 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                 return;
             }
             if (!c.smp and a.ext == .sext64) {
-                e.mem(pl_load_s[sz], sz, 0);
+                guestMem(e, pl_load_s[sz], sz, 0);
             } else if (!c.smp and a.ext == .sext32) {
-                e.mem(if (sz == 0) 0x2c else 0x2e, sz, 0); // i32.load8_s / i32.load16_s
+                guestMem(e, if (sz == 0) 0x2c else 0x2e, sz, 0); // i32.load8_s / i32.load16_s
                 e.op(W.i64_ext_u);
             } else {
                 load(e, sz);
@@ -536,7 +577,7 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                 zextVal(e, sz);
                 e.tee(l_cmp);
                 cm.get(e, xs(a.t));
-                atom(e, at_cmpxchg[sz], sz);
+                guestAtom(e, at_cmpxchg[sz], sz);
                 e.get(l_cmp);
                 e.op(W.i64_ne);
                 e.op(W.i64_ext_u);
@@ -629,14 +670,14 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                     e.mem(W.i64_load, 3, resv_val_off);
                     e.tee(l_cmp);
                     packW(e, a.t, a.t2);
-                    atom(e, at_cmpxchg[3], 3);
+                    guestAtom(e, at_cmpxchg[3], 3);
                     e.get(l_cmp);
                     e.op(W.i64_ne);
                     e.op(W.i64_ext_u);
                 } else {
                     host(e);
                     packW(e, a.t, a.t2);
-                    e.mem(W.i64_store, 3, 0);
+                    guestMem(e, W.i64_store, 3, 0);
                     e.k64(0);
                 }
             } else {
@@ -644,10 +685,10 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                 comptime std.debug.assert(!c.smp or true);
                 host(e);
                 cm.get(e, xs(a.t));
-                e.mem(W.i64_store, 3, 0);
+                guestMem(e, W.i64_store, 3, 0);
                 host(e);
                 cm.get(e, xs(a.t2));
-                e.mem(W.i64_store, 3, 8);
+                guestMem(e, W.i64_store, 3, 8);
                 e.k64(0);
             }
             e.op(W.@"else");
@@ -686,7 +727,7 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                         e.k64(~@as(u64, 0));
                         e.op(W.i64_xor);
                     }
-                    atom(e, switch (a.op) {
+                    guestAtom(e, switch (a.op) {
                         .add => at_add[sz],
                         .clr => at_and[sz],
                         .eor => at_xor[sz],
@@ -707,7 +748,7 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                     host(e);
                     e.get(l_old);
                     apply(e, a.op, sz);
-                    atom(e, at_cmpxchg[sz], sz);
+                    guestAtom(e, at_cmpxchg[sz], sz);
                     e.tee(l_new);
                     e.get(l_old);
                     e.op(W.i64_ne);
@@ -731,7 +772,7 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                 cm.get(e, xs(a.s));
                 zextVal(e, sz);
                 cm.get(e, xs(a.t));
-                atom(e, at_cmpxchg[sz], sz);
+                guestAtom(e, at_cmpxchg[sz], sz);
                 cm.set(e, xs(a.s));
             } else {
                 hostSet(e);
@@ -765,19 +806,19 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                 if (c.smp) {
                     packW(e, a.s, a.s + 1);
                     packW(e, a.t, a.t + 1);
-                    atom(e, at_cmpxchg[3], 3);
+                    guestAtom(e, at_cmpxchg[3], 3);
                     e.set(l_old);
                 } else {
                     hostSet(e);
                     host(e);
-                    e.mem(W.i64_load, 3, 0);
+                    guestMem(e, W.i64_load, 3, 0);
                     e.tee(l_old);
                     packW(e, a.s, a.s + 1);
                     e.op(W.i64_eq);
                     e.open(W.@"if", W.void_t);
                     host(e);
                     packW(e, a.t, a.t + 1);
-                    e.mem(W.i64_store, 3, 0);
+                    guestMem(e, W.i64_store, 3, 0);
                     e.close();
                 }
                 e.get(l_old);
@@ -794,12 +835,12 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                 // X pair (16 bytes): UP only (`decode` leaves SMP X-pair CASP as a call)
                 hostSet(e);
                 host(e);
-                e.mem(W.i64_load, 3, 0);
+                guestMem(e, W.i64_load, 3, 0);
                 e.tee(l_old);
                 cm.get(e, a.s);
                 e.op(W.i64_eq);
                 host(e);
-                e.mem(W.i64_load, 3, 8);
+                guestMem(e, W.i64_load, 3, 8);
                 e.tee(l_new);
                 cm.get(e, xs(a.s + 1));
                 e.op(W.i64_eq);
@@ -807,10 +848,10 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                 e.open(W.@"if", W.void_t);
                 host(e);
                 cm.get(e, a.t);
-                e.mem(W.i64_store, 3, 0);
+                guestMem(e, W.i64_store, 3, 0);
                 host(e);
                 cm.get(e, xs(a.t + 1));
-                e.mem(W.i64_store, 3, 8);
+                guestMem(e, W.i64_store, 3, 8);
                 e.close();
                 e.get(l_old);
                 cm.set(e, a.s);

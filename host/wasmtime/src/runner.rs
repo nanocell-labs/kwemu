@@ -5,13 +5,14 @@
 
 use crate::bg_aot::{AotPrefetcher, BgAotPool, BgQos};
 use crate::caps::{
-    CAP_CHAIN, CAP_EAGER, CAP_FAST_JIT, CAP_FMA, CAP_HW_MMU, CAP_NO_BRANCH_HINT, CAP_RELOCATABLE,
-    CAP_SDOT, CAP_SIMD, CAP_TAIL, CAP_V2, CAP_WIDE_MUL, ProbedCaps,
+    CAP_CHAIN, CAP_EAGER, CAP_FAST_FP, CAP_FAST_JIT, CAP_FMA, CAP_HW_MMU, CAP_NO_BRANCH_HINT,
+    CAP_NO_BUDGET, CAP_RELOCATABLE, CAP_RO_ZERO_SMC, CAP_SDOT, CAP_SIMD, CAP_TAIL, CAP_V2,
+    CAP_WIDE_MUL, ProbedCaps,
 };
 use crate::engine::{
     AotProfileArg, BackendKind, CompilerKind, EngineTuning, InliningArg, OptLevelArg, RegallocArg,
-    atomic_write, build_engine, build_engine_with_memory_creator, effective_compiler,
-    engine_fingerprint, file_stat_key, find_wasm_opt, lower_to_mem32,
+    atomic_write, build_engine, build_engine_with_options, effective_compiler, engine_fingerprint,
+    file_stat_key, find_wasm_opt, lower_to_mem32,
 };
 use crate::hw_mmu::{APERTURE_PAGES, HwMmuController, HwMmuMemoryCreator};
 use crate::jit_host::{HostState, JitConfig, JitStats, TimingStats, register_host_imports};
@@ -73,6 +74,11 @@ pub struct RunOptions {
     pub wasm_path: PathBuf,
     pub mem32: bool,
     pub hw_mmu: bool,
+    pub no_budget: bool,
+    pub fast_fp: bool,
+    pub ro_zero_smc: bool,
+    pub no_ro_zero_smc: bool,
+    pub epoch_timeout_ms: u64,
     pub wasm_opt: Option<PathBuf>,
     pub aot_cache: Option<PathBuf>,
     pub jit_mode: Option<JitModePreset>,
@@ -230,6 +236,18 @@ pub fn compute_caps(
     if opts.branch_hint {
         caps &= !CAP_NO_BRANCH_HINT;
     }
+    if opts.no_budget {
+        caps |= CAP_NO_BUDGET;
+    }
+    if opts.fast_fp {
+        caps |= CAP_FAST_FP;
+    }
+    if opts.ro_zero_smc {
+        caps |= CAP_RO_ZERO_SMC;
+    }
+    if opts.no_ro_zero_smc {
+        caps &= !CAP_RO_ZERO_SMC;
+    }
 
     caps
 }
@@ -359,7 +377,12 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
             opts.guard_before_memory,
         )) as Arc<dyn wasmtime::MemoryCreator>
     });
-    let engine = build_engine_with_memory_creator(compiler, tuning, mem_creator)?;
+    let engine = build_engine_with_options(
+        compiler,
+        tuning,
+        mem_creator,
+        opts.epoch_timeout_ms > 0,
+    )?;
     let wopt_lvl = if opts.aot_wasm_opt {
         Some(opts.aot_wasm_opt_level.as_str())
     } else {
@@ -603,6 +626,10 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
         HostState::new(jit_cfg, bg_pool, prefetcher, effective_opts.quiet_guest),
     );
     store.limiter(|s| &mut s.limits);
+    if opts.epoch_timeout_ms > 0 {
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_trap();
+    }
     store.data_mut().timing.harness_load_ns = harness_load_ns;
 
     let mut linker = Linker::new(&engine);
@@ -717,10 +744,39 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
         data[start + elf_bytes.len()..start + total].copy_from_slice(&arg_buf);
     }
 
-    let t_run = Instant::now();
-    // flags = 1 enables `[kwemu] instret=... MIPS=...` stats output on fd 2.
-    let exit_status = kwh_run.call(&mut store, (elf_bytes.len() as i64, arg_buf.len() as i64, 1))?;
-    let guest_run_ns = t_run.elapsed().as_nanos() as u64;
+    let epoch_watchdog = if opts.epoch_timeout_ms > 0 {
+                    let eng_wd = engine.clone();
+                    let timeout = std::time::Duration::from_millis(opts.epoch_timeout_ms);
+                    let pair = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+                    let pair_bg = Arc::clone(&pair);
+                    let handle = std::thread::spawn(move || {
+                        let (lock, cvar) = &*pair_bg;
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let (done, _) = cvar
+                            .wait_timeout_while(guard, timeout, |d| !*d)
+                            .unwrap_or_else(|e| e.into_inner());
+                        if !*done {
+                            eng_wd.increment_epoch();
+                        }
+                    });
+                    Some((pair, handle))
+                } else {
+                    None
+                };
+
+                let t_run = Instant::now();
+                // flags = 1 enables `[kwemu] instret=... MIPS=...` stats output on fd 2.
+                let run_res = kwh_run.call(&mut store, (elf_bytes.len() as i64, arg_buf.len() as i64, 1));
+                if let Some((pair, handle)) = epoch_watchdog {
+                    let (lock, cvar) = &*pair;
+                    if let Ok(mut done) = lock.lock() {
+                        *done = true;
+                        cvar.notify_all();
+                    }
+                    let _ = handle.join();
+                }
+                let exit_status = run_res?;
+                let guest_run_ns = t_run.elapsed().as_nanos() as u64;
 
     let state = store.data_mut();
     state.timing.guest_run_ns = guest_run_ns;
@@ -873,7 +929,12 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
             opts.guard_before_memory,
         )) as Arc<dyn wasmtime::MemoryCreator>
     });
-    let engine = build_engine_with_memory_creator(compiler, tuning, mem_creator)?;
+    let engine = build_engine_with_options(
+        compiler,
+        tuning,
+        mem_creator,
+        opts.epoch_timeout_ms > 0,
+    )?;
     let wopt_lvl = if opts.aot_wasm_opt {
         Some(opts.aot_wasm_opt_level.as_str())
     } else {
@@ -936,6 +997,10 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
         HostState::new(jit_cfg, bg_pool, None, effective_opts.quiet_guest),
     );
     store.limiter(|s| &mut s.limits);
+    if opts.epoch_timeout_ms > 0 {
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_trap();
+    }
     store.data_mut().timing.harness_load_ns = harness_load_ns;
 
     let mut linker = Linker::new(&engine);

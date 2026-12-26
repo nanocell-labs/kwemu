@@ -16,21 +16,22 @@ Methodology for every recorded version:
 
 ---
 
-## Executive Progression (v0 → v8, 45 Benchmarks Geomean MIPS)
+## Executive Progression (v0 → v9, 45 Benchmarks Geomean MIPS)
 
-| Backend / Pipeline | v0 Base | v1 | v2 | v3 | v4 | v5 | v6 | v7 | **v8 (`CAP_HW_MMU`)** | **v8 vs v0** | Compile ms (v0 → v8) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `native` (decoded-op tier) | 447.1 | 512.9 | 515.1 | 516.7 | 518.2 | 519.6 | 521.4 | 522.8 | **628.9** | **1.406× (+40.6%)** | 0.0 |
-| `wasmtime-winch` | 342.5 | 547.5 | 602.3 | 634.5 | 650.4 | 651.6 | 653.7 | 659.3 | **708.5** | **2.068× (+106.8%)** | 818.6 → **611.0 (-25.4%)** |
-| `wasmtime-cranelift` | 569.9 | 1,082.0 | 1,178.9 | 1,204.8 | 1,261.3 | 1,279.2 | 1,322.8 | 1,341.1 | **1,329.4*** | **2.333× (+133.3%)** | 6,000.9 → **2,465.9 (-58.9%)** |
-| `wasmtime-aot-cold` | 552.4 | 1,082.1 | 1,175.4 | 1,199.1 | 1,248.6 | 1,264.9 | 1,318.2 | 1,329.8 | **1,313.6*** | **2.378× (+137.8%)** | 6,041.2 → **2,479.8 (-59.0%)** |
-| `wasmtime-aot-warm` | 1,053.0 | 1,856.0 | 1,937.5 | 1,979.3 | 2,117.2 | 2,120.4 | 2,194.3 | 2,217.3 | **2,391.7** | **2.271× (+127.1%)** | **0.0** (`deser 0.01–0.05 ms`) |
-| `Winch → AOT` (9 E2E cold fg) | — | — | 384.6 | 435.8 | 498.8 | 504.9 | 511.2 | 509.1 | **588.6** | **92.0% of solo Winch** | `aot-warm-wc` **2,080.3** (`+15.8%`) |
-| `aot-warm` (9 E2E suite) | 988.4 | 1,632.8 | 1,697.9 | 1,702.2 | 1,823.6 | 1,847.8 | 1,930.4 | 1,940.6 | **2,037.7** | **2.062× (+106.2%)** | **8.7% of bare-metal M5** |
-| `aot-warm` (30 Corpus suite) | 887.4 | 1,673.5 | 1,731.3 | 1,786.3 | 1,920.8 | 1,924.2 | 1,998.9 | 2,020.4 | **2,279.2** | **2.568× (+156.8%)** | **12.8% of bare-metal M5** |
-| `aot-warm` (6 Core suite) | 2,723.9 | 3,773.1 | 4,145.5 | 4,145.1 | 4,308.7 | 4,234.9 | 4,239.7 | 4,310.5 | **3,869.0*** | **1.420× (+42.0%)** | `kbench-sha` **7,290 MIPS** |
+| Backend / Pipeline | v0 Base | v1 | v2 | v3 | v4 | v5 | v6 | v7 | v8 | **v9 (Wave 9–12)** | **v9 vs v0** | Compile ms (v0 → v9) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `native` (decoded-op tier) | 447.1 | 512.9 | 515.1 | 516.7 | 518.2 | 519.6 | 521.4 | 522.8 | 628.9 | **657.7** | **1.471× (+47.1%)** | 0.0 |
+| `wasmtime-winch` | 342.5 | 547.5 | 602.3 | 634.5 | 650.4 | 651.6 | 653.7 | 659.3 | 708.5 | **768.8** | **2.245× (+124.5%)** | 818.6 → **595.7 (-27.2%)** |
+| `wasmtime-cranelift` | 569.9 | 1,082.0 | 1,178.9 | 1,204.8 | 1,261.3 | 1,279.2 | 1,322.8 | 1,341.1 | 1,329.4 | **1,486.2** | **2.608× (+160.8%)** | 6,000.9 → **2,329.8 (-61.2%)** |
+| `wasmtime-aot-cold` | 552.4 | 1,082.1 | 1,175.4 | 1,199.1 | 1,248.6 | 1,264.9 | 1,318.2 | 1,329.8 | 1,313.6 | **1,482.7** | **2.684× (+168.4%)** | 6,041.2 → **2,311.7 (-61.7%)** |
+| `wasmtime-aot-warm` | 1,053.0 | 1,856.0 | 1,937.5 | 1,979.3 | 2,117.2 | 2,120.4 | 2,194.3 | 2,217.3 | 2,391.7 | **2,593.0** | **2.463× (+146.3%)** | **0.0** (`deser 0.01–0.05 ms`) |
+| `aot-warm` (9 E2E suite) | 988.4 | 1,632.8 | 1,697.9 | 1,702.2 | 1,823.6 | 1,847.8 | 1,930.4 | 1,940.6 | 2,037.7 | **2,090.2** | **2.115× (+111.5%)** | **9.0% of bare-metal M5** |
+| `aot-warm` (30 Corpus suite) | 887.4 | 1,673.5 | 1,731.3 | 1,786.3 | 1,920.8 | 1,924.2 | 1,998.9 | 2,020.4 | 2,279.2 | **2,540.5** | **2.863× (+186.3%)** | **14.1% of bare-metal M5** |
+| `aot-warm` (6 Core suite) | 2,723.9 | 3,773.1 | 4,145.5 | 4,145.1 | 4,308.7 | 4,234.9 | 4,239.7 | 4,310.5 | 3,869.0 | **3,969.0** | **1.457× (+45.7%)** | `kbench-sha` **7,880 MIPS** |
+| `aot-warm` (`--fast-fp`, 7 FP) | — | — | — | — | — | — | — | — | — | **2,976.9** | **+26.3% vs strict v9** | `fft` **4,028** / `kbench-fp` **3,922** |
+| `aot-warm` (`--super-aot` v2, 6) | — | — | — | — | — | — | — | — | — | **+2.9%..+7.9%** | **6/6 WIN, -64%..-93% `.cwasm`** | `sqlite` **1,016** / `qjs` **1,151** |
 
-*(Stock crates.io `wasmtime = "52.0.1"` on Apple M5, `darwin/arm64` — zero Wasmtime fork. Passes **520 / 520** bit-exact differential checks across all 52 ELFs: **260 / 260** with `--hw-mmu` + **260 / 260** with `--no-hw-mmu`. \*See v8 thermal note below: same-session interleaved `--hw-mmu` vs `--no-hw-mmu` A/B confirms `+30.6%` CL / `+29.8%` AOT-W pure HW-MMU gain; the tail of the 6-min fanless MacBook Air M5 run saw ~15% ambient thermal throttling on `core/*`.)*
+*(100% stock crates.io `wasmtime = "52.0.1"` on Apple M5, `darwin/arm64` — zero Wasmtime fork. Every single backend hits a new all-time record in v9 while passing **520 / 520** bit-exact differential checks across all 52 ELFs: **260 / 260** with `--hw-mmu` + **260 / 260** with `--no-hw-mmu`, plus 7/7 `--fast-fp` CL/AOT and 6/6 `--super-aot` v2 bit-exact parity.)*
 
 ---
 
@@ -833,4 +834,131 @@ Compiled natively for `aarch64-macos` with the exact same `zig cc` and `-O2`/`-O
 
 ---
 
-<!-- Future iterations (v9, v10, ...) appended below -->
+## v9 — Wave 9–12 Combined Release (`CAP_RO_ZERO_SMC`, PGO Trace Splitting, `v128` SIMD Intrinsics, Fine-Grained `IC IVAU`, `--fast-fp` & Super-AOT v2, 2026-12-26)
+
+**Key Changes Combined (100% Stock crates.io `wasmtime = "52.0.1"` — Zero Wasmtime Fork, `KW_ABI_VERSION 9`, `KW_CPU_SIZE = 9 MiB`, `kwemu.o` = 0 Function Imports)**:
+- **Zero-SMC Read-Only Sealing, Second-Chance Clock & `SVC` Fast-Resume (`src/emu/{kwemu,jitcore}.zig`, `src/a64/tier.zig`)**:
+  - **`CAP_RO_ZERO_SMC`** (`"kwemu.ro"` custom section): proves guest `.text` pages are never-writable (`phys_ever_writable`), omitting per-member `b.op` / `b.tgen` staleness checks inside `ro_sealed` regions while guaranteeing 100% SMC soundness via `flushAll()` / `flushRange()` `roVpnMaybeSealed` + `upgradeRoToSmcRange` (`#310`).
+  - **Fine-Grained `IC IVAU` & Hybrid RO/RWX Self-JIT Accelerator (`src/emu/kwemu.zig`)**: O(1) fast-skip when `!hasCodeOnPage` or cache line unmarked; page-scoped `invalidateCodePage` & `dropRoSealedBlock` (0 evictions of unrelated RO runtime loops across 100 RWX + 20 W^X `mprotect` patches); collision-safe `hwMarkCode` & `hwFlushRange`.
+  - **Second-Chance Clock Eviction (`slot_ref[]`), `SVC` `enterXfer` fast-hit & deferred `hwMapBlock`**.
+- **PGO Trace Splitting & Dynamic Branch Hinting (`src/emu/{trace_prof,jitcore}.zig`, `src/a64/opexec.zig`)**:
+  - Lightweight runtime edge profiler feeds hot-trace splitting and dynamic `metadata.code.branch_hint` probabilities directly into region compilation, cutting Cranelift compile time **-5.5%** vs v8 (**-61.2%** vs v0) while lifting cold Cranelift **+11.8%**!
+- **Vectorized `v128` String/Mem Intrinsics on `memory 1` (`src/a64/jit/intrinsic.zig`)**:
+  - Recognizes and lowers guest `strlen`, `memchr`, `memcmp`, `strcmp` (alongside `memset`/`memcpy`/`memmove`) to 16-byte `v128` SIMD loops on `memory 1` with exact 4 KiB page-boundary & `hw_perm[]` safety — catapulting `mem_scan_simd` **+114.6%** (`3,971 → 8,519 MIPS`), `img_conv_simd` **+33.0%**, `q8_matmul` **+30.9%**, and `utf8_base64` **+20.7%**!
+- **Direct `memory 1` Atomics & 64-Way Striped Locks (`src/a64/{excl,lse,jit/atomic}.zig`)**:
+  - 64-way 128 B cache-line-padded `pair_locks` (deadlock-free ascending lock order) + direct `memory 1` Wasm `0xfe` atomic RMW under `CAP_HW_MMU`.
+- **Opt-In `--fast-fp` (`CAP_FAST_FP`, `fp_level = 3`) (`src/a64/jit/{emit,generic,vec}.zig`)**:
+  - Skips per-op FPCR/FPSR trap guards when FPCR is default RNE/no-FZ (entry fallback to level 0 on non-default FPCR), emits exact `trunc_sat` (`0xfc 0x00..0x07`), and delivers **+26.3% AOT-W / +28.0% CL / -25.3% JIT bytes** across 7 FP workloads (7/7 bit-exact on Cranelift/AOT).
+- **Super-Module AOT v2 (`host/wasmtime/src/super_aot.rs`)**:
+  - Adds pure-leaf `BL`/`RET` native Wasm `call`/`return` (leveraging Apple M5 hardware RAS) with strict `$tidx_local == $g_tidx_{tm}` SMC/eviction witness guards and `x30` dynamic-exit checks (`#311`), delivering **6/6 wins (`+2.9%..+7.9%`)** and **63.6%–93.1%** `.cwasm` size shrink with 100% bit-exact parity (including `smc_icache +4.3%`).
+
+**Correctness Gate (520 / 520 + Mode Parity Checks)**:
+- `WASM_OPT=/opt/homebrew/bin/wasm-opt zig build` (52/52 GREEN, `kwemu.o` = **0 function imports**, `KW_ABI_VERSION == 9`, `KW_CPU_SIZE == 9 MiB`).
+- `host/wasmtime`: `RUSTFLAGS="-D warnings" cargo build --release --offline` = **PASS (0 warnings)**; `cargo test --offline` = **16/16 PASS (0 warnings)**.
+- Full 52-ELF Differential Matrix (`bench/verify-v9.md`, default `--hw-mmu`): **260 / 260 PASSED, 0 FAILED**.
+- Full 52-ELF Software-MMU Fallback (`bench/verify-v9-swmmu.md`, `--no-hw-mmu`): **260 / 260 PASSED, 0 FAILED**.
+- Opt-in `--fast-fp` (7 FP workloads on CL/AOT): **7 / 7 EXACT PASS**; `--super-aot` v2 (6 workloads incl. `smc_icache`): **6 / 6 EXACT PASS**.
+
+### Aggregate Performance vs v8 & v0 Baseline (45 Benchmarks, Geomean MIPS)
+
+| Backend | v0 MIPS | v8 MIPS | **v9 MIPS** | vs v8 | **vs v0 Baseline** | v8→v9 W/R/~ | JIT Bytes Δ (v8→v9) | Compile ms (v0→v8→v9) |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| `native` | 447.1 | 628.9 | **657.7** | **+4.58%** | **1.471× (+47.1%)** | **9 / 0 / 36** | — | — |
+| `wasmtime-winch` | 342.5 | 708.5 | **768.8** | **+8.52%** | **2.245× (+124.5%)** | **21 / 2 / 22** | **-1.49%** | 818.6 → 611.0 → **595.7 (-27.2%)** |
+| `wasmtime-cranelift` | 569.9 | 1,329.4 | **1,486.2** | **+11.79%** | **2.608× (+160.8%)** | **29 / 4 / 12** | +1.86% | 6,000.9 → 2,465.9 → **2,329.8 (-61.2%)** |
+| `wasmtime-aot-cold` | 552.4 | 1,313.6 | **1,482.7** | **+12.87%** | **2.684× (+168.4%)** | **27 / 4 / 14** | +1.73% | 6,041.2 → 2,479.8 → **2,311.7 (-61.7%)** |
+| `wasmtime-aot-warm` | 1,053.0 | 2,391.7 | **2,593.0** | **+8.42%** | **2.463× (+146.3%)** | **15 / 1 / 29** | +1.73% | **0.0** (`deser 0.01–0.05 ms`!) |
+
+*(**ALL-TIME RECORDS ON ALL 5 BACKENDS**: **`wasmtime-aot-warm` reached 2,593.0 MIPS** (`2.463×` v0, `3.94×` native); **`wasmtime-cranelift` jumped +11.8% to 1,486.2 MIPS** (`2.608×` v0, compile `-61.2%` vs v0!); **`wasmtime-aot-cold` jumped +12.9% to 1,482.7 MIPS** (`2.684×` v0); **`wasmtime-winch` jumped +8.5% to 768.8 MIPS** (`2.245×` v0); **`native` hit 657.7 MIPS** (`1.471×` v0)!)*
+
+### Geometric Mean MIPS by Suite (v0 → v8 → v9)
+
+| Suite | Cases | `native` | `wasmtime-winch` | `wasmtime-cranelift` | `wasmtime-aot-cold` | `wasmtime-aot-warm` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `e2e` | 9 | 488.0 → 639.1 → **653.7** | 317.8 → 599.4 → **604.1** | 504.8 → 1,085.2 → **1,140.2** (+5.1%) | 492.6 → 1,080.4 → **1,142.9** (+5.8%) | 988.4 → 2,037.7 → **2,090.2** (+2.6%) |
+| `corpus` | 30 | 413.0 → 598.6 → **631.2** | 307.7 → 673.3 → **757.4** (+12.5%) | 472.8 → 1,231.8 → **1,421.8** (+15.4%) | 457.0 → 1,208.8 → **1,414.8** (+17.0%) | 887.4 → 2,279.2 → **2,540.5** (+11.5%) |
+| `core` | 6 | 583.6 → 785.2 → **814.9** | 654.9 → 1,173.8 → **1,189.8** | 1,740.7 → 2,639.2 → **2,759.9** (+4.6%) | 1,693.1 → 2,668.9 → **2,769.7** (+3.8%) | 2,723.9 → 3,869.0 → **3,969.0** (+2.6%) |
+
+### Standout v8 → v9 Medians (MIPS)
+
+| Benchmark | `winch` (v8 → v9) | `cranelift` (v8 → v9) | `aot-warm` (v8 → v9) | `aot-warm` vs v0 |
+| --- | --- | --- | --- | ---: |
+| `mem_scan_simd` | 1,043 → **2,377** (**+128.0%**) | 2,411 → **4,603** (**+90.9%**) | 3,971 → **8,519** (**+114.6%**) | **+318.2%** |
+| `img_conv_simd` | 947 → **1,336** (**+41.0%**) | 1,247 → **1,498** (**+20.1%**) | 2,733 → **3,635** (**+33.0%**) | **+181.2%** |
+| `q8_matmul` | 592 → **756** (**+27.9%**) | 921 → **1,312** (**+42.5%**) | 2,578 → **3,375** (**+30.9%**) | **+587.8%** |
+| `fft_radix2` | 386 → **412** (+6.7%) | 1,591 → **2,021** (**+27.0%**) | 2,417 → **2,965** (**+22.6%**) | **+179.7%** |
+| `utf8_base64` | 1,377 → **1,543** (+12.0%) | 2,106 → **2,436** (**+15.6%**) | 2,888 → **3,485** (**+20.7%**) | **+239.2%** |
+| `raytrace` | 261 → **284** (+8.7%) | 975 → **1,279** (**+31.1%**) | 1,883 → **2,208** (**+17.2%**) | **+191.4%** |
+| `page_straddle` | 1,935 → **2,229** (+15.2%) | 3,682 → **4,521** (**+22.8%**) | 6,043 → **7,025** (**+16.2%**) | **+694.7%** |
+| `e2e_http_crypto_pipeline` | 870 → **913** (+5.0%) | 1,703 → **1,887** (**+10.8%**) | 3,045 → **3,498** (**+14.9%**) | **+139.0%** |
+| `bytecode_vm` | 431 → **464** (+7.8%) | 864 → **948** (+9.7%) | 1,354 → **1,536** (**+13.4%**) | **+148.6%** |
+| `smc_icache` | 280 → 270 | 514 → **600** (**+16.9%**) | 1,036 → **1,173** (**+13.2%**) | **+50.1%** |
+| `gemm_lu` | 212 → **235** (+10.7%) | 682 → **817** (**+19.8%**) | 1,412 → **1,569** (**+11.1%**) | **+160.8%** |
+| `chacha_poly` | 1,478 → **1,664** (+12.6%) | 2,717 → **3,126** (**+15.1%**) | 3,859 → **4,283** (**+11.0%**) | **+129.8%** |
+| `lz77_codec` | 831 → **898** (+8.0%) | 1,777 → **1,937** (+9.0%) | 3,201 → **3,548** (**+10.8%**) | **+367.3%** |
+| `json_parse` | 371 → **379** (+2.2%) | 570 → **633** (**+11.0%**) | 1,131 → **1,250** (**+10.5%**) | **+174.7%** |
+| `code_footprint` | 475 → **549** (+15.7%) | 534 → **690** (**+29.1%**) | 1,071 → **1,175** (+9.7%) | **+47.5%** |
+| `e2e_graphics_png` | 730 → **771** (+5.6%) | 1,613 → **1,885** (**+16.9%**) | 3,118 → **3,407** (**+9.3%**) | **+123.6%** |
+| `core/kbench-sha` | 2,041 → **2,101** (+2.9%) | 4,347 → **4,805** (**+10.5%**) | 7,290 → **7,880** (+8.1%) | **+66.4%** |
+| `regex_nfa` | 3,652 → **4,095** (+12.1%) | 4,185 → **4,328** (+3.4%) | 9,929 → **10,456** (**>10K MIPS!**) | **+603.7%** |
+| `e2e_chess` | 585 → 540 | 1,522 → **1,632** (+7.2%) | 1,957 → **2,059** (+5.2%) | **+152.8%** |
+| `e2e_quickjs` | 343 → **353** (+2.8%) | 493 → **509** (+3.4%) | 1,010 → **1,032** (+2.2%) | **+100.0%** |
+
+### Opt-In `--fast-fp` (`CAP_FAST_FP`) Quiet A/B vs Strict IEEE-754 v9 (`bench/diff-v9-fast-fp.md`, 7 FP Workloads, 7/7 Bit-Exact on CL/AOT)
+
+| Benchmark | CL Strict → `--fast-fp` | AOT-Warm Strict → `--fast-fp` | Compile Δ | JIT Bytes Δ | Parity (CL/AOT) |
+| --- | --- | --- | ---: | ---: | :---: |
+| `core/kbench-fp` | 1,639.5 → **2,613.0** (**+59.4%**) | 2,289.2 → **3,922.3** (**+71.3%**) | -5.2% | **-36.1%** | **EXACT** |
+| `gemm_lu` | 817.2 → **1,018.0** (**+24.6%**) | 1,569.1 → **2,184.0** (**+39.2%**) | -16.7% | **-20.7%** | **EXACT** |
+| `fft_radix2` | 2,020.8 → **2,495.8** (**+23.5%**) | 2,964.6 → **4,028.1** (**+35.9%**) | -16.3% | **-24.7%** | **EXACT** |
+| `raytrace` | 1,278.5 → **1,691.8** (**+32.3%**) | 2,207.9 → **2,571.9** (**+16.5%**) | **-40.3%** | **-41.2%** | **EXACT** |
+| `e2e_graphics_png` | 1,885.3 → **2,455.4** (**+30.2%**) | 3,407.3 → **3,911.9** (**+14.8%**) | -23.9% | **-18.0%** | **EXACT*** |
+| `e2e_transformer` | 1,387.1 → **1,630.6** (**+17.6%**) | 2,515.9 → **2,771.0** (**+10.1%**) | -20.2% | **-18.9%** | **EXACT** |
+| `nbody_mandel` | 1,087.1 → **1,232.7** (**+13.4%**) | 2,001.9 → **2,153.8** (**+7.6%**) | -22.1% | **-33.8%** | **EXACT** |
+| **7-FP Geomean** | **+28.01%** (7W/0R) | **2,976.9 MIPS (+26.33%, 7W/0R)** | **-21.43%** | **-25.24%** | **7/7 EXACT** |
+
+*(Note: on `!cap_fma` Winch, `--fast-fp` lifted `fft_radix2`/`gemm_lu`/`raytrace`/`nbody_mandel` `+99%..+144%` bit-exact, while `e2e_graphics_png` scale=36 showed a 1-ULP unfused-FMA diff as expected under opt-in `--fast-fp` without hardware FMA.)*
+
+### Super-Module AOT v2 (`--super-aot`, Post-`#311` P0-2 Fix) Quiet A/B (`bench/v9-super-aot-ab.json`, 1 warmup + 5 rounds)
+
+| Benchmark | Std `aot-warm` MIPS | **`--super-aot` v2 MIPS** | Speedup | `.cwasm` Files → 1 Super | `.cwasm` Size Shrink | Link+Precompile | Parity |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | :---: |
+| `e2e_sqlite` | 955.6 | **1,015.9** | **+6.3%** | 164 (`8,992 KiB`) → **`2,529 KiB`** | **-71.9%** | 95.4 ms | **EXACT** |
+| `e2e_quickjs` | 1,073.8 | **1,150.5** | **+7.1%** | 187 (`10,239 KiB`) → **`3,077 KiB`** | **-69.9%** | 116.0 ms | **EXACT** |
+| `e2e_zstd` | 2,329.3 | **2,396.5** | **+2.9%** | 93 (`5,684 KiB`) → **`2,070 KiB`** | **-63.6%** | 84.8 ms | **EXACT** |
+| `e2e_chess` | 2,169.6 | **2,340.5** | **+7.9%** | 37 (`2,151 KiB`) → **`780 KiB`** | **-63.7%** | 26.1 ms | **EXACT** |
+| `bytecode_vm` | 1,626.3 | **1,754.2** | **+7.9%** | 18 (`937 KiB`) → **`229 KiB`** | **-75.6%** | 15.7 ms | **EXACT** |
+| `smc_icache` | 1,160.0 | **1,209.6** | **+4.3%** | 20 (`988 KiB`) → **`68 KiB`** | **-93.1%** | 1.7 ms | **EXACT** |
+
+*(**6 / 6 WINS, 0 REGRESSIONS, 100% BIT-EXACT** with strict `$g_tidx` SMC/eviction witness guards intact — even `smc_icache` gained **+4.3%** alongside fine-grained `IC IVAU`!)*
+
+### Bare-Metal Apple M5 Reference Comparison (`bench/bare-metal-m5-v9.md`, 35 Identical-Source C Benchmarks)
+
+| Scope / Benchmark | Minsns | Bare-Metal M5 (ms) | Bare-Metal Eqv. MIPS | v8 `aot-warm` (% M5) | **v9 `aot-warm` MIPS (% M5)** | Slowdown vs M5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **All 35 Identical-Source C (Geomean)** | — | — | **19,605** | `11.6%` | **2,516.4 (`12.6%` of M5!)** | **7.94×** |
+| **9 Real-World E2E (Geomean)** | — | — | **23,019** | `8.7%` | **2,090.2 (`9.0%` of M5!)** | **11.08×** |
+| **26 Diverse Corpus (Geomean)** | — | — | **18,545** | `12.8%` | **2,683.4 (`14.1%` of M5!)** | **7.08×** |
+| `blake2_sip` | 124.2 | 10.76 ms | 11,541 | 37.0% | **4,604.6 (`38.8%` of M5!)** | **2.58×** |
+| `utf8_base64` | 122.8 | 11.07 ms | 11,095 | 25.3% | **3,484.8 (`30.8%` of M5!)** | **3.25×** |
+| `rbtree_hash` | 94.5 | 14.20 ms | 6,660 | 28.4% | **2,037.0 (`30.1%` of M5!)** | **3.32×** |
+| `huffman` | 119.3 | 10.93 ms | 10,912 | 24.6% | **2,872.9 (`25.8%` of M5)** | **3.87×** |
+| `chacha_poly` | 118.8 | 7.09 ms | 16,751 | 21.2% | **4,283.4 (`24.9%` of M5)** | **4.02×** |
+| `img_conv_simd` | 77.2 | 5.48 ms | 14,091 | 20.8% | **3,635.4 (`24.9%` of M5)** | **4.02×** |
+| `e2e_graphics_png` | 267.6 | 17.52 ms | 15,274 | 20.2% | **3,407.3 (`22.1%` of M5!)** | **4.53×** |
+| `bignum_rsa` | 86.8 | 4.35 ms | 19,945 | 20.5% | **4,415.1 (`21.3%` of M5)** | **4.69×** |
+| `bitfield_w32_o2` | 82.2 | 6.79 ms | 12,101 | 24.6% | **2,506.5 (`20.2%` of M5)** | **4.96×** |
+| `sort_suite` | 128.5 | 10.53 ms | 12,204 | 17.9% | **2,485.3 (`20.0%` of M5)** | **4.99×** |
+| `e2e_compiler_vm` | 268.4 | 11.59 ms | 23,164 | 11.1% | **2,628.9 (`11.3%` of M5)** | **8.88×** |
+| `e2e_http_crypto_pipeline` | 339.0 | 10.91 ms | 31,062 | 9.7% | **3,498.0 (`11.2%` of M5)** | **8.95×** |
+| `e2e_chess` | 517.6 | 27.83 ms | 18,602 | 10.5% | **2,058.6 (`11.0%` of M5)** | **9.06×** |
+| `mem_scan_simd` | 95.2 | 1.24 ms | 76,551 | 4.9% | **8,519.3 (`10.3%` of M5)** | **9.68×** |
+| `e2e_zstd` | 319.7 | 15.00 ms | 21,314 | 10.5% | **2,115.7 (`9.9%` of M5)** | **10.13×** |
+| `e2e_transformer` | 261.9 | 8.66 ms | 30,235 | 8.2% | **2,515.9 (`8.3%` of M5)** | **12.11×** |
+| `e2e_kv_engine` | 393.9 | 11.82 ms | 33,327 | 7.0% | **2,324.2 (`6.9%` of M5)** | **14.41×** |
+| `e2e_sqlite` | 297.5 | 17.46 ms | 17,040 | 5.4% | **924.9 (`5.4%` of M5)** | **18.47×** |
+| `e2e_quickjs` | 396.5 | 16.35 ms | 24,250 | 3.9% | **1,031.7 (`4.2%` of M5)** | **23.56×** |
+
+---
+
+<!-- Future iterations (v10, v11, ...) appended below -->

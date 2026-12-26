@@ -29,10 +29,13 @@ pub const CAP_FAST_JIT: u32 = 1 << 12; // 4096
 pub const CAP_NO_BRANCH_HINT: u32 = 1 << 13; // 8192
 pub const CAP_SDOT: u32 = 1 << 14; // 16384
 pub const CAP_HW_MMU: u32 = 1 << 15; // 32768
+pub const CAP_NO_BUDGET: u32 = 1 << 16; // 65536
+pub const CAP_FAST_FP: u32 = 1 << 17; // 131072
+pub const CAP_RO_ZERO_SMC: u32 = 1 << 18; // 262144
 
 /// Bump whenever `ProbedCaps` fields or probe semantics change so stale cached
 /// probe files under temp dir automatically re-probe.
-const CAPS_CACHE_VERSION: u32 = 3;
+const CAPS_CACHE_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureProbe {
@@ -151,7 +154,7 @@ impl ProbedCaps {
             caps |= CAP_MEM32;
         }
         if mem32 && hw_mmu && self.multi_memory.supported {
-            caps |= CAP_HW_MMU;
+            caps |= CAP_HW_MMU | CAP_RO_ZERO_SMC;
         }
         if self.simd.supported {
             caps |= CAP_SIMD;
@@ -200,6 +203,9 @@ pub fn cap_names(caps: u32) -> Vec<&'static str> {
         (CAP_NO_BRANCH_HINT, "no_branch_hint"),
         (CAP_SDOT, "sdot"),
         (CAP_HW_MMU, "hw_mmu"),
+        (CAP_NO_BUDGET, "no_budget"),
+        (CAP_FAST_FP, "fast_fp"),
+        (CAP_RO_ZERO_SMC, "ro_zero_smc"),
     ];
     table
         .iter()
@@ -773,5 +779,45 @@ fn push_uleb(out: &mut Vec<u8>, mut v: u32) {
         if v == 0 {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave9_cap_bits_and_defaults() {
+        assert_eq!(CAPS_CACHE_VERSION, 4);
+        assert_eq!(CAP_NO_BUDGET, 65536);
+        assert_eq!(CAP_FAST_FP, 131072);
+        assert_eq!(CAP_RO_ZERO_SMC, 262144);
+
+        let probed = ProbedCaps {
+            memory64: FeatureProbe::ok(),
+            table64: FeatureProbe::ok(),
+            multi_memory: FeatureProbe::ok(),
+            simd: FeatureProbe::ok(),
+            fma: FeatureProbe::ok(),
+            sdot: FeatureProbe::ok(),
+            tail: FeatureProbe::ok(),
+            wide_mul: FeatureProbe::ok(),
+            branch_hint_accepted: FeatureProbe::ok(),
+            branch_hint_used: true,
+        };
+        // CAP_RO_ZERO_SMC is default ON when hw_mmu + mem32 + multi_memory are active.
+        let with_hw = probed.base_caps(true, false, false, true);
+        assert_ne!(with_hw & CAP_HW_MMU, 0);
+        assert_ne!(with_hw & CAP_RO_ZERO_SMC, 0);
+        assert_eq!(with_hw & CAP_NO_BUDGET, 0);
+        assert_eq!(with_hw & CAP_FAST_FP, 0);
+
+        // Without hw_mmu, CAP_RO_ZERO_SMC is not enabled by default.
+        let without_hw = probed.base_caps(true, false, false, false);
+        assert_eq!(without_hw & CAP_HW_MMU, 0);
+        assert_eq!(without_hw & CAP_RO_ZERO_SMC, 0);
+
+        let names = cap_names(CAP_NO_BUDGET | CAP_FAST_FP | CAP_RO_ZERO_SMC);
+        assert_eq!(names, vec!["no_budget", "fast_fp", "ro_zero_smc"]);
     }
 }

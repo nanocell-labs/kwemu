@@ -1,0 +1,851 @@
+{
+  "version": 1,
+  "before_file": "/Users/bigorangeqwq/projects/nanocell-labs/kwemu/bench/v9.json",
+  "after_file": "/Users/bigorangeqwq/projects/nanocell-labs/kwemu/bench/v9-fast-fp.json",
+  "before_meta": {
+    "timestamp": "2026-12-26T08:14:07.221Z",
+    "hostname": "BigOrangeQWQdeMacBook-Air.local",
+    "uname": "Darwin BigOrangeQWQdeMacBook-Air.local 27.2.0 Darwin Kernel Version 27.2.0: Wed Oct 14 23:48:06 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8142 arm64",
+    "cpu_brand": "Apple M5",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpu_count": 10,
+    "total_mem_gib": 16,
+    "node_version": "v24.24.0",
+    "zig_version": "0.16.0",
+    "git_commit": "a5f98c8708ec",
+    "git_dirty": true,
+    "wasmtime_probe": {
+      "winch": {
+        "tool": "kwemu-wasmtime",
+        "tool_version": "0.1.0",
+        "wasmtime_version": "52.0.1",
+        "arch": "aarch64",
+        "os": "macos",
+        "backend": "winch",
+        "compiler": "winch",
+        "opt_level": "speed",
+        "engine_fingerprint": "winch-speed-backtracking-no-aarch64-macos-ae4ffd5b33127bb3",
+        "default_mem32": false,
+        "hw_mmu_granularity": 16384,
+        "default_caps": 12337,
+        "default_cap_names": [
+          "available",
+          "table",
+          "simd",
+          "fast_jit",
+          "no_branch_hint"
+        ],
+        "probes": {
+          "memory64": {
+            "supported": true
+          },
+          "table64": {
+            "supported": true
+          },
+          "multi_memory": {
+            "supported": true
+          },
+          "simd": {
+            "supported": true
+          },
+          "fma": {
+            "supported": false,
+            "error": "failed to compile: wasm[0]::function[0]: Compilation error: relaxed SIMD support is not enabled (at offset 0x44)"
+          },
+          "sdot": {
+            "supported": false,
+            "error": "requires Cranelift relaxed-SIMD"
+          },
+          "tail": {
+            "supported": false,
+            "error": "failed to compile: wasm[0]::function[1]: Compilation error: tail calls support is not enabled (at offset 0x3c)"
+          },
+          "wide_mul": {
+            "supported": false,
+            "error": "failed to compile: wasm[0]::function[0]: Compilation error: wide arithmetic support is not enabled (at offset 0x22)"
+          },
+          "branch_hint_accepted": {
+            "supported": true
+          },
+          "branch_hint_used": false
+        }
+      },
+      "cranelift": {
+        "tool": "kwemu-wasmtime",
+        "tool_version": "0.1.0",
+        "wasmtime_version": "52.0.1",
+        "arch": "aarch64",
+        "os": "macos",
+        "backend": "cranelift",
+        "compiler": "cranelift",
+        "opt_level": "speed",
+        "engine_fingerprint": "cranelift-speed-backtracking-no-aarch64-macos-cbacaff12664d9a7",
+        "default_mem32": false,
+        "hw_mmu_granularity": 16384,
+        "default_caps": 17649,
+        "default_cap_names": [
+          "available",
+          "table",
+          "simd",
+          "fma",
+          "tail",
+          "wide_mul",
+          "sdot"
+        ],
+        "probes": {
+          "memory64": {
+            "supported": true
+          },
+          "table64": {
+            "supported": true
+          },
+          "multi_memory": {
+            "supported": true
+          },
+          "simd": {
+            "supported": true
+          },
+          "fma": {
+            "supported": true
+          },
+          "sdot": {
+            "supported": true
+          },
+          "tail": {
+            "supported": true
+          },
+          "wide_mul": {
+            "supported": true
+          },
+          "branch_hint_accepted": {
+            "supported": true
+          },
+          "branch_hint_used": true
+        }
+      },
+      "aot": {
+        "tool": "kwemu-wasmtime",
+        "tool_version": "0.1.0",
+        "wasmtime_version": "52.0.1",
+        "arch": "aarch64",
+        "os": "macos",
+        "backend": "aot",
+        "compiler": "cranelift",
+        "opt_level": "speed",
+        "engine_fingerprint": "cranelift-speed-backtracking-no-aarch64-macos-cbacaff12664d9a7",
+        "default_mem32": false,
+        "hw_mmu_granularity": 16384,
+        "default_caps": 19697,
+        "default_cap_names": [
+          "available",
+          "table",
+          "simd",
+          "fma",
+          "tail",
+          "wide_mul",
+          "relocatable",
+          "sdot"
+        ],
+        "probes": {
+          "memory64": {
+            "supported": true
+          },
+          "table64": {
+            "supported": true
+          },
+          "multi_memory": {
+            "supported": true
+          },
+          "simd": {
+            "supported": true
+          },
+          "fma": {
+            "supported": true
+          },
+          "sdot": {
+            "supported": true
+          },
+          "tail": {
+            "supported": true
+          },
+          "wide_mul": {
+            "supported": true
+          },
+          "branch_hint_accepted": {
+            "supported": true
+          },
+          "branch_hint_used": true
+        }
+      }
+    }
+  },
+  "after_meta": {
+    "timestamp": "2026-12-26T08:15:17.554Z",
+    "hostname": "BigOrangeQWQdeMacBook-Air.local",
+    "uname": "Darwin BigOrangeQWQdeMacBook-Air.local 27.2.0 Darwin Kernel Version 27.2.0: Wed Oct 14 23:48:06 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8142 arm64",
+    "cpu_brand": "Apple M5",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpu_count": 10,
+    "total_mem_gib": 16,
+    "node_version": "v24.24.0",
+    "zig_version": "0.16.0",
+    "git_commit": "a5f98c8708ec",
+    "git_dirty": true,
+    "wasmtime_probe": {
+      "winch": {
+        "tool": "kwemu-wasmtime",
+        "tool_version": "0.1.0",
+        "wasmtime_version": "52.0.1",
+        "arch": "aarch64",
+        "os": "macos",
+        "backend": "winch",
+        "compiler": "winch",
+        "opt_level": "speed",
+        "engine_fingerprint": "winch-speed-backtracking-no-aarch64-macos-ae4ffd5b33127bb3",
+        "default_mem32": false,
+        "hw_mmu_granularity": 16384,
+        "default_caps": 12337,
+        "default_cap_names": [
+          "available",
+          "table",
+          "simd",
+          "fast_jit",
+          "no_branch_hint"
+        ],
+        "probes": {
+          "memory64": {
+            "supported": true
+          },
+          "table64": {
+            "supported": true
+          },
+          "multi_memory": {
+            "supported": true
+          },
+          "simd": {
+            "supported": true
+          },
+          "fma": {
+            "supported": false,
+            "error": "failed to compile: wasm[0]::function[0]: Compilation error: relaxed SIMD support is not enabled (at offset 0x44)"
+          },
+          "sdot": {
+            "supported": false,
+            "error": "requires Cranelift relaxed-SIMD"
+          },
+          "tail": {
+            "supported": false,
+            "error": "failed to compile: wasm[0]::function[1]: Compilation error: tail calls support is not enabled (at offset 0x3c)"
+          },
+          "wide_mul": {
+            "supported": false,
+            "error": "failed to compile: wasm[0]::function[0]: Compilation error: wide arithmetic support is not enabled (at offset 0x22)"
+          },
+          "branch_hint_accepted": {
+            "supported": true
+          },
+          "branch_hint_used": false
+        }
+      },
+      "cranelift": {
+        "tool": "kwemu-wasmtime",
+        "tool_version": "0.1.0",
+        "wasmtime_version": "52.0.1",
+        "arch": "aarch64",
+        "os": "macos",
+        "backend": "cranelift",
+        "compiler": "cranelift",
+        "opt_level": "speed",
+        "engine_fingerprint": "cranelift-speed-backtracking-no-aarch64-macos-cbacaff12664d9a7",
+        "default_mem32": false,
+        "hw_mmu_granularity": 16384,
+        "default_caps": 17649,
+        "default_cap_names": [
+          "available",
+          "table",
+          "simd",
+          "fma",
+          "tail",
+          "wide_mul",
+          "sdot"
+        ],
+        "probes": {
+          "memory64": {
+            "supported": true
+          },
+          "table64": {
+            "supported": true
+          },
+          "multi_memory": {
+            "supported": true
+          },
+          "simd": {
+            "supported": true
+          },
+          "fma": {
+            "supported": true
+          },
+          "sdot": {
+            "supported": true
+          },
+          "tail": {
+            "supported": true
+          },
+          "wide_mul": {
+            "supported": true
+          },
+          "branch_hint_accepted": {
+            "supported": true
+          },
+          "branch_hint_used": true
+        }
+      },
+      "aot": {
+        "tool": "kwemu-wasmtime",
+        "tool_version": "0.1.0",
+        "wasmtime_version": "52.0.1",
+        "arch": "aarch64",
+        "os": "macos",
+        "backend": "aot",
+        "compiler": "cranelift",
+        "opt_level": "speed",
+        "engine_fingerprint": "cranelift-speed-backtracking-no-aarch64-macos-cbacaff12664d9a7",
+        "default_mem32": false,
+        "hw_mmu_granularity": 16384,
+        "default_caps": 19697,
+        "default_cap_names": [
+          "available",
+          "table",
+          "simd",
+          "fma",
+          "tail",
+          "wide_mul",
+          "relocatable",
+          "sdot"
+        ],
+        "probes": {
+          "memory64": {
+            "supported": true
+          },
+          "table64": {
+            "supported": true
+          },
+          "multi_memory": {
+            "supported": true
+          },
+          "simd": {
+            "supported": true
+          },
+          "fma": {
+            "supported": true
+          },
+          "sdot": {
+            "supported": true
+          },
+          "tail": {
+            "supported": true
+          },
+          "wide_mul": {
+            "supported": true
+          },
+          "branch_hint_accepted": {
+            "supported": true
+          },
+          "branch_hint_used": true
+        }
+      }
+    }
+  },
+  "config": {
+    "alpha": 0.05,
+    "min_delta_pct": 1.5
+  },
+  "backends": [
+    "wasmtime-cranelift",
+    "wasmtime-aot-cold",
+    "wasmtime-aot-warm"
+  ],
+  "summary": {
+    "wasmtime-cranelift": {
+      "benchmarks": 7,
+      "geomean_ratio": 1.2801186166298368,
+      "geomean_delta_pct": 28.011861662983684,
+      "wins": 7,
+      "regs": 0,
+      "noise": 0,
+      "compile_delta_pct": -21.431926428694037,
+      "bytes_delta_pct": -25.277953535591852
+    },
+    "wasmtime-aot-cold": {
+      "benchmarks": 7,
+      "geomean_ratio": 1.2892001851255777,
+      "geomean_delta_pct": 28.920018512557768,
+      "wins": 7,
+      "regs": 0,
+      "noise": 0,
+      "compile_delta_pct": -21.623373510529014,
+      "bytes_delta_pct": -25.24147580245063
+    },
+    "wasmtime-aot-warm": {
+      "benchmarks": 7,
+      "geomean_ratio": 1.2633024694201822,
+      "geomean_delta_pct": 26.33024694201822,
+      "wins": 7,
+      "regs": 0,
+      "noise": 0,
+      "compile_delta_pct": null,
+      "bytes_delta_pct": -25.24147580245063
+    }
+  },
+  "rows": {
+    "wasmtime-cranelift": [
+      {
+        "benchmark": "fft_radix2",
+        "verdict": "WIN",
+        "before_mips": 2020.8,
+        "after_mips": 2495.8,
+        "delta_pct": 23.50554235946161,
+        "ratio": 1.235055423594616,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 12.603173331196398,
+        "before_cv_pct": 0.9798099762470286,
+        "after_cv_pct": 8.402115554130932,
+        "before_compile_ms": 14.615793,
+        "after_compile_ms": 12.235958,
+        "compile_delta_pct": -16.282626608080726,
+        "us_per_kib_delta_pct": 11.190356831463436,
+        "before_jit_bytes": 75530,
+        "after_jit_bytes": 56868,
+        "bytes_delta_pct": -24.708063021316036
+      },
+      {
+        "benchmark": "gemm_lu",
+        "verdict": "WIN",
+        "before_mips": 817.2,
+        "after_mips": 1018,
+        "delta_pct": 24.571708272148793,
+        "ratio": 1.2457170827214878,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 3.6836935166994103,
+        "before_cv_pct": 1.199216837983352,
+        "after_cv_pct": 2.455795677799607,
+        "before_compile_ms": 40.985331,
+        "after_compile_ms": 34.15538,
+        "compile_delta_pct": -16.664379262912384,
+        "us_per_kib_delta_pct": 5.0934103678332345,
+        "before_jit_bytes": 198582,
+        "after_jit_bytes": 157469,
+        "bytes_delta_pct": -20.70328629986605
+      },
+      {
+        "benchmark": "raytrace",
+        "verdict": "WIN",
+        "before_mips": 1278.5,
+        "after_mips": 1691.8,
+        "delta_pct": 32.3269456394212,
+        "ratio": 1.323269456394212,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 3.883457176378558,
+        "before_cv_pct": 2.5889714509190385,
+        "after_cv_pct": 2.1811088781179864,
+        "before_compile_ms": 24.398625,
+        "after_compile_ms": 14.562958,
+        "compile_delta_pct": -40.312382357612364,
+        "us_per_kib_delta_pct": 1.5663296068523191,
+        "before_jit_bytes": 166879,
+        "after_jit_bytes": 98070,
+        "bytes_delta_pct": -41.23286932448062
+      },
+      {
+        "benchmark": "nbody_mandel",
+        "verdict": "WIN",
+        "before_mips": 1087.1,
+        "after_mips": 1232.7,
+        "delta_pct": 13.393432066967174,
+        "ratio": 1.1339343206696717,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 2.82862662128599,
+        "before_cv_pct": 1.8857510808573268,
+        "after_cv_pct": 0.9166869473513389,
+        "before_compile_ms": 34.417124,
+        "after_compile_ms": 26.82625,
+        "compile_delta_pct": -22.05551515576955,
+        "us_per_kib_delta_pct": 17.764872107139205,
+        "before_jit_bytes": 226256,
+        "after_jit_bytes": 149751,
+        "bytes_delta_pct": -33.81346793013224
+      },
+      {
+        "benchmark": "e2e_graphics_png",
+        "verdict": "WIN",
+        "before_mips": 1885.3,
+        "after_mips": 2455.4,
+        "delta_pct": 30.239219222404927,
+        "ratio": 1.3023921922240493,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 13.159709330080084,
+        "before_cv_pct": 8.773139553386722,
+        "after_cv_pct": 0.476500773804668,
+        "before_compile_ms": 48.297374,
+        "after_compile_ms": 36.751294,
+        "compile_delta_pct": -23.906227282667576,
+        "us_per_kib_delta_pct": -7.222277180906202,
+        "before_jit_bytes": 261212,
+        "after_jit_bytes": 214239,
+        "bytes_delta_pct": -17.982711360886945
+      },
+      {
+        "benchmark": "e2e_transformer",
+        "verdict": "WIN",
+        "before_mips": 1387.1,
+        "after_mips": 1630.6,
+        "delta_pct": 17.554610338115495,
+        "ratio": 1.175546103381155,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 4.531035974334953,
+        "before_cv_pct": 3.0206906495566357,
+        "after_cv_pct": 0.9505703422053232,
+        "before_compile_ms": 81.152543,
+        "after_compile_ms": 64.719504,
+        "compile_delta_pct": -20.249567533576855,
+        "us_per_kib_delta_pct": -1.6576229307896373,
+        "before_jit_bytes": 397195,
+        "after_jit_bytes": 322104,
+        "bytes_delta_pct": -18.90532358161608
+      },
+      {
+        "benchmark": "core/kbench-fp",
+        "verdict": "WIN",
+        "before_mips": 1639.5,
+        "after_mips": 2613,
+        "delta_pct": 59.37785910338518,
+        "ratio": 1.5937785910338518,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 6.96900114810563,
+        "before_cv_pct": 1.6590423909728604,
+        "after_cv_pct": 4.646000765403754,
+        "before_compile_ms": 14.459792,
+        "after_compile_ms": 13.710875,
+        "compile_delta_pct": -5.179306866931423,
+        "us_per_kib_delta_pct": 48.515146956770884,
+        "before_jit_bytes": 73051,
+        "after_jit_bytes": 46640,
+        "bytes_delta_pct": -36.15419364553531
+      }
+    ],
+    "wasmtime-aot-cold": [
+      {
+        "benchmark": "fft_radix2",
+        "verdict": "WIN",
+        "before_mips": 2001.6,
+        "after_mips": 2664.3,
+        "delta_pct": 33.10851318944846,
+        "ratio": 1.3310851318944845,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 9.081184551289255,
+        "before_cv_pct": 0.32474020783373303,
+        "after_cv_pct": 6.054123034192836,
+        "before_compile_ms": 14.850459,
+        "after_compile_ms": 11.211501,
+        "compile_delta_pct": -24.504010280086295,
+        "us_per_kib_delta_pct": 0.21450896888786497,
+        "before_jit_bytes": 75660,
+        "after_jit_bytes": 56998,
+        "bytes_delta_pct": -24.665609304784564
+      },
+      {
+        "benchmark": "gemm_lu",
+        "verdict": "WIN",
+        "before_mips": 806.2,
+        "after_mips": 1058.4,
+        "delta_pct": 31.28256015876954,
+        "ratio": 1.3128256015876953,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 2.1541950113378423,
+        "before_cv_pct": 0.2480774001488464,
+        "after_cv_pct": 1.4361300075585617,
+        "before_compile_ms": 41.200879,
+        "after_compile_ms": 32.824792,
+        "compile_delta_pct": -20.329874515541277,
+        "us_per_kib_delta_pct": 0.43135151138764427,
+        "before_jit_bytes": 198882,
+        "after_jit_bytes": 157769,
+        "bytes_delta_pct": -20.672056797498016
+      },
+      {
+        "benchmark": "raytrace",
+        "verdict": "WIN",
+        "before_mips": 1286.8,
+        "after_mips": 1692.4,
+        "delta_pct": 31.520049735778688,
+        "ratio": 1.3152004973577869,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 2.82095119676718,
+        "before_cv_pct": 1.8806341311781198,
+        "after_cv_pct": 0.6263294729378344,
+        "before_compile_ms": 24.185915,
+        "after_compile_ms": 14.770376,
+        "compile_delta_pct": -38.929844084873366,
+        "us_per_kib_delta_pct": 3.8777232497684535,
+        "before_jit_bytes": 167034,
+        "after_jit_bytes": 98200,
+        "bytes_delta_pct": -41.209574098686495
+      },
+      {
+        "benchmark": "nbody_mandel",
+        "verdict": "WIN",
+        "before_mips": 1079.9,
+        "after_mips": 1222.2,
+        "delta_pct": 13.17714603204,
+        "ratio": 1.1317714603203999,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 1.9023073146784486,
+        "before_cv_pct": 0.44448560051856234,
+        "after_cv_pct": 1.268204876452299,
+        "before_compile_ms": 33.720585,
+        "after_compile_ms": 26.881458,
+        "compile_delta_pct": -20.281756677708888,
+        "us_per_kib_delta_pct": 20.344432898512178,
+        "before_jit_bytes": 226626,
+        "after_jit_bytes": 150121,
+        "bytes_delta_pct": -33.758262511803586
+      },
+      {
+        "benchmark": "e2e_graphics_png",
+        "verdict": "WIN",
+        "before_mips": 1969.6,
+        "after_mips": 2481.9,
+        "delta_pct": 26.01035743298133,
+        "ratio": 1.2601035743298132,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 4.005889520714877,
+        "before_cv_pct": 2.670593013809918,
+        "after_cv_pct": 0.5681131391272778,
+        "before_compile_ms": 45.937915,
+        "after_compile_ms": 35.608913,
+        "compile_delta_pct": -22.4846991858468,
+        "us_per_kib_delta_pct": -5.518993487462203,
+        "before_jit_bytes": 261562,
+        "after_jit_bytes": 214594,
+        "bytes_delta_pct": -17.956736834861335
+      },
+      {
+        "benchmark": "e2e_transformer",
+        "verdict": "WIN",
+        "before_mips": 1370.5,
+        "after_mips": 1602.4,
+        "delta_pct": 16.920831813206867,
+        "ratio": 1.1692083181320687,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 4.892375045603799,
+        "before_cv_pct": 3.261583363735866,
+        "after_cv_pct": 2.6647528706939476,
+        "before_compile_ms": 81.295329,
+        "after_compile_ms": 65.683166,
+        "compile_delta_pct": -19.204255880433173,
+        "us_per_kib_delta_pct": -0.4160435615682509,
+        "before_jit_bytes": 397955,
+        "after_jit_bytes": 322874,
+        "bytes_delta_pct": -18.8667060346019
+      },
+      {
+        "benchmark": "core/kbench-fp",
+        "verdict": "WIN",
+        "before_mips": 1688.6,
+        "after_mips": 2608,
+        "delta_pct": 54.447471277981776,
+        "ratio": 1.5444747127798177,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 13.226933554423791,
+        "before_cv_pct": 8.817955702949194,
+        "after_cv_pct": 1.1042944785276143,
+        "before_compile_ms": 14.619289,
+        "after_compile_ms": 13.515333,
+        "compile_delta_pct": -7.551365870118581,
+        "us_per_kib_delta_pct": 44.770879727345466,
+        "before_jit_bytes": 73146,
+        "after_jit_bytes": 46710,
+        "bytes_delta_pct": -36.1414157985399
+      }
+    ],
+    "wasmtime-aot-warm": [
+      {
+        "benchmark": "fft_radix2",
+        "verdict": "WIN",
+        "before_mips": 2964.6,
+        "after_mips": 4028.1,
+        "delta_pct": 35.87330499898806,
+        "ratio": 1.3587330499898806,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 5.265509793699266,
+        "before_cv_pct": 1.2716724009984424,
+        "after_cv_pct": 3.5103398624661777,
+        "before_compile_ms": 0,
+        "after_compile_ms": 0,
+        "compile_delta_pct": null,
+        "us_per_kib_delta_pct": null,
+        "before_jit_bytes": 75660,
+        "after_jit_bytes": 56998,
+        "bytes_delta_pct": -24.665609304784564
+      },
+      {
+        "benchmark": "gemm_lu",
+        "verdict": "WIN",
+        "before_mips": 1569.1,
+        "after_mips": 2184,
+        "delta_pct": 39.18806959403481,
+        "ratio": 1.391880695940348,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 4.814560439560433,
+        "before_cv_pct": 0.9049773755655993,
+        "after_cv_pct": 3.2097069597069554,
+        "before_compile_ms": 0,
+        "after_compile_ms": 0,
+        "compile_delta_pct": null,
+        "us_per_kib_delta_pct": null,
+        "before_jit_bytes": 198882,
+        "after_jit_bytes": 157769,
+        "bytes_delta_pct": -20.672056797498016
+      },
+      {
+        "benchmark": "raytrace",
+        "verdict": "WIN",
+        "before_mips": 2207.9,
+        "after_mips": 2571.9,
+        "delta_pct": 16.48625390642692,
+        "ratio": 1.1648625390642693,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 4.869940510906334,
+        "before_cv_pct": 2.5272883735676515,
+        "after_cv_pct": 3.2466270072708894,
+        "before_compile_ms": 0,
+        "after_compile_ms": 0,
+        "compile_delta_pct": null,
+        "us_per_kib_delta_pct": null,
+        "before_jit_bytes": 167034,
+        "after_jit_bytes": 98200,
+        "bytes_delta_pct": -41.209574098686495
+      },
+      {
+        "benchmark": "nbody_mandel",
+        "verdict": "WIN",
+        "before_mips": 2001.9,
+        "after_mips": 2153.8,
+        "delta_pct": 7.587791597981922,
+        "ratio": 1.0758779159798193,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 3.22193915780009,
+        "before_cv_pct": 2.1479594385333933,
+        "after_cv_pct": 0.6314421023307599,
+        "before_compile_ms": 0,
+        "after_compile_ms": 0,
+        "compile_delta_pct": null,
+        "us_per_kib_delta_pct": null,
+        "before_jit_bytes": 226626,
+        "after_jit_bytes": 150121,
+        "bytes_delta_pct": -33.758262511803586
+      },
+      {
+        "benchmark": "e2e_graphics_png",
+        "verdict": "WIN",
+        "before_mips": 3407.3,
+        "after_mips": 3911.9,
+        "delta_pct": 14.809379860886915,
+        "ratio": 1.148093798608869,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 4.085346168520517,
+        "before_cv_pct": 2.7235641123470113,
+        "after_cv_pct": 0.2990873999846575,
+        "before_compile_ms": 0,
+        "after_compile_ms": 0,
+        "compile_delta_pct": null,
+        "us_per_kib_delta_pct": null,
+        "before_jit_bytes": 261562,
+        "after_jit_bytes": 214594,
+        "bytes_delta_pct": -17.956736834861335
+      },
+      {
+        "benchmark": "e2e_transformer",
+        "verdict": "WIN",
+        "before_mips": 2515.9,
+        "after_mips": 2771,
+        "delta_pct": 10.139512699232874,
+        "ratio": 1.1013951269923288,
+        "p_value": 0.015873015873015872,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 8.85369052824039,
+        "before_cv_pct": 5.9024603521602605,
+        "after_cv_pct": 0.4619271021292018,
+        "before_compile_ms": 0,
+        "after_compile_ms": 0,
+        "compile_delta_pct": null,
+        "us_per_kib_delta_pct": null,
+        "before_jit_bytes": 397955,
+        "after_jit_bytes": 322874,
+        "bytes_delta_pct": -18.8667060346019
+      },
+      {
+        "benchmark": "core/kbench-fp",
+        "verdict": "WIN",
+        "before_mips": 2289.2,
+        "after_mips": 3922.3,
+        "delta_pct": 71.33933251791021,
+        "ratio": 1.713393325179102,
+        "p_value": 0.007936507936507936,
+        "mw_method": "exact",
+        "iqr_disjoint": true,
+        "noise_floor_pct": 10.22191158483313,
+        "before_cv_pct": 6.814607723222086,
+        "after_cv_pct": 1.838207174361979,
+        "before_compile_ms": 0,
+        "after_compile_ms": 0,
+        "compile_delta_pct": null,
+        "us_per_kib_delta_pct": null,
+        "before_jit_bytes": 73146,
+        "after_jit_bytes": 46710,
+        "bytes_delta_pct": -36.1414157985399
+      }
+    ]
+  }
+}

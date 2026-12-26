@@ -68,51 +68,55 @@ compilation strategies:
    FastJIT (`~92%` of solo Winch throughput) while a bounded hybrid-QoS LPT
    background thread pool (with mid-compile P-core QoS promotion on `drain()`)
    compiles Cranelift `.cwasm` artifacts to disk for subsequent warm runs.
-5. **`--hw-mmu` (`CAP_HW_MMU`, default ON on `mem32`) & `--super-aot`**:
+5. **`--hw-mmu` (`CAP_HW_MMU`, default ON on `mem32`), `--super-aot`, & `--fast-fp`**:
    Zero-software-D-TLB safe hardware MMU built 100% on stock `wasmtime = "52.0.1"`
    Wasm Multi-Memory (`memory 0` = harness RAM, `memory 1` = 4 GiB `env.guest_va`
    hardware-protected aperture via `mach_vm_remap` / `memfd_create+mmap` /
    `VirtualAlloc2+MapViewOfFile3` with per-4 KiB `hw_perm[]` write/dirty/SMC
-   enforcement and `memory.fill 1`/`memory.copy 1 1` intrinsics), plus optional
-   PGO-ordered Super-Module AOT linking (`--super-aot`, shrinking `.cwasm` disk
-   size by `65%–93%` and lifting SQLite3 past `1,011 MIPS`).
+   enforcement, `CAP_RO_ZERO_SMC`, fine-grained `IC IVAU`, PGO trace splitting,
+   and `v128` SIMD `strlen`/`memchr`/`memcmp`/`strcmp` + `memory.fill`/`copy`
+   intrinsics), plus Super-Module AOT v2 (`--super-aot`, native `BL`/`RET` Wasm
+   calls + `-64%..-93%` `.cwasm` shrink) and opt-in `--fast-fp` (`+26%..+29%` on FP).
 
-### Verified Performance Highlights (Stock Wasmtime 52.0.1, Apple M5)
+### Verified Performance Highlights (Stock Wasmtime 52.0.1, Apple M5, v9 — 2026-12-26)
 
 Measured across **45 benchmarks** (9 real-world E2E + 30 diverse corpus + 6 core
 guests; 1 warmup + 5 interleaved randomized rounds; **520 / 520** bit-exact
 differential parity across all 52 ELFs — **260 / 260** with `--hw-mmu` +
 **260 / 260** with `--no-hw-mmu`). See
-[`bench/OPTIMIZATION_LOG.md`](bench/OPTIMIZATION_LOG.md) for the full v0 → v8
-longitudinal report, bare-metal Apple M5 comparison, and `--super-aot` results:
+[`bench/OPTIMIZATION_LOG.md`](bench/OPTIMIZATION_LOG.md) for the full v0 → v9
+longitudinal report, bare-metal Apple M5 comparison, `--fast-fp`, and
+`--super-aot` v2 results:
 
 | Backend | 45-Bench Geomean MIPS | 9-E2E Geomean | 30-Corpus Geomean | Speedup vs v0 | Total Compile (45 benches) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `native` (decoded-op tier) | **628.9** | 639.1 | 598.6 | **1.41× (+40.6%)** | 0 ms |
-| `wasmtime-winch` (FastJIT) | **708.5** | 599.4 | 673.3 | **2.07× (+106.8%)** | 611.0 ms (`-25.4%`) |
-| `wasmtime-cranelift` (JIT) | **1,329.4** | 1,085.2 | 1,231.8 | **2.33× (+133.3%)** | 2,465.9 ms (`-58.9%`) |
-| `wasmtime-aot-cold` (AOT cold) | **1,313.6** | 1,080.4 | 1,208.8 | **2.38× (+137.8%)** | 2,479.8 ms (`-59.0%`) |
-| `wasmtime-aot-warm` (AOT warm) | **2,391.7** | **2,037.7** (`2,161` cool) | **2,279.2** | **2.27× (+127.1%)** | **0 ms** (`deser 0.01–0.05 ms`) |
+| `native` (decoded-op tier) | **657.7** | 653.7 | 631.2 | **1.47× (+47.1%)** | 0 ms |
+| `wasmtime-winch` (FastJIT) | **768.8** | 604.1 | 757.4 | **2.25× (+124.5%)** | 595.7 ms (`-27.2%`) |
+| `wasmtime-cranelift` (JIT) | **1,486.2** | 1,140.2 | 1,421.8 | **2.61× (+160.8%)** | 2,329.8 ms (`-61.2%`) |
+| `wasmtime-aot-cold` (AOT cold) | **1,482.7** | 1,142.9 | 1,414.8 | **2.68× (+168.4%)** | 2,311.7 ms (`-61.7%`) |
+| `wasmtime-aot-warm` (AOT warm) | **2,593.0** | **2,090.2** | **2,540.5** | **2.46× (+146.3%)** | **0 ms** (`deser 0.01–0.05 ms`) |
 
 **Bare-Metal Apple M5 Reference** (`tools/bare-metal-m5.mjs`, 35 identical-source
 C benchmarks compiled natively with `zig cc` at identical `-O2`/`-O3`): `aot-warm`
-achieves **11.6% of bare-metal Apple M5** geomean (**12.8%** across 26 corpus,
-**8.7%** across 9 real-world E2E — up to **37.0%** on `blake2_sip`, **28.4%** on
-`rbtree_hash`, **25.3%** on `utf8_base64`, **24.6%** on `huffman`/`bitfield_w32_o2`,
-and **20.2%** on `e2e_graphics_png`).
+achieves **12.6% of bare-metal Apple M5** geomean (**14.1%** across 26 corpus,
+**9.0%** across 9 real-world E2E — up to **38.8%** on `blake2_sip`, **30.8%** on
+`utf8_base64`, **30.1%** on `rbtree_hash`, **25.8%** on `huffman`, **24.9%** on
+`chacha_poly`/`img_conv_simd`, and **22.1%** on `e2e_graphics_png`).
 
 Selected warm AOT (`wasmtime-aot-warm`) guest throughput: `regex_nfa`
-**9,929 MIPS**, `core/kbench-sha` **7,290 MIPS**, `page_straddle` **6,043 MIPS**
-(`+384%` via `CAP_HW_MMU`!), `blake2_sip` **4,382 MIPS**, `core/sieve+fib`
-**4,350 MIPS**, `bignum_rsa` **4,031 MIPS**, `mem_scan_simd` **3,988 MIPS**,
-`chacha_poly` **3,859 MIPS**, `lz77_codec` **3,201 MIPS**, `e2e_graphics_png`
-**3,118 MIPS** (`3,398` cool), `e2e_http_crypto_pipeline` **3,045 MIPS**,
-`bwt_rle` **2,873 MIPS**, `huffman` **2,721 MIPS**, `q8_matmul` **2,578 MIPS**,
-`e2e_compiler_vm` **2,568 MIPS** (`2,814` cool), `e2e_transformer` **2,488 MIPS**,
-`e2e_kv_engine` **2,376 MIPS**, `e2e_zstd` **2,280 MIPS** (`2,643` w/ `--super-aot`),
-`rbtree_hash` **2,006 MIPS** (`+59%`), `e2e_chess` **1,957 MIPS** (`2,302` w/ `--super-aot`),
-`e2e_quickjs` **1,010 MIPS** (`1,132` w/ `--super-aot`), `e2e_sqlite` **933 MIPS**
-(`1,011` w/ `--super-aot`).
+**10,456 MIPS**, `mem_scan_simd` **8,519 MIPS** (`+115%` via `v128` SIMD
+intrinsics!), `core/kbench-sha` **7,880 MIPS**, `page_straddle` **7,025 MIPS**,
+`blake2_sip` **4,605 MIPS**, `bignum_rsa` **4,415 MIPS**, `core/kbench-interp`
+**4,384 MIPS**, `chacha_poly` **4,283 MIPS**, `img_conv_simd` **3,635 MIPS**,
+`lz77_codec` **3,548 MIPS**, `e2e_http_crypto_pipeline` **3,498 MIPS**,
+`utf8_base64` **3,485 MIPS**, `e2e_graphics_png` **3,407 MIPS** (`3,912` w/ `--fast-fp`),
+`q8_matmul` **3,375 MIPS**, `fft_radix2` **2,965 MIPS** (`4,028` w/ `--fast-fp`),
+`huffman` **2,873 MIPS**, `e2e_compiler_vm` **2,629 MIPS**, `e2e_transformer`
+**2,516 MIPS** (`2,771` w/ `--fast-fp`), `e2e_kv_engine` **2,324 MIPS**,
+`e2e_zstd` **2,116 MIPS** (`2,397` w/ `--super-aot`), `e2e_chess` **2,059 MIPS**
+(`2,341` w/ `--super-aot`), `rbtree_hash` **2,037 MIPS**, `bytecode_vm`
+**1,536 MIPS** (`1,754` w/ `--super-aot`), `e2e_quickjs` **1,032 MIPS**
+(`1,151` w/ `--super-aot`), `e2e_sqlite` **925 MIPS** (`1,016` w/ `--super-aot`).
 
 ```sh
 cd host/wasmtime && cargo build --release

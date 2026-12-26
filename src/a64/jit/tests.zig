@@ -5244,6 +5244,8 @@ test "a64 jit: cap_hw_mmu emits valid multi-memory memidx=1 scalar, SIMD, coales
     for ([_]*Machine{ &m1, &m2 }) |m| {
         m.code(0x10000, &mixed_words);
         m.code(0x11000, &loop_words);
+        m.cpu.priv.hw_perm_base = 0x1000_0000;
+        m.cpu.priv.hw_gran = 4096;
     }
 
     const b1_mixed = try m1.cpu.lookupIn(tier.Blocks, 0x10000);
@@ -5320,4 +5322,228 @@ test "a64 jit: cap_hw_mmu emits valid multi-memory memidx=1 scalar, SIMD, coales
     lim1 = b_mc.n;
     const mc_len = try emit.C.emitModule(m1.cpu, b_mc, null, &lim1);
     try t.expect(std.mem.indexOf(u8, m1.cpu.priv.jit.buf[0..mc_len], &[_]u8{ 0xfc, 0x0a, 0x01, 0x01 }) != null); // memory.copy 1 1
+
+    // 4. Coarse host page granularity (`hw_gran > 4096`, e.g. macOS 16 KiB / Windows 64 KiB):
+    // repeated hand-backs on fragmented 4 KiB pages mark `cap_no_hw_mmu` and fall back to SW D-TLB.
+    m1.cpu.priv.hw_gran = 16384;
+    jc.pool(m1.cpu)[0].owner = 1;
+    jc.pool(m1.cpu)[0].page = b1_mixed.pc >> 12;
+    jc.pool(m1.cpu)[0].span_insns = 0;
+    defer {
+        jc.pool(m1.cpu)[0].owner = 0;
+        jc.pool(m1.cpu)[0].page = 0;
+        jc.pool(m1.cpu)[0].span_insns = 0;
+    }
+    m1.cpu.priv.jit.fp_again = 0;
+    for (0..300) |_| {
+        jc.hwMmuHandBack(m1.cpu, 0, b1_mixed, 0, 1024, false, true);
+    }
+    try t.expect(jc.hwMmuDisabled(m1.cpu, b1_mixed.pc));
+    try t.expectEqual(@as(u32, 1), m1.cpu.priv.jit.fp_again);
+    lim1 = b1_mixed.n;
+    const fb_len = try emit.C.emitModule(m1.cpu, b1_mixed, null, &lim1);
+    try t.expect(std.mem.indexOf(u8, m1.cpu.priv.jit.buf[0..fb_len], "guest_va") == null);
+    // On 4 KiB hosts (`hw_gran == 4096`), HW-MMU stays unconditionally enabled.
+    m1.cpu.priv.hw_gran = 4096;
+    try t.expect(!jc.hwMmuDisabled(m1.cpu, b1_mixed.pc));
+    lim1 = b1_mixed.n;
+    const ok4k_len = try emit.C.emitModule(m1.cpu, b1_mixed, null, &lim1);
+    try t.expect(std.mem.indexOf(u8, m1.cpu.priv.jit.buf[0..ok4k_len], "guest_va") != null);
+}
+
+test "a64 jit: cap_fast_fp emits trunc_sat (0xfc 0x00..0x07) and compact bare FP ops" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const words = [_]u32{
+        0x1e38_0000, // fcvtzs w0, s0
+        0x1e39_0001, // fcvtzu w1, s0
+        0x1e78_0002, // fcvtzs w2, d0
+        0x1e79_0003, // fcvtzu w3, d0
+        0x9e38_0004, // fcvtzs x4, s0
+        0x9e39_0005, // fcvtzu x5, s0
+        0x9e78_0006, // fcvtzs x6, d0
+        0x9e79_0007, // fcvtzu x7, d0
+        0x1e22_c001, // fcvt   d1, s0
+        0x1e62_4022, // fcvt   s2, d1
+        0x1e64_4823, // fmax   d3, d1, d4
+        0x1e22_5803, // fmin   s3, s0, s2
+        0x1e64_2020, // fcmp   d1, d4
+        0x1e64_2827, // fadd   d7, d1, d4
+        0x1e64_0828, // fmul   d8, d1, d4
+        0x1e64_18e9, // fdiv   d9, d7, d4
+        0x1e61_c10a, // fsqrt  d10, d8
+        0x1f44_1c2b, // fmadd  d11, d1, d4, d7
+        0x4e31_d614, // fadd   v20.4s, v16.4s, v17.4s
+        0x4e31_ce14, // fmla   v20.4s, v16.4s, v17.4s
+        0x4ef3_ce55, // fmls   v21.2d, v18.2d, v19.2d
+        0x6ea1_ba96, // fcvtzu v22.4s, v20.4s
+        0x4eb1_f617, // fmin   v23.4s, v16.4s, v17.4s
+        0x4e31_e618, // fcmeq  v24.4s, v16.4s, v17.4s
+        0x6ee1_fa59, // fsqrt  v25.2d, v18.2d
+        0x4ee1_ba5a, // fcvtzs v26.2d, v18.2d
+        svc,
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    if (!jc.simd_ok) return error.SkipZigTest;
+    m.code(0x10000, &words);
+    const blk = try m.cpu.lookupIn(tier.Blocks, 0x10000);
+    m.regs.fpcr = 0;
+    m.regs.fpsr = 0; // fast-FP enters level 3 immediately without waiting for FPSR.IXC!
+    m.cpu.priv.jit.run_regs = @intFromPtr(&m.regs);
+
+    const base_caps = jc.cap_available | jc.cap_mem32 | jc.cap_simd | jc.cap_table | (if (jc.fma_ok) jc.cap_fma else 0);
+    m.cpu.priv.jit.caps = base_caps | jc.cap_fast_fp;
+    var lim: usize = blk.n;
+    const fast_len = try emit.C.emitModule(m.cpu, blk, null, &lim);
+    try t.expectEqual(@as(u8, 3), m.cpu.priv.jit.fp_emit_level);
+    const fast_wasm = m.cpu.priv.jit.buf[0..fast_len];
+    try t.expectEqualSlices(u8, "\x00asm\x01\x00\x00\x00", fast_wasm[0..8]);
+    // Every single trunc_sat opcode (0xfc 0x00..0x07) must be emitted under cap_fast_fp!
+    for (0..8) |sub| {
+        try t.expect(std.mem.indexOf(u8, fast_wasm, &[_]u8{ 0xfc, @intCast(sub) }) != null);
+    }
+
+    // Strict mode (with FPSR_IXC set so level 1 is active) must NOT emit trunc_sat and is much larger.
+    m.regs.fpsr = c.FPSR_IXC;
+    m.cpu.priv.jit.caps = base_caps;
+    lim = blk.n;
+    const strict_len = try emit.C.emitModule(m.cpu, blk, null, &lim);
+    try t.expectEqual(@as(u8, 1), m.cpu.priv.jit.fp_emit_level);
+    const strict_wasm = m.cpu.priv.jit.buf[0..strict_len];
+    for (0..8) |sub| {
+        try t.expect(std.mem.indexOf(u8, strict_wasm, &[_]u8{ 0xfc, @intCast(sub) }) == null);
+    }
+    try t.expect(fast_len < strict_len / 2);
+
+    // Non-default FPCR (FZ=1 or RMode != 0) must fall back to fp_level = 0 even with cap_fast_fp.
+    m.cpu.priv.jit.caps = base_caps | jc.cap_fast_fp;
+    for ([_]u32{ c.FPCR_FZ, 1 << c.FPCR_RMODE_SHIFT }) |fpcr| {
+        m.regs.fpcr = fpcr;
+        lim = blk.n;
+        _ = try emit.C.emitModule(m.cpu, blk, null, &lim);
+        try t.expectEqual(@as(u8, 0), m.cpu.priv.jit.fp_emit_level);
+    }
+}
+
+test "a64 jit: cap_fast_fp execution matches reference on normal FP, trunc_sat saturation, and FPCR fallback" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const words = [_]u32{
+        0x1e38_0000, // fcvtzs w0, s0
+        0x1e39_0001, // fcvtzu w1, s0
+        0x1e78_0002, // fcvtzs w2, d1
+        0x1e79_0003, // fcvtzu w3, d1
+        0x9e38_0004, // fcvtzs x4, s0
+        0x9e39_0005, // fcvtzu x5, s0
+        0x9e78_0006, // fcvtzs x6, d1
+        0x9e79_0007, // fcvtzu x7, d1
+        0x1e60_0028, // fcvtns w8, d1
+        0x1e29_0009, // fcvtpu w9, s0
+        0x9e70_002a, // fcvtms x10, d1
+        0x1e24_000b, // fcvtas w11, s0
+        0x9e65_002c, // fcvtau x12, d1
+        0x1e22_c002, // fcvt   d2, s0
+        0x1e62_4023, // fcvt   s3, d1
+        0x1e64_4825, // fmax   d5, d1, d4
+        0x1e23_5806, // fmin   s6, s0, s3
+        0x1e64_2020, // fcmp   d1, d4
+        0x1e64_4027, // frintn d7, d1
+        0x1e66_4028, // frinta d8, d1
+        0x1e64_2829, // fadd   d9, d1, d4
+        0x1e64_082a, // fmul   d10, d1, d4
+        0x1e64_192b, // fdiv   d11, d9, d4
+        0x1e61_c14c, // fsqrt  d12, d10
+        0x1f44_242d, // fmadd  d13, d1, d4, d9
+        0x1f44_a42e, // fmsub  d14, d1, d4, d9
+        0x1f64_242f, // fnmadd d15, d1, d4, d9
+        0x4e31_d614, // fadd   v20.4s, v16.4s, v17.4s
+        0x4e31_ce14, // fmla   v20.4s, v16.4s, v17.4s
+        0x4ef3_ce55, // fmls   v21.2d, v18.2d, v19.2d
+        0x6ea1_ba96, // fcvtzu v22.4s, v20.4s
+        0x4eb1_f617, // fmin   v23.4s, v16.4s, v17.4s
+        0x4e31_e618, // fcmeq  v24.4s, v16.4s, v17.4s
+        0x6ee1_fa59, // fsqrt  v25.2d, v18.2d
+        0x4ee1_ba5a, // fcvtzs v26.2d, v18.2d
+        svc,
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    var ref = try Machine.init(t.allocator);
+    defer ref.deinit();
+    if (!jc.simd_ok) return error.SkipZigTest;
+    m.cpu.priv.jit.caps |= jc.cap_fast_fp;
+    for ([_]*Machine{ &m, &ref }) |x| x.code(0x10000, &words);
+
+    const Case = struct {
+        s0: f32,
+        d1: f64,
+        d4: f64,
+        v16: [4]f32,
+        v17: [4]f32,
+        v18: [2]f64,
+        v19: [2]f64,
+    };
+    const nan32: f32 = @bitCast(@as(u32, 0x7fc0_0000));
+    const nan64: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0000));
+    const cases = [_]Case{
+        // Normal finite inputs (fft_radix2 / gemm_lu / raytrace / nbody / transformer / graphics_png)
+        .{ .s0 = 123.75, .d1 = 42.5, .d4 = 3.25, .v16 = .{ 1.5, -2.25, 0.0, 255.75 }, .v17 = .{ 0.5, 4.0, 1.25, 2.0 }, .v18 = .{ 9.0, 16.25 }, .v19 = .{ 2.0, -3.5 } },
+        .{ .s0 = -0.5, .d1 = -1.5, .d4 = -2.0, .v16 = .{ -0.25, 3.5, 100.5, -50.0 }, .v17 = .{ 2.0, -1.5, 0.25, 0.5 }, .v18 = .{ 4.0, 25.0 }, .v19 = .{ 0.5, 1.5 } },
+        // Saturation edge cases: NaN -> 0, overflow -> INT_MAX/UINT_MAX, negative -> INT_MIN/0
+        .{ .s0 = nan32, .d1 = 1e30, .d4 = 2.0, .v16 = .{ nan32, -10.0, 1e20, 0.0 }, .v17 = .{ 1.0, 2.0, 3.0, 4.0 }, .v18 = .{ 1e30, -1e30 }, .v19 = .{ 1.0, 1.0 } },
+        .{ .s0 = -1e20, .d1 = nan64, .d4 = 1.5, .v16 = .{ 0.0, -0.0, 1.0, 2.0 }, .v17 = .{ 1.0, 1.0, 1.0, 1.0 }, .v18 = .{ nan64, 0.0 }, .v19 = .{ 2.0, 3.0 } },
+    };
+
+    for (cases) |tc| {
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.regs.pc = 0x10000;
+            x.regs.fpcr = 0;
+            x.regs.fpsr = 0;
+            x.regs.nzcv = 0;
+            x.regs.v[0] = @as(u32, @bitCast(tc.s0));
+            x.regs.v[1] = @as(u64, @bitCast(tc.d1));
+            x.regs.v[4] = @as(u64, @bitCast(tc.d4));
+            x.regs.v[16] = @bitCast(tc.v16);
+            x.regs.v[17] = @bitCast(tc.v17);
+            x.regs.v[18] = @bitCast(tc.v18);
+            x.regs.v[19] = @bitCast(tc.v19);
+            x.regs.v[20] = @bitCast([4]f32{ 1.0, 2.0, 3.0, 4.0 });
+            x.regs.v[21] = @bitCast([2]f64{ 10.0, 20.0 });
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(200));
+        try t.expectEqual(@as(u64, 0), jitStats(&m).fails);
+        try t.expectEqual(@as(?u8, 3), fpLevelNow(&m));
+        // Integer conversion results (including NaN->0 / min / max saturation) and NZCV must be 100% exact!
+        for (0..13) |i| try t.expectEqual(ref.regs.x[i], m.regs.x[i]);
+        try t.expectEqual(ref.regs.nzcv, m.regs.nzcv);
+        // On non-NaN inputs (cases 0 & 1), when host FMA is fused, all FP & SIMD results match bit-for-bit!
+        if (!std.math.isNan(tc.s0) and !std.math.isNan(tc.d1) and jc.fma_ok) {
+            for (0..27) |i| try t.expectEqual(ref.regs.v[i], m.regs.v[i]);
+        }
+        // Even on NaN/overflow inputs, vector trunc_sat outputs (v22, v26) must match ARMv8 saturation bit-for-bit!
+        try t.expectEqual(ref.regs.v[22], m.regs.v[22]);
+        try t.expectEqual(ref.regs.v[26], m.regs.v[26]);
+    }
+
+    // FPCR fallback safety: changing FPCR to RP (round toward +Inf) on the SAME compiled block
+    // triggers fpEntry hand-back and matches the interpreter bit-for-bit (including FPSR!).
+    const rp_fpcr: u32 = 1 << c.FPCR_RMODE_SHIFT;
+    for ([_]*Machine{ &m, &ref }) |x| {
+        x.regs.pc = 0x10000;
+        x.regs.fpcr = rp_fpcr;
+        x.regs.fpsr = 0;
+        x.regs.nzcv = 0;
+        x.regs.v[0] = @as(u32, @bitCast(@as(f32, 1.25)));
+        x.regs.v[1] = @as(u64, @bitCast(@as(f64, 1.0)));
+        x.regs.v[4] = @as(u64, @bitCast(@as(f64, 1e-20)));
+        x.regs.v[16] = @bitCast([4]f32{ 1.0, 2.0, 3.0, 4.0 });
+        x.regs.v[17] = @bitCast([4]f32{ 1e-10, 1e-10, 1e-10, 1e-10 });
+        x.regs.v[18] = @bitCast([2]f64{ 4.0, 9.0 });
+        x.regs.v[19] = @bitCast([2]f64{ 1.0, 1.0 });
+        x.regs.v[20] = @bitCast([4]f32{ 0.0, 0.0, 0.0, 0.0 });
+        x.regs.v[21] = @bitCast([2]f64{ 0.0, 0.0 });
+    }
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(200));
+    try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
 }

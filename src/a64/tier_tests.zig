@@ -67,9 +67,16 @@ const A = struct {
     fn icivau(rt: u32) u32 {
         return 0xd50b_7520 | rt;
     }
+    fn dccvau(rt: u32) u32 {
+        return 0xd50b_7b20 | rt;
+    }
     fn br(rn: u32) u32 {
         return 0xd61f_0000 | (rn << 5);
     }
+    fn blr(rn: u32) u32 {
+        return 0xd63f_0000 | (rn << 5);
+    }
+    const dsb_ish: u32 = 0xd503_3bbf;
     const ret: u32 = 0xd65f_03c0;
     const isb: u32 = 0xd503_3fdf;
     const nop: u32 = 0xd503_201f;
@@ -1397,4 +1404,219 @@ test "a64 tier: FMULX including zero times infinity results and status" {
 test "a64 tier: FRECPS and FRSQRTS results and status" {
     try checkFpWords(u32, &.{ 0x5e22fc20, 0xe22fc20, 0x4e22fc20, 0x5ea2fc20, 0xea2fc20, 0x4ea2fc20 }, &edgeS);
     try checkFpWords(u64, &.{ 0x5e62fc20, 0x4e62fc20, 0x5ee2fc20, 0x4ee2fc20 }, &edgeD);
+}
+
+test "a64 tier: hybrid RO runtime + self-JIT buffer 100x patch and IC IVAU keeps RO loop un-evicted" {
+    // Simulates a V8 / box64-style guest: a hot RO-sealed runtime `.text` loop
+    // repeatedly emits instructions into a dynamically rewritten JIT buffer
+    // (`str -> DC CVAU -> DSB -> IC IVAU -> DSB -> ISB -> BLR`, 100 iterations),
+    // plus W^X `mprotect(RW <-> RX)` flips on a 4 MiB-colliding JIT VA and a
+    // page-scoped RO-sealed upgrade on a separate page. Asserts 100% bit-exact
+    // execution of every patched instruction (0 stale code) and 0 evictions of
+    // the RO runtime loop across all 100 patches.
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    var ref = try Machine.init(t.allocator);
+    defer ref.deinit();
+
+    if (jc.enabled) {
+        jc.applyCaps(m.cpu, m.cpu.priv.jit.caps | jc.cap_ro_zero_smc);
+    }
+
+    const rt_va: u64 = 0x10000; // RO runtime `.text`
+    const ro_other_va: u64 = 0x20000; // separate RO page patched via host + IC IVAU
+    const jit_va: u64 = 0x410000; // RWX/W^X JIT buffer (collides mod 4 MiB with rt_va in ro_vpn_bloom!)
+    const wx_call_va: u64 = 0x50000; // helper caller for W^X rounds
+
+    const rt_words = [_]u32{
+        A.strw(4, 19, 0), // 0x00: patch jit_va[0] with w4 (`add x0, x0, #k`)
+        A.dccvau(19), // 0x04: DC CVAU x19
+        A.dsb_ish, // 0x08: DSB ISH
+        A.icivau(19), // 0x0c: IC IVAU x19 (cache line 0: patched code)
+        A.icivau(20), // 0x10: IC IVAU x20 (cache line 1: empty -> O(1) fast-skip)
+        A.dsb_ish, // 0x14: DSB ISH
+        A.isb, // 0x18: ISB
+        A.blr(19), // 0x1c: call patched JIT buffer (`lr = rt_va + 0x20`)
+        0x1110_0084, // 0x20: add w4, w4, #0x400 (increment imm12 by 1)
+        A.subsi(1, 1, 1), // 0x24: subs x1, x1, #1
+        A.bcond(1, -10), // 0x28: b.ne rt_va
+        A.svc, // 0x2c: svc #0
+    };
+    const jit_init = [_]u32{ A.addi(0, 0, 0), A.ret };
+    const jit_helper = [_]u32{ A.addi(0, 0, 7), A.ret };
+    const ro_other_init = [_]u32{ A.addi(0, 0, 11), A.svc };
+    const wx_caller = [_]u32{ A.blr(19), A.svc };
+
+    for ([_]*Machine{ &m, &ref }) |mm| {
+        const rt_pa = mm.frame();
+        const ro_other_pa = mm.frame();
+        const jit_pa = mm.frame();
+        const wx_call_pa = mm.frame();
+        @memcpy(mm.bytes(rt_pa)[0 .. rt_words.len * 4], std.mem.sliceAsBytes(&rt_words));
+        @memcpy(mm.bytes(ro_other_pa)[0..8], std.mem.sliceAsBytes(&ro_other_init));
+        @memcpy(mm.bytes(jit_pa)[0..8], std.mem.sliceAsBytes(&jit_init));
+        @memcpy(mm.bytes(jit_pa)[0x100..0x108], std.mem.sliceAsBytes(&jit_helper));
+        @memcpy(mm.bytes(wx_call_pa)[0..8], std.mem.sliceAsBytes(&wx_caller));
+        mm.map(rt_va, rt_pa, R | X);
+        mm.map(ro_other_va, ro_other_pa, R | X);
+        mm.map(jit_va, jit_pa, R | W | X);
+        mm.map(wx_call_va, wx_call_pa, R | X);
+    }
+
+    // Warm up the RO runtime loop (2 iterations) and the untouched JIT helper on line 4.
+    m.regs.pc = wx_call_va;
+    m.regs.x[0] = 0;
+    m.regs.x[19] = jit_va + 0x100;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(10_000));
+    try t.expectEqual(@as(u64, 7), m.regs.x[0]);
+
+    m.regs.pc = rt_va;
+    m.regs.x[0] = 0;
+    m.regs.x[1] = 2;
+    m.regs.x[4] = A.addi(0, 0, 1);
+    m.regs.x[19] = jit_va;
+    m.regs.x[20] = jit_va + 64;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(100_000));
+    try t.expectEqual(@as(u64, 3), m.regs.x[0]);
+
+    // Also warm up the separate RO page `ro_other_va`.
+    m.regs.pc = ro_other_va;
+    m.regs.x[0] = 0;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(10_000));
+    try t.expectEqual(@as(u64, 11), m.regs.x[0]);
+
+    const rt_call_va = rt_va + 0x1c;
+    const rt_ret_va = rt_va + 0x20;
+    const use_ref = @import("run.zig").use_ref;
+    var rt_call_blk: *kwemu.Block = undefined;
+    var rt_ret_blk: *kwemu.Block = undefined;
+    var rt_call_tgen: u64 = 0;
+    var rt_ret_tgen: u64 = 0;
+    var rt_call_slot: u32 = 0;
+    var rt_ret_slot: u32 = 0;
+    var ro_epoch_before: u64 = 0;
+    if (!use_ref) {
+        rt_call_blk = try m.cpu.lookupIn(tier.Blocks, rt_call_va);
+        rt_ret_blk = try m.cpu.lookupIn(tier.Blocks, rt_ret_va);
+        rt_call_tgen = rt_call_blk.tgen;
+        rt_ret_tgen = rt_ret_blk.tgen;
+        ro_epoch_before = m.cpu.priv.ro_code_epoch;
+        if (jc.enabled) {
+            rt_call_slot = jc.slotOf(rt_call_blk);
+            rt_ret_slot = jc.slotOf(rt_ret_blk);
+            try t.expect(rt_call_slot != 0);
+            try t.expect(rt_ret_slot != 0);
+            try t.expect(m.cpu.isBlockRoSealed(rt_call_blk));
+            try t.expect(m.cpu.isBlockRoSealed(rt_ret_blk));
+        }
+    }
+
+    // 1. Run 100 iterations of `str -> DC CVAU -> IC IVAU -> ISB -> BLR jit_va`
+    // and verify bit-exact parity against the reference interpreter!
+    // Defer `ref.runRef` until after `m`'s eviction checks because `builtin.is_test`
+    // shares global `tier.code_epoch` across `Machine` instances (SMP IC IVAU).
+    m.regs.pc = rt_va;
+    m.regs.x[0] = 0;
+    m.regs.x[1] = 100;
+    m.regs.x[4] = A.addi(0, 0, 1);
+    m.regs.x[19] = jit_va;
+    m.regs.x[20] = jit_va + 64;
+    ref.regs = m.regs;
+    const ic0 = m.cpu.icount;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(1 << 20));
+    const m_regs_p1 = m.regs;
+    const m_ic_p1 = m.cpu.icount - ic0;
+
+    // Exact sum 1 + 2 + ... + 100 = 5050!
+    try t.expectEqual(@as(u64, 5050), m_regs_p1.x[0]);
+
+    // Untouched helper on cache line 4 of `jit_va` still executes bit-exact.
+    m.regs.pc = wx_call_va;
+    m.regs.x[0] = 0;
+    m.regs.x[19] = jit_va + 0x100;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(10_000));
+    try t.expectEqual(@as(u64, 7), m.regs.x[0]);
+
+    // ZERO evictions of the RO runtime loop across all 100 `IC IVAU` patches!
+    if (!use_ref) {
+        try t.expectEqual(rt_call_tgen, rt_call_blk.tgen);
+        try t.expectEqual(rt_ret_tgen, rt_ret_blk.tgen);
+        if (jc.enabled) {
+            try t.expectEqual(rt_call_slot, jc.slotOf(rt_call_blk));
+            try t.expectEqual(rt_ret_slot, jc.slotOf(rt_ret_blk));
+            try t.expect(m.cpu.isBlockRoSealed(rt_call_blk));
+            try t.expect(m.cpu.isBlockRoSealed(rt_ret_blk));
+            try t.expectEqual(ro_epoch_before, m.cpu.priv.ro_code_epoch);
+        }
+    }
+
+    // 2. W^X `mprotect(RW <-> RX)` (`flushRange`) + `IC IVAU` for 20 rounds on
+    // `jit_va` (colliding mod 4 MiB with `rt_va` in `ro_vpn_bloom`):
+    // 100% exact patched execution and STILL 0 evictions of `rt_va`!
+    const pte_jit: *u64 = @ptrFromInt(m.cpu.phys_base +% blk_pte: {
+        var tb = m.root;
+        var level: u6 = 3;
+        while (level > 0) : (level -= 1) {
+            const e = Cpu.hostRead(u64, m.cpu.phys_base +% tb +% ((jit_va >> (12 + 9 * level)) & 511) * 8);
+            tb = ((e >> 10) & ((@as(u64, 1) << 44) - 1)) << 12;
+        }
+        break :blk_pte tb +% ((jit_va >> 12) & 511) * 8;
+    });
+    for (0..20) |round| {
+        const imm: u32 = @intCast(200 + round);
+        // Flip RX -> RW
+        pte_jit.* = (pte_jit.* & ~X) | W;
+        m.cpu.flushRange(jit_va, jit_va + 4096);
+        try m.cpu.store(u32, jit_va, A.addi(0, 0, imm));
+        m.cpu.priv.smc = 0;
+        // Flip RW -> RX + IC IVAU
+        pte_jit.* = (pte_jit.* & ~W) | X;
+        m.cpu.flushRange(jit_va, jit_va + 4096);
+        m.cpu.icInvalidate(jit_va);
+        m.cpu.priv.smc = 0;
+        // Execute patched JIT buffer
+        m.regs.pc = wx_call_va;
+        m.regs.x[0] = 0;
+        m.regs.x[19] = jit_va;
+        try expectEv(&m, mach.EV_SYSCALL, m.run(10_000));
+        try t.expectEqual(@as(u64, imm), m.regs.x[0]);
+    }
+    if (!use_ref) {
+        try t.expectEqual(rt_call_tgen, rt_call_blk.tgen);
+        try t.expectEqual(rt_ret_tgen, rt_ret_blk.tgen);
+        if (jc.enabled) {
+            try t.expectEqual(rt_call_slot, jc.slotOf(rt_call_blk));
+            try t.expectEqual(rt_ret_slot, jc.slotOf(rt_ret_blk));
+            try t.expect(m.cpu.isBlockRoSealed(rt_call_blk));
+            try t.expect(m.cpu.isBlockRoSealed(rt_ret_blk));
+            try t.expectEqual(ro_epoch_before, m.cpu.priv.ro_code_epoch);
+        }
+    }
+
+    // 3. Page-scoped `IC IVAU` on a SEPARATE RO-sealed page (`ro_other_va`):
+    // `ro_other_va` upgrades & runs its new instruction while unrelated RO
+    // runtime `rt_va` STILL suffers 0 evictions!
+    const ro_other_new = [_]u32{ A.addi(0, 0, 99), A.svc };
+    @memcpy(m.at(ro_other_va)[0..8], std.mem.sliceAsBytes(&ro_other_new));
+    m.cpu.icInvalidate(ro_other_va);
+    m.cpu.priv.smc = 0;
+    m.regs.pc = ro_other_va;
+    m.regs.x[0] = 0;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(10_000));
+    try t.expectEqual(@as(u64, 99), m.regs.x[0]);
+    if (!use_ref) {
+        try t.expectEqual(rt_call_tgen, rt_call_blk.tgen);
+        try t.expectEqual(rt_ret_tgen, rt_ret_blk.tgen);
+        if (jc.enabled) {
+            try t.expectEqual(rt_call_slot, jc.slotOf(rt_call_blk));
+            try t.expectEqual(rt_ret_slot, jc.slotOf(rt_ret_blk));
+            try t.expect(m.cpu.isBlockRoSealed(rt_call_blk));
+            try t.expect(m.cpu.isBlockRoSealed(rt_ret_blk));
+        }
+    }
+
+    // 4. Bit-exact lockstep verification of Part 1's 100 iterations vs reference interpreter.
+    try expectEv(&ref, mach.EV_SYSCALL, ref.runRef(1 << 20));
+    try t.expectEqual(ref.cpu.icount, m_ic_p1);
+    try t.expect(std.mem.eql(u8, std.mem.asBytes(&m_regs_p1), std.mem.asBytes(&ref.regs)));
 }

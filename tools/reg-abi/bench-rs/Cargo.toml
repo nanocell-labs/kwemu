@@ -1,0 +1,18 @@
+[package]
+name = "reg-abi-bench"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Wave 11 Track 5 standalone stock Wasmtime 52.0.1 Multi-Value Register-Passing ABI proof, Cranelift disassembly probe, and A/B benchmark"
+
+[dependencies]
+wasm-encoder = { version = "0.264.0", default-features = false, features = ["std"] }
+wasmtime = { version = "52.0.1", default-features = false, features = [
+    "std",
+    "runtime",
+    "cranelift",
+] }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1

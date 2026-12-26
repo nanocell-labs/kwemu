@@ -11,9 +11,21 @@
 //!   clustering (matching `tools/pgo-profile.mjs`) to maximize L1i locality and
 //!   fall-throughs.
 //! - Rewires resolved constant-PC inter-module `chainOut` (`tailCallSlot`) exits
-//!   from `return_call_indirect` into direct Wasm `return_call`, guarded by
-//!   per-module SMC-safe mutable globals `$g_tidx_j` (initialized to `0`, set to
-//!   `slot` on install, reset to `0` on `kw_host_jit_free` or slot overwrite).
+//!   from `return_call_indirect` into direct Wasm `return_call`:
+//!   - **Per-target `$g_tidx_j` SMC & clock-eviction witness guard**: EVERY direct
+//!     `return_call $f_target` and leaf `BL` `call $f_leaf` checks
+//!     `$tidx_local == $g_tidx_j` and falls back to `return_call_indirect` when
+//!     `clear_slot()` invalidates a slot (on `mprotect`/SMC upgrade OR pool clock
+//!     eviction + recompile), guaranteeing zero stale execution against live
+//!     `cpu.jit.cur`/`cur_slot`. RO-sealed provenance (`ro_sealed`) is determined
+//!     strictly from the explicit `"kwemu.ro"` custom section.
+//!   - **Direct `BL`/`RET` -> native Wasm `call`/`return` pairing** (Apple M5
+//!     Hardware RAS): pairs constant-PC `BL` call-sites targeting pure-leaf `RET`
+//!     callees into `$g_tidx`-guarded native Wasm `call $f_callee` + fast callee
+//!     `return` (skipping callee `chainOut` and `return_call_indirect`), then
+//!     resumes at `ret_pc` via guarded direct `return_call $f_cont`, while
+//!     preserving exact `x30`, `l_jl` budget, `EV_BUDGET`/side-exit unwinding,
+//!     and depth-1 stack safety.
 //! - Remaps and preserves Wasm 3.0 `metadata.code.branch_hint` custom sections
 //!   with exact byte offsets across ULEB growth and direct-call insertion.
 
@@ -26,10 +38,12 @@ use wasm_encoder::reencode::{self, Reencode};
 use wasm_encoder::{
     BlockType, BranchHint as EncBranchHint, BranchHints, CodeSection, ConstExpr, EntityType,
     ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType, ImportSection,
-    Instruction, MemoryType, Module as EncModule, TableType, TypeSection, ValType,
+    Instruction, MemArg, MemArgTarget as EncMemArgTarget, MemoryType, Module as EncModule,
+    TableType, TypeSection, ValType,
 };
 use wasmparser::{
-    CompositeInnerType, ExternalKind, KnownCustom, Operator, Parser, Payload, TypeRef,
+    CompositeInnerType, ExternalKind, KnownCustom, MemArgTarget as ParseMemArgTarget, Operator,
+    Parser, Payload, TypeRef,
 };
 use wasmtime::error::Context;
 use wasmtime::{Extern, Func, Global, Instance, Memory, Module, Result, Store, Table, bail};
@@ -37,6 +51,7 @@ use wasmtime::{Extern, Func, Global, Instance, Memory, Module, Result, Store, Ta
 // kwemu JIT core locals & exit result codes (`src/emu/jitcore.zig`).
 const L_NPC: u32 = 4;
 const L_CODE: u32 = 5;
+const L_CUR: u32 = 9;
 const CODE_DONE: u64 = 64;
 const CODE_DONE_SIDE: u64 = 65;
 const CODE_DONE_STOP: u64 = 66;
@@ -44,9 +59,28 @@ const CODE_SYSCALL: u64 = 67;
 const CODE_RETRY: u64 = 68;
 const CODE_CHAIN: u64 = 69;
 const CODE_V2_XFER: u64 = 70;
+/// Private Super-Module internal return code signaling a normal matched `RET`
+/// from a native Wasm `call` (never emitted by `jitcore.zig`).
+const CODE_LEAF_RET: u64 = 71;
 const CODE_SIDE: u64 = 128;
 
-pub const SUPER_MANIFEST_VERSION: u32 = 1;
+/// Sentinel stored in `$g_leaf_ret_pc` when NOT inside a native `BL`/`RET` call.
+/// Because AArch64 `untag(v) = v & ((v << 8) >>s 8)` always forces bits 56..63
+/// equal to bit 55, `0x0100_0000_0000_0000` (bit 56 = 1, bit 55 = 0) can NEVER
+/// equal any untagged `l_npc`.
+const LEAF_RET_NONE: i64 = 0x0100_0000_0000_0000;
+
+/// Maximum native Wasm `call` depth for pure-leaf `BL`/`RET` pairing is strictly 1
+/// (enforced by checking `$g_leaf_ret_pc == LEAF_RET_NONE` — zero depth counter global!).
+/// Small self-contained leaf regions up to this size are eligible even with 1 caller;
+/// larger pure-leaf regions require >= 2 distinct callers (polymorphic `RET` where
+/// Apple M5's hardware RAS beats indirect BTB prediction).
+const SMALL_LEAF_MAX_BYTES: usize = 512;
+
+/// Custom section emitted by `jitcore.zig` (`CAP_RO_ZERO_SMC`) on RO-sealed modules.
+const RO_SEALED_CUSTOM_SECTION: &str = "kwemu.ro";
+
+pub const SUPER_MANIFEST_VERSION: u32 = 2;
 
 /// Input relocatable Wasm module to be linked into a Super-Module.
 #[derive(Debug, Clone)]
@@ -106,6 +140,16 @@ pub struct SuperLinkStats {
     pub resolved_edges: usize,
     pub rewritten_chain_sites: usize,
     pub direct_call_guards: usize,
+    #[serde(default)]
+    pub ro_sealed_modules: usize,
+    #[serde(default)]
+    pub ro_uncond_return_calls: usize,
+    #[serde(default)]
+    pub ro_pc_direct_calls: usize,
+    #[serde(default)]
+    pub bl_native_call_sites: usize,
+    #[serde(default)]
+    pub ret_fast_return_funcs: usize,
     pub naive_mean_span_bytes: f64,
     pub pgo_mean_span_bytes: f64,
     pub naive_within_64k_pct: f64,
@@ -275,6 +319,18 @@ struct RawEdge {
     kind: ExitKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlSite {
+    fn_idx: usize,
+    target_pc: u64,
+    ret_pc: u64,
+}
+
+fn untag_a64_pc(v: u64) -> u64 {
+    let sign_ext = (((v as i64) << 8) >> 8) as u64;
+    v & sign_ext
+}
+
 struct ParsedGlobal {
     ty: GlobalType,
     init_expr: ConstExpr,
@@ -308,8 +364,18 @@ struct ParsedModule {
     bodies: Vec<ParsedFuncBody>,
     kind: ModKind,
     has_loop: bool,
+    /// True if this module carries the explicit `"kwemu.ro"` custom section.
+    ro_sealed: bool,
     own_pcs: Vec<u64>,
     raw_edges: Vec<RawEdge>,
+    /// Constant-PC `BL` call-sites (`x30 = ret_pc`, `l_npc = target_pc`, `l_code = CODE_DONE`).
+    bl_sites: Vec<BlSite>,
+    /// Per-function flag: contains a `RET` (`BR X30`) exit.
+    fn_has_ret: Vec<bool>,
+    /// Per-function flag: contains any dynamic/indirect/partial-select exit that can reach `chainOut`.
+    fn_has_dyn_exit: Vec<bool>,
+    /// Per-function set of constant PCs reached via non-`BL` chainable exits.
+    fn_non_bl_exits: Vec<HashSet<u64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +457,7 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
     let mut total_branch_hints = 0usize;
     let mut code_bytes = 0usize;
     let mut bodies: Vec<ParsedFuncBody> = Vec::new();
+    let mut has_ro_custom_section = false;
 
     for payload in Parser::new(0).parse_all(bytes) {
         let payload = payload.context("wasmparser parse error")?;
@@ -474,7 +541,11 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
                 }
             }
             Payload::CustomSection(reader) => {
-                if let KnownCustom::BranchHints(hints_reader) = reader.as_known() {
+                if reader.name() == RO_SEALED_CUSTOM_SECTION {
+                    if reader.data().first().copied().unwrap_or(0) != 0 {
+                        has_ro_custom_section = true;
+                    }
+                } else if let KnownCustom::BranchHints(hints_reader) = reader.as_known() {
                     for bhf in hints_reader {
                         let bhf = bhf?;
                         let entry = branch_hints.entry(bhf.func).or_default();
@@ -524,12 +595,16 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
         bail!("JIT module function/code section mismatch");
     }
 
-    // Analyze PCs and constant-PC exits across all function bodies.
+    // Analyze PCs, constant-PC exits, `BL` call-sites, `RET` exits, and RO-sealed metadata.
     let mut exact_own_pcs: HashSet<u64> = HashSet::new();
     let mut stop_pcs: HashSet<u64> = HashSet::new();
     let mut target_if_pcs: HashSet<u64> = HashSet::new();
     let mut handback_pcs: Vec<(u64, u64)> = Vec::new();
     let mut raw_exit_sites: Vec<(usize, ExitKind, Vec<u64>)> = Vec::new();
+    let mut bl_sites: Vec<BlSite> = Vec::new();
+    let mut fn_has_ret = vec![false; bodies.len()];
+    let mut fn_has_dyn_exit = vec![false; bodies.len()];
+    let mut fn_non_bl_exits: Vec<HashSet<u64>> = vec![HashSet::new(); bodies.len()];
     let mut has_loop = false;
     let mut has_br_table = false;
 
@@ -540,7 +615,100 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
             &bytes[fb.body_range.clone()],
             fb.body_start,
         ));
-        let ops = body.get_operators_reader()?;
+        let ops_vec: Vec<Operator<'_>> = body
+            .get_operators_reader()?
+            .into_iter()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        // Pre-scan function body for `l_x32`, `x30` locals (offset 240 on mem 0),
+        // and `RET` (`br x30` untag sequence).
+        let mut x_ptr_locals: HashSet<u32> = HashSet::new();
+        x_ptr_locals.insert(0);
+        for w in ops_vec.windows(3) {
+            if let (
+                Operator::LocalGet { local_index: 0 },
+                Operator::I32WrapI64,
+                Operator::LocalSet { local_index },
+            ) = (&w[0], &w[1], &w[2])
+            {
+                x_ptr_locals.insert(*local_index);
+            }
+        }
+
+        let mut x30_load_locals: HashSet<u32> = HashSet::new();
+        let mut x30_store_locals: HashSet<u32> = HashSet::new();
+        for i in 0..ops_vec.len() {
+            if i + 2 < ops_vec.len() {
+                if let (
+                    Operator::LocalGet { local_index: base },
+                    Operator::I64Load { memarg },
+                    Operator::LocalSet { local_index: dst },
+                ) = (&ops_vec[i], &ops_vec[i + 1], &ops_vec[i + 2])
+                {
+                    if x_ptr_locals.contains(base)
+                        && memarg.offset == 240
+                        && memarg.target == ParseMemArgTarget::Memory(0)
+                    {
+                        x30_load_locals.insert(*dst);
+                    }
+                }
+                if let (
+                    Operator::LocalGet { local_index: base },
+                    Operator::LocalGet { local_index: src },
+                    Operator::I64Store { memarg },
+                ) = (&ops_vec[i], &ops_vec[i + 1], &ops_vec[i + 2])
+                {
+                    if x_ptr_locals.contains(base)
+                        && memarg.offset == 240
+                        && memarg.target == ParseMemArgTarget::Memory(0)
+                    {
+                        x30_store_locals.insert(*src);
+                    }
+                }
+            }
+            // Detect `branch.zig` untag sequence on `x30` (`RET`):
+            // local.get $x30; local.tee 4; i64.const 8; i64.shl; i64.const 8; i64.shr_s;
+            // local.get 4; i64.and; local.set 4; i64.const 64; local.set 5
+            if i + 10 < ops_vec.len() {
+                if let (
+                    Operator::LocalGet { local_index: src },
+                    Operator::LocalTee {
+                        local_index: L_NPC,
+                    },
+                    Operator::I64Const { value: 8 },
+                    Operator::I64Shl,
+                    Operator::I64Const { value: 8 },
+                    Operator::I64ShrS,
+                    Operator::LocalGet {
+                        local_index: L_NPC,
+                    },
+                    Operator::I64And,
+                    Operator::LocalSet {
+                        local_index: L_NPC,
+                    },
+                    Operator::I64Const { value: 64 },
+                    Operator::LocalSet {
+                        local_index: L_CODE,
+                    },
+                ) = (
+                    &ops_vec[i],
+                    &ops_vec[i + 1],
+                    &ops_vec[i + 2],
+                    &ops_vec[i + 3],
+                    &ops_vec[i + 4],
+                    &ops_vec[i + 5],
+                    &ops_vec[i + 6],
+                    &ops_vec[i + 7],
+                    &ops_vec[i + 8],
+                    &ops_vec[i + 9],
+                    &ops_vec[i + 10],
+                ) {
+                    if x30_load_locals.contains(src) || x30_store_locals.contains(src) {
+                        fn_has_ret[fi] = true;
+                    }
+                }
+            }
+        }
 
         let mut stack: Vec<AbsVal> = Vec::with_capacity(32);
         let mut frames: Vec<ControlFrame> = vec![ControlFrame {
@@ -548,6 +716,7 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
             n_results: fn_results,
         }];
         let mut pending_npc: Option<AbsVal> = None;
+        let mut pending_x30: Option<u64> = None;
 
         let pop1 = |stack: &mut Vec<AbsVal>, frames: &[ControlFrame]| -> AbsVal {
             let base = frames.last().map_or(0, |f| f.base);
@@ -558,27 +727,32 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
             }
         };
 
-        let mut commit_exit = |npc: &AbsVal, code_val: &AbsVal| {
+        let mut commit_exit = |npc: &AbsVal, code_val: &AbsVal, x30_pc: Option<u64>| {
             let Some(code_num) = code_val.as_const() else {
+                fn_has_dyn_exit[fi] = true;
                 return;
             };
             let mut targets = Vec::new();
             let mut is_select = false;
+            let mut has_unknown_arm = false;
             match *npc {
                 AbsVal::Const(pc) => targets.push(pc),
                 AbsVal::Select(a, b) => {
                     is_select = true;
                     if let Some(pa) = a {
                         targets.push(pa);
+                    } else {
+                        has_unknown_arm = true;
                     }
                     if let Some(pb) = b {
                         targets.push(pb);
+                    } else {
+                        has_unknown_arm = true;
                     }
                 }
-                _ => {}
-            }
-            if targets.is_empty() {
-                return;
+                _ => {
+                    has_unknown_arm = true;
+                }
             }
             if code_num == CODE_DONE_STOP || code_num == CODE_RETRY {
                 for &pc in &targets {
@@ -602,10 +776,43 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
                 }
                 return;
             }
+            if code_num == CODE_SYSCALL {
+                if !targets.is_empty() {
+                    raw_exit_sites.push((fi, ExitKind::Syscall, targets));
+                }
+                return;
+            }
+            // Chainable exit (`CODE_DONE`, `CODE_DONE_SIDE`, or `>= CODE_SIDE`).
+            if has_unknown_arm {
+                fn_has_dyn_exit[fi] = true;
+            }
+            if targets.is_empty() {
+                return;
+            }
+            let mut is_bl = false;
+            if code_num == CODE_DONE && !is_select && targets.len() == 1 {
+                if let Some(ret_pc) = x30_pc {
+                    let target_pc = targets[0];
+                    if ret_pc != target_pc
+                        && (ret_pc & 3) == 0
+                        && untag_a64_pc(ret_pc) == ret_pc
+                    {
+                        bl_sites.push(BlSite {
+                            fn_idx: fi,
+                            target_pc,
+                            ret_pc,
+                        });
+                        is_bl = true;
+                    }
+                }
+            }
+            for &pc in &targets {
+                if !is_bl {
+                    fn_non_bl_exits[fi].insert(pc);
+                }
+            }
             let kind = if code_num == CODE_DONE_SIDE || code_num >= CODE_SIDE {
                 ExitKind::Side
-            } else if code_num == CODE_SYSCALL {
-                ExitKind::Syscall
             } else if is_select {
                 ExitKind::Select
             } else {
@@ -614,14 +821,14 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
             raw_exit_sites.push((fi, kind, targets));
         };
 
-        for op_res in ops {
-            let op = op_res?;
-            match op {
+        for op in &ops_vec {
+            match *op {
                 Operator::Unreachable | Operator::Return => {
                     if let Some(top) = frames.last() {
                         stack.truncate(top.base);
                     }
                     pending_npc = None;
+                    pending_x30 = None;
                 }
                 Operator::Nop => {}
                 Operator::Block { blockty }
@@ -646,12 +853,14 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
                         n_results: nr,
                     });
                     pending_npc = None;
+                    pending_x30 = None;
                 }
                 Operator::Else => {
                     if let Some(top) = frames.last() {
                         stack.truncate(top.base);
                     }
                     pending_npc = None;
+                    pending_x30 = None;
                 }
                 Operator::End => {
                     if let Some(fin) = frames.pop() {
@@ -661,16 +870,19 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
                         }
                     }
                     pending_npc = None;
+                    pending_x30 = None;
                 }
                 Operator::Br { .. } => {
                     if let Some(top) = frames.last() {
                         stack.truncate(top.base);
                     }
                     pending_npc = None;
+                    pending_x30 = None;
                 }
                 Operator::BrIf { .. } => {
                     pop1(&mut stack, &frames);
                     pending_npc = None;
+                    pending_x30 = None;
                 }
                 Operator::BrTable { .. } => {
                     has_br_table = true;
@@ -678,6 +890,7 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
                         stack.truncate(top.base);
                     }
                     pending_npc = None;
+                    pending_x30 = None;
                 }
                 Operator::Call { function_index } | Operator::ReturnCall { function_index } => {
                     let (np, nr) = func_type_indices
@@ -692,6 +905,7 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
                             stack.truncate(top.base);
                         }
                         pending_npc = None;
+                        pending_x30 = None;
                     } else {
                         for _ in 0..nr {
                             stack.push(AbsVal::Dyn);
@@ -711,6 +925,7 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
                             stack.truncate(top.base);
                         }
                         pending_npc = None;
+                        pending_x30 = None;
                     } else {
                         for _ in 0..nr {
                             stack.push(AbsVal::Dyn);
@@ -735,24 +950,32 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
                 }
                 Operator::LocalSet { local_index } => {
                     let val = pop1(&mut stack, &frames);
+                    if x30_store_locals.contains(&local_index) {
+                        pending_x30 = val.as_const();
+                    }
                     if local_index == L_NPC {
                         pending_npc = Some(val);
                     } else if local_index == L_CODE {
                         if let Some(ref npc) = pending_npc {
-                            commit_exit(npc, &val);
+                            commit_exit(npc, &val, pending_x30);
                         }
                         pending_npc = None;
+                        pending_x30 = None;
                     }
                 }
                 Operator::LocalTee { local_index } => {
                     let val = pop1(&mut stack, &frames);
+                    if x30_store_locals.contains(&local_index) {
+                        pending_x30 = val.as_const();
+                    }
                     if local_index == L_NPC {
                         pending_npc = Some(val.clone());
                     } else if local_index == L_CODE {
                         if let Some(ref npc) = pending_npc {
-                            commit_exit(npc, &val);
+                            commit_exit(npc, &val, pending_x30);
                         }
                         pending_npc = None;
+                        pending_x30 = None;
                     }
                     stack.push(val);
                 }
@@ -977,6 +1200,10 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
         ModKind::SingleBlock
     };
 
+    // Determine RO-sealed provenance strictly from the explicit `"kwemu.ro"` custom section
+    // emitted by `jitcore.zig` under `CAP_RO_ZERO_SMC` (never inferred heuristically).
+    let ro_sealed = has_ro_custom_section;
+
     let mut own_pcs: Vec<u64> = exact_own_pcs.iter().copied().collect();
     own_pcs.sort_unstable();
 
@@ -1010,8 +1237,13 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
         bodies,
         kind,
         has_loop,
+        ro_sealed,
         own_pcs,
         raw_edges,
+        bl_sites,
+        fn_has_ret,
+        fn_has_dyn_exit,
+        fn_non_bl_exits,
     })
 }
 
@@ -1414,6 +1646,37 @@ struct TailCallMatch {
     has_i32_wrap: bool,
 }
 
+struct ChainOutBlock {
+    block_start: usize,
+    block_end: usize,
+    tail_idx: usize,
+    tail_match: TailCallMatch,
+    depth_at_tail: u32,
+}
+
+struct RegionExitInfo {
+    x_ptr_local: u32,
+    /// Present for RegionV2 / RegionV1 (`cur` store right after `x[32] = l_npc`).
+    cur_store: Option<RegionCurStore>,
+}
+
+struct RegionCurStore {
+    is_v2_guarded: bool,
+    start_idx: usize,
+    end_idx: usize,
+    cpu_ptr_local: u32,
+    cur_memarg: MemArg,
+}
+
+#[derive(Debug, Clone)]
+struct BlResolved {
+    target_pc: u64,
+    ret_pc: u64,
+    callee_ord: usize,
+    cont_ord: usize,
+    need_x30_check: bool,
+}
+
 /// Match kwemu's `Emit.tailCallSlot(lt)` sequence (`src/emu/jitcore.zig:3171`):
 /// `local.get 0; local.get 1; local.get 2; local.get 3; local.get $lt; i64.const 48; i64.shr_u; [i32.wrap_i64]; return_call_indirect type 0 table 0`
 fn match_tail_call_slot(ops: &[(Operator<'_>, u32)], i: usize) -> Option<TailCallMatch> {
@@ -1465,6 +1728,216 @@ fn match_tail_call_slot(ops: &[(Operator<'_>, u32)], i: usize) -> Option<TailCal
         });
     }
     None
+}
+
+/// Match `Emit.chainOut`'s `block $leave ... end` wrapper (`src/emu/jitcore.zig:2952`)
+/// containing `tailCallSlot(lt)` and verify no branch inside escapes `block $leave`.
+fn match_chain_out_block(ops: &[(Operator<'_>, u32)]) -> Option<ChainOutBlock> {
+    for start in 0..ops.len() {
+        if start + 7 >= ops.len() {
+            break;
+        }
+        if !matches!(
+            (
+                &ops[start].0,
+                &ops[start + 1].0,
+                &ops[start + 2].0,
+                &ops[start + 3].0,
+                &ops[start + 4].0,
+                &ops[start + 5].0,
+                &ops[start + 6].0,
+            ),
+            (
+                Operator::Block {
+                    blockty: wasmparser::BlockType::Empty
+                },
+                Operator::LocalGet {
+                    local_index: L_CODE
+                },
+                Operator::I64Const { value: 64 },
+                Operator::I64Sub,
+                Operator::I64Const { value: 2 },
+                Operator::I64GeU,
+                Operator::BrIf { relative_depth: 0 },
+            )
+        ) {
+            continue;
+        }
+
+        let mut depth: i32 = 0; // 0 inside `block $leave`
+        let mut escaped = false;
+        let mut found_tail: Option<(usize, TailCallMatch, u32)> = None;
+        let mut block_end = None;
+
+        let mut k = start + 1;
+        while k < ops.len() {
+            if found_tail.is_none() {
+                if let Some(tm) = match_tail_call_slot(ops, k) {
+                    found_tail = Some((k, tm, depth as u32));
+                }
+            }
+            match &ops[k].0 {
+                Operator::Block { .. } | Operator::Loop { .. } | Operator::If { .. } => {
+                    depth += 1;
+                }
+                Operator::End => {
+                    if depth == 0 {
+                        block_end = Some(k);
+                        break;
+                    }
+                    depth -= 1;
+                }
+                Operator::Br { relative_depth } | Operator::BrIf { relative_depth } => {
+                    if *relative_depth as i32 > depth {
+                        escaped = true;
+                        break;
+                    }
+                }
+                Operator::BrTable { targets } => {
+                    if targets.default() as i32 > depth {
+                        escaped = true;
+                        break;
+                    }
+                    for t in targets.targets() {
+                        if t.map_or(true, |d| d as i32 > depth) {
+                            escaped = true;
+                            break;
+                        }
+                    }
+                    if escaped {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+
+        if !escaped {
+            if let (Some(be), Some((tail_idx, tail_match, depth_at_tail))) = (block_end, found_tail)
+            {
+                return Some(ChainOutBlock {
+                    block_start: start,
+                    block_end: be,
+                    tail_idx,
+                    tail_match,
+                    depth_at_tail,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Extract `x_ptr_local` (from `x[32] = l_npc`) and optional `regionExit` `cpu.jit.cur` store
+/// immediately following `chainOut`'s `block $leave` `end`.
+fn match_region_exit(ops: &[(Operator<'_>, u32)], after_end: usize) -> Option<RegionExitInfo> {
+    let mut id_re = IdentityReencode;
+    // Scan a tiny window after `block_end` (tolerates optional `statCx` counter increment).
+    let scan_limit = (after_end + 16).min(ops.len());
+    let mut x_ptr_local = None;
+    let mut next_idx = after_end;
+    for i in after_end..scan_limit {
+        if i + 2 >= ops.len() {
+            break;
+        }
+        if let (
+            Operator::LocalGet { local_index: xp },
+            Operator::LocalGet {
+                local_index: L_NPC,
+            },
+            Operator::I64Store { memarg },
+        ) = (&ops[i].0, &ops[i + 1].0, &ops[i + 2].0)
+        {
+            if memarg.offset == 256 && memarg.target == ParseMemArgTarget::Memory(0) {
+                x_ptr_local = Some(*xp);
+                next_idx = i + 3;
+                break;
+            }
+        }
+    }
+    let x_ptr_local = x_ptr_local?;
+
+    // Check for v2 guarded `regionExit`:
+    // local.get 9; i64.const 0; i64.ne; if; local.get $cpu_ptr; local.get 1; local.get 9; i64.add; i64.store $ma; end
+    let mut cur_store = None;
+    if next_idx + 9 < ops.len() {
+        if let (
+            Operator::LocalGet { local_index: L_CUR },
+            Operator::I64Const { value: 0 },
+            Operator::I64Ne,
+            Operator::If {
+                blockty: wasmparser::BlockType::Empty,
+            },
+            Operator::LocalGet {
+                local_index: cpu_ptr_local,
+            },
+            Operator::LocalGet { local_index: 1 },
+            Operator::LocalGet { local_index: L_CUR },
+            Operator::I64Add,
+            Operator::I64Store { memarg },
+            Operator::End,
+        ) = (
+            &ops[next_idx].0,
+            &ops[next_idx + 1].0,
+            &ops[next_idx + 2].0,
+            &ops[next_idx + 3].0,
+            &ops[next_idx + 4].0,
+            &ops[next_idx + 5].0,
+            &ops[next_idx + 6].0,
+            &ops[next_idx + 7].0,
+            &ops[next_idx + 8].0,
+            &ops[next_idx + 9].0,
+        ) {
+            if memarg.target == ParseMemArgTarget::Memory(0) {
+                if let Ok(enc_ma) = reencode::utils::mem_arg(&mut id_re, *memarg) {
+                    cur_store = Some(RegionCurStore {
+                        is_v2_guarded: true,
+                        start_idx: next_idx,
+                        end_idx: next_idx + 10,
+                        cpu_ptr_local: *cpu_ptr_local,
+                        cur_memarg: enc_ma,
+                    });
+                }
+            }
+        }
+    }
+    // Check for v1 unguarded `regionExit`:
+    // local.get $cpu_ptr; local.get 1; local.get 9; i64.add; i64.store $ma
+    if cur_store.is_none() && next_idx + 4 < ops.len() {
+        if let (
+            Operator::LocalGet {
+                local_index: cpu_ptr_local,
+            },
+            Operator::LocalGet { local_index: 1 },
+            Operator::LocalGet { local_index: L_CUR },
+            Operator::I64Add,
+            Operator::I64Store { memarg },
+        ) = (
+            &ops[next_idx].0,
+            &ops[next_idx + 1].0,
+            &ops[next_idx + 2].0,
+            &ops[next_idx + 3].0,
+            &ops[next_idx + 4].0,
+        ) {
+            if memarg.target == ParseMemArgTarget::Memory(0) {
+                if let Ok(enc_ma) = reencode::utils::mem_arg(&mut id_re, *memarg) {
+                    cur_store = Some(RegionCurStore {
+                        is_v2_guarded: false,
+                        start_idx: next_idx,
+                        end_idx: next_idx + 5,
+                        cpu_ptr_local: *cpu_ptr_local,
+                        cur_memarg: enc_ma,
+                    });
+                }
+            }
+        }
+    }
+
+    Some(RegionExitInfo {
+        x_ptr_local,
+        cur_store,
+    })
 }
 
 fn is_kwemu_entry_type(ty: &CanonFuncType) -> bool {
@@ -1547,11 +2020,174 @@ pub fn link_super_module(
     let has_table = table_ty.is_some();
     let raw_wasm_bytes: usize = parsed_all.iter().map(|m| m.wasm_bytes.len()).sum();
 
-    // Step 1: Compute Tarjan SCC + Pettis-Hansen PGO layout.
+    // Step 1: Compute Tarjan SCC + Pettis-Hansen PGO layout + PC owner multiplicity.
     let plan = compute_pgo_layout(&parsed_all, opts.pgo_layout);
     let mut orig_to_ordered = vec![0usize; n];
     for (ord_pos, &orig_idx) in plan.order.iter().enumerate() {
         orig_to_ordered[orig_idx] = ord_pos;
+    }
+
+    // Track ALL owning modules per PC (chronological) so we only emit RO zero-guard
+    // direct calls for PCs with a single unique owner (never superseded by warmup growth).
+    let mut pc_owner_count: HashMap<u64, usize> = HashMap::new();
+    for pm in &parsed_all {
+        for &pc in &pm.own_pcs {
+            *pc_owner_count.entry(pc).or_insert(0) += 1;
+        }
+    }
+
+    let ro_sealed_modules = parsed_all.iter().filter(|m| m.ro_sealed).count();
+
+    // Pre-pass: identify eligible pure-leaf `BL`/`RET` native-call pairs across the Super-Module.
+    // A callee module `tm` is eligible if:
+    //   - It has at least one `RET` (`BR X30`) function (`mod_has_ret[tm]`),
+    //   - It is a pure leaf (`!mod_has_cross_bl[tm]`, so Cranelift compiles it as a 100% leaf
+    //     function with 0 callee-saved register spills and 0 stack-limit check!),
+    //   - Either it has >= 2 distinct `ret_pc` callers across the Super-Module (polymorphic `RET`
+    //     where Apple M5's hardware RAS avoids indirect BTB mispredicts) OR it is a small
+    //     self-contained leaf (`code_bytes <= SMALL_LEAF_MAX_BYTES`).
+    // On the caller side, only non-loop functions emit native `call $f_leaf` so hot inner loops
+    // stay Cranelift leaf functions without callee-saved spill prologues.
+    let mod_has_ret: Vec<bool> = plan
+        .order
+        .iter()
+        .map(|&orig_idx| parsed_all[orig_idx].fn_has_ret.iter().any(|&r| r))
+        .collect();
+    let mod_has_cross_bl: Vec<bool> = plan
+        .order
+        .iter()
+        .map(|&orig_idx| {
+            parsed_all[orig_idx].bl_sites.iter().any(|s| {
+                plan.latest_pc_owner
+                    .get(&s.target_pc)
+                    .is_some_and(|&t| t != orig_idx)
+            })
+        })
+        .collect();
+    let mut callee_distinct_rets: Vec<HashSet<u64>> = vec![HashSet::new(); n];
+    for pm in &parsed_all {
+        for site in &pm.bl_sites {
+            if let Some(&callee_orig) = plan.latest_pc_owner.get(&site.target_pc) {
+                let callee_ord = orig_to_ordered[callee_orig];
+                callee_distinct_rets[callee_ord].insert(site.ret_pc);
+            }
+        }
+    }
+    let mut per_ord_bl_resolved: Vec<Vec<Vec<BlResolved>>> = Vec::with_capacity(n);
+    let mut callee_gets_native_call = vec![false; n];
+    let mut any_bl_native_calls = false;
+
+    for (ord_j, &orig_idx) in plan.order.iter().enumerate() {
+        let pm = &parsed_all[orig_idx];
+        let mut fn_bl_list: Vec<Vec<BlResolved>> = vec![Vec::new(); pm.bodies.len()];
+        if opts.direct_calls && has_table && opts.max_direct_targets > 0 {
+            // Group unique `(target_pc, ret_pc)` pairs per function.
+            let mut per_fn_pairs: Vec<BTreeMap<(u64, u64), usize>> =
+                vec![BTreeMap::new(); pm.bodies.len()];
+            let mut per_fn_target_ret_set: Vec<HashMap<u64, HashSet<u64>>> =
+                vec![HashMap::new(); pm.bodies.len()];
+            for site in &pm.bl_sites {
+                *per_fn_pairs[site.fn_idx]
+                    .entry((site.target_pc, site.ret_pc))
+                    .or_insert(0) += 1;
+                per_fn_target_ret_set[site.fn_idx]
+                    .entry(site.target_pc)
+                    .or_default()
+                    .insert(site.ret_pc);
+            }
+
+            for fi in 0..pm.bodies.len() {
+                if per_fn_pairs[fi].is_empty() {
+                    continue;
+                }
+                let mut candidates: Vec<(usize, BlResolved)> = Vec::new();
+                for (&(target_pc, ret_pc), &cnt) in &per_fn_pairs[fi] {
+                    let Some(&callee_orig) = plan.latest_pc_owner.get(&target_pc) else {
+                        continue;
+                    };
+                    let callee_ord = orig_to_ordered[callee_orig];
+                    if !mod_has_ret[callee_ord] || mod_has_cross_bl[callee_ord] {
+                        continue;
+                    }
+                    let is_polymorphic = callee_distinct_rets[callee_ord].len() >= 2;
+                    let is_small_leaf = parsed_all[callee_orig].code_bytes <= SMALL_LEAF_MAX_BYTES;
+                    if !is_polymorphic && !is_small_leaf {
+                        continue;
+                    }
+                    let Some(&cont_orig) = plan.latest_pc_owner.get(&ret_pc) else {
+                        continue;
+                    };
+                    let cont_ord = orig_to_ordered[cont_orig];
+                    let distinct_rets = per_fn_target_ret_set[fi]
+                        .get(&target_pc)
+                        .map_or(0, |s| s.len());
+                    let has_non_bl = pm.fn_non_bl_exits[fi].contains(&target_pc);
+                    // Also check `x30 == ret_pc` if `fi` has any dynamic/indirect exit (e.g. `BR`)
+                    // that could reach `target_pc` with a different `x30` (`[P2-2]`).
+                    let need_x30_check =
+                        distinct_rets > 1 || has_non_bl || pm.fn_has_dyn_exit[fi];
+                    candidates.push((
+                        cnt,
+                        BlResolved {
+                            target_pc,
+                            ret_pc,
+                            callee_ord,
+                            cont_ord,
+                            need_x30_check,
+                        },
+                    ));
+                }
+                candidates.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| a.1.callee_ord.cmp(&b.1.callee_ord))
+                        .then_with(|| a.1.target_pc.cmp(&b.1.target_pc))
+                });
+                candidates.truncate(opts.max_direct_targets.min(4));
+                if !candidates.is_empty() && pm.kind != ModKind::SelfLoop {
+                    // Only commit `BL` sites on non-self-loop functions that contain a clean
+                    // `chainOut` `block $leave` (keeps tight single-block self-loops as pure
+                    // Cranelift leaf functions!).
+                    let fb = &pm.bodies[fi];
+                    let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(
+                        &pm.wasm_bytes[fb.body_range.clone()],
+                        fb.body_start,
+                    ));
+                    let mut ops_tmp: Vec<(Operator<'_>, u32)> = Vec::new();
+                    if let Ok(reader) = body.get_operators_reader() {
+                        for item in reader.into_iter_with_offsets() {
+                            if let Ok((op, abs_off)) = item {
+                                ops_tmp.push((op, (abs_off - fb.body_start) as u32));
+                            }
+                        }
+                    }
+                    if let Some(cblk) = match_chain_out_block(&ops_tmp) {
+                        let reg_exit = match_region_exit(&ops_tmp, cblk.block_end + 1);
+                        let mapped_ti_ok = pm
+                            .types
+                            .get(cblk.tail_match.type_index as usize)
+                            .is_some_and(is_kwemu_entry_type);
+                        // For RegionV1, require `reg_exit.cur_store` so we can guard `l_cur != 0`.
+                        let v1_ok = pm.kind != ModKind::RegionV1
+                            || reg_exit
+                                .as_ref()
+                                .and_then(|r| r.cur_store.as_ref())
+                                .is_some();
+                        if mapped_ti_ok && v1_ok {
+                            for (_, bl) in candidates {
+                                if bl.need_x30_check && reg_exit.is_none() {
+                                    continue;
+                                }
+                                callee_gets_native_call[bl.callee_ord] = true;
+                                any_bl_native_calls = true;
+                                fn_bl_list[fi].push(bl);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = ord_j;
+        per_ord_bl_resolved.push(fn_bl_list);
     }
 
     // Step 2: Deduplicate Type Section (ensuring kwemu entry sig `(i64*4)->i64` is Type 0).
@@ -1596,7 +2232,15 @@ pub fn link_super_module(
     let mut entry_func_global: Vec<u32> = Vec::with_capacity(n);
     let mut global_base: Vec<u32> = Vec::with_capacity(n);
     let mut total_functions = 0u32;
-    let mut next_global = n as u32; // Globals 0..N-1 are `$g_tidx_0..$g_tidx_{N-1}`.
+    // Globals 0..N-1 are `$g_tidx_0..$g_tidx_{N-1}`.
+    // When native pure-leaf `BL`/`RET` calls are active:
+    //   Global N = `$g_leaf_ret_pc` (mut i64 = LEAF_RET_NONE; depth strictly <= 1!)
+    let g_leaf_ret_pc = n as u32;
+    let mut next_global = if any_bl_native_calls {
+        (n + 1) as u32
+    } else {
+        n as u32
+    };
 
     for &orig_idx in &plan.order {
         let pm = &parsed_all[orig_idx];
@@ -1644,6 +2288,16 @@ pub fn link_super_module(
             &ConstExpr::i32_const(0),
         );
     }
+    if any_bl_native_calls {
+        global_sec.global(
+            GlobalType {
+                val_type: ValType::I64,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::i64_const(LEAF_RET_NONE),
+        );
+    }
     for &orig_idx in &plan.order {
         for g in &parsed_all[orig_idx].globals {
             global_sec.global(g.ty, &g.init_expr);
@@ -1664,6 +2318,10 @@ pub fn link_super_module(
     let mut branch_hints_out = 0usize;
     let mut rewritten_chain_sites = 0usize;
     let mut direct_call_guards = 0usize;
+    let ro_uncond_return_calls = 0usize;
+    let mut ro_pc_direct_calls = 0usize;
+    let mut bl_native_call_sites = 0usize;
+    let mut ret_fast_return_funcs = 0usize;
 
     let mut code_sec = CodeSection::new();
     let mut branch_hints_sec = BranchHints::new();
@@ -1677,9 +2335,11 @@ pub fn link_super_module(
             type_map: tmap,
         };
 
-        // Aggregate resolved target modules per function in this module.
+        // Aggregate resolved target modules and distinct exit PCs per function in this module.
         let mut per_fn_targets: Vec<BTreeMap<usize, (usize, f64)>> =
             vec![BTreeMap::new(); pm.bodies.len()];
+        let mut per_fn_target_pcs: Vec<HashMap<usize, HashSet<u64>>> =
+            vec![HashMap::new(); pm.bodies.len()];
         if opts.direct_calls && has_table && opts.max_direct_targets > 0 {
             for edge in &pm.raw_edges {
                 if let Some(&target_orig) = plan.latest_pc_owner.get(&edge.target_pc) {
@@ -1690,7 +2350,32 @@ pub fn link_super_module(
                             .or_insert((0, 0.0));
                         ent.0 += 1;
                         ent.1 += edge.kind.weight();
+                        per_fn_target_pcs[edge.fn_idx]
+                            .entry(target_ord)
+                            .or_default()
+                            .insert(edge.target_pc);
                     }
+                }
+            }
+            // Ensure post-`BL` continuation modules (even when `cont_ord == ord_j`!) get top
+            // direct-call priority so Iteration 2 after native `RET` never hits `return_call_indirect`.
+            for fi in 0..pm.bodies.len() {
+                for bl in &per_ord_bl_resolved[ord_j][fi] {
+                    let ent = per_fn_targets[fi].entry(bl.cont_ord).or_insert((0, 0.0));
+                    ent.0 += 1;
+                    ent.1 += 10.0;
+                    per_fn_target_pcs[fi]
+                        .entry(bl.cont_ord)
+                        .or_default()
+                        .insert(bl.ret_pc);
+                    // Also keep callee in direct `return_call` targets for depth >= MAX fallback.
+                    let cent = per_fn_targets[fi].entry(bl.callee_ord).or_insert((0, 0.0));
+                    cent.0 += 1;
+                    cent.1 += 5.0;
+                    per_fn_target_pcs[fi]
+                        .entry(bl.callee_ord)
+                        .or_default()
+                        .insert(bl.target_pc);
                 }
             }
         }
@@ -1698,6 +2383,7 @@ pub fn link_super_module(
         for (fi, fb) in pm.bodies.iter().enumerate() {
             let global_func_idx = func_base[ord_j] + (fi as u32);
             let old_fn_hints = pm.branch_hints.get(&(fi as u32));
+            let bl_list = &per_ord_bl_resolved[ord_j][fi];
 
             // Rank top-K direct target modules for this function.
             let mut ranked_targets: Vec<(usize, usize, f64)> = per_fn_targets[fi]
@@ -1709,8 +2395,30 @@ pub fn link_super_module(
                     .then_with(|| b.1.cmp(&a.1))
                     .then_with(|| a.0.cmp(&b.0))
             });
-            ranked_targets.truncate(opts.max_direct_targets);
+            // Keep at least `max_direct_targets`, expanding slightly if needed for `BL` continuations.
+            let cap_targets = opts.max_direct_targets.max(bl_list.len() * 2);
+            ranked_targets.truncate(cap_targets);
             let target_mods: Vec<usize> = ranked_targets.into_iter().map(|(tm, _, _)| tm).collect();
+
+            // Identify RO-sealed targets reached from `fi` via a single unique-owner constant PC `P`.
+            // Every direct `return_call $f_{tm}` ALWAYS checks `$tidx_local == $g_tidx_{tm}` (and
+            // falls back to `return_call_indirect`) so `clear_slot()` on SMC upgrade OR pool clock
+            // eviction + recompile can NEVER jump into a stale `$f_{tm}` (`[P0-2]`).
+            let mut target_ro_unique_pc: HashMap<usize, u64> = HashMap::new();
+            for &tm in &target_mods {
+                let tgt_orig = plan.order[tm];
+                if !parsed_all[tgt_orig].ro_sealed {
+                    continue;
+                }
+                if let Some(pcs) = per_fn_target_pcs[fi].get(&tm) {
+                    if pcs.len() == 1 {
+                        let pc = *pcs.iter().next().unwrap();
+                        if pc_owner_count.get(&pc).copied().unwrap_or(0) == 1 {
+                            target_ro_unique_pc.insert(tm, pc);
+                        }
+                    }
+                }
+            }
 
             // Parse all operators with relative offsets.
             let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(
@@ -1725,9 +2433,20 @@ pub fn link_super_module(
                 ops.push((op, rel_off));
             }
 
+            // Match `chainOut` block and trailing `regionExit` (needed for `BL` caller loop
+            // and `RET` callee fast-return).
+            let chain_blk = match_chain_out_block(&ops);
+            let reg_exit = chain_blk
+                .as_ref()
+                .and_then(|cb| match_region_exit(&ops, cb.block_end + 1));
+
+            let emit_ret_fast_return =
+                any_bl_native_calls && callee_gets_native_call[ord_j] && pm.fn_has_ret[fi] && chain_blk.is_some();
+            let emit_bl_caller_loop = !bl_list.is_empty() && chain_blk.is_some();
+
             // Detect whether any `tailCallSlot` matches will be rewritten in this function.
             let mut has_rewritable_chain = false;
-            if !target_mods.is_empty() {
+            if !target_mods.is_empty() || emit_bl_caller_loop {
                 let mut k = 0;
                 while k < ops.len() {
                     if let Some(m) = match_tail_call_slot(&ops, k) {
@@ -1748,16 +2467,103 @@ pub fn link_super_module(
 
             let mut locals = fb.locals.clone();
             let fn_param_count = pm.types[pm.func_type_indices[fi] as usize].params.len() as u32;
-            let tidx_local = fn_param_count + fb.total_locals;
-            if has_rewritable_chain {
+            let mut next_local = fn_param_count + fb.total_locals;
+            let tidx_local = if has_rewritable_chain {
+                let l = next_local;
+                next_local += 1;
                 locals.push((1, ValType::I32));
-            }
+                l
+            } else {
+                0
+            };
+            let call_res_local = if emit_bl_caller_loop {
+                let l = next_local;
+                locals.push((1, ValType::I64));
+                l
+            } else {
+                0
+            };
 
             let mut func = Function::new(locals);
             let mut new_hints: Vec<EncBranchHint> = Vec::new();
 
+            let chain_start_idx = chain_blk.as_ref().map(|c| c.block_start);
+            let chain_end_idx = chain_blk.as_ref().map(|c| c.block_end);
+            let chain_tail_idx = chain_blk.as_ref().map(|c| c.tail_idx);
+            let chain_depth_at_tail = chain_blk.as_ref().map_or(0, |c| c.depth_at_tail);
+
+            // For `RegionV1` callers with `BL` loop: wrap unguarded `regionExit` in `if (l_cur != 0)`.
+            let wrap_v1_cur_store = if emit_bl_caller_loop && pm.kind == ModKind::RegionV1 {
+                reg_exit.as_ref().and_then(|r| {
+                    r.cur_store
+                        .as_ref()
+                        .filter(|cs| !cs.is_v2_guarded)
+                        .map(|cs| (cs.start_idx, cs.end_idx))
+                })
+            } else {
+                None
+            };
+
+            if emit_ret_fast_return {
+                ret_fast_return_funcs += 1;
+            }
+
             let mut idx = 0usize;
             while idx < ops.len() {
+                // Before `chainOut`'s `block $leave`:
+                // 1. Callee fast-return (`RET` -> native Wasm `return` via Apple M5 Hardware RAS!)
+                // 2. Caller `loop $chain_loop` header (for `BL` post-call continuation!)
+                if Some(idx) == chain_start_idx {
+                    if emit_ret_fast_return {
+                        // Fast check: l_npc == $g_leaf_ret_pc (single compare when not in native call!)
+                        func.instruction(&Instruction::LocalGet(L_NPC));
+                        func.instruction(&Instruction::GlobalGet(g_leaf_ret_pc));
+                        func.instruction(&Instruction::I64Eq);
+                        func.instruction(&Instruction::If(BlockType::Empty));
+                        func.instruction(&Instruction::LocalGet(L_CODE));
+                        func.instruction(&Instruction::I64Const(CODE_DONE as i64));
+                        func.instruction(&Instruction::I64Eq);
+                        func.instruction(&Instruction::If(BlockType::Empty));
+                        // Preserve exact `cpu.jit.cur` for multi-member regions before returning.
+                        if let Some(ref rx) = reg_exit {
+                            if let Some(ref cs) = rx.cur_store {
+                                func.instruction(&Instruction::LocalGet(L_CUR));
+                                func.instruction(&Instruction::I64Const(0));
+                                func.instruction(&Instruction::I64Ne);
+                                func.instruction(&Instruction::If(BlockType::Empty));
+                                func.instruction(&Instruction::LocalGet(cs.cpu_ptr_local));
+                                func.instruction(&Instruction::LocalGet(1));
+                                func.instruction(&Instruction::LocalGet(L_CUR));
+                                func.instruction(&Instruction::I64Add);
+                                func.instruction(&Instruction::I64Store(cs.cur_memarg));
+                                func.instruction(&Instruction::End);
+                            }
+                        }
+                        func.instruction(&Instruction::LocalGet(3));
+                        func.instruction(&Instruction::I64Const(8));
+                        func.instruction(&Instruction::I64Shl);
+                        func.instruction(&Instruction::I64Const(CODE_LEAF_RET as i64));
+                        func.instruction(&Instruction::I64Or);
+                        func.instruction(&Instruction::Return);
+                        func.instruction(&Instruction::End);
+                        func.instruction(&Instruction::End);
+                    }
+                    if emit_bl_caller_loop {
+                        func.instruction(&Instruction::Loop(BlockType::Empty));
+                    }
+                }
+
+                // Wrap `RegionV1`'s unguarded `regionExit` in `if (l_cur != 0)` so setting
+                // `l_cur = 0` after `call $f_callee` preserves the callee's `cpu.jit.cur` on miss.
+                if let Some((cs_start, _)) = wrap_v1_cur_store {
+                    if idx == cs_start {
+                        func.instruction(&Instruction::LocalGet(L_CUR));
+                        func.instruction(&Instruction::I64Const(0));
+                        func.instruction(&Instruction::I64Ne);
+                        func.instruction(&Instruction::If(BlockType::Empty));
+                    }
+                }
+
                 if has_rewritable_chain {
                     if let Some(m) = match_tail_call_slot(&ops, idx) {
                         let mapped_ti = tmap[m.type_index as usize];
@@ -1765,18 +2571,134 @@ pub fn link_super_module(
                             .get(mapped_ti as usize)
                             .is_some_and(is_kwemu_entry_type)
                         {
-                            // Extract 16-bit table slot index into scratch `$tidx_local`.
+                            // Always extract 16-bit table slot index into scratch `$tidx_local`
+                            // so EVERY direct `call` / `return_call` validates `$tidx_local == $g_tidx`!
                             func.instruction(&Instruction::LocalGet(m.lt_local));
                             func.instruction(&Instruction::I64Const(48));
                             func.instruction(&Instruction::I64ShrU);
                             func.instruction(&Instruction::I32WrapI64);
                             func.instruction(&Instruction::LocalSet(tidx_local));
 
-                            // Guarded direct `return_call $f_{tm}` for each matched target module.
+                            // Direct `BL`/`RET` -> Native Wasm `call` (Apple M5 Hardware RAS!).
+                            // Single-global depth-1 protocol: `$g_leaf_ret_pc == LEAF_RET_NONE`,
+                            // ALWAYS guarded by `$tidx_local == $g_tidx_{callee}` (`[P0-2]`).
+                            if emit_bl_caller_loop && Some(idx) == chain_tail_idx {
+                                let br_depth_to_loop = chain_depth_at_tail + 2;
+                                for bl in bl_list {
+                                    // 1. `l_npc == target_pc`
+                                    func.instruction(&Instruction::LocalGet(L_NPC));
+                                    func.instruction(&Instruction::I64Const(bl.target_pc as i64));
+                                    func.instruction(&Instruction::I64Eq);
+                                    // 2. Live slot witness guard: `$tidx_local == $g_tidx_{callee}`
+                                    func.instruction(&Instruction::LocalGet(tidx_local));
+                                    func.instruction(&Instruction::GlobalGet(
+                                        bl.callee_ord as u32,
+                                    ));
+                                    func.instruction(&Instruction::I32Eq);
+                                    func.instruction(&Instruction::I32And);
+                                    // 3. Depth-1 guard: `$g_leaf_ret_pc == LEAF_RET_NONE` (0 depth counter!)
+                                    func.instruction(&Instruction::GlobalGet(g_leaf_ret_pc));
+                                    func.instruction(&Instruction::I64Const(LEAF_RET_NONE));
+                                    func.instruction(&Instruction::I64Eq);
+                                    func.instruction(&Instruction::I32And);
+                                    // 4. Optional `x30 == ret_pc` verification when multiple paths or
+                                    //    dynamic exits can reach `target_pc` (`[P2-2]`).
+                                    if bl.need_x30_check {
+                                        let xp = reg_exit.as_ref().unwrap().x_ptr_local;
+                                        func.instruction(&Instruction::LocalGet(xp));
+                                        func.instruction(&Instruction::I64Load(MemArg {
+                                            offset: 240,
+                                            align: 3,
+                                            target: EncMemArgTarget::Memory(0),
+                                            ordering: None,
+                                        }));
+                                        func.instruction(&Instruction::I64Const(bl.ret_pc as i64));
+                                        func.instruction(&Instruction::I64Eq);
+                                        func.instruction(&Instruction::I32And);
+                                    }
+
+                                    let bl_if_off = func.byte_len() as u32;
+                                    if bl_list.len() == 1
+                                        && target_mods.len() <= 2
+                                        && any_input_branch_hints
+                                    {
+                                        new_hints.push(EncBranchHint {
+                                            branch_func_offset: bl_if_off,
+                                            branch_hint_value: 1,
+                                        });
+                                    }
+                                    func.instruction(&Instruction::If(BlockType::Empty));
+
+                                    // Arm `$g_leaf_ret_pc = bl.ret_pc`
+                                    func.instruction(&Instruction::I64Const(bl.ret_pc as i64));
+                                    func.instruction(&Instruction::GlobalSet(g_leaf_ret_pc));
+
+                                    // Native Wasm `call $f_leaf` -> Apple M5 `BL` (RAS push!)
+                                    func.instruction(&Instruction::LocalGet(0));
+                                    func.instruction(&Instruction::LocalGet(1));
+                                    func.instruction(&Instruction::LocalGet(2));
+                                    func.instruction(&Instruction::LocalGet(3));
+                                    func.instruction(&Instruction::Call(
+                                        entry_func_global[bl.callee_ord],
+                                    ));
+                                    func.instruction(&Instruction::LocalSet(call_res_local));
+
+                                    // Disarm `$g_leaf_ret_pc = LEAF_RET_NONE` unconditionally!
+                                    func.instruction(&Instruction::I64Const(LEAF_RET_NONE));
+                                    func.instruction(&Instruction::GlobalSet(g_leaf_ret_pc));
+
+                                    // Abnormal exit check (`code != CODE_LEAF_RET`): unwind cleanly!
+                                    func.instruction(&Instruction::LocalGet(call_res_local));
+                                    func.instruction(&Instruction::I64Const(0xff));
+                                    func.instruction(&Instruction::I64And);
+                                    func.instruction(&Instruction::I64Const(CODE_LEAF_RET as i64));
+                                    func.instruction(&Instruction::I64Ne);
+                                    let abn_if_off = func.byte_len() as u32;
+                                    if any_input_branch_hints {
+                                        new_hints.push(EncBranchHint {
+                                            branch_func_offset: abn_if_off,
+                                            branch_hint_value: 0,
+                                        });
+                                    }
+                                    func.instruction(&Instruction::If(BlockType::Empty));
+                                    func.instruction(&Instruction::LocalGet(call_res_local));
+                                    func.instruction(&Instruction::Return);
+                                    func.instruction(&Instruction::End);
+
+                                    // Matched `RET` via Apple M5 Hardware RAS!
+                                    // Unpack remaining `l_jl`, set `l_npc = ret_pc`, `l_code = CODE_DONE`,
+                                    // clear `l_cur = 0` on region callers, and branch to `$chain_loop`!
+                                    func.instruction(&Instruction::LocalGet(call_res_local));
+                                    func.instruction(&Instruction::I64Const(8));
+                                    func.instruction(&Instruction::I64ShrU);
+                                    func.instruction(&Instruction::LocalSet(3));
+                                    func.instruction(&Instruction::I64Const(bl.ret_pc as i64));
+                                    func.instruction(&Instruction::LocalSet(L_NPC));
+                                    func.instruction(&Instruction::I64Const(CODE_DONE as i64));
+                                    func.instruction(&Instruction::LocalSet(L_CODE));
+                                    if pm.kind == ModKind::RegionV2 || pm.kind == ModKind::RegionV1
+                                    {
+                                        func.instruction(&Instruction::I64Const(0));
+                                        func.instruction(&Instruction::LocalSet(L_CUR));
+                                    }
+                                    func.instruction(&Instruction::Br(br_depth_to_loop));
+                                    func.instruction(&Instruction::End);
+
+                                    bl_native_call_sites += 1;
+                                }
+                            }
+
+                            // Guarded direct `return_call $f_{tm}` for each matched target module:
+                            // ALWAYS verifies `$tidx_local == $g_tidx_{tm}` so `clear_slot()` on
+                            // SMC upgrade OR pool clock eviction + recompile falls back cleanly!
                             for &tm in &target_mods {
                                 func.instruction(&Instruction::LocalGet(tidx_local));
                                 func.instruction(&Instruction::GlobalGet(tm as u32));
                                 func.instruction(&Instruction::I32Eq);
+                                if target_ro_unique_pc.contains_key(&tm) {
+                                    ro_pc_direct_calls += 1;
+                                }
+                                direct_call_guards += 1;
                                 let if_off = func.byte_len() as u32;
                                 // For single-target sites, hint LIKELY (1) — NEVER 0 so
                                 // Cranelift `Inlining::Yes` remains eligible!
@@ -1793,11 +2715,10 @@ pub fn link_super_module(
                                 func.instruction(&Instruction::LocalGet(3));
                                 func.instruction(&Instruction::ReturnCall(entry_func_global[tm]));
                                 func.instruction(&Instruction::End);
-                                direct_call_guards += 1;
                             }
 
-                            // Fallback: original `return_call_indirect` (handles unloaded,
-                            // evicted, SMC-replaced, or dynamic indirect targets safely!).
+                            // Always emit `return_call_indirect` fallback (handles unloaded,
+                            // clock-evicted/recompiled, SMC-upgraded, or dynamic targets safely!).
                             func.instruction(&Instruction::LocalGet(0));
                             func.instruction(&Instruction::LocalGet(1));
                             func.instruction(&Instruction::LocalGet(2));
@@ -1832,7 +2753,20 @@ pub fn link_super_module(
                     .instruction(op.clone())
                     .map_err(|e| wasmtime::format_err!("reencode instruction error: {e}"))?;
                 func.instruction(&enc_inst);
+
+                // Close `loop $chain_loop` right after `block $leave`'s closing `end`.
+                if emit_bl_caller_loop && Some(idx) == chain_end_idx {
+                    func.instruction(&Instruction::End);
+                }
+
                 idx += 1;
+
+                // Close `if (l_cur != 0)` right after `RegionV1`'s unguarded `regionExit`.
+                if let Some((_, cs_end)) = wrap_v1_cur_store {
+                    if idx == cs_end {
+                        func.instruction(&Instruction::End);
+                    }
+                }
             }
 
             if !new_hints.is_empty() {
@@ -1873,6 +2807,11 @@ pub fn link_super_module(
         resolved_edges: plan.resolved_edges,
         rewritten_chain_sites,
         direct_call_guards,
+        ro_sealed_modules,
+        ro_uncond_return_calls,
+        ro_pc_direct_calls,
+        bl_native_call_sites,
+        ret_fast_return_funcs,
         naive_mean_span_bytes: plan.naive_metrics.mean_span_bytes,
         pgo_mean_span_bytes: plan.pgo_metrics.mean_span_bytes,
         naive_within_64k_pct: plan.naive_metrics.within_64k_pct,
@@ -1943,8 +2882,7 @@ mod tests {
     use super::*;
     use crate::engine::{CompilerKind, EngineTuning, InliningArg, OptLevelArg, RegallocArg, build_engine};
     use crate::jit_host::count_branch_hints;
-    use wasm_encoder::{MemArg, MemArgTarget as EncMemArgTarget, RefType};
-    use wasmparser::MemArgTarget as ParseMemArgTarget;
+    use wasm_encoder::{CustomSection, RefType};
     use wasmtime::{MemoryType as WtMemType, TableType as WtTableType};
 
     /// Build a synthetic kwemu-style relocatable micro-module with:
@@ -2356,6 +3294,1078 @@ mod tests {
             "expected PGO mean span ({}) < naive mean span ({})",
             out.stats.pgo_mean_span_bytes,
             out.stats.naive_mean_span_bytes
+        );
+    }
+
+    fn attach_ro_sealed_section(wasm: &[u8]) -> Vec<u8> {
+        let mut out = wasm.to_vec();
+        let sec = CustomSection {
+            name: std::borrow::Cow::Borrowed(RO_SEALED_CUSTOM_SECTION),
+            data: std::borrow::Cow::Borrowed(&[1u8]),
+        };
+        wasm_encoder::Section::append_to(&sec, &mut out);
+        out
+    }
+
+    #[test]
+    fn test_ro_sealed_guarded_return_call_and_clear_slot_fallback() {
+        // Two RO-sealed modules (m_ro_caller -> m_ro_callee, with `"kwemu.ro"`) AND two
+        // writable/SMC modules (m_smc_caller -> m_smc_callee, no `"kwemu.ro"`) linked together.
+        // Every direct `return_call` MUST retain `$tidx_local == $g_tidx` + `return_call_indirect`
+        // fallback so `clear_slot()` on SMC upgrade OR clock eviction never runs stale `$f_{tm}`.
+        let m_ro_caller = attach_ro_sealed_section(&build_synthetic_module(
+            Some(0x10000),
+            &[0x11000],
+            0x0001,
+            false,
+            true,
+            true,
+        ));
+        let m_ro_callee = attach_ro_sealed_section(&build_synthetic_module(
+            Some(0x11000),
+            &[],
+            0x7777,
+            false,
+            true,
+            true,
+        ));
+        let m_smc_caller =
+            build_synthetic_module(Some(0x20000), &[0x21000], 0x0002, false, true, true);
+        let m_smc_callee = build_synthetic_module(Some(0x21000), &[], 0x3333, false, true, true);
+
+        // Also include a RegionV1-like module with 2 stop PCs and NO `"kwemu.ro"` section
+        // to prove `ro_sealed` is strictly driven by `"kwemu.ro"` (never heuristic!).
+        let m_region_no_ro = {
+            let mut types = TypeSection::new();
+            types.ty().function(
+                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                [ValType::I64],
+            );
+            let mut imports = ImportSection::new();
+            imports.import(
+                "env",
+                "memory",
+                EntityType::Memory(MemoryType {
+                    minimum: 1,
+                    maximum: None,
+                    memory64: false,
+                    shared: false,
+                    page_size_log2: None,
+                }),
+            );
+            imports.import(
+                "env",
+                "table",
+                EntityType::Table(TableType {
+                    element_type: RefType::FUNCREF,
+                    minimum: 0,
+                    maximum: None,
+                    table64: false,
+                    shared: false,
+                }),
+            );
+            let mut funcs = FunctionSection::new();
+            funcs.function(0);
+            let mut exports = ExportSection::new();
+            exports.export("f", ExportKind::Func, 0);
+            let mut body = Function::new([(7, ValType::I64)]);
+            for pc in [0x50000u64, 0x50010u64] {
+                body.instruction(&Instruction::I64Const(pc as i64));
+                body.instruction(&Instruction::LocalSet(L_NPC));
+                body.instruction(&Instruction::I64Const(CODE_DONE_STOP as i64));
+                body.instruction(&Instruction::LocalSet(L_CODE));
+            }
+            body.instruction(&Instruction::I64Const(0));
+            body.instruction(&Instruction::End);
+            let mut code = CodeSection::new();
+            code.function(&body);
+            let mut m = EncModule::new();
+            m.section(&types);
+            m.section(&imports);
+            m.section(&funcs);
+            m.section(&exports);
+            m.section(&code);
+            m.finish()
+        };
+
+        let h_ro_caller = hex::encode(Sha256::digest(&m_ro_caller));
+        let h_ro_callee = hex::encode(Sha256::digest(&m_ro_callee));
+        let h_smc_caller = hex::encode(Sha256::digest(&m_smc_caller));
+        let h_smc_callee = hex::encode(Sha256::digest(&m_smc_callee));
+
+        let inputs = vec![
+            InputModule::from_bytes(m_ro_caller, 0),
+            InputModule::from_bytes(m_ro_callee, 1),
+            InputModule::from_bytes(m_smc_caller, 2),
+            InputModule::from_bytes(m_smc_callee, 3),
+            InputModule::from_bytes(m_region_no_ro, 4),
+        ];
+
+        let out = link_super_module(&inputs, &SuperLinkOptions::default()).unwrap();
+        assert_eq!(
+            out.stats.ro_sealed_modules, 2,
+            "only modules with explicit \"kwemu.ro\" custom section may be marked ro_sealed"
+        );
+        assert_eq!(
+            out.stats.ro_uncond_return_calls, 0,
+            "no unguarded direct return_call may bypass $g_tidx witness"
+        );
+        assert_eq!(out.stats.ro_pc_direct_calls, 1);
+        assert_eq!(out.stats.direct_call_guards, 2);
+        assert_eq!(out.stats.rewritten_chain_sites, 2);
+
+        // Validate branch hints strictly.
+        let bh = count_branch_hints(&out.super_wasm).expect("branch hints must validate");
+        assert_eq!(bh, out.stats.branch_hints_out as u64);
+
+        // Inspect per-function Wasm instructions:
+        // BOTH RO caller and SMC caller MUST have 1 ReturnCall, 1 GlobalGet, 1 ReturnCallIndirect!
+        let ro_caller_ord = out
+            .ordered_hashes
+            .iter()
+            .position(|h| h == &h_ro_caller)
+            .unwrap();
+        let smc_caller_ord = out
+            .ordered_hashes
+            .iter()
+            .position(|h| h == &h_smc_caller)
+            .unwrap();
+        let mut func_idx = 0usize;
+        for payload in Parser::new(0).parse_all(&out.super_wasm) {
+            if let Payload::CodeSectionEntry(body) = payload.unwrap() {
+                let mut n_rc = 0;
+                let mut n_rci = 0;
+                let mut n_gg = 0;
+                for op in body.get_operators_reader().unwrap() {
+                    match op.unwrap() {
+                        Operator::ReturnCall { .. } => n_rc += 1,
+                        Operator::ReturnCallIndirect { .. } => n_rci += 1,
+                        Operator::GlobalGet { .. } => n_gg += 1,
+                        _ => {}
+                    }
+                }
+                if func_idx == ro_caller_ord {
+                    assert_eq!(n_rc, 1, "RO->RO must emit guarded direct return_call");
+                    assert_eq!(n_gg, 1, "RO->RO must keep $g_tidx witness check");
+                    assert_eq!(n_rci, 1, "RO->RO must keep return_call_indirect fallback");
+                } else if func_idx == smc_caller_ord {
+                    assert_eq!(n_rc, 1, "SMC->SMC must emit guarded direct return_call");
+                    assert_eq!(n_gg, 1, "SMC->SMC must keep $g_tidx SMC witness load");
+                    assert_eq!(n_rci, 1, "SMC->SMC must keep return_call_indirect fallback");
+                }
+                func_idx += 1;
+            }
+        }
+
+        // Live Wasmtime runtime verification!
+        let engine = test_cranelift_engine(true);
+        let module = Module::new(&engine, &out.super_wasm).unwrap();
+        let mut store = Store::new(&engine, ());
+        let memory = Memory::new(&mut store, WtMemType::new(1, None).unwrap()).unwrap();
+        let table = Table::new(
+            &mut store,
+            WtTableType::new(wasmtime::RefType::FUNCREF, 16, None).unwrap(),
+            wasmtime::Ref::Func(None),
+        )
+        .unwrap();
+        let manifest = SuperAotManifest {
+            version: SUPER_MANIFEST_VERSION,
+            caps: 0,
+            is_mem32: true,
+            has_guest_va: false,
+            has_table: true,
+            engine_fingerprint: "test".into(),
+            hashes: out.ordered_hashes.clone(),
+            stats: out.stats.clone(),
+        };
+        let mut rt = SuperModuleRuntime::instantiate(
+            &mut store,
+            &module,
+            &manifest,
+            memory,
+            None,
+            Some(table),
+        )
+        .unwrap();
+
+        let (_, f_ro_caller, g_ro_caller) = rt.entries[&h_ro_caller].clone();
+        let (_, f_ro_callee, g_ro_callee) = rt.entries[&h_ro_callee].clone();
+        let (_, f_smc_caller, g_smc_caller) = rt.entries[&h_smc_caller].clone();
+        let (_, f_smc_callee, g_smc_callee) = rt.entries[&h_smc_callee].clone();
+
+        // Bind RO caller (slot 1) and RO callee (slot 2).
+        table
+            .set(&mut store, 1, wasmtime::Ref::Func(Some(f_ro_caller)))
+            .unwrap();
+        rt.bind_slot(&mut store, 1, g_ro_caller);
+        table
+            .set(&mut store, 2, wasmtime::Ref::Func(Some(f_ro_callee)))
+            .unwrap();
+        rt.bind_slot(&mut store, 2, g_ro_callee);
+        // Bind SMC caller (slot 3) and SMC callee (slot 4).
+        table
+            .set(&mut store, 3, wasmtime::Ref::Func(Some(f_smc_caller)))
+            .unwrap();
+        rt.bind_slot(&mut store, 3, g_smc_caller);
+        table
+            .set(&mut store, 4, wasmtime::Ref::Func(Some(f_smc_callee)))
+            .unwrap();
+        rt.bind_slot(&mut store, 4, g_smc_callee);
+
+        // 1. RO caller hits guarded direct return_call -> returns 0x7777!
+        let f_ro = f_ro_caller
+            .typed::<(i64, i64, i64, i64), i64>(&store)
+            .unwrap();
+        assert_eq!(f_ro.call(&mut store, (2i64 << 48, 0, 0, 1)).unwrap(), 0x7777);
+
+        // 2. Evicting/upgrading RO callee via `clear_slot(2)` MUST fall back to
+        //    `return_call_indirect` and invoke the replacement function (0x8888),
+        //    NEVER executing stale `$f_ro_callee` (`[P0-2]`)!
+        let replaced_ro = Func::wrap(
+            &mut store,
+            |_: i64, _: i64, _: i64, _: i64| -> i64 { 0x8888 },
+        );
+        rt.clear_slot(&mut store, 2);
+        table
+            .set(&mut store, 2, wasmtime::Ref::Func(Some(replaced_ro)))
+            .unwrap();
+        assert_eq!(
+            f_ro.call(&mut store, (2i64 << 48, 0, 0, 1)).unwrap(),
+            0x8888,
+            "RO-sealed target slot must fall back cleanly to return_call_indirect after clear_slot"
+        );
+
+        // 3. SMC caller hits guarded direct call -> returns 0x3333!
+        let f_smc = f_smc_caller
+            .typed::<(i64, i64, i64, i64), i64>(&store)
+            .unwrap();
+        assert_eq!(
+            f_smc.call(&mut store, (4i64 << 48, 0, 0, 1)).unwrap(),
+            0x3333
+        );
+
+        // 4. SMC invalidation via `clear_slot(4)` + installing patched code -> falls back to 0x4444!
+        let patched_smc = Func::wrap(
+            &mut store,
+            |_: i64, _: i64, _: i64, _: i64| -> i64 { 0x4444 },
+        );
+        rt.clear_slot(&mut store, 4);
+        table
+            .set(&mut store, 4, wasmtime::Ref::Func(Some(patched_smc)))
+            .unwrap();
+        assert_eq!(
+            f_smc.call(&mut store, (4i64 << 48, 0, 0, 1)).unwrap(),
+            0x4444,
+            "writable/SMC module must fall back cleanly after clear_slot"
+        );
+    }
+
+    /// Build a kwemu-accurate module with `block $leave` `chainOut` + `x[32]=l_npc` epilogue
+    /// for testing `BL`/`RET` native Wasm `call` / `return` pairing.
+    ///
+    /// Layout in linear memory 0 (`x = 0`, `cpu = 0x1000`):
+    /// - `[0]` = `regs.x[0]` (accumulator)
+    /// - `[240]` = `regs.x[30]` (link register)
+    /// - `[256]` = `regs.pc` (`x[32]`)
+    /// - `[cpu + 0]` = mini 2-entry `xfer` table:
+    ///   - entry 0: `[cpu + 0] = pc0`, `[cpu + 8] = info0` (`(tidx << 48) | (ninsn << 24)`)
+    ///   - entry 1: `[cpu + 16] = pc1`, `[cpu + 24] = info1`
+    fn build_bl_ret_module(
+        kind: &str,
+        own_pc: u64,
+        target_pc: u64,
+        ret_pc: u64,
+        ro_sealed: bool,
+    ) -> Vec<u8> {
+        let mut types = TypeSection::new();
+        types.ty().function(
+            [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+            [ValType::I64],
+        );
+        let mut imports = ImportSection::new();
+        imports.import(
+            "env",
+            "memory",
+            EntityType::Memory(MemoryType {
+                minimum: 1,
+                maximum: None,
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            }),
+        );
+        imports.import(
+            "env",
+            "table",
+            EntityType::Table(TableType {
+                element_type: RefType::FUNCREF,
+                minimum: 0,
+                maximum: None,
+                table64: false,
+                shared: false,
+            }),
+        );
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        let mut exports = ExportSection::new();
+        exports.export("f", ExportKind::Func, 0);
+
+        // Locals:
+        //   0..3 = params (x, cpu, irqp, l_jl)
+        //   4 = l_npc, 5 = l_code, 6 = l_va (ninsn), 7..9 = core, 10 = lt, 11 = x30_local
+        //   12 = l_x32 (i32), 13 = l_cpu32 (i32)
+        let mut body = Function::new([(8, ValType::I64), (2, ValType::I32)]);
+        let mut hints = Vec::new();
+        let ma = |off: u64| MemArg {
+            offset: off,
+            align: 3,
+            target: EncMemArgTarget::Memory(0),
+            ordering: None,
+        };
+
+        // Init l_x32 (12) and l_cpu32 (13).
+        body.instruction(&Instruction::LocalGet(0));
+        body.instruction(&Instruction::I32WrapI64);
+        body.instruction(&Instruction::LocalSet(12));
+        body.instruction(&Instruction::LocalGet(1));
+        body.instruction(&Instruction::I32WrapI64);
+        body.instruction(&Instruction::LocalSet(13));
+
+        // Own PC marker via `code_done_stop = 66` (cold path when `cpu == 0`).
+        body.instruction(&Instruction::LocalGet(1));
+        body.instruction(&Instruction::I64Eqz);
+        hints.push(EncBranchHint {
+            branch_func_offset: body.byte_len() as u32,
+            branch_hint_value: 0,
+        });
+        body.instruction(&Instruction::If(BlockType::Empty));
+        body.instruction(&Instruction::I64Const(own_pc as i64));
+        body.instruction(&Instruction::LocalSet(L_NPC));
+        body.instruction(&Instruction::I64Const(CODE_DONE_STOP as i64));
+        body.instruction(&Instruction::LocalSet(L_CODE));
+        body.instruction(&Instruction::I64Const(0));
+        body.instruction(&Instruction::Return);
+        body.instruction(&Instruction::End);
+
+        match kind {
+            "caller" => {
+                // Simulate `BL target_pc` (sets x30_local = ret_pc, stores to [x+240],
+                // sets l_npc = target_pc, l_code = CODE_DONE).
+                body.instruction(&Instruction::I64Const(ret_pc as i64));
+                body.instruction(&Instruction::LocalSet(11));
+                body.instruction(&Instruction::I64Const(target_pc as i64));
+                body.instruction(&Instruction::LocalSet(L_NPC));
+                body.instruction(&Instruction::I64Const(CODE_DONE as i64));
+                body.instruction(&Instruction::LocalSet(L_CODE));
+                // Epilogue: store x30 to [l_x32 + 240].
+                body.instruction(&Instruction::LocalGet(12));
+                body.instruction(&Instruction::LocalGet(11));
+                body.instruction(&Instruction::I64Store(ma(240)));
+            }
+            "leaf" => {
+                // Prologue: load x30 from [l_x32 + 240] into local 11.
+                body.instruction(&Instruction::LocalGet(12));
+                body.instruction(&Instruction::I64Load(ma(240)));
+                body.instruction(&Instruction::LocalSet(11));
+                // If l_jl < 10 -> simulate EV_BUDGET (`CODE_DONE_STOP = 66`)!
+                body.instruction(&Instruction::LocalGet(3));
+                body.instruction(&Instruction::I64Const(10));
+                body.instruction(&Instruction::I64LtU);
+                hints.push(EncBranchHint {
+                    branch_func_offset: body.byte_len() as u32,
+                    branch_hint_value: 0,
+                });
+                body.instruction(&Instruction::If(BlockType::Empty));
+                body.instruction(&Instruction::I64Const(own_pc as i64));
+                body.instruction(&Instruction::LocalSet(L_NPC));
+                body.instruction(&Instruction::I64Const(CODE_DONE_STOP as i64));
+                body.instruction(&Instruction::LocalSet(L_CODE));
+                body.instruction(&Instruction::Else);
+                // Normal leaf body: regs.x[0] += 100, l_jl -= 3, then `RET` (untag x30 -> l_npc)!
+                body.instruction(&Instruction::LocalGet(12));
+                body.instruction(&Instruction::LocalGet(12));
+                body.instruction(&Instruction::I64Load(ma(0)));
+                body.instruction(&Instruction::I64Const(100));
+                body.instruction(&Instruction::I64Add);
+                body.instruction(&Instruction::I64Store(ma(0)));
+                body.instruction(&Instruction::LocalGet(3));
+                body.instruction(&Instruction::I64Const(3));
+                body.instruction(&Instruction::I64Sub);
+                body.instruction(&Instruction::LocalSet(3));
+                // Exact `branch.zig` untag(x30) + CODE_DONE sequence:
+                body.instruction(&Instruction::LocalGet(11));
+                body.instruction(&Instruction::LocalTee(L_NPC));
+                body.instruction(&Instruction::I64Const(8));
+                body.instruction(&Instruction::I64Shl);
+                body.instruction(&Instruction::I64Const(8));
+                body.instruction(&Instruction::I64ShrS);
+                body.instruction(&Instruction::LocalGet(L_NPC));
+                body.instruction(&Instruction::I64And);
+                body.instruction(&Instruction::LocalSet(L_NPC));
+                body.instruction(&Instruction::I64Const(CODE_DONE as i64));
+                body.instruction(&Instruction::LocalSet(L_CODE));
+                body.instruction(&Instruction::End);
+            }
+            "cont" => {
+                // Continuation at `ret_pc`: regs.x[0] += 7, return `(l_jl << 8) | CODE_DONE`.
+                body.instruction(&Instruction::LocalGet(12));
+                body.instruction(&Instruction::LocalGet(12));
+                body.instruction(&Instruction::I64Load(ma(0)));
+                body.instruction(&Instruction::I64Const(7));
+                body.instruction(&Instruction::I64Add);
+                body.instruction(&Instruction::I64Store(ma(0)));
+                body.instruction(&Instruction::LocalGet(3));
+                body.instruction(&Instruction::I64Const(8));
+                body.instruction(&Instruction::I64Shl);
+                body.instruction(&Instruction::I64Const(CODE_DONE as i64));
+                body.instruction(&Instruction::I64Or);
+                body.instruction(&Instruction::End);
+            }
+            _ => unreachable!(),
+        }
+
+        if kind == "caller" || kind == "leaf" {
+            // Exact `chainOut` `block $leave` matching `jitcore.zig`:
+            body.instruction(&Instruction::Block(BlockType::Empty));
+            body.instruction(&Instruction::LocalGet(L_CODE));
+            body.instruction(&Instruction::I64Const(CODE_DONE as i64));
+            body.instruction(&Instruction::I64Sub);
+            body.instruction(&Instruction::I64Const(2));
+            body.instruction(&Instruction::I64GeU);
+            hints.push(EncBranchHint {
+                branch_func_offset: body.byte_len() as u32,
+                branch_hint_value: 0,
+            });
+            body.instruction(&Instruction::BrIf(0));
+
+            if kind == "leaf" {
+                // If `leaf` ever executes `chainOut` instead of fast native `return`,
+                // poison `regs.x[0] += 90000` so the test immediately catches any failure to
+                // take the native Wasm `return` (RAS) path!
+                body.instruction(&Instruction::LocalGet(12));
+                body.instruction(&Instruction::LocalGet(12));
+                body.instruction(&Instruction::I64Load(ma(0)));
+                body.instruction(&Instruction::I64Const(90000));
+                body.instruction(&Instruction::I64Add);
+                body.instruction(&Instruction::I64Store(ma(0)));
+            }
+
+            // Mini 2-entry `xfer` probe at `[cpu + 0..32]`
+            body.instruction(&Instruction::LocalGet(13));
+            body.instruction(&Instruction::I64Load(ma(0)));
+            body.instruction(&Instruction::LocalGet(L_NPC));
+            body.instruction(&Instruction::I64Eq);
+            body.instruction(&Instruction::If(BlockType::Result(ValType::I64)));
+            body.instruction(&Instruction::LocalGet(13));
+            body.instruction(&Instruction::I64Load(ma(8)));
+            body.instruction(&Instruction::Else);
+            body.instruction(&Instruction::LocalGet(13));
+            body.instruction(&Instruction::I64Load(ma(16)));
+            body.instruction(&Instruction::LocalGet(L_NPC));
+            body.instruction(&Instruction::I64Ne);
+            body.instruction(&Instruction::BrIf(1));
+            body.instruction(&Instruction::LocalGet(13));
+            body.instruction(&Instruction::I64Load(ma(24)));
+            body.instruction(&Instruction::End);
+            body.instruction(&Instruction::LocalSet(10)); // lt
+
+            // Charge target ninsn = (lt >> 24) & 0xff against l_jl
+            body.instruction(&Instruction::LocalGet(10));
+            body.instruction(&Instruction::I64Const(24));
+            body.instruction(&Instruction::I64ShrU);
+            body.instruction(&Instruction::I64Const(0xff));
+            body.instruction(&Instruction::I64And);
+            body.instruction(&Instruction::LocalSet(6));
+            body.instruction(&Instruction::LocalGet(3));
+            body.instruction(&Instruction::LocalGet(6));
+            body.instruction(&Instruction::I64LtU);
+            body.instruction(&Instruction::BrIf(0));
+            body.instruction(&Instruction::LocalGet(3));
+            body.instruction(&Instruction::LocalGet(6));
+            body.instruction(&Instruction::I64Sub);
+            body.instruction(&Instruction::LocalSet(3));
+
+            // Exact `tailCallSlot(10)`:
+            body.instruction(&Instruction::LocalGet(0));
+            body.instruction(&Instruction::LocalGet(1));
+            body.instruction(&Instruction::LocalGet(2));
+            body.instruction(&Instruction::LocalGet(3));
+            body.instruction(&Instruction::LocalGet(10));
+            body.instruction(&Instruction::I64Const(48));
+            body.instruction(&Instruction::I64ShrU);
+            body.instruction(&Instruction::I32WrapI64);
+            body.instruction(&Instruction::ReturnCallIndirect {
+                type_index: 0,
+                table_index: 0,
+            });
+            body.instruction(&Instruction::End); // end block $leave
+
+            // Epilogue fallback: store x[32] = l_npc, return (l_jl << 8) | l_code
+            body.instruction(&Instruction::LocalGet(12));
+            body.instruction(&Instruction::LocalGet(L_NPC));
+            body.instruction(&Instruction::I64Store(ma(256)));
+            body.instruction(&Instruction::LocalGet(3));
+            body.instruction(&Instruction::I64Const(8));
+            body.instruction(&Instruction::I64Shl);
+            body.instruction(&Instruction::LocalGet(L_CODE));
+            body.instruction(&Instruction::I64Or);
+            body.instruction(&Instruction::End);
+        }
+
+        let mut code = CodeSection::new();
+        code.function(&body);
+        let mut bh_sec = BranchHints::new();
+        if !hints.is_empty() {
+            bh_sec.function_hints(0, hints);
+        }
+        let mut m = EncModule::new();
+        m.section(&types);
+        m.section(&imports);
+        m.section(&funcs);
+        m.section(&exports);
+        if !bh_sec.is_empty() {
+            m.section(&bh_sec);
+        }
+        m.section(&code);
+        let bytes = m.finish();
+        if ro_sealed {
+            attach_ro_sealed_section(&bytes)
+        } else {
+            bytes
+        }
+    }
+
+    #[test]
+    fn test_bl_ret_native_wasm_call_and_abnormal_exit_parity() {
+        let m_caller = build_bl_ret_module("caller", 0x1000, 0x2000, 0x1004, false);
+        let m_leaf = build_bl_ret_module("leaf", 0x2000, 0, 0, false);
+        let m_cont = build_bl_ret_module("cont", 0x1004, 0, 0, false);
+
+        let h_caller = hex::encode(Sha256::digest(&m_caller));
+        let h_leaf = hex::encode(Sha256::digest(&m_leaf));
+        let h_cont = hex::encode(Sha256::digest(&m_cont));
+
+        let inputs = vec![
+            InputModule::from_bytes(m_caller, 0),
+            InputModule::from_bytes(m_leaf, 1),
+            InputModule::from_bytes(m_cont, 2),
+        ];
+
+        let out = link_super_module(&inputs, &SuperLinkOptions::default()).unwrap();
+        assert_eq!(out.stats.bl_native_call_sites, 1);
+        assert_eq!(out.stats.ret_fast_return_funcs, 1);
+
+        // Verify strict branch hint validation AND that a real native Wasm `Call` was emitted!
+        let bh = count_branch_hints(&out.super_wasm).expect("branch hints must validate");
+        assert_eq!(bh, out.stats.branch_hints_out as u64);
+        let mut saw_native_call = false;
+        for payload in Parser::new(0).parse_all(&out.super_wasm) {
+            if let Payload::CodeSectionEntry(body) = payload.unwrap() {
+                for op in body.get_operators_reader().unwrap() {
+                    if matches!(op.unwrap(), Operator::Call { .. }) {
+                        saw_native_call = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_native_call,
+            "BL/RET pairing must emit native Wasm `call` (hardware RAS)"
+        );
+
+        // Instantiate and run live in Wasmtime!
+        let engine = test_cranelift_engine(true);
+        let module = Module::new(&engine, &out.super_wasm).unwrap();
+        let mut store = Store::new(&engine, ());
+        let memory = Memory::new(&mut store, WtMemType::new(1, None).unwrap()).unwrap();
+        let table = Table::new(
+            &mut store,
+            WtTableType::new(wasmtime::RefType::FUNCREF, 16, None).unwrap(),
+            wasmtime::Ref::Func(None),
+        )
+        .unwrap();
+        let manifest = SuperAotManifest {
+            version: SUPER_MANIFEST_VERSION,
+            caps: 0,
+            is_mem32: true,
+            has_guest_va: false,
+            has_table: true,
+            engine_fingerprint: "test".into(),
+            hashes: out.ordered_hashes.clone(),
+            stats: out.stats.clone(),
+        };
+        let mut rt = SuperModuleRuntime::instantiate(
+            &mut store,
+            &module,
+            &manifest,
+            memory,
+            None,
+            Some(table),
+        )
+        .unwrap();
+
+        let (_, f_caller, g_caller) = rt.entries[&h_caller].clone();
+        let (_, f_leaf, g_leaf) = rt.entries[&h_leaf].clone();
+        let (_, f_cont, g_cont) = rt.entries[&h_cont].clone();
+
+        table
+            .set(&mut store, 1, wasmtime::Ref::Func(Some(f_caller)))
+            .unwrap();
+        rt.bind_slot(&mut store, 1, g_caller);
+        table
+            .set(&mut store, 2, wasmtime::Ref::Func(Some(f_leaf)))
+            .unwrap();
+        rt.bind_slot(&mut store, 2, g_leaf);
+        table
+            .set(&mut store, 3, wasmtime::Ref::Func(Some(f_cont)))
+            .unwrap();
+        rt.bind_slot(&mut store, 3, g_cont);
+
+        // Populate mini `xfer` table at `cpu = 0x1000`:
+        //   entry 0: pc = 0x2000 (leaf), slot = 2, ninsn = 5
+        //   entry 1: pc = 0x1004 (cont), slot = 3, ninsn = 2
+        let cpu_addr: usize = 0x1000;
+        {
+            let mem = memory.data_mut(&mut store);
+            let info_leaf: u64 = (2u64 << 48) | (5u64 << 24);
+            let info_cont: u64 = (3u64 << 48) | (2u64 << 24);
+            mem[cpu_addr..cpu_addr + 8].copy_from_slice(&0x2000u64.to_le_bytes());
+            mem[cpu_addr + 8..cpu_addr + 16].copy_from_slice(&info_leaf.to_le_bytes());
+            mem[cpu_addr + 16..cpu_addr + 24].copy_from_slice(&0x1004u64.to_le_bytes());
+            mem[cpu_addr + 24..cpu_addr + 32].copy_from_slice(&info_cont.to_le_bytes());
+        }
+
+        let caller_typed = f_caller
+            .typed::<(i64, i64, i64, i64), i64>(&store)
+            .unwrap();
+
+        // 1. Normal BL -> leaf RET (native RAS!) -> continuation:
+        //    jl: 100 - 5 (leaf entry) - 3 (leaf body) - 2 (cont entry) = 90
+        //    regs.x[0]: 0 + 100 (leaf) + 7 (cont) = 107 (NO +90000 poison from leaf's chainOut!)
+        //    regs.x[30]: 0x1004 (exact architectural x30!)
+        let res1 = caller_typed
+            .call(&mut store, (0, cpu_addr as i64, 0x2000, 100))
+            .unwrap();
+        assert_eq!(res1, (90i64 << 8) | (CODE_DONE as i64));
+        {
+            let mem = memory.data(&store);
+            let x0 = u64::from_le_bytes(mem[0..8].try_into().unwrap());
+            let x30 = u64::from_le_bytes(mem[240..248].try_into().unwrap());
+            assert_eq!(
+                x0, 107,
+                "leaf must return via native Wasm return (skipping leaf chainOut poison)"
+            );
+            assert_eq!(x30, 0x1004, "exact x30 link address must be preserved");
+        }
+
+        // 2. Callee abnormal exit (`EV_BUDGET` -> `CODE_DONE_STOP = 66`):
+        //    jl = 12 -> caller charges 5 -> leaf enters with jl = 7 < 10 -> returns `(7 << 8) | 66`
+        //    with `x[32] = 0x2000`, and cleanly restores `$g_leaf_ret_pc` & `$g_call_depth`!
+        memory.data_mut(&mut store)[0..8].copy_from_slice(&0u64.to_le_bytes());
+        let res_budget = caller_typed
+            .call(&mut store, (0, cpu_addr as i64, 0x2000, 12))
+            .unwrap();
+        assert_eq!(res_budget, (7i64 << 8) | (CODE_DONE_STOP as i64));
+        {
+            let mem = memory.data(&store);
+            let pc = u64::from_le_bytes(mem[256..264].try_into().unwrap());
+            assert_eq!(pc, 0x2000, "EV_BUDGET exit must preserve exact callee PC");
+        }
+
+        // 3. Re-run normal call after abnormal unwind to verify `$g_leaf_ret_pc` & `$g_call_depth`
+        //    were cleanly restored (zero state leak!).
+        memory.data_mut(&mut store)[0..8].copy_from_slice(&0u64.to_le_bytes());
+        let res2 = caller_typed
+            .call(&mut store, (0, cpu_addr as i64, 0x2000, 100))
+            .unwrap();
+        assert_eq!(res2, (90i64 << 8) | (CODE_DONE as i64));
+        let x0_after = u64::from_le_bytes(memory.data(&store)[0..8].try_into().unwrap());
+        assert_eq!(x0_after, 107);
+
+        // 4. SMC invalidation (`clear_slot(2)` on writable leaf callee):
+        //    Must bypass native `call $f_leaf` and fall back to `return_call_indirect`!
+        let smc_leaf = Func::wrap(
+            &mut store,
+            |_: i64, _: i64, _: i64, _: i64| -> i64 { 0x5555 },
+        );
+        rt.clear_slot(&mut store, 2);
+        table
+            .set(&mut store, 2, wasmtime::Ref::Func(Some(smc_leaf)))
+            .unwrap();
+        let res_smc = caller_typed
+            .call(&mut store, (0, cpu_addr as i64, 0x2000, 100))
+            .unwrap();
+        assert_eq!(
+            res_smc, 0x5555,
+            "SMC invalidation on writable leaf callee must bypass native call and use env.table"
+        );
+    }
+
+    #[test]
+    fn test_ro_sealed_two_target_guarded_dispatch_and_eviction_fallback() {
+        // An RO-sealed caller exiting to TWO unique-owner RO-sealed callees MUST keep
+        // `$g_tidx` witness guards AND `return_call_indirect` fallback so clock eviction
+        // or `mprotect` SMC upgrade (`clear_slot`) never jumps into stale `$f0`/`$f1`.
+        let m_caller = attach_ro_sealed_section(&build_synthetic_module(
+            Some(0x30000),
+            &[0x31000, 0x32000],
+            0x0001,
+            false,
+            true,
+            true,
+        ));
+        let m_t0 = attach_ro_sealed_section(&build_synthetic_module(
+            Some(0x31000),
+            &[],
+            0xaaaa,
+            false,
+            true,
+            true,
+        ));
+        let m_t1 = attach_ro_sealed_section(&build_synthetic_module(
+            Some(0x32000),
+            &[],
+            0xbbbb,
+            false,
+            true,
+            true,
+        ));
+
+        let h_caller = hex::encode(Sha256::digest(&m_caller));
+        let h_t0 = hex::encode(Sha256::digest(&m_t0));
+        let h_t1 = hex::encode(Sha256::digest(&m_t1));
+        let inputs = vec![
+            InputModule::from_bytes(m_caller, 0),
+            InputModule::from_bytes(m_t0, 1),
+            InputModule::from_bytes(m_t1, 2),
+        ];
+
+        let out = link_super_module(&inputs, &SuperLinkOptions::default()).unwrap();
+        assert_eq!(out.stats.ro_sealed_modules, 3);
+        assert_eq!(out.stats.ro_uncond_return_calls, 0);
+        assert_eq!(out.stats.ro_pc_direct_calls, 2);
+        assert_eq!(out.stats.direct_call_guards, 2);
+        assert_eq!(
+            count_branch_hints(&out.super_wasm).expect("valid branch hints"),
+            out.stats.branch_hints_out as u64
+        );
+
+        let caller_ord = out
+            .ordered_hashes
+            .iter()
+            .position(|h| h == &h_caller)
+            .unwrap();
+        let mut fi = 0usize;
+        for payload in Parser::new(0).parse_all(&out.super_wasm) {
+            if let Payload::CodeSectionEntry(body) = payload.unwrap() {
+                if fi == caller_ord {
+                    let mut n_rc = 0;
+                    let mut n_rci = 0;
+                    let mut n_gg = 0;
+                    for op in body.get_operators_reader().unwrap() {
+                        match op.unwrap() {
+                            Operator::ReturnCall { .. } => n_rc += 1,
+                            Operator::ReturnCallIndirect { .. } => n_rci += 1,
+                            Operator::GlobalGet { .. } => n_gg += 1,
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(n_rc, 2, "two-target RO caller must emit 2 guarded return_calls");
+                    assert_eq!(n_gg, 2, "two-target RO caller must guard both targets via $g_tidx");
+                    assert_eq!(
+                        n_rci, 1,
+                        "two-target RO caller must keep return_call_indirect fallback"
+                    );
+                }
+                fi += 1;
+            }
+        }
+
+        // Live runtime check: clearing either RO slot falls back to `return_call_indirect`!
+        let engine = test_cranelift_engine(true);
+        let module = Module::new(&engine, &out.super_wasm).unwrap();
+        let mut store = Store::new(&engine, ());
+        let memory = Memory::new(&mut store, WtMemType::new(1, None).unwrap()).unwrap();
+        let table = Table::new(
+            &mut store,
+            WtTableType::new(wasmtime::RefType::FUNCREF, 16, None).unwrap(),
+            wasmtime::Ref::Func(None),
+        )
+        .unwrap();
+        let manifest = SuperAotManifest {
+            version: SUPER_MANIFEST_VERSION,
+            caps: 0,
+            is_mem32: true,
+            has_guest_va: false,
+            has_table: true,
+            engine_fingerprint: "test".into(),
+            hashes: out.ordered_hashes.clone(),
+            stats: out.stats.clone(),
+        };
+        let mut rt = SuperModuleRuntime::instantiate(
+            &mut store,
+            &module,
+            &manifest,
+            memory,
+            None,
+            Some(table),
+        )
+        .unwrap();
+        let (_, f_caller, g_caller) = rt.entries[&h_caller].clone();
+        let (_, f_t0, g_t0) = rt.entries[&h_t0].clone();
+        let (_, f_t1, g_t1) = rt.entries[&h_t1].clone();
+        table.set(&mut store, 1, wasmtime::Ref::Func(Some(f_caller))).unwrap();
+        rt.bind_slot(&mut store, 1, g_caller);
+        table.set(&mut store, 2, wasmtime::Ref::Func(Some(f_t0))).unwrap();
+        rt.bind_slot(&mut store, 2, g_t0);
+        table.set(&mut store, 3, wasmtime::Ref::Func(Some(f_t1))).unwrap();
+        rt.bind_slot(&mut store, 3, g_t1);
+
+        let caller_fn = f_caller
+            .typed::<(i64, i64, i64, i64), i64>(&store)
+            .unwrap();
+        assert_eq!(caller_fn.call(&mut store, (2i64 << 48, 0, 0, 1)).unwrap(), 0xaaaa);
+        assert_eq!(caller_fn.call(&mut store, (3i64 << 48, 0, 0, 1)).unwrap(), 0xbbbb);
+
+        // Evict slot 3 -> must fall back cleanly to replacement in table[3]!
+        let repl_t1 = Func::wrap(&mut store, |_: i64, _: i64, _: i64, _: i64| -> i64 { 0xcccc });
+        rt.clear_slot(&mut store, 3);
+        table.set(&mut store, 3, wasmtime::Ref::Func(Some(repl_t1))).unwrap();
+        assert_eq!(caller_fn.call(&mut store, (3i64 << 48, 0, 0, 1)).unwrap(), 0xcccc);
+    }
+
+    #[test]
+    fn test_bl_ret_ro_callee_clear_slot_and_dyn_exit_x30_guard() {
+        // 1. Verify `[P0-2]` on an RO-sealed leaf callee (`ro_sealed = true`):
+        //    `clear_slot()` MUST bypass native `call $f_leaf` and fall back to `return_call_indirect`.
+        let m_caller = build_bl_ret_module("caller", 0x1000, 0x2000, 0x1004, true);
+        let m_leaf = build_bl_ret_module("leaf", 0x2000, 0, 0, true);
+        let m_cont = build_bl_ret_module("cont", 0x1004, 0, 0, true);
+        let h_caller = hex::encode(Sha256::digest(&m_caller));
+        let h_leaf = hex::encode(Sha256::digest(&m_leaf));
+        let h_cont = hex::encode(Sha256::digest(&m_cont));
+
+        let out = link_super_module(
+            &[
+                InputModule::from_bytes(m_caller, 0),
+                InputModule::from_bytes(m_leaf.clone(), 1),
+                InputModule::from_bytes(m_cont.clone(), 2),
+            ],
+            &SuperLinkOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(out.stats.ro_sealed_modules, 3);
+        assert_eq!(out.stats.bl_native_call_sites, 1);
+
+        let engine = test_cranelift_engine(true);
+        let module = Module::new(&engine, &out.super_wasm).unwrap();
+        let mut store = Store::new(&engine, ());
+        let memory = Memory::new(&mut store, WtMemType::new(1, None).unwrap()).unwrap();
+        let table = Table::new(
+            &mut store,
+            WtTableType::new(wasmtime::RefType::FUNCREF, 16, None).unwrap(),
+            wasmtime::Ref::Func(None),
+        )
+        .unwrap();
+        let manifest = SuperAotManifest {
+            version: SUPER_MANIFEST_VERSION,
+            caps: 0,
+            is_mem32: true,
+            has_guest_va: false,
+            has_table: true,
+            engine_fingerprint: "test".into(),
+            hashes: out.ordered_hashes.clone(),
+            stats: out.stats.clone(),
+        };
+        let mut rt = SuperModuleRuntime::instantiate(
+            &mut store,
+            &module,
+            &manifest,
+            memory,
+            None,
+            Some(table),
+        )
+        .unwrap();
+        let (_, f_caller, g_caller) = rt.entries[&h_caller].clone();
+        let (_, f_leaf, g_leaf) = rt.entries[&h_leaf].clone();
+        let (_, f_cont, g_cont) = rt.entries[&h_cont].clone();
+        table.set(&mut store, 1, wasmtime::Ref::Func(Some(f_caller))).unwrap();
+        rt.bind_slot(&mut store, 1, g_caller);
+        table.set(&mut store, 2, wasmtime::Ref::Func(Some(f_leaf))).unwrap();
+        rt.bind_slot(&mut store, 2, g_leaf);
+        table.set(&mut store, 3, wasmtime::Ref::Func(Some(f_cont))).unwrap();
+        rt.bind_slot(&mut store, 3, g_cont);
+
+        let cpu_addr: usize = 0x1000;
+        {
+            let mem = memory.data_mut(&mut store);
+            let info_leaf: u64 = (2u64 << 48) | (5u64 << 24);
+            let info_cont: u64 = (3u64 << 48) | (2u64 << 24);
+            mem[cpu_addr..cpu_addr + 8].copy_from_slice(&0x2000u64.to_le_bytes());
+            mem[cpu_addr + 8..cpu_addr + 16].copy_from_slice(&info_leaf.to_le_bytes());
+            mem[cpu_addr + 16..cpu_addr + 24].copy_from_slice(&0x1004u64.to_le_bytes());
+            mem[cpu_addr + 24..cpu_addr + 32].copy_from_slice(&info_cont.to_le_bytes());
+        }
+        let caller_typed = f_caller
+            .typed::<(i64, i64, i64, i64), i64>(&store)
+            .unwrap();
+        // Native BL/RET works while slot 2 is bound.
+        assert_eq!(
+            caller_typed.call(&mut store, (0, cpu_addr as i64, 0x2000, 100)).unwrap(),
+            (90i64 << 8) | (CODE_DONE as i64)
+        );
+        // After `clear_slot(2)` on the RO-sealed leaf callee, must fall back to table[2]!
+        let repl_leaf = Func::wrap(&mut store, |_: i64, _: i64, _: i64, _: i64| -> i64 { 0x9999 });
+        rt.clear_slot(&mut store, 2);
+        table.set(&mut store, 2, wasmtime::Ref::Func(Some(repl_leaf))).unwrap();
+        assert_eq!(
+            caller_typed.call(&mut store, (0, cpu_addr as i64, 0x2000, 100)).unwrap(),
+            0x9999,
+            "RO-sealed leaf callee must fall back cleanly to return_call_indirect after clear_slot"
+        );
+
+        // 2. Verify `[P2-2]`: when a caller function also contains a dynamic/indirect exit
+        //    (`fn_has_dyn_exit == true`), `need_x30_check` MUST emit `i64.load offset=240`
+        //    before taking the native `BL` `call`!
+        let m_dyn_caller = {
+            let mut types = TypeSection::new();
+            types.ty().function(
+                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                [ValType::I64],
+            );
+            let mut imports = ImportSection::new();
+            imports.import(
+                "env",
+                "memory",
+                EntityType::Memory(MemoryType {
+                    minimum: 1,
+                    maximum: None,
+                    memory64: false,
+                    shared: false,
+                    page_size_log2: None,
+                }),
+            );
+            imports.import(
+                "env",
+                "table",
+                EntityType::Table(TableType {
+                    element_type: RefType::FUNCREF,
+                    minimum: 0,
+                    maximum: None,
+                    table64: false,
+                    shared: false,
+                }),
+            );
+            let mut funcs = FunctionSection::new();
+            funcs.function(0);
+            let mut exports = ExportSection::new();
+            exports.export("f", ExportKind::Func, 0);
+            let mut body = Function::new([(8, ValType::I64), (2, ValType::I32)]);
+            let ma = |off: u64| MemArg {
+                offset: off,
+                align: 3,
+                target: EncMemArgTarget::Memory(0),
+                ordering: None,
+            };
+            body.instruction(&Instruction::LocalGet(0));
+            body.instruction(&Instruction::I32WrapI64);
+            body.instruction(&Instruction::LocalSet(12));
+            body.instruction(&Instruction::LocalGet(1));
+            body.instruction(&Instruction::I32WrapI64);
+            body.instruction(&Instruction::LocalSet(13));
+            // Dynamic exit branch (`l_npc = local.get 2; l_code = 64`) -> sets `fn_has_dyn_exit = true`
+            body.instruction(&Instruction::LocalGet(2));
+            body.instruction(&Instruction::I64Eqz);
+            body.instruction(&Instruction::If(BlockType::Empty));
+            body.instruction(&Instruction::LocalGet(2));
+            body.instruction(&Instruction::LocalSet(L_NPC));
+            body.instruction(&Instruction::I64Const(CODE_DONE as i64));
+            body.instruction(&Instruction::LocalSet(L_CODE));
+            body.instruction(&Instruction::Else);
+            // Constant BL path: x30 = 0x1004, target = 0x2000
+            body.instruction(&Instruction::I64Const(0x1004));
+            body.instruction(&Instruction::LocalSet(11));
+            body.instruction(&Instruction::I64Const(0x2000));
+            body.instruction(&Instruction::LocalSet(L_NPC));
+            body.instruction(&Instruction::I64Const(CODE_DONE as i64));
+            body.instruction(&Instruction::LocalSet(L_CODE));
+            body.instruction(&Instruction::LocalGet(12));
+            body.instruction(&Instruction::LocalGet(11));
+            body.instruction(&Instruction::I64Store(ma(240)));
+            body.instruction(&Instruction::End);
+            // `chainOut` `block $leave` + `tailCallSlot(10)`
+            body.instruction(&Instruction::Block(BlockType::Empty));
+            body.instruction(&Instruction::LocalGet(L_CODE));
+            body.instruction(&Instruction::I64Const(CODE_DONE as i64));
+            body.instruction(&Instruction::I64Sub);
+            body.instruction(&Instruction::I64Const(2));
+            body.instruction(&Instruction::I64GeU);
+            body.instruction(&Instruction::BrIf(0));
+            body.instruction(&Instruction::LocalGet(0));
+            body.instruction(&Instruction::LocalGet(1));
+            body.instruction(&Instruction::LocalGet(2));
+            body.instruction(&Instruction::LocalGet(3));
+            body.instruction(&Instruction::LocalGet(10));
+            body.instruction(&Instruction::I64Const(48));
+            body.instruction(&Instruction::I64ShrU);
+            body.instruction(&Instruction::I32WrapI64);
+            body.instruction(&Instruction::ReturnCallIndirect {
+                type_index: 0,
+                table_index: 0,
+            });
+            body.instruction(&Instruction::End);
+            body.instruction(&Instruction::LocalGet(12));
+            body.instruction(&Instruction::LocalGet(L_NPC));
+            body.instruction(&Instruction::I64Store(ma(256)));
+            body.instruction(&Instruction::I64Const(0));
+            body.instruction(&Instruction::End);
+            let mut code = CodeSection::new();
+            code.function(&body);
+            let mut m = EncModule::new();
+            m.section(&types);
+            m.section(&imports);
+            m.section(&funcs);
+            m.section(&exports);
+            m.section(&code);
+            m.finish()
+        };
+        let h_dyn = hex::encode(Sha256::digest(&m_dyn_caller));
+        let out_dyn = link_super_module(
+            &[
+                InputModule::from_bytes(m_dyn_caller, 0),
+                InputModule::from_bytes(m_leaf, 1),
+                InputModule::from_bytes(m_cont, 2),
+            ],
+            &SuperLinkOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(out_dyn.stats.bl_native_call_sites, 1);
+        let dyn_ord = out_dyn
+            .ordered_hashes
+            .iter()
+            .position(|h| h == &h_dyn)
+            .unwrap();
+        let mut fi = 0usize;
+        let mut saw_x30_load_guard = false;
+        for payload in Parser::new(0).parse_all(&out_dyn.super_wasm) {
+            if let Payload::CodeSectionEntry(body) = payload.unwrap() {
+                if fi == dyn_ord {
+                    for op in body.get_operators_reader().unwrap() {
+                        if let Operator::I64Load { memarg } = op.unwrap() {
+                            if memarg.offset == 240
+                                && memarg.target == ParseMemArgTarget::Memory(0)
+                            {
+                                saw_x30_load_guard = true;
+                            }
+                        }
+                    }
+                }
+                fi += 1;
+            }
+        }
+        assert!(
+            saw_x30_load_guard,
+            "[P2-2] caller with dynamic exit must emit i64.load offset=240 x30 guard before native BL call"
         );
     }
 }
