@@ -68,28 +68,37 @@ compilation strategies:
    FastJIT (`~92%` of solo Winch throughput) while a bounded hybrid-QoS LPT
    background thread pool (with mid-compile P-core QoS promotion on `drain()`)
    compiles Cranelift `.cwasm` artifacts to disk for subsequent warm runs.
-5. **`--hw-mmu` (`CAP_HW_MMU`, default ON on `mem32`), `--super-aot`, `--fast-fp`, & Whole-ELF AOT (`tools/elf-aot/`)**:
+5. **`--hw-mmu` (`CAP_HW_MMU`, default ON on `mem32`), `--super-aot`, `--fast-fp`, & Whole-ELF / Multi-ELF / PGO AOT (`tools/elf-aot/`)**:
    Zero-software-D-TLB safe hardware MMU built 100% on stock `wasmtime = "52.0.1"`
    Wasm Multi-Memory (`memory 0` = harness RAM, `memory 1` = 4 GiB `env.guest_va`
    fixed static reservation with 32 MiB hardware guard and zero bounds checks via
    `mach_vm_remap` / `memfd_create+mmap` / `VirtualAlloc2+MapViewOfFile3`, per-4 KiB
-   `hw_perm[]` enforcement, `CAP_RO_ZERO_SMC`, fine-grained `IC IVAU`, Mem-SSA IR,
-   PGO trace splitting, and `v128` SIMD `strlen`/`memchr`/`memcmp`/`strcmp` +
+   `hw_perm[]` enforcement, `CAP_RO_ZERO_SMC`, `CAP_HW_MMU_EXACT`, fine-grained
+   `IC IVAU`, Mem-SSA IR, PGO trace splitting, cold-exit sinking & const pooling,
+   and `v128` SIMD `strlen`/`memchr`/`memcmp`/`strcmp`/`strcpy` +
    `memory.fill`/`copy` intrinsics), plus Super-Module AOT v3 (`--super-aot`,
    `K=3` Reg-ABI + function fragment stitching + `-56%..-69%` `.cwasm` shrink),
-   opt-in `--fast-fp` (`+26%..+40%` on FP), and Layer 1 offline Whole-ELF AOT
-   (`tools/elf-aot/`, 100% lifted ELFs reaching **19.9% of bare-metal M5** on
-   `e2e_chess` and **10.4%** on `e2e_sqlite`).
+   opt-in `--fast-fp` (`+26%..+40%` on FP), and Layer 1 offline Whole-ELF /
+   Multi-ELF / PGO-Tiered AOT (`tools/elf-aot/`, 100% lifted ELFs with
+   Kahn loop-contiguous stackifier, field-sensitive SROA, cold outlining, and
+   PGO BLR devirtualization reaching **50.8% of bare-metal Apple M5** on
+   `e2e_zstd`, **47.7%** on `e2e_chess`, and **42.1%** on `e2e_sqlite`).
 
-### Verified Performance Highlights (Stock Wasmtime 52.0.1, Apple M5, v9–v10 — 2026-12-26)
+### Verified Performance Highlights (Stock Wasmtime 52.0.1, Apple M5, v9–v11 & Wave 18 — 2026-12-26)
 
-Measured across **45 benchmarks** (9 real-world E2E + 30 diverse corpus + 6 core
+Measured across **45 dynamic JIT benchmarks** (9 real-world E2E + 30 diverse corpus + 6 core
 guests; 1 warmup + 5 interleaved randomized rounds; **520 / 520** bit-exact
 differential parity across all 52 ELFs — **260 / 260** with `--hw-mmu` +
-**260 / 260** with `--no-hw-mmu`, `zig build test` 100% PASS, `cargo test` 29/29 PASS).
-See [`bench/OPTIMIZATION_LOG.md`](bench/OPTIMIZATION_LOG.md) for the full
-v0 → v10 longitudinal report, bare-metal Apple M5 comparison, `--fast-fp`,
-`--super-aot`, and Whole-ELF AOT results:
+**260 / 260** with `--no-hw-mmu`), **Wave 18 Whole-ELF AOT** (100% lifted `_start → exit_group(0)`
+with `wasm-tools validate --features all` PASS, exact `stdout_sha256`, and SMC safety),
+**Multi-ELF dynamic `.so` PLT/GOT linking**, and **`kw_prof` Hot/Cold PGO tiering**.
+See [`bench/OPTIMIZATION_LOG.md`](bench/OPTIMIZATION_LOG.md),
+[`bench/traces/v11-wave16.md`](bench/traces/v11-wave16.md),
+[`tools/elf-aot/REPORT.md`](tools/elf-aot/REPORT.md),
+[`tools/elf-aot/MULTI_ELF_REPORT.md`](tools/elf-aot/MULTI_ELF_REPORT.md), and
+[`tools/elf-aot/PGO_TIER_REPORT.md`](tools/elf-aot/PGO_TIER_REPORT.md) for full reports:
+
+#### 1. Dynamic JIT & AOT Backends (`v9–v11`, 45 Benchmarks)
 
 | Backend | v9 Cool-Idle Geomean | **v10 Geomean** (3.93× nat) | Speedup vs v0 | Key Highlights |
 | --- | ---: | ---: | ---: | --- |
@@ -99,16 +108,30 @@ v0 → v10 longitudinal report, bare-metal Apple M5 comparison, `--fast-fp`,
 | `wasmtime-aot-cold` (AOT cold) | **1,482.7** | **1,211.5*** | **2.19–2.68×** | compile `-46%..-62%` vs v0 |
 | `wasmtime-aot-warm` (AOT warm) | **2,593.0** | **2,306.3*** (`2,585` norm) | **2.19–2.46×** | `bytecode_vm` **2,505 (+63%)**, `chacha_poly` **4,992 (+17%)** |
 | `aot-warm` (`--fast-fp`, 7 FP) | **2,976.9** | **2,479.3** (**+26.5%**) | **7/7 EXACT** | CL **`+38.3%`**, AOT-C **`+39.6%`**, bytes **`-19.3%`** |
-| **Whole-ELF AOT** (`elf-aot`, 5) | — | **1,167–3,718 MIPS** | **1.04–2.28× v9** | `e2e_chess` **19.9%**, `e2e_sqlite` **10.4% M5** |
+| **v11 Wave 16 Codegen Trace** (10 E2E/corpus) | — | **-4.5%..-13.8% Wasm KiB** | **-8%..-12% ARM64 insns** | Stack spills `-1.5..-3.0 pp`, `*.const` `-1.5..-2.0 pp` |
+
+#### 2. Wave 18 Offline Whole-ELF AOT (`tools/elf-aot/REPORT.md`, 100% Lifted, Stock Wasmtime 52.0.1)
+
+| Whole-ELF Benchmark | Lifted Fns | Bare-Metal M5 | Wave 16 `elf-aot` | **Wave 18 Wasm3-AOT** | **MIPS** | **% of Bare-Metal M5** | **vs v10 JIT** | Parity / SMC |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `e2e_zstd.elf` | 575/575 (100%) | 15.03 ms | 55.67 ms (27.0%) | **29.59 ms** (`1.1%` CV) | **10,805** | **50.8%** (`1.97×`) | **5.67×** | EXACT / PASS |
+| `e2e_chess.elf` | 66/66 (100%) | 27.88 ms | 93.77 ms (29.7%) | **58.43 ms** (`1.8%` CV) | **8,858** | **47.7%** (`2.10×`) | **4.79×** | EXACT / PASS |
+| `e2e_sqlite.elf` | 1,594/1,594 (100%) | 18.76 ms | 87.10 ms (21.5%) | **44.59 ms** (`2.9%` CV) | **6,672** | **42.1%** (`2.38×`) | **7.82×** | EXACT / PASS |
+| `e2e_quickjs.elf` | 1,524/1,524 (100%) | 15.76 ms | 113.36 ms (13.9%) | **77.86 ms** (`1.0%` CV) | **5,092** | **20.2%** (`4.94×`) | **5.22×** | EXACT / PASS |
+| `json_parse.elf` | 109/109 (100%) | 2.75 ms | 23.18 ms (11.9%) | **14.18 ms** (`0.5%` CV) | **7,082** | **19.4%** (`5.16×`) | **5.45×** | EXACT / PASS |
+
+- **Multi-ELF Dynamic `.so` PLT/GOT Linking (`tools/elf-aot/MULTI_ELF_REPORT.md`)**: Resolves **100%** of bundled cross-DSO PLT stubs (`sqlite3_dyn_pie + libsqlite3.so.0`, `zstd_dyn_pie + libzstd.so.1`, and 4-DSO pipelines) with `static`, Full-RELRO `bind_now_guarded`, and `LD_PRELOAD`-safe `guarded` modes, cutting cross-DSO call overhead by **40.2×–51.8×** (`191.43 → 3.84 ms` on 1M cross-DSO calls; `65.66 → 1.27 ms` on 4-DSO JSON pipeline; `0` bounces, bit-exact hardware parity).
+- **`kw_prof` Hot/Cold PGO Tiering (`tools/elf-aot/PGO_TIER_REPORT.md`)**: Top 5–10% hot closures cover **95.2%–99.6%** of retired instructions, cutting hot `.cwasm` by **-68.8% to -78.6%** (`6.34 → 1.36–1.88 MiB` on SQLite; `5.97 → 1.31–1.86 MiB` on QuickJS) and Cranelift compile time by **-54.2% to -89.7%** (up to **9.7× faster**), while `split-cold` lazy cold deserialization (`0` physical pages touched when cold) matches or beats blind all-function AOT (`e2e_quickjs` **2,426 vs 2,406 MIPS** under contention; **EXACT** SHA-256 across all 11 modes).
 
 **Bare-Metal Apple M5 Reference** (`tools/bare-metal-m5.mjs`, 35 identical-source
 C benchmarks compiled natively with `zig cc` at identical `-O2`/`-O3`): dynamic
 JIT `aot-warm` reaches **11.6%–12.6% of bare-metal Apple M5** geomean (**13.0%–14.1%**
 across 26 corpus, up to **38.8%** on `blake2_sip`, **31.2%** on `utf8_base64`,
 **28.8%** on `chacha_poly`, **27.3%–30.1%** on `rbtree_hash`, **22.1%** on
-`e2e_graphics_png`), while Layer 1 offline Whole-ELF AOT lifts real applications
-to **19.9%** (`e2e_chess`, **3,718 MIPS**), **10.4%** (`e2e_sqlite`, **1,798 MIPS**),
-and **10.1%** (`e2e_zstd`, **2,187 MIPS**) of bare-metal M5.
+`e2e_graphics_png`), while Wave 18 offline Whole-ELF AOT lifts real applications
+to **50.8%** (`e2e_zstd`, **10,805 MIPS**), **47.7%** (`e2e_chess`, **8,858 MIPS**),
+**42.1%** (`e2e_sqlite`, **6,672 MIPS**), and **20.2%** (`e2e_quickjs`, **5,092 MIPS**)
+of bare-metal M5.
 
 Selected warm AOT (`wasmtime-aot-warm`, v10) guest throughput: `regex_nfa`
 **9,571 MIPS** (`10,456` cool), `core/kbench-sha` **6,589 MIPS** (`7,880` cool),
@@ -118,10 +141,10 @@ Selected warm AOT (`wasmtime-aot-warm`, v10) guest throughput: `regex_nfa`
 `e2e_http_crypto_pipeline` **3,531 MIPS**, `lz77_codec` **3,361 MIPS**,
 `e2e_graphics_png` **2,993 MIPS** (`3,440` w/ `--fast-fp`), `e2e_compiler_vm`
 **2,672 MIPS**, `bytecode_vm` **2,505 MIPS** (`+63.0%` vs v9!), `e2e_kv_engine`
-**2,279 MIPS**, `e2e_chess` **1,856 MIPS** (`2,173` w/ `--super-aot`, **3,718**
-Whole-ELF AOT), `json_parse` **1,311 MIPS** (**2,817** Whole-ELF AOT),
-`e2e_quickjs` **979 MIPS** (**1,167** Whole-ELF AOT), `e2e_sqlite` **856 MIPS**
-(**1,798** Whole-ELF AOT).
+**2,279 MIPS**, `e2e_chess` **1,856 MIPS** (`2,173` w/ `--super-aot`, **8,858**
+Wave 18 Whole-ELF AOT), `json_parse` **1,311 MIPS** (**7,082** Wave 18 Whole-ELF AOT),
+`e2e_quickjs` **979 MIPS** (**5,092** Wave 18 Whole-ELF AOT), `e2e_sqlite` **856 MIPS**
+(**6,672** Wave 18 Whole-ELF AOT).
 
 ```sh
 cd host/wasmtime && cargo build --release
