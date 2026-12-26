@@ -105,6 +105,15 @@ const Tlb = extern struct { tag: u64, add: u64 };
 const XTlb = extern struct { tag: u64, add: u64, gen: u64, flags: u64 = 0 };
 /// XTlb.flags bit 0: this exec translation is RO-sealed (`CAP_RO_ZERO_SMC`).
 const xtlb_ro_sealed: u64 = 1;
+/// XTlb.flags bit 1: at least one live block under this exec-TLB generation
+/// touches a 64-byte cache line other than its starting line (`b.mask != start_bit`).
+const xtlb_has_multiline: u64 = 2;
+/// XTlb.flags bits 2..63: occupancy bitmask of starting 64-byte cache lines
+/// for blocks validated/decoded under this exec-TLB generation:
+///   bits 2..61 -> exact lines 0..59 (16 block-table sets each),
+///   bit 62     -> lines 60..61 (32 sets),
+///   bit 63     -> lines 62..63 (32 sets).
+const xtlb_occ_mask: u64 = ~@as(u64, 3);
 /// `hw_perm[vpn]` bit 2: guest 4 KiB VA page is currently RO-sealed code (`pte_x && !pte_w`).
 pub const hw_perm_ro_code: u8 = 0x04;
 
@@ -1319,6 +1328,44 @@ pub const Cpu = extern struct {
         self.hwWritePerms(va_base, info.host_base, info.sub_perm, @intCast(g >> page_shift));
     }
 
+    /// Drop a single target `pc` from `State.xfer` in O(1) (2-way lookup).
+    inline fn dropXferPc(self: *Cpu, pc: u64) void {
+        if (!jc.enabled or self.priv.jit.xfer_log_n == 0) return;
+        const s = jc.xferSet(pc);
+        const epc: u64 = if (s == 0) std.math.maxInt(u64) ^ 4 else std.math.maxInt(u64);
+        const set = &self.priv.jit.xfer[s];
+        if (set[0].pc == pc) set[0].pc = epc;
+        if (set[1].pc == pc) set[1].pc = epc;
+    }
+
+    /// Bit index in `XTlb.flags` (`2..63`) for a block starting at page offset `off` (`0..4095`).
+    inline fn xtlbOccBit(off: u64) u6 {
+        const line: u6 = @intCast(off >> 6);
+        return if (line < 60) line + 2 else if (line < 62) 62 else 63;
+    }
+
+    /// Convert a 64-bit cache-line mask (`0..63`) into the corresponding `XTlb.flags`
+    /// occupancy bitmask (`bits 2..63`).
+    inline fn linesToOccBits(lines: u64) u64 {
+        var occ: u64 = (lines & ((@as(u64, 1) << 60) - 1)) << 2;
+        if (lines & (@as(u64, 0b11) << 60) != 0) occ |= @as(u64, 1) << 62;
+        if (lines & (@as(u64, 0b11) << 62) != 0) occ |= @as(u64, 1) << 63;
+        return occ;
+    }
+
+    /// Record block `(pc, mask)` in its live `XTlb` entry's occupancy flags so
+    /// `invalidateCodeLines` only scans occupied 16-set line buckets.
+    inline fn recordExecBlock(self: *Cpu, pc: u64, mask: u64) void {
+        const vpn = pc >> page_shift;
+        const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
+        const e: *XTlb = if (x[0].tag == vpn) &x[0] else if (x[1].tag == vpn) &x[1] else return;
+        const off = pc & page_mask;
+        const start_line_bit = @as(u64, 1) << @intCast(off >> 6);
+        var add_flags: u64 = @as(u64, 1) << xtlbOccBit(off);
+        if (mask != start_line_bit) add_flags |= xtlb_has_multiline;
+        e.flags |= add_flags;
+    }
+
     /// Retire every exec-TLB generation: each block is revalidated (same
     /// pc, host address and raw bits) before it runs again. Decoded code
     /// stays in the arena, so blocks that did not change cost one compare
@@ -1326,7 +1373,10 @@ pub const Cpu = extern struct {
     pub fn retireAll(self: *Cpu) void {
         gx(self, Gx.retire_all, 1);
         for (&self.priv.tlb_x) |*e| {
-            if (e.gen != 0) e.gen = self.newGen();
+            if (e.gen != 0) {
+                e.gen = self.newGen();
+                e.flags &= xtlb_ro_sealed;
+            }
         }
         if (jc.enabled) jc.clearXfer(self);
     }
@@ -1334,23 +1384,23 @@ pub const Cpu = extern struct {
     /// Whether physical page `host_page` currently holds any trusted decoded
     /// or compiled code on this CPU (either SMC-tracked marks or RO-sealed).
     pub inline fn hasCodeOnPage(self: *Cpu, host_page: u64) bool {
-        if (jc.enabled and self.physIsRoSealed(host_page)) return true;
+        if (jc.enabled and self.priv.ro_has_sealed != 0 and self.physIsRoSealed(host_page)) return true;
         return self.isMarked(host_page);
     }
 
     /// A64 IC IVAU (by VA, to the point of unification; the I-cache is PIPT
-    /// as CTR_EL0 says): fine-grained 64-byte cache-line (`va & ~63`) and
-    /// page-scoped invalidation. Fast-skips in O(1) when the target page has
-    /// no trusted code (`!hasCodeOnPage`) or the cache line has no marked blocks
-    /// (e.g. fresh JIT buffer before first execution, already invalidated by
-    /// `codeStore`, or untouched neighbor lines in a flush loop). Never resets
-    /// the nursery and never evicts unrelated RO-sealed runtime `.text` blocks.
+    /// as CTR_EL0 says): exact 64-byte cache-line (`va & ~63`) invalidation.
+    /// Fast-skips in O(1) when the target page has no trusted code or the cache
+    /// line has no marked blocks (e.g. fresh JIT buffer sweep before first
+    /// execution, already invalidated by `codeStore`, or untouched neighbor
+    /// lines). Evicts ONLY blocks intersecting `line_bit`, leaving unmodified
+    /// hot blocks on other cache lines of the same 4 KiB page valid & compiled.
     pub fn icInvalidate(self: *Cpu, va: u64) void {
         gx(self, Gx.ic_inval, 1);
         const line_va = va & ~@as(u64, 63);
         const page = self.hostPageOf(line_va) orelse return;
         const line_bit = @as(u64, 1) << @intCast((line_va & page_mask) >> 6);
-        if (jc.enabled and self.physIsRoSealed(page)) {
+        if (jc.enabled and self.priv.ro_has_sealed != 0 and self.physIsRoSealed(page)) {
             self.upgradeRoToSmcPfn(page);
             if (self.markOf(page)) |m| m.mask &= ~line_bit;
             self.priv.smc = 1;
@@ -1359,7 +1409,7 @@ pub const Cpu = extern struct {
         const m = self.markOf(page) orelse return;
         if (m.mask & line_bit == 0) return;
         m.mask &= ~line_bit;
-        self.invalidateCodePage(page);
+        self.invalidateCodeLines(page, line_bit);
         self.priv.smc = 1;
     }
 
@@ -1482,6 +1532,9 @@ pub const Cpu = extern struct {
             .exec => {
                 const x = self.priv.tlb_x[2 * i ..][0..2];
                 if (x[0].tag != invalid_tag) {
+                    if (jc.enabled and x[1].tag != invalid_tag and jc.xferHasPage(self, x[1].tag)) {
+                        self.dropXferByVpnRange(x[1].tag, x[1].tag);
+                    }
                     x[1] = x[0];
                 } else if (x[1].tag == invalid_tag) {
                     // The set's first fill since `flushAll` (or since
@@ -1725,6 +1778,7 @@ pub const Cpu = extern struct {
                         if (e.gen <= cutoff) {
                             gx(self, Gx.cs_retired, 1);
                             e.gen = self.newGen();
+                            e.flags &= if (clear_ro_seal) 0 else xtlb_ro_sealed;
                         }
                     }
                 }
@@ -1740,6 +1794,94 @@ pub const Cpu = extern struct {
                     }
                     gx(self, Gx.cs_retired, 1);
                     e.gen = self.newGen();
+                    e.flags &= if (clear_ro_seal) 0 else xtlb_ro_sealed;
+                }
+            }
+        }
+    }
+
+    /// Scan the 16 contiguous block-table sets (`64` blocks) that hold all
+    /// blocks starting inside 64-byte cache line `line` (`0..63`) of virtual
+    /// page `vpn`. Evicts ONLY blocks whose `tgen == gen` and `(b.mask & bits) != 0`
+    /// by setting `b.tgen = no_tgen` and dropping their `State.xfer` entry in O(1).
+    /// Returns `{ still_live, still_multiline }` for surviving blocks in this line.
+    inline fn invalidateLineSets(self: *Cpu, vpn: u64, host_page: u64, line: u6, gen: u64, bits: u64) struct { bool, bool } {
+        const line_pc = (vpn << page_shift) | (@as(u64, line) << 6);
+        const base_set = (self.blockSet(line_pc) / block_ways) & ~@as(usize, 15);
+        const slice = self.blocks().ptr[base_set * block_ways ..][0 .. 16 * block_ways];
+        const line_bit = @as(u64, 1) << line;
+        var still_live = false;
+        var still_multi = false;
+        for (slice) |*b| {
+            if (b.tgen != gen) continue;
+            if (rmap_check) {
+                if ((b.pc >> page_shift) != vpn or ((b.pc & page_mask) >> 6) != line or (b.host & ~page_mask) != host_page) {
+                    @panic("invalidateLineSets: block outside expected line bucket");
+                }
+            }
+            if (b.mask & bits != 0) {
+                b.tgen = no_tgen;
+                if (jc.enabled) self.dropXferPc(b.pc);
+            } else {
+                still_live = true;
+                if (b.mask != line_bit) still_multi = true;
+            }
+        }
+        return .{ still_live, still_multi };
+    }
+
+    /// Evict ONLY blocks under live `XTlb` entry `e` whose `b.mask` intersects
+    /// the 64-byte cache-line bitmask `bits`. Unmodified blocks on other cache
+    /// lines of the same 4 KiB page keep `b.tgen == e.gen`, stay compiled in
+    /// their JIT slots, and remain hot in `State.xfer`.
+    fn invalidateExecEntryLines(self: *Cpu, e: *XTlb, host_page: u64, bits: u64) void {
+        const occ_all = e.flags & xtlb_occ_mask;
+        if (occ_all == 0) return;
+        const vpn = e.tag;
+        const gen = e.gen;
+        const has_multi = (e.flags & xtlb_has_multiline) != 0;
+        const scan_occ = if (has_multi) occ_all else (occ_all & linesToOccBits(bits));
+        if (scan_occ == 0) return;
+        gx(self, Gx.cs_retired, 1);
+        var rem = scan_occ;
+        var any_multi_left = false;
+        while (rem != 0) {
+            const bit_idx: u6 = @intCast(@ctz(rem));
+            rem &= rem - 1;
+            var bucket_live = false;
+            if (bit_idx < 62) {
+                const live, const multi = self.invalidateLineSets(vpn, host_page, bit_idx - 2, gen, bits);
+                bucket_live = live;
+                if (multi) any_multi_left = true;
+            } else {
+                const l0: u6 = if (bit_idx == 62) 60 else 62;
+                const live0, const multi0 = self.invalidateLineSets(vpn, host_page, l0, gen, bits);
+                const live1, const multi1 = self.invalidateLineSets(vpn, host_page, l0 + 1, gen, bits);
+                bucket_live = live0 or live1;
+                if (multi0 or multi1) any_multi_left = true;
+            }
+            if (!bucket_live) e.flags &= ~(@as(u64, 1) << bit_idx);
+        }
+        if (has_multi and !any_multi_left) e.flags &= ~xtlb_has_multiline;
+    }
+
+    /// Exact 64-byte cache-line code invalidation for physical `page` and chunk
+    /// bitmask `bits`: visits every live `XTlb` mapping of `page` (handling VA
+    /// aliases cleanly) and invalidates ONLY blocks whose `b.mask & bits != 0`.
+    fn invalidateCodeLines(self: *Cpu, page: u64, bits: u64) void {
+        const xl = &self.priv.xlog;
+        if (xl.n <= xlog_len) {
+            for (xl.e[0..@intCast(xl.n)]) |set| {
+                for (self.priv.tlb_x[2 * @as(usize, set) ..][0..2]) |*e| {
+                    if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) {
+                        self.invalidateExecEntryLines(e, page, bits);
+                    }
+                }
+            }
+        } else {
+            for (&self.priv.tlb_x) |*e| {
+                if (e.gen != 0 and e.tag != invalid_tag and (e.tag << page_shift) +% e.add == page) {
+                    self.invalidateExecEntryLines(e, page, bits);
                 }
             }
         }
@@ -1761,8 +1903,10 @@ pub const Cpu = extern struct {
     }
 
     /// A store of `len` bytes at host address `host` (in a code-flagged
-    /// page). Invalidates the blocks it may hit. Returns whether the page
-    /// still holds marked code.
+    /// page). Invalidates ONLY the blocks whose `b.mask` intersects the
+    /// written 64-byte chunks, leaving unmodified blocks on other cache lines
+    /// of the same 4 KiB page valid & compiled. Returns whether the page still
+    /// holds marked code.
     noinline fn codeStore(self: *Cpu, host: u64, len: u64) bool {
         const page = host & ~page_mask;
         gx(self, Gx.cs_calls, 1);
@@ -1771,7 +1915,7 @@ pub const Cpu = extern struct {
         if (m.mask & bits != 0) {
             gx(self, Gx.cs_hits, 1);
             m.mask &= ~bits;
-            self.unmarkPage(page);
+            self.invalidateCodeLines(page, bits);
             self.priv.smc = 1;
         } else if (m.mask != 0) {
             if (m.key & miss_bits != miss_bits) m.key += miss_one else self.staleMarks(m, page);
@@ -2287,6 +2431,7 @@ pub const Cpu = extern struct {
         for (ways) |*b| {
             if (b.pc == pc and b.host == host and b.op != op_gone and D.validate(self, b)) {
                 b.tgen = gen;
+                self.recordExecBlock(pc, b.mask);
                 self.setBlockRoSealed(b, ro_sealed);
                 if (!ro_sealed) self.markCode(host_page, b.mask);
                 count(self, "revalidated", 1);
@@ -2304,16 +2449,19 @@ pub const Cpu = extern struct {
             break :blk w;
         };
         const b = &self.blocks().ptr[set + way];
+        // Preserve compile countdown across nursery/tenured op discards (`op_gone`),
+        // NOT across SMC instruction rewrites (`D.validate` failed above): otherwise
+        // repeatedly mutated short-lived SMC trampolines accumulate heat across
+        // distinct code generations and thrash the JIT compiler right before eviction.
+        const was_gone = b.op == op_gone;
         if (self.priv.ops_used + D.max_slots > self.priv.nursery) self.resetNursery();
-        // The same pc and host decoded again (after a reset discarded its
-        // ops, or with new contents): it goes on counting towards the
-        // compile threshold.
-        const heat: u32 = if (jc.enabled and b.pc == pc and b.host == host and b.jx.st < jc.compiled) b.jx.st else jc.never;
+        const heat: u32 = if (jc.enabled and was_gone and b.pc == pc and b.host == host and b.jx.st < jc.compiled) b.jx.st else jc.never;
         if (stats_on) a64_tier.axDecode(self, b, pc, host);
         if (stats_on and heat == jc.never) a64_tier.axLost(self, b, false);
         if (jc.enabled) jc.drop(self, b); // its code belongs to the old contents
         D.decode(self, b, pc, host);
         b.tgen = gen;
+        self.recordExecBlock(pc, b.mask);
         b.jx = if (jc.enabled) jc.newBlock(self) else .{};
         if (jc.enabled and heat != jc.never) b.jx.st = heat;
         self.setBlockRoSealed(b, ro_sealed);
@@ -2348,6 +2496,10 @@ comptime {
     std.debug.assert(dtlb_bits >= 10 and dtlb_bits <= 14);
     std.debug.assert(dlog_len < 1 << 16);
     std.debug.assert(tlb_bits <= 16); // XLog: set indexes in a u16
+    // Cache-line invalidation (`invalidateLineSets`) relies on all 16
+    // instructions of a 64-byte line mapping to a contiguous 16-set slice,
+    // and all 64 lines of a 4 KiB page mapping to disjoint 16-set slices.
+    std.debug.assert(block_pc_shift == 2 and nsets_default >= 1024 and block_pc_hi_shift >= page_shift);
     // harness.zig reads this layout
     std.debug.assert(@sizeOf(Stats) == (11 + 192 + (if (stats_on) 2 + 192 + 40 + 64 + 3 * gen_words_n else 0)) * 8);
     if (stats_on) std.debug.assert(jc.Jx.end <= 64);
@@ -2952,4 +3104,185 @@ test "a64 jit: flushAll invalidates single-page multi-member RO-sealed slots and
     m.regs.x[0] = 0;
     try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
     try t.expectEqual(@as(u64, 9), m.regs.x[0]);
+}
+
+test "a64 jit: 64-byte cache-line IC IVAU and codeStore preserve unmodified hot blocks on same 4 KiB page" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const t = std.testing;
+    const a64_mach = @import("../a64/machine.zig");
+    const m = try t.allocator.create(a64_mach.Machine);
+    defer t.allocator.destroy(m);
+    m.* = try a64_mach.Machine.init(t.allocator);
+    defer m.deinit();
+
+    // RWX JIT page with three blocks on distinct 64-byte cache lines of the SAME 4 KiB page:
+    //  - Block A at +0x000 (line 0): single-line self-loop (`add x0, x0, #1; subs x1, x1, #1; b.ne -8; svc #0`)
+    //  - Block B at +0x100 (line 4): single-line self-loop (`add x0, x0, #10; subs x1, x1, #1; b.ne -8; svc #0`)
+    //  - Block C at +0x238 (lines 8 & 9!): crosses 64-byte boundary at +0x240 (`add x0, x0, #2; add x0, x0, #3; svc #0`)
+    // Plus a second VA alias (`va_alias`) mapping the same physical page `pa` (PIPT coherence check)
+    // and an empty RWX page (`va_empty`) for contiguous IC IVAU sweep fast-skip verification.
+    const va: u64 = 0x10000;
+    const va_alias: u64 = 0x20000;
+    const va_empty: u64 = 0x30000;
+    const pa = m.frame();
+    const pa_empty = m.frame();
+
+    const prog_a = [_]u32{
+        0x9100_0400, // +0x000: add x0, x0, #1
+        0xf100_0421, // +0x004: subs x1, x1, #1
+        0x54ff_ffc1, // +0x008: b.ne -8
+        0xd400_0001, // +0x00c: svc #0
+    };
+    const prog_b = [_]u32{
+        0x9100_2800, // +0x100: add x0, x0, #10
+        0xf100_0421, // +0x104: subs x1, x1, #1
+        0x54ff_ffc1, // +0x108: b.ne -8
+        0xd400_0001, // +0x10c: svc #0
+    };
+    const prog_c = [_]u32{
+        0x9100_0800, // +0x238 (line 8): add x0, x0, #2
+        0xd503_201f, // +0x23c (line 8): nop
+        0x9100_0c00, // +0x240 (line 9): add x0, x0, #3
+        0xd400_0001, // +0x244 (line 9): svc #0
+    };
+    @memcpy(m.bytes(pa)[0x000 .. 0x000 + prog_a.len * 4], std.mem.sliceAsBytes(&prog_a));
+    @memcpy(m.bytes(pa)[0x100 .. 0x100 + prog_b.len * 4], std.mem.sliceAsBytes(&prog_b));
+    @memcpy(m.bytes(pa)[0x238 .. 0x238 + prog_c.len * 4], std.mem.sliceAsBytes(&prog_c));
+    m.map(va, pa, pte_r | pte_w | pte_x);
+    m.map(va_alias, pa, pte_r | pte_w | pte_x);
+    m.map(va_empty, pa_empty, pte_r | pte_w | pte_x);
+
+    // Run A, B, C (and B via alias) so all are decoded & compiled (cap_eager in unit tests).
+    m.regs.pc = va + 0x000;
+    m.regs.x[0] = 0;
+    m.regs.x[1] = 5;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 5), m.regs.x[0]);
+
+    m.regs.pc = va + 0x100;
+    m.regs.x[0] = 0;
+    m.regs.x[1] = 5;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 50), m.regs.x[0]);
+
+    m.regs.pc = va + 0x238;
+    m.regs.x[0] = 0;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 5), m.regs.x[0]);
+
+    m.regs.pc = va_alias + 0x000;
+    m.regs.x[0] = 0;
+    m.regs.x[1] = 3;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 3), m.regs.x[0]);
+
+    m.regs.pc = va_alias + 0x100;
+    m.regs.x[0] = 0;
+    m.regs.x[1] = 3;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 30), m.regs.x[0]);
+
+    const blk_a = try m.cpu.lookupIn(a64_tier.Blocks, va + 0x000);
+    const blk_b = try m.cpu.lookupIn(a64_tier.Blocks, va + 0x100);
+    const blk_c = try m.cpu.lookupIn(a64_tier.Blocks, va + 0x238);
+    const blk_alias_a = try m.cpu.lookupIn(a64_tier.Blocks, va_alias + 0x000);
+    const blk_alias_b = try m.cpu.lookupIn(a64_tier.Blocks, va_alias + 0x100);
+    const tgen_b = blk_b.tgen;
+    const tgen_c = blk_c.tgen;
+    const tgen_alias_b = blk_alias_b.tgen;
+    const slot_b = jc.slotOf(blk_b);
+    const slot_c = jc.slotOf(blk_c);
+    const slot_alias_b = jc.slotOf(blk_alias_b);
+    try t.expect(slot_b != 0 and slot_c != 0 and slot_alias_b != 0);
+    try t.expectEqual(@as(u64, (@as(u64, 1) << 8) | (@as(u64, 1) << 9)), blk_c.mask);
+
+    // 1. Pure IC IVAU on line 0 (`va + 0x000`): evicts line 0 on BOTH `va` and `va_alias`,
+    //    while preserving unmodified hot compiled blocks B (line 4) & C (lines 8..9) and
+    //    NEVER bumping `tlb_x` generation!
+    const gen_before = m.cpu.priv.gen;
+    const patch_a1: u32 = 0x9100_0c00; // add x0, x0, #3
+    @memcpy(m.bytes(pa)[0..4], std.mem.asBytes(&patch_a1));
+    m.cpu.icInvalidate(va + 0x000);
+    m.cpu.priv.smc = 0;
+
+    try t.expectEqual(gen_before, m.cpu.priv.gen);
+    try t.expectEqual(no_tgen, blk_a.tgen);
+    try t.expectEqual(no_tgen, blk_alias_a.tgen);
+    try t.expectEqual(tgen_b, blk_b.tgen);
+    try t.expectEqual(slot_b, jc.slotOf(blk_b));
+    try t.expectEqual(tgen_c, blk_c.tgen);
+    try t.expectEqual(slot_c, jc.slotOf(blk_c));
+    try t.expectEqual(tgen_alias_b, blk_alias_b.tgen);
+    try t.expectEqual(slot_alias_b, jc.slotOf(blk_alias_b));
+
+    // Re-run B (stays compiled without re-decode) and A (executes patched `+3` on both VAs!).
+    m.regs.pc = va + 0x100;
+    m.regs.x[0] = 0;
+    m.regs.x[1] = 5;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 50), m.regs.x[0]);
+    try t.expectEqual(tgen_b, blk_b.tgen);
+    try t.expectEqual(slot_b, jc.slotOf(blk_b));
+
+    m.regs.pc = va + 0x000;
+    m.regs.x[0] = 0;
+    m.regs.x[1] = 5;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 15), m.regs.x[0]);
+
+    m.regs.pc = va_alias + 0x000;
+    m.regs.x[0] = 0;
+    m.regs.x[1] = 4;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 12), m.regs.x[0]);
+
+    // 2. Guest store (`codeStore`) + IC IVAU on line 0 (`va + 0x000`): evicts line 0 only,
+    //    preserving B (line 4) & C (lines 8..9) completely hot & compiled!
+    try m.cpu.store(u32, va + 0x000, 0x9100_1c00); // add x0, x0, #7
+    m.cpu.priv.smc = 0;
+    m.cpu.icInvalidate(va + 0x000); // already cleared by codeStore -> O(1) fast-skip!
+    try t.expectEqual(@as(u32, 0), m.cpu.priv.smc);
+    try t.expectEqual(gen_before, m.cpu.priv.gen);
+    try t.expectEqual(no_tgen, blk_a.tgen);
+    try t.expectEqual(tgen_b, blk_b.tgen);
+    try t.expectEqual(slot_b, jc.slotOf(blk_b));
+    try t.expectEqual(tgen_c, blk_c.tgen);
+    try t.expectEqual(slot_c, jc.slotOf(blk_c));
+
+    m.regs.pc = va + 0x000;
+    m.regs.x[0] = 0;
+    m.regs.x[1] = 5;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 35), m.regs.x[0]);
+
+    // 3. Multi-line block C (lines 8 & 9) invalidated by IC IVAU on its SECOND line (line 9, +0x240):
+    //    must faithfully evict C while STILL preserving B on line 4!
+    const patch_c2: u32 = 0x9100_2400; // +0x240: add x0, x0, #9
+    @memcpy(m.bytes(pa)[0x240..0x244], std.mem.asBytes(&patch_c2));
+    m.cpu.icInvalidate(va + 0x240);
+    m.cpu.priv.smc = 0;
+    try t.expectEqual(gen_before, m.cpu.priv.gen);
+    try t.expectEqual(no_tgen, blk_c.tgen);
+    try t.expectEqual(tgen_b, blk_b.tgen);
+    try t.expectEqual(slot_b, jc.slotOf(blk_b));
+
+    m.regs.pc = va + 0x238;
+    m.regs.x[0] = 0;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 11), m.regs.x[0]); // 2 + 9 = 11!
+
+    // 4. Contiguous IC IVAU sweep over an empty RWX page and untouched lines on `va`: O(1) fast-skip!
+    var off: u64 = 0;
+    while (off < page_size) : (off += 64) {
+        m.cpu.icInvalidate(va_empty + off);
+        try t.expectEqual(@as(u32, 0), m.cpu.priv.smc);
+    }
+    off = 10 * 64;
+    while (off < page_size) : (off += 64) {
+        m.cpu.icInvalidate(va + off);
+        try t.expectEqual(@as(u32, 0), m.cpu.priv.smc);
+    }
+    try t.expectEqual(gen_before, m.cpu.priv.gen);
+    try t.expectEqual(tgen_b, blk_b.tgen);
+    try t.expectEqual(slot_b, jc.slotOf(blk_b));
 }

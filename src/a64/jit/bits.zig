@@ -30,10 +30,15 @@ pub const kinds = [_]ops.H{
 };
 
 /// This family's part of the module's emission state (`e.x.bits`).
-pub const Ext = struct {};
+pub const Ext = struct {
+    /// Index of the next op already emitted by `MUL`+`UMULH`/`SMULH` fusion
+    /// (0xff = none).
+    skip_k: u8 = 0xff,
+};
 
 const i32_sub: u8 = 0x6b; // not in jc.W
 const i32_mul: u8 = 0x6c;
+const i32_le_u: u8 = 0x4d;
 const i32_ext8_s: u8 = 0xc0;
 const i32_ext16_s: u8 = 0xc1;
 const i64_ext8_s: u8 = 0xc2;
@@ -81,8 +86,9 @@ fn mask(e: *Emit, m: u64) void {
     e.k64(m);
     e.op(W.i64_and);
 }
-/// Push the low half of slot as an i32.
+/// Push the low half of slot as an i32 (0 directly for XZR).
 fn lo32(e: *Emit, slot: u8) void {
+    if (slot == ops.zr) return e.k32(0);
     cm.get(e, slot);
     e.op(W.i32_wrap);
 }
@@ -169,10 +175,22 @@ fn mulCorr(e: *Emit, s: u8, other: u8) void {
     e.op(W.i64_sub);
 }
 
+fn sameMulPair(a: Op, b: Op) bool {
+    return (a.b == b.b and a.c == b.c) or (a.b == b.c and a.c == b.b);
+}
+
 pub fn emit(e: *Emit, o: Op, at: At) void {
-    _ = at;
+    if (at.k < 255 and e.x.bits.skip_k == @as(u8, @intCast(at.k))) {
+        e.x.bits.skip_k = 0xff;
+        return;
+    }
+    if (o.a == ops.zr) return;
     switch (o.h) {
         .ubfm => { // ((b << d) >> e) << f
+            if (o.b == ops.zr) {
+                e.k64(0);
+                return cm.set(e, o.a);
+            }
             // W-mode fast paths (`UXTB`/`UXTH`/`LSL W`/`LSR W`/`UBFX W`/`UBFIZ W`).
             if (o.d >= 32 and o.e >= 32 and o.d < 64 and o.e < 64) {
                 if (o.f == 0) {
@@ -231,10 +249,14 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             cm.set(e, o.a);
         },
         .sbfm => { // (((b << d) >>a e) << f) & (~0 >> g)
+            if (o.b == ops.zr) {
+                e.k64(0);
+                return cm.set(e, o.a);
+            }
             // W-mode fast paths (`SXTB W`/`SXTH W`/`ASR W`/`SBFX W`/`SBFIZ W`).
             if (o.g == 32 and o.d >= 32 and o.e >= 32 and o.d < 64 and o.e < 64 and o.f < 32) {
                 lo32(e, o.b);
-                if (o.f == 0 and o.d == o.e and (o.d == 56 or o.d == 48)) {
+                if (o.d == o.e and (o.d == 56 or o.d == 48)) {
                     e.op(if (o.d == 56) i32_ext8_s else i32_ext16_s);
                 } else {
                     if (o.d > 32) {
@@ -245,22 +267,23 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                         e.k32(@intCast(o.e - 32));
                         e.op(W.i32_shr_s);
                     }
-                    if (o.f > 0) {
-                        e.k32(@intCast(o.f));
-                        e.op(W.i32_shl);
-                    }
+                }
+                if (o.f > 0) {
+                    e.k32(@intCast(o.f));
+                    e.op(W.i32_shl);
                 }
                 e.op(W.i64_ext_u);
                 cm.set(e, o.a);
                 return;
             }
             cm.get(e, o.b);
-            if (o.f == 0 and o.d == o.e and (o.d == 56 or o.d == 48 or o.d == 32)) {
+            if (o.d == o.e and (o.d == 56 or o.d == 48 or o.d == 32)) {
                 e.op(switch (o.d) {
                     56 => i64_ext8_s,
                     48 => i64_ext16_s,
                     else => i64_ext32_s,
                 });
+                shift(e, W.i64_shl, o.f);
             } else {
                 shift(e, W.i64_shl, o.d);
                 shift(e, W.i64_shr_s, o.e);
@@ -271,11 +294,27 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .bfm => { // ((a & ~imm) | ((b << d) >> e) << f) & (~0 >> g)
             if (o.g == 32 and o.d >= 32 and o.e >= 32 and o.d < 64 and o.e < 64 and o.f < 32) {
-                lo32(e, o.a);
                 const keep: u32 = ~@as(u32, @truncate(o.imm));
-                if (keep != 0xffff_ffff) {
-                    e.k32(@bitCast(keep));
-                    e.op(W.i32_and);
+                if (o.b == ops.zr) {
+                    // BFC Wd, #lsb, #width: clears bits without touching source shifts or OR.
+                    if (keep == 0) {
+                        e.k64(0);
+                    } else {
+                        lo32(e, o.a);
+                        if (keep != 0xffff_ffff) {
+                            e.k32(@bitCast(keep));
+                            e.op(W.i32_and);
+                        }
+                        e.op(W.i64_ext_u);
+                    }
+                    return cm.set(e, o.a);
+                }
+                if (keep != 0) {
+                    lo32(e, o.a);
+                    if (keep != 0xffff_ffff) {
+                        e.k32(@bitCast(keep));
+                        e.op(W.i32_and);
+                    }
                 }
                 lo32(e, o.b);
                 if (o.d == o.e and o.d > 32) {
@@ -302,13 +341,26 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     e.k32(@intCast(o.f));
                     e.op(W.i32_shl);
                 }
-                e.op(W.i32_or);
+                if (keep != 0) e.op(W.i32_or);
                 e.op(W.i64_ext_u);
                 cm.set(e, o.a);
                 return;
             }
-            cm.get(e, o.a);
-            mask(e, ~o.imm);
+            const keep64 = ~o.imm;
+            if (o.b == ops.zr) {
+                // BFC Xd, #lsb, #width: clears bits directly.
+                if (keep64 == 0) {
+                    e.k64(0);
+                } else {
+                    cm.get(e, o.a);
+                    mask(e, keep64 & (ones >> @intCast(o.g)));
+                }
+                return cm.set(e, o.a);
+            }
+            if (keep64 != 0) {
+                cm.get(e, o.a);
+                mask(e, keep64);
+            }
             cm.get(e, o.b);
             if (o.d == o.e and o.d > 0) {
                 mask(e, ones >> @intCast(o.d));
@@ -317,7 +369,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 shift(e, W.i64_shr_u, o.e);
             }
             shift(e, W.i64_shl, o.f);
-            e.op(W.i64_or);
+            if (keep64 != 0) e.op(W.i64_or);
             mask(e, ones >> @intCast(o.g));
             cm.set(e, o.a);
         },
@@ -383,6 +435,35 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .madd => { // d + b * c or d - b * c (e: SUB), & (~0 >> f)
             const sub = o.e != 0;
+            if (o.b == ops.zr or o.c == ops.zr) {
+                if (o.f == 32) {
+                    lo32(e, o.d);
+                    e.op(W.i64_ext_u);
+                } else {
+                    cm.get(e, o.d);
+                    mask(e, ones >> @intCast(o.f));
+                }
+                return cm.set(e, o.a);
+            }
+            // Fuse adjacent `MUL Xlo, Xn, Xm` + `UMULH`/`SMULH Xhi, Xn, Xm` into 1 `i64.mul_wide_*`!
+            if (e.wide_mul and o.f == 0 and o.d == ops.zr and !sub and !e.x.vec.seg.on and at.k + 1 < e.x.member.len and at.k + 1 < 255) {
+                const nxt = e.x.member[at.k + 1];
+                if ((nxt.h == .umulh or nxt.h == .smulh) and o.a != o.b and o.a != o.c and sameMulPair(o, nxt)) {
+                    cm.get(e, o.b);
+                    cm.get(e, o.c);
+                    e.op(0xfc);
+                    e.uleb(if (nxt.h == .smulh) 0x15 else 0x16);
+                    if (nxt.a == o.a) {
+                        cm.set(e, nxt.a);
+                        e.op(W.drop);
+                    } else {
+                        cm.set(e, nxt.a);
+                        cm.set(e, o.a);
+                    }
+                    e.x.bits.skip_k = @intCast(at.k + 1);
+                    return;
+                }
+            }
             if (o.f == 32) {
                 if (o.d == ops.zr and !sub) {
                     lo32(e, o.b);
@@ -415,6 +496,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .maddl => { // d +- ext(b) * ext(c): f = 1 sign, 0 zero extension of the low halves
             const sub = o.e != 0;
+            if (o.b == ops.zr or o.c == ops.zr) {
+                cm.get(e, o.d);
+                return cm.set(e, o.a);
+            }
             if (!(o.d == ops.zr and !sub)) cm.get(e, o.d);
             for ([_]u8{ o.b, o.c }) |s| {
                 lo32(e, s);
@@ -426,6 +511,25 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .umulh, .smulh => {
             if (e.wide_mul) {
+                // Fuse adjacent `UMULH`/`SMULH Xhi, Xn, Xm` + `MUL Xlo, Xn, Xm` into 1 `i64.mul_wide_*`!
+                if (!e.x.vec.seg.on and at.k + 1 < e.x.member.len and at.k + 1 < 255) {
+                    const nxt = e.x.member[at.k + 1];
+                    if (nxt.h == .madd and nxt.f == 0 and nxt.d == ops.zr and nxt.e == 0 and o.a != o.b and o.a != o.c and sameMulPair(o, nxt)) {
+                        cm.get(e, o.b);
+                        cm.get(e, o.c);
+                        e.op(0xfc);
+                        e.uleb(if (o.h == .smulh) 0x15 else 0x16);
+                        if (nxt.a == o.a) {
+                            e.op(W.drop);
+                            cm.set(e, nxt.a);
+                        } else {
+                            cm.set(e, o.a);
+                            cm.set(e, nxt.a);
+                        }
+                        e.x.bits.skip_k = @intCast(at.k + 1);
+                        return;
+                    }
+                }
                 cm.get(e, o.b);
                 cm.get(e, o.c);
                 // i64.mul_wide_s/u pushes the low half first, then the high half.
@@ -443,26 +547,27 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             }
         },
         .udiv => { // c == 0: 0 (d = w32: the low halves)
-            const t = cm.l_t;
+            if (o.b == ops.zr or o.c == ops.zr) {
+                e.k64(0);
+                return cm.set(e, o.a);
+            }
             if (o.d == 32) {
-                // Native 32-bit unsigned division (keeps t as i64 so !simd / !mem32 needs no i32 local).
+                // Native 32-bit unsigned division (0 scratch locals).
                 lo32(e, o.c);
-                e.op(W.i64_ext_u);
-                e.tee(t);
-                e.op(W.i64_eqz);
+                e.op(W.i32_eqz);
                 e.hintUnlikely();
                 e.open(W.@"if", W.i32_t);
                 e.k32(0);
                 e.op(W.@"else");
                 lo32(e, o.b);
-                e.get(t);
-                e.op(W.i32_wrap);
+                lo32(e, o.c);
                 e.op(W.i32_div_u);
                 e.close();
                 e.op(W.i64_ext_u);
                 cm.set(e, o.a);
                 return;
             }
+            const t = cm.l_t;
             const m = ones >> @intCast(o.d);
             cm.get(e, o.c);
             mask(e, m);
@@ -489,10 +594,14 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
 /// (MIN / -1 = MIN; wasm's div_s traps on both). Single unlikely guard:
 /// `(d + 1) <=_u 1` matches iff `d == 0` or `d == -1`; on the cold arm
 /// `b * d` yields 0 for `d == 0` and wrapping `-b` for `d == -1`.
-/// W: on the low halves, zero-extended.
+/// W: native 32-bit guard and division, zero-extended.
 fn sdiv(e: *Emit, o: Op) void {
-    const t = cm.l_t;
+    if (o.b == ops.zr or o.c == ops.zr) {
+        e.k64(0);
+        return cm.set(e, o.a);
+    }
     if (o.d == 0) {
+        const t = cm.l_t;
         cm.get(e, o.c);
         e.tee(t);
         e.k64(1);
@@ -511,25 +620,21 @@ fn sdiv(e: *Emit, o: Op) void {
         e.op(W.i64_div_s);
         e.close();
     } else {
-        // t = the low half of c, sign-extended (0 -> 0, -1 -> -1, all others -> (t+1) >_u 1)
+        // Native 32-bit guard: (d32 + 1) <=_u 1 matches iff d32 == 0 or d32 == -1.
         lo32(e, o.c);
-        e.op(W.i64_ext_s);
-        e.tee(t);
-        e.k64(1);
-        e.op(W.i64_add);
-        e.k64(1);
-        e.op(W.i64_le_u);
+        e.k32(1);
+        e.op(W.i32_add);
+        e.k32(1);
+        e.op(i32_le_u);
         e.hintUnlikely();
         e.open(W.@"if", W.i32_t);
-        // Cold arm (d == 0 or d == -1): 0 when d == 0, wrapping -b when d == -1.
+        // Cold arm (d32 == 0 or d32 == -1): 0 when d32 == 0, wrapping -b32 when d32 == -1.
         lo32(e, o.b);
-        e.get(t);
-        e.op(W.i32_wrap);
+        lo32(e, o.c);
         e.op(i32_mul);
         e.op(W.@"else");
         lo32(e, o.b);
-        e.get(t);
-        e.op(W.i32_wrap);
+        lo32(e, o.c);
         e.op(W.i32_div_s);
         e.close();
         e.op(W.i64_ext_u);
@@ -541,6 +646,15 @@ fn sdiv(e: *Emit, o: Op) void {
 /// e = w32.
 fn rev1(e: *Emit, o: Op) void {
     const w = o.e != 0;
+    if (o.b == ops.zr) {
+        e.k64(switch (o.d) {
+            0, 1, 2, 3 => 0,
+            4 => if (w) 32 else 64,
+            5 => if (w) 31 else 63,
+            else => unreachable,
+        });
+        return cm.set(e, o.a);
+    }
     const t = cm.l_t;
     switch (o.d) {
         0, 1, 2, 3 => {
@@ -633,14 +747,10 @@ fn rev1(e: *Emit, o: Op) void {
                 e.op(W.i64_clz);
             }
         },
-        5 => { // CLS: clz((a ^ (a << 1)) | 1) in native 32-bit or 64-bit
+        5 => { // CLS: clz((a ^ (a << 1)) | 1) in native 32-bit or 64-bit (0 scratch locals)
             if (w) {
-                cm.get(e, o.b);
-                e.set(t);
-                e.get(t);
-                e.op(W.i32_wrap);
-                e.get(t);
-                e.op(W.i32_wrap);
+                lo32(e, o.b);
+                lo32(e, o.b);
                 e.k32(1);
                 e.op(W.i32_shl);
                 e.op(W.i32_xor);
@@ -650,8 +760,7 @@ fn rev1(e: *Emit, o: Op) void {
                 e.op(W.i64_ext_u);
             } else {
                 cm.get(e, o.b);
-                e.tee(t);
-                e.get(t);
+                cm.get(e, o.b);
                 e.k64(1);
                 e.op(W.i64_shl);
                 e.op(W.i64_xor);
@@ -666,7 +775,8 @@ fn rev1(e: *Emit, o: Op) void {
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
-    _ = .{ e, o };
+    _ = o;
+    e.x.bits = .{};
 }
 
 pub fn sync(e: *Emit) void {
@@ -989,7 +1099,11 @@ test "a64 jit bits: SIMD REV/REV32/REV16/RBIT and single-branch SDIV/UDIV byteco
         var e: Emit = .{ .buf = buf, .mem32 = false, .body = 1, .pos = 1 };
         jit.emitOp(&e, .{ .h = .sdiv, .a = 2, .b = 0, .c = 1, .d = dflag }, 0, 0, &block, false);
         const code = buf[1..e.pos];
-        try t.expect(hasSub(code, &.{ W.i64_const, 1, W.i64_add, W.i64_const, 1, W.i64_le_u, W.@"if" }));
+        if (dflag == 0) {
+            try t.expect(hasSub(code, &.{ W.i64_const, 1, W.i64_add, W.i64_const, 1, W.i64_le_u, W.@"if" }));
+        } else {
+            try t.expect(hasSub(code, &.{ W.i32_const, 1, W.i32_add, W.i32_const, 1, i32_le_u, W.@"if" }));
+        }
         var n_if: usize = 0;
         for (code) |b| {
             if (b == W.@"if") n_if += 1;
@@ -999,6 +1113,47 @@ test "a64 jit bits: SIMD REV/REV32/REV16/RBIT and single-branch SDIV/UDIV byteco
         // Bit 15 == 0 means unlikely (0x00).
         const packed_h = std.mem.readInt(u16, buf[jc.buf_size - 2 ..][0..2], .little);
         try t.expectEqual(@as(u16, 0), packed_h >> 15);
+    }
+
+    // MUL + UMULH/SMULH pair fusion under wide_mul: emits 1 single i64.mul_wide_* (0 drops!).
+    for ([_]ops.H{ .umulh, .smulh }, [_]u8{ 0x16, 0x15 }) |hi_h, opcode| {
+        const pair_fwd = [_]Op{
+            .{ .h = .madd, .a = 2, .b = 0, .c = 1, .d = ops.zr, .e = 0, .f = 0 },
+            .{ .h = hi_h, .a = 3, .b = 1, .c = 0 }, // commuted operands!
+        };
+        var ef: Emit = .{ .buf = buf, .mem32 = false, .wide_mul = true };
+        ef.x.member = &pair_fwd;
+        beginMember(&ef, &pair_fwd);
+        jit.emitOp(&ef, pair_fwd[0], 0, 0, &block, false);
+        jit.emitOp(&ef, pair_fwd[1], 1, 4, &block, false);
+        try t.expectEqualSlices(u8, &.{
+            W.local_get, @intCast(cm.local(0)), W.local_get, @intCast(cm.local(1)),
+            0xfc,        opcode,                W.local_set, @intCast(cm.local(3)),
+            W.local_set, @intCast(cm.local(2)),
+        }, buf[0..ef.pos]);
+
+        const pair_rev = [_]Op{
+            .{ .h = hi_h, .a = 3, .b = 0, .c = 1 },
+            .{ .h = .madd, .a = 2, .b = 0, .c = 1, .d = ops.zr, .e = 0, .f = 0 },
+        };
+        var er: Emit = .{ .buf = buf, .mem32 = false, .wide_mul = true };
+        er.x.member = &pair_rev;
+        beginMember(&er, &pair_rev);
+        jit.emitOp(&er, pair_rev[0], 0, 0, &block, false);
+        jit.emitOp(&er, pair_rev[1], 1, 4, &block, false);
+        try t.expectEqualSlices(u8, &.{
+            W.local_get, @intCast(cm.local(0)), W.local_get, @intCast(cm.local(1)),
+            0xfc,        opcode,                W.local_set, @intCast(cm.local(3)),
+            W.local_set, @intCast(cm.local(2)),
+        }, buf[0..er.pos]);
+    }
+
+    // BFC X2, #8, #8 (bfm with b == XZR) -> single i64.and (0 shifts, 0 or!).
+    {
+        var e: Emit = .{ .buf = buf, .mem32 = false };
+        jit.emitOp(&e, .{ .h = .bfm, .a = 2, .b = ops.zr, .d = 56, .e = 56, .f = 8, .g = 0, .imm = 0xff00 }, 0, 0, &block, false);
+        try t.expect(!hasSub(buf[0..e.pos], &.{W.i64_or}));
+        try t.expect(hasSub(buf[0..e.pos], &.{W.i64_and}));
     }
 
     // UDIV X / UDIV W: emits an unlikely branch hint on the zero-divisor guard.

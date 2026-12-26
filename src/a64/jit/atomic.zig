@@ -36,9 +36,10 @@
 //!                                    block, plain 8-byte stores, as the
 //!                                    interpreter's c.store also on SMP)
 //!
-//! 128-bit STXP/STLXP and 128-bit CASP on SMP builds (`c.smp`) stay
+//! 128-bit STXP/STLXP and 128-bit CASP on SMP (`e.shared` / `CAP_SHARED`) stay
 //! interpreter calls because they take `excl.pair_locks` to serialise 128-bit
-//! writers across CPUs.
+//! writers across CPUs; in single-thread UP mode (`!e.shared`), they inline
+//! cleanly as plain non-atomic `memory 1` / `memory 0` loads and stores.
 //!
 //! Hardware MMU (`e.hw_mmu`, `env.guest_va` memory 1): every guest access
 //! validates `hw_perm[vpn]` via `e.hwPermCheck` (bit 0 = R, bit 1 = W+D+!code
@@ -59,19 +60,17 @@
 //! STXR (a store when the monitor holds; when it does not, the hand-back
 //! leaves the interpreter to fail it).
 //!
-//! Atomicity: one CPU needs none (a compiled module never stops inside an
-//! op), so the accesses are plain wasm loads and stores. With
-//! -Dkwemu-atomics (`c.smp`, what the interpreter's semantics depend on)
-//! every access is a wasm atomic (seq_cst), exactly as the interpreter's
-//! builtins compile: LDAR/LDXR `i64.atomic.load*`, STLR `i64.atomic.store*`,
-//! STXR and CAS `i64.atomic.rmw*.cmpxchg` (the narrow forms wrap the
-//! expected value; it is masked here too), LDADD/LDCLR (AND of ~Rs)/LDEOR/
-//! LDSET/SWP one `i64.atomic.rmw*` each, the min/max forms a
-//! compare-and-swap loop. So another CPU's interpreter or compiled code
-//! never sees a window in which an update is lost. Atomic instructions are
-//! valid on a non-shared memory too (the wasm64 unit tests of an atomics
-//! build), and the address is naturally aligned on the host (aligned guest
-//! address, page-aligned host page), as wasm atomics require.
+//! Atomicity: single-thread UP mode (`!e.shared`, i.e. `!CAP_SHARED`) has no
+//! concurrent host threads mutating guest RAM, so even on `-Dkwemu-atomics`
+//! binaries every barrier (`DMB`/`DSB`/`ISB`) lowers to 0 Wasm ops (NOP) and
+//! every ordered/exclusive/LSE op lowers to plain non-atomic loads and stores
+//! (0 `memory.atomic.*`, 0 fences). When `CAP_SHARED` IS set (`e.shared`, true
+//! SMP shared memory), every access emits full seq_cst Wasm atomics (`0xfe`),
+//! exactly as the interpreter's builtins compile: LDAR/LDXR `i64.atomic.load*`,
+//! STLR `i64.atomic.store*`, STXR and CAS `i64.atomic.rmw*.cmpxchg` (the narrow
+//! forms wrap the expected value; it is masked here too), LDADD/LDCLR (AND of
+//! ~Rs)/LDEOR/LDSET/SWP one `i64.atomic.rmw*` each, the min/max forms a
+//! compare-and-swap loop, and DMB/DSB an atomic RMW fence on `Hart.fence_word`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -111,6 +110,8 @@ pub const A = struct {
 
 /// Test builds: ops emitted inline (the kind test checks it grew).
 pub var emitted: usize = 0;
+/// Test builds: LL/SC retry loops fused into 1 atomic RMW / CAS (SMP) or plain non-atomic (UP).
+pub var llsc_fused: usize = 0;
 
 /// The word's inline form, only for encodings the reference accepts with
 /// exactly that meaning (ldst.zig, excl.zig, lse.zig decode).
@@ -132,18 +133,16 @@ pub fn decode(raw: u32) ?A {
             return .{ .kind = if (is_load) .ldar else .stlr, .size = size, .t = t, .n = n };
         }
         if (o1) {
-            // CASP (size 0x, FEAT_LSE): Rt2 == 31, Rs and Rt even; 128-bit SMP stays a call (pair_lock).
+            // CASP (size 0x, FEAT_LSE): Rt2 == 31, Rs and Rt even; 128-bit SMP gated in `enabled`.
             if (size < 2) {
                 if (t2 != 31 or (rs & 1) != 0 or (t & 1) != 0) return null;
-                if (size == 1 and c.smp) return null;
                 return .{ .kind = .casp, .size = if (size == 1) 3 else 2, .t = t, .n = n, .s = rs };
             }
-            // Exclusive pairs (size 10 = W pair, 11 = X pair); 128-bit STXP on SMP stays a call (pair_lock).
+            // Exclusive pairs (size 10 = W pair, 11 = X pair); 128-bit STXP SMP gated in `enabled`.
             if (is_load) {
                 if (rs != 31) return null;
                 return .{ .kind = .ldxp, .size = size, .t = t, .t2 = t2, .n = n };
             }
-            if (size == 3 and c.smp) return null;
             return .{ .kind = .stxp, .size = size, .t = t, .t2 = t2, .n = n, .s = rs };
         }
         if (t2 != 31) return null;
@@ -177,13 +176,55 @@ pub fn decode(raw: u32) ?A {
     return null;
 }
 
+/// True when guest memory is shared across concurrent host threads (`CAP_SHARED`).
+/// When false (single-vCPU UP mode), all atomics and barriers elide `0xfe` Wasm
+/// atomic ops and hardware fences, even on `-Dkwemu-atomics` binaries.
+inline fn isShared(e: *const Emit) bool {
+    return e.shared;
+}
+
 /// Whether the CPU that compiles runs this form (the LSE ones need FEAT_LSE
-/// enabled; kw_set_isa drops compiled code when it changes).
+/// enabled; kw_set_isa drops compiled code when it changes; 128-bit STXP/CASP
+/// stay interpreter calls under `CAP_SHARED` so they take `excl.pair_locks`).
 pub fn enabled(e: *Emit, a: A) bool {
     return switch (a.kind) {
-        .ldop, .cas, .casp => c.implemented & c.featureBit(.lse) != 0 and e.cpu().priv.a64.isa & c.featureBit(.lse) != 0,
+        .ldop, .cas => c.implemented & c.featureBit(.lse) != 0 and e.cpu().priv.a64.isa & c.featureBit(.lse) != 0,
+        .casp => (a.size < 3 or !isShared(e)) and c.implemented & c.featureBit(.lse) != 0 and e.cpu().priv.a64.isa & c.featureBit(.lse) != 0,
+        .stxp => a.size < 3 or !isShared(e),
         .ldar, .stlr => !a.rcpc2 or c.implemented & c.featureBit(.lrcpc) != 0 and e.cpu().priv.a64.isa & c.featureBit(.lrcpc) != 0,
         else => true,
+    };
+}
+
+/// True if this inline atomic form performs a guest memory access (needs `hw_perm`).
+pub fn touchesMem(a: A) bool {
+    return switch (a.kind) {
+        .isb, .barrier, .clrex => false,
+        else => true,
+    };
+}
+
+/// Exact number of `cm.l_t` scratch `i64` locals needed by `emit(e, a, ...)`.
+pub fn scratchNeed(e: *const Emit, a: A) u8 {
+    return switch (a.kind) {
+        .isb, .barrier, .clrex, .ldar, .stlr => 0,
+        .dczva => if (e.mem32) 0 else 1,
+        .ldxr => 2, // l_old = l_t + 1
+        .stxr => if (isShared(e)) 4 else if (e.mem32) 0 else 1,
+        .ldxp => 3, // l_v = l_t + 2
+        .stxp => if (isShared(e)) 4 else if (e.mem32) 0 else 1,
+        .ldop => if (isShared(e))
+            (switch (a.op) {
+                .add, .clr, .eor, .set, .swp => 0,
+                else => 5,
+            })
+        else
+            (switch (a.op) {
+                .add, .clr, .eor, .set, .swp => if (a.t != 31) @as(u8, 2) else if (e.mem32) 0 else 1,
+                else => 3,
+            }),
+        .cas => if (isShared(e)) 0 else if (a.s != 31) 2 else if (e.mem32) 0 else 1,
+        .casp => if (a.size == 3) 5 else 2,
     };
 }
 
@@ -334,6 +375,7 @@ fn guestAtomAt(e: *Emit, code: u8, size: u2, off: u64) void {
 const at_load = [4]u8{ 0x14, 0x15, 0x16, 0x11 };
 const at_store = [4]u8{ 0x1b, 0x1c, 0x1d, 0x18 };
 const at_add = [4]u8{ 0x22, 0x23, 0x24, 0x1f };
+const at_sub = [4]u8{ 0x29, 0x2a, 0x2b, 0x26 };
 const at_and = [4]u8{ 0x30, 0x31, 0x32, 0x2d };
 const at_or = [4]u8{ 0x37, 0x38, 0x39, 0x34 };
 const at_xor = [4]u8{ 0x3e, 0x3f, 0x40, 0x3b };
@@ -345,7 +387,7 @@ const pl_store = [4]u8{ W.i64_store8, W.i64_store16, W.i64_store32, W.i64_store 
 
 /// Load 1 << size bytes at the address operand on the stack + `off` (zero-extended).
 fn loadAt(e: *Emit, size: u2, off: u64) void {
-    if (c.smp) guestAtomAt(e, at_load[size], size, off) else guestMem(e, pl_load[size], size, off);
+    if (isShared(e)) guestAtomAt(e, at_load[size], size, off) else guestMem(e, pl_load[size], size, off);
 }
 fn load(e: *Emit, size: u2) void {
     loadAt(e, size, 0);
@@ -353,7 +395,7 @@ fn load(e: *Emit, size: u2) void {
 /// Store the low 1 << size bytes of the i64 on the stack at the address
 /// operand under it.
 fn store(e: *Emit, size: u2) void {
-    if (c.smp) guestAtom(e, at_store[size], size) else guestMem(e, pl_store[size], size, 0);
+    if (isShared(e)) guestAtom(e, at_store[size], size) else guestMem(e, pl_store[size], size, 0);
 }
 
 fn cpuAddr(e: *Emit) void {
@@ -483,7 +525,7 @@ pub fn emit(e: *Emit, a: A, at: At) void {
     const sz = a.size;
     switch (a.kind) {
         .isb => {},
-        .barrier => if (c.smp) {
+        .barrier => if (isShared(e)) {
             cpuAddr(e);
             e.k32(0);
             atomAt0(e, 0x1e, 2, fence_off); // i32.atomic.rmw.add (memory 0: Hart.fence_word)
@@ -516,13 +558,13 @@ pub fn emit(e: *Emit, a: A, at: At) void {
         },
         .ldar => {
             address(e, a, at, false);
-            if (!c.smp and a.t == 31) {
+            if (!isShared(e) and a.t == 31) {
                 e.op(W.drop);
                 return;
             }
-            if (!c.smp and a.ext == .sext64) {
+            if (!isShared(e) and a.ext == .sext64) {
                 guestMem(e, pl_load_s[sz], sz, 0);
-            } else if (!c.smp and a.ext == .sext32) {
+            } else if (!isShared(e) and a.ext == .sext32) {
                 guestMem(e, if (sz == 0) 0x2c else 0x2e, sz, 0); // i32.load8_s / i32.load16_s
                 e.op(W.i64_ext_u);
             } else {
@@ -569,8 +611,8 @@ pub fn emit(e: *Emit, a: A, at: At) void {
             hostSet(e);
             emitHolds(e, @as(i32, 1) << sz);
             e.open(W.@"if", W.i64_t);
-            if (c.smp) {
-                // compare-and-swap against what the exclusive load read; status = 0 on match, 1 on fail
+            if (isShared(e)) {
+                // SMP (`CAP_SHARED`): atomic compare-and-swap against resv_val; status = 0 on match, 1 on fail
                 host(e);
                 cpuAddr(e);
                 e.mem(W.i64_load, 3, resv_val_off);
@@ -581,10 +623,27 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                 e.get(l_cmp);
                 e.op(W.i64_ne);
                 e.op(W.i64_ext_u);
+            } else if (c.smp) {
+                // UP (`!CAP_SHARED`) on `-Dkwemu-atomics` build: zero-fence non-atomic
+                // value check matching `excl.zig`'s conflicting-store failure semantics.
+                host(e);
+                guestMem(e, pl_load[sz], sz, 0);
+                cpuAddr(e);
+                e.mem(W.i64_load, 3, resv_val_off);
+                zextVal(e, sz);
+                e.op(W.i64_eq);
+                e.open(W.@"if", W.i64_t);
+                host(e);
+                cm.get(e, xs(a.t));
+                guestMem(e, pl_store[sz], sz, 0);
+                e.k64(0);
+                e.op(W.@"else");
+                e.k64(1);
+                e.close();
             } else {
                 host(e);
                 cm.get(e, xs(a.t));
-                store(e, sz);
+                guestMem(e, pl_store[sz], sz, 0);
                 e.k64(0);
             }
             e.op(W.@"else");
@@ -664,7 +723,7 @@ pub fn emit(e: *Emit, a: A, at: At) void {
             emitHolds(e, if (sz == 3) 16 else 8);
             e.open(W.@"if", W.i64_t);
             if (sz == 2) {
-                if (c.smp) {
+                if (isShared(e)) {
                     host(e);
                     cpuAddr(e);
                     e.mem(W.i64_load, 3, resv_val_off);
@@ -674,6 +733,20 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                     e.get(l_cmp);
                     e.op(W.i64_ne);
                     e.op(W.i64_ext_u);
+                } else if (c.smp) {
+                    host(e);
+                    guestMem(e, W.i64_load, 3, 0);
+                    cpuAddr(e);
+                    e.mem(W.i64_load, 3, resv_val_off);
+                    e.op(W.i64_eq);
+                    e.open(W.@"if", W.i64_t);
+                    host(e);
+                    packW(e, a.t, a.t2);
+                    guestMem(e, W.i64_store, 3, 0);
+                    e.k64(0);
+                    e.op(W.@"else");
+                    e.k64(1);
+                    e.close();
                 } else {
                     host(e);
                     packW(e, a.t, a.t2);
@@ -681,15 +754,40 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                     e.k64(0);
                 }
             } else {
-                // X pair (16 bytes): UP only (`decode` leaves SMP X-pair STXP as a call)
-                comptime std.debug.assert(!c.smp or true);
-                host(e);
-                cm.get(e, xs(a.t));
-                guestMem(e, W.i64_store, 3, 0);
-                host(e);
-                cm.get(e, xs(a.t2));
-                guestMem(e, W.i64_store, 3, 8);
-                e.k64(0);
+                // X pair (16 bytes): UP only (`enabled` leaves `CAP_SHARED` X-pair STXP as a call)
+                std.debug.assert(!isShared(e));
+                if (c.smp) {
+                    host(e);
+                    guestMem(e, W.i64_load, 3, 0);
+                    cpuAddr(e);
+                    e.mem(W.i64_load, 3, resv_val_off);
+                    e.op(W.i64_eq);
+                    host(e);
+                    guestMem(e, W.i64_load, 3, 8);
+                    cpuAddr(e);
+                    e.mem(W.i64_load, 3, excl_val2_off);
+                    e.op(W.i64_eq);
+                    e.op(W.i32_and);
+                    e.open(W.@"if", W.i64_t);
+                    host(e);
+                    cm.get(e, xs(a.t));
+                    guestMem(e, W.i64_store, 3, 0);
+                    host(e);
+                    cm.get(e, xs(a.t2));
+                    guestMem(e, W.i64_store, 3, 8);
+                    e.k64(0);
+                    e.op(W.@"else");
+                    e.k64(1);
+                    e.close();
+                } else {
+                    host(e);
+                    cm.get(e, xs(a.t));
+                    guestMem(e, W.i64_store, 3, 0);
+                    host(e);
+                    cm.get(e, xs(a.t2));
+                    guestMem(e, W.i64_store, 3, 8);
+                    e.k64(0);
+                }
             }
             e.op(W.@"else");
             e.k64(1);
@@ -701,24 +799,61 @@ pub fn emit(e: *Emit, a: A, at: At) void {
         },
         .ldop => {
             address(e, a, at, true);
-            if (!c.smp) {
+            if (!isShared(e)) {
                 if (a.op == .swp and a.t == 31) {
                     cm.get(e, xs(a.s));
-                    store(e, sz);
+                    guestMem(e, pl_store[sz], sz, 0);
                     return;
                 }
                 hostSet(e);
-                cm.get(e, xs(a.s));
-                e.set(l_v);
-                host(e);
-                load(e, sz);
-                e.set(l_old);
-                host(e);
-                apply(e, a.op, sz);
-                store(e, sz);
-                if (a.t != 31) {
-                    e.get(l_old);
-                    cm.set(e, a.t);
+                switch (a.op) {
+                    .add, .clr, .eor, .set => {
+                        host(e);
+                        host(e);
+                        guestMem(e, pl_load[sz], sz, 0);
+                        if (a.t != 31) e.tee(l_old);
+                        cm.get(e, xs(a.s));
+                        switch (a.op) {
+                            .add => e.op(W.i64_add),
+                            .eor => e.op(W.i64_xor),
+                            .set => e.op(W.i64_or),
+                            .clr => {
+                                e.k64(~@as(u64, 0));
+                                e.op(W.i64_xor);
+                                e.op(W.i64_and);
+                            },
+                            else => unreachable,
+                        }
+                        guestMem(e, pl_store[sz], sz, 0);
+                        if (a.t != 31) {
+                            e.get(l_old);
+                            cm.set(e, a.t);
+                        }
+                    },
+                    .swp => {
+                        host(e);
+                        guestMem(e, pl_load[sz], sz, 0);
+                        e.set(l_old);
+                        host(e);
+                        cm.get(e, xs(a.s));
+                        guestMem(e, pl_store[sz], sz, 0);
+                        e.get(l_old);
+                        cm.set(e, a.t);
+                    },
+                    else => {
+                        cm.get(e, xs(a.s));
+                        e.set(l_v);
+                        host(e);
+                        guestMem(e, pl_load[sz], sz, 0);
+                        e.set(l_old);
+                        host(e);
+                        apply(e, a.op, sz);
+                        guestMem(e, pl_store[sz], sz, 0);
+                        if (a.t != 31) {
+                            e.get(l_old);
+                            cm.set(e, a.t);
+                        }
+                    },
                 }
             } else switch (a.op) {
                 .add, .clr, .eor, .set, .swp => {
@@ -768,7 +903,7 @@ pub fn emit(e: *Emit, a: A, at: At) void {
         },
         .cas => {
             address(e, a, at, true);
-            if (c.smp) {
+            if (isShared(e)) {
                 cm.get(e, xs(a.s));
                 zextVal(e, sz);
                 cm.get(e, xs(a.t));
@@ -777,22 +912,29 @@ pub fn emit(e: *Emit, a: A, at: At) void {
             } else {
                 hostSet(e);
                 host(e);
-                load(e, sz);
-                e.tee(l_old);
-                if (sz == 2) {
+                guestMem(e, pl_load[sz], sz, 0);
+                if (a.s != 31) e.tee(l_old);
+                if (a.s == 31) {
+                    if (sz == 2) {
+                        e.op(W.i32_wrap);
+                        e.op(W.i32_eqz);
+                    } else {
+                        e.op(W.i64_eqz);
+                    }
+                } else if (sz == 2) {
                     e.op(W.i32_wrap);
-                    cm.get(e, xs(a.s));
+                    cm.get(e, a.s);
                     e.op(W.i32_wrap);
                     e.op(W.i32_eq);
                 } else {
-                    cm.get(e, xs(a.s));
+                    cm.get(e, a.s);
                     zextVal(e, sz);
                     e.op(W.i64_eq);
                 }
                 e.open(W.@"if", W.void_t);
                 host(e);
                 cm.get(e, xs(a.t));
-                store(e, sz);
+                guestMem(e, pl_store[sz], sz, 0);
                 e.close();
                 if (a.s != 31) {
                     e.get(l_old);
@@ -803,7 +945,7 @@ pub fn emit(e: *Emit, a: A, at: At) void {
         .casp => {
             address(e, a, at, true);
             if (sz == 2) {
-                if (c.smp) {
+                if (isShared(e)) {
                     packW(e, a.s, a.s + 1);
                     packW(e, a.t, a.t + 1);
                     guestAtom(e, at_cmpxchg[3], 3);
@@ -832,7 +974,8 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                     cm.set(e, a.s + 1);
                 }
             } else {
-                // X pair (16 bytes): UP only (`decode` leaves SMP X-pair CASP as a call)
+                // X pair (16 bytes): UP only (`enabled` leaves `CAP_SHARED` X-pair CASP as a call)
+                std.debug.assert(!isShared(e));
                 hostSet(e);
                 host(e);
                 guestMem(e, W.i64_load, 3, 0);
@@ -860,6 +1003,742 @@ pub fn emit(e: *Emit, a: A, at: At) void {
                     cm.set(e, a.s + 1);
                 }
             }
+        },
+    }
+}
+
+// ---- LL/SC retry-loop fusion ------------------------------------------------------
+//
+// Recognizes classic ARMv8.0 LL/SC retry loops (at block entry as a self-loop
+// OR as the tail of a block whose backward `CBNZ`/`CMP+B.NE` targets an interior
+// `LDAXR`/`LDXR` in the same block):
+//
+//   1) XCHG:    L: LD(A)XR r_old, [r_addr]
+//                  ST(L)XR r_st, r_val, [r_addr]
+//                  CBNZ r_st, L                  (or CMP r_st, #0; B.NE L)
+//   2) RMW:     L: LD(A)XR r_old, [r_addr]
+//                  (ADD|SUB|AND|ORR|EOR|BIC|MOV) r_new, r_old, (imm|r_val)
+//                  ST(L)XR r_st, r_new, [r_addr]
+//                  CBNZ r_st, L
+//   3) CAS0:    L: LD(A)XR r_old, [r_addr]
+//                  CBNZ r_old, out               (musl __lock / __lockfile!)
+//                  ST(L)XR r_st, r_val, [r_addr]
+//                  CBNZ r_st, L
+//   4) CAS:     L: LD(A)XR r_old, [r_addr]
+//                  CMP r_old, (imm|r_exp)
+//                  B.NE out                      (musl a_cas / __atomic_compare_exchange!)
+//                  ST(L)XR r_st, r_val, [r_addr]
+//                  CBNZ r_st, L
+//
+// Lowers the entire retry loop to:
+//   - SMP (`CAP_SHARED`): 1 single Wasm `i64.atomic.rmw*.{add,sub,and,or,xor,xchg,cmpxchg}`
+//   - UP (`!CAP_SHARED`): 1 plain non-atomic load + op + store (0 fences, 0 atomics, 0 loop)
+// while preserving 100% exact alignment/fault hand-back at `L`, return-old-value,
+// `r_new` (at exact ALU width), `r_st = 0`, exclusive monitor state (closed on
+// success, opened on CAS mismatch), and NZCV flags (exact `CMP` flags on both
+// CAS match and mismatch).
+
+pub const LlscKind = enum(u8) { xchg, rmw, cas_cbnz, cas_cmp };
+pub const LlscOp = enum(u8) { add, sub, and_, or_, xor, bic, mov };
+
+pub const LlscMatch = struct {
+    k_start: u8,
+    k_end: u8,
+    is_term: bool,
+    loop_pc: u64,
+    ld: A,
+    st: A,
+    kind: LlscKind,
+    rmw_op: LlscOp = .add,
+    op_w32: bool = false,
+    r_new: u8 = ops.zr,
+    val_is_imm: bool = false,
+    val_imm: u64 = 0,
+    val_reg: u8 = ops.zr,
+    exp_is_imm: bool = false,
+    exp_imm: u64 = 0,
+    exp_reg: u8 = ops.zr,
+    cmp_swapped: bool = false,
+    out_pc: u64 = 0,
+    cmp_exit_k: u8 = 0,
+    br_sets_nzcv: bool = false,
+};
+
+const cond_ne_mask: u16 = blk: {
+    @setEvalBranchQuota(100_000);
+    break :blk ops.condMask(1);
+};
+
+/// Try to match an LL/SC retry loop ending at op index `end_i` (either a block
+/// terminator `.cbz`/`.bcond` when `end_i == body_ops.len - 1`, OR an interior
+/// superblock side-exit `.cbz_x`/`.bcond_x` whose backward target is `pcs[k_start]`!).
+fn matchLlscEndingAt(e: *Emit, body_ops: []const ops.Op, pcs: []const u64, min_k: usize, end_i: usize) ?LlscMatch {
+    if (end_i < min_k + 2) return null;
+    const is_term = end_i + 1 == body_ops.len;
+    const last = body_ops[end_i];
+    var r_st: u8 = 0;
+    var loop_pc: u64 = 0;
+    var st_idx: usize = 0;
+    var br_sets_nzcv = false;
+
+    if (last.h == .cbz or last.h == .cbz_x) {
+        // CBNZ w_st/x_st, loop_pc
+        if (last.d != 1 or (last.e != 32 and last.e != 0) or last.a >= 31) return null;
+        r_st = last.a;
+        loop_pc = last.imm;
+        st_idx = end_i - 1;
+    } else if (last.h == .bcond or last.h == .bcond_x) {
+        // CMP w_st/x_st, #0; B.NE loop_pc
+        const m: u16 = @as(u16, last.d) | (@as(u16, last.e) << 8);
+        if (m != cond_ne_mask or end_i < min_k + 3) return null;
+        const cmp_st = body_ops[end_i - 1];
+        if (cmp_st.h != .adds_i or cmp_st.e == 0 or cmp_st.f != 0 or (~cmp_st.imm) != 0) return null;
+        if ((cmp_st.d != 32 and cmp_st.d != 0) or cmp_st.b >= 31) return null;
+        r_st = cmp_st.b;
+        loop_pc = last.imm;
+        st_idx = end_i - 2;
+        br_sets_nzcv = true;
+    } else return null;
+
+    // Locate `loop_pc` within `body_ops[min_k..st_idx]`.
+    var k_start: ?usize = null;
+    for (min_k..st_idx) |idx| {
+        if (pcs[idx] == loop_pc) {
+            k_start = idx;
+            break;
+        }
+    }
+    const ks = k_start orelse return null;
+    if (st_idx <= ks or st_idx - ks > 4) return null;
+
+    // Decode LDAXR/LDXR at `ks` and STLXR/STXR at `st_idx`.
+    const ld_op = body_ops[ks];
+    const st_op = body_ops[st_idx];
+    if (ld_op.h != .generic or st_op.h != .generic) return null;
+    const ld = decode(ld_op.aux()) orelse return null;
+    const st = decode(st_op.aux()) orelse return null;
+    if (ld.kind != .ldxr or st.kind != .stxr) return null;
+    if (!enabled(e, ld) or !enabled(e, st)) return null;
+    if (st.size != ld.size or st.n != ld.n or st.s != r_st) return null;
+
+    const r_addr = ld.n; // 0..31 (31 = SP)
+    const r_old = xs(ld.t); // 0..30 or ops.zr
+    const r_st_val = xs(st.t); // 0..30 or ops.zr
+
+    // Disallow constrained-unpredictable / address-clobbering aliases.
+    if (r_st == r_addr or r_st == r_st_val) return null;
+    if (r_old != ops.zr and r_old == r_addr) return null;
+
+    const mid = body_ops[ks + 1 .. st_idx];
+    switch (mid.len) {
+        0 => {
+            // XCHG: `ld(a)xr r_old, [r_addr]; st(l)xr r_st, r_val, [r_addr]; cbnz r_st, L`
+            if (r_st_val == r_old and r_old != ops.zr) return null;
+            return .{
+                .k_start = @intCast(ks),
+                .k_end = @intCast(end_i),
+                .is_term = is_term and (last.h == .cbz or last.h == .bcond),
+                .loop_pc = loop_pc,
+                .ld = ld,
+                .st = st,
+                .kind = .xchg,
+                .val_is_imm = r_st_val == ops.zr,
+                .val_imm = 0,
+                .val_reg = r_st_val,
+                .br_sets_nzcv = br_sets_nzcv,
+            };
+        },
+        1 => {
+            const mo = mid[0];
+            // Pattern 3: CAS against 0 via `cbnz r_old, out` (musl `__lock` / `__lockfile`)
+            if (mo.h == .cbz_x) {
+                if (mo.d != 1 or r_old == ops.zr or mo.a != r_old) return null;
+                if (ld.size == 3 and mo.e != 0) return null;
+                if (mo.e != 0 and mo.e != 32) return null;
+                if (r_st_val == r_old) return null;
+                return .{
+                    .k_start = @intCast(ks),
+                    .k_end = @intCast(end_i),
+                    .is_term = is_term and (last.h == .cbz or last.h == .bcond),
+                    .loop_pc = loop_pc,
+                    .ld = ld,
+                    .st = st,
+                    .kind = .cas_cbnz,
+                    .val_is_imm = r_st_val == ops.zr,
+                    .val_imm = 0,
+                    .val_reg = r_st_val,
+                    .exp_is_imm = true,
+                    .exp_imm = 0,
+                    .out_pc = mo.imm,
+                    .cmp_exit_k = @intCast(ks + 1),
+                    .br_sets_nzcv = br_sets_nzcv,
+                };
+            }
+            // Pattern 2: RMW `op r_new, r_old, (imm|r_val)` where `r_new == r_st_val`
+            if (r_st_val == ops.zr or r_st_val == r_addr) return null;
+            switch (mo.h) {
+                .mov => {
+                    if (mo.a != r_st_val) return null;
+                    if (mo.imm != std.math.maxInt(u64) and mo.imm != 0xffff_ffff) return null;
+                    const w32 = mo.imm == 0xffff_ffff;
+                    if (ld.size == 3 and w32) return null;
+                    if (mo.b == r_old) return null;
+                    return .{
+                        .k_start = @intCast(ks),
+                        .k_end = @intCast(end_i),
+                        .is_term = is_term and (last.h == .cbz or last.h == .bcond),
+                        .loop_pc = loop_pc,
+                        .ld = ld,
+                        .st = st,
+                        .kind = .rmw,
+                        .rmw_op = .mov,
+                        .op_w32 = w32,
+                        .r_new = r_st_val,
+                        .val_is_imm = mo.b == ops.zr,
+                        .val_imm = 0,
+                        .val_reg = mo.b,
+                        .br_sets_nzcv = br_sets_nzcv,
+                    };
+                },
+                .add_i => {
+                    if (r_old == ops.zr or mo.a != r_st_val or mo.b != r_old) return null;
+                    if (mo.d != 0 and mo.d != 32) return null;
+                    const w32 = mo.d == 32;
+                    if (ld.size == 3 and w32) return null;
+                    return .{
+                        .k_start = @intCast(ks),
+                        .k_end = @intCast(end_i),
+                        .is_term = is_term and (last.h == .cbz or last.h == .bcond),
+                        .loop_pc = loop_pc,
+                        .ld = ld,
+                        .st = st,
+                        .kind = .rmw,
+                        .rmw_op = .add,
+                        .op_w32 = w32,
+                        .r_new = r_st_val,
+                        .val_is_imm = true,
+                        .val_imm = mo.imm,
+                        .br_sets_nzcv = br_sets_nzcv,
+                    };
+                },
+                .add_rr => {
+                    if (r_old == ops.zr or mo.a != r_st_val) return null;
+                    const sub = (mo.g & 1) != 0;
+                    const w32 = (mo.g & 8) != 0;
+                    if (ld.size == 3 and w32) return null;
+                    var vreg: u8 = ops.zr;
+                    if (!sub) {
+                        if (mo.b == r_old and mo.c != r_old) {
+                            vreg = mo.c;
+                        } else if (mo.c == r_old and mo.b != r_old) {
+                            vreg = mo.b;
+                        } else return null;
+                    } else {
+                        if (mo.b == r_old and mo.c != r_old) {
+                            vreg = mo.c;
+                        } else return null;
+                    }
+                    return .{
+                        .k_start = @intCast(ks),
+                        .k_end = @intCast(end_i),
+                        .is_term = is_term and (last.h == .cbz or last.h == .bcond),
+                        .loop_pc = loop_pc,
+                        .ld = ld,
+                        .st = st,
+                        .kind = .rmw,
+                        .rmw_op = if (sub) .sub else .add,
+                        .op_w32 = w32,
+                        .r_new = r_st_val,
+                        .val_is_imm = vreg == ops.zr,
+                        .val_imm = 0,
+                        .val_reg = vreg,
+                        .br_sets_nzcv = br_sets_nzcv,
+                    };
+                },
+                .logic_i => {
+                    if (r_old == ops.zr or mo.a != r_st_val or mo.b != r_old) return null;
+                    if (mo.d != 0 and mo.d != 32) return null;
+                    const w32 = mo.d == 32;
+                    if (ld.size == 3 and w32) return null;
+                    const lop: LlscOp = switch (mo.e & 3) {
+                        1 => .and_,
+                        2 => .xor,
+                        3 => .or_,
+                        else => return null,
+                    };
+                    return .{
+                        .k_start = @intCast(ks),
+                        .k_end = @intCast(end_i),
+                        .is_term = is_term and (last.h == .cbz or last.h == .bcond),
+                        .loop_pc = loop_pc,
+                        .ld = ld,
+                        .st = st,
+                        .kind = .rmw,
+                        .rmw_op = lop,
+                        .op_w32 = w32,
+                        .r_new = r_st_val,
+                        .val_is_imm = true,
+                        .val_imm = mo.imm,
+                        .br_sets_nzcv = br_sets_nzcv,
+                    };
+                },
+                .logic_r => {
+                    if (r_old == ops.zr or mo.a != r_st_val) return null;
+                    // Only unshifted register operand (`op2(c) == c`).
+                    if (mo.d != 0 or mo.e != 0 or mo.imm != std.math.maxInt(u64)) return null;
+                    const w32 = (mo.g & 8) != 0;
+                    const inv = (mo.g & 4) != 0;
+                    if (ld.size == 3 and w32) return null;
+                    if (inv) {
+                        // BIC: `b & ~c` (only when `b == r_old`)
+                        if ((mo.g & 3) != 1 or mo.b != r_old or mo.c == r_old) return null;
+                        return .{
+                            .k_start = @intCast(ks),
+                            .k_end = @intCast(end_i),
+                            .is_term = is_term and (last.h == .cbz or last.h == .bcond),
+                            .loop_pc = loop_pc,
+                            .ld = ld,
+                            .st = st,
+                            .kind = .rmw,
+                            .rmw_op = .bic,
+                            .op_w32 = w32,
+                            .r_new = r_st_val,
+                            .val_is_imm = mo.c == ops.zr,
+                            .val_imm = 0,
+                            .val_reg = mo.c,
+                            .br_sets_nzcv = br_sets_nzcv,
+                        };
+                    }
+                    const lop: LlscOp = switch (mo.g & 3) {
+                        1 => .and_,
+                        2 => .xor,
+                        3 => .or_,
+                        else => return null,
+                    };
+                    const vreg: u8 = if (mo.b == r_old and mo.c != r_old)
+                        mo.c
+                    else if (mo.c == r_old and mo.b != r_old)
+                        mo.b
+                    else
+                        return null;
+                    return .{
+                        .k_start = @intCast(ks),
+                        .k_end = @intCast(end_i),
+                        .is_term = is_term and (last.h == .cbz or last.h == .bcond),
+                        .loop_pc = loop_pc,
+                        .ld = ld,
+                        .st = st,
+                        .kind = .rmw,
+                        .rmw_op = lop,
+                        .op_w32 = w32,
+                        .r_new = r_st_val,
+                        .val_is_imm = vreg == ops.zr,
+                        .val_imm = 0,
+                        .val_reg = vreg,
+                        .br_sets_nzcv = br_sets_nzcv,
+                    };
+                },
+                else => return null,
+            }
+        },
+        2 => {
+            // Pattern 4: CAS `CMP r_old, (imm|r_exp); B.NE out`
+            if (r_old == ops.zr or r_st_val == r_old) return null;
+            const cmp = mid[0];
+            const brx = mid[1];
+            if (brx.h != .bcond_x) return null;
+            const bm: u16 = @as(u16, brx.d) | (@as(u16, brx.e) << 8);
+            if (bm != cond_ne_mask) return null;
+
+            switch (cmp.h) {
+                .adds_i => {
+                    if (cmp.e == 0 or cmp.f != 0 or cmp.b != r_old) return null; // must be CMP (SUBS to XZR)
+                    if (cmp.d != 0 and cmp.d != 32) return null;
+                    const w32 = cmp.d == 32;
+                    if (ld.size == 3 and w32) return null;
+                    if (ld.size <= 2 and !w32) return null;
+                    const cw: u6 = @intCast(cmp.d);
+                    const exp_imm: u64 = (~cmp.imm) >> cw;
+                    if (ld.size < 2 and exp_imm > mask(ld.size)) return null;
+                    return .{
+                        .k_start = @intCast(ks),
+                        .k_end = @intCast(end_i),
+                        .is_term = is_term and (last.h == .cbz or last.h == .bcond),
+                        .loop_pc = loop_pc,
+                        .ld = ld,
+                        .st = st,
+                        .kind = .cas_cmp,
+                        .op_w32 = w32,
+                        .val_is_imm = r_st_val == ops.zr,
+                        .val_imm = 0,
+                        .val_reg = r_st_val,
+                        .exp_is_imm = true,
+                        .exp_imm = exp_imm,
+                        .out_pc = brx.imm,
+                        .cmp_exit_k = @intCast(ks + 2),
+                        .br_sets_nzcv = br_sets_nzcv,
+                    };
+                },
+                .adds_rr => {
+                    const sub = (cmp.g & 1) != 0;
+                    const writes = (cmp.g & 2) != 0;
+                    const w32 = (cmp.g & 8) != 0;
+                    if (!sub or writes) return null; // must be CMP (SUBS to XZR)
+                    if (ld.size == 3 and w32) return null;
+                    if (ld.size == 2 and !w32) return null;
+                    if (ld.size < 2) return null; // narrow reg-CAS could have high bits > mask(size)
+                    var exp_reg: u8 = ops.zr;
+                    var swapped = false;
+                    if (cmp.b == r_old and cmp.c != r_old) {
+                        exp_reg = cmp.c;
+                    } else if (cmp.c == r_old and cmp.b != r_old) {
+                        exp_reg = cmp.b;
+                        swapped = true;
+                    } else return null;
+                    return .{
+                        .k_start = @intCast(ks),
+                        .k_end = @intCast(end_i),
+                        .is_term = is_term and (last.h == .cbz or last.h == .bcond),
+                        .loop_pc = loop_pc,
+                        .ld = ld,
+                        .st = st,
+                        .kind = .cas_cmp,
+                        .op_w32 = w32,
+                        .val_is_imm = r_st_val == ops.zr,
+                        .val_imm = 0,
+                        .val_reg = r_st_val,
+                        .exp_is_imm = exp_reg == ops.zr,
+                        .exp_imm = 0,
+                        .exp_reg = exp_reg,
+                        .cmp_swapped = swapped,
+                        .out_pc = brx.imm,
+                        .cmp_exit_k = @intCast(ks + 2),
+                        .br_sets_nzcv = br_sets_nzcv,
+                    };
+                },
+                else => return null,
+            }
+        },
+        else => return null,
+    }
+}
+
+/// Find the next non-overlapping LL/SC retry loop in `body_ops[min_k..]` (both
+/// self-loop terminators AND interior superblock `.cbz_x`/`.bcond_x` loops!).
+pub fn findNextLlsc(e: *Emit, b: *const kwemu.Block, body_ops: []const ops.Op, min_k: usize) ?LlscMatch {
+    if (body_ops.len < 3 or body_ops.len > 64 or min_k + 3 > body_ops.len) return null;
+    var pcs: [64]u64 = undefined;
+    var cur_pc = b.pc;
+    for (body_ops, 0..) |op, idx| {
+        pcs[idx] = cur_pc;
+        cur_pc = ops.nextPc(op, cur_pc);
+    }
+    var end_i = min_k + 2;
+    while (end_i < body_ops.len) : (end_i += 1) {
+        const h = body_ops[end_i].h;
+        if (h == .cbz or h == .cbz_x or h == .bcond or h == .bcond_x) {
+            if (matchLlscEndingAt(e, body_ops, pcs[0..body_ops.len], min_k, end_i)) |m| return m;
+        }
+    }
+    return null;
+}
+
+pub fn matchLlscTail(e: *Emit, b: *const kwemu.Block, body_ops: []const ops.Op) ?LlscMatch {
+    return findNextLlsc(e, b, body_ops, 0);
+}
+
+fn pushLlscVal(e: *Emit, m: LlscMatch) void {
+    if (m.val_is_imm) e.k64(m.val_imm) else cm.get(e, m.val_reg);
+}
+
+fn emitLlscOp(e: *Emit, m: LlscMatch) void {
+    switch (m.rmw_op) {
+        .mov => pushLlscVal(e, m),
+        .add => {
+            e.get(l_old);
+            pushLlscVal(e, m);
+            e.op(W.i64_add);
+        },
+        .sub => {
+            e.get(l_old);
+            pushLlscVal(e, m);
+            e.op(W.i64_sub);
+        },
+        .and_ => {
+            e.get(l_old);
+            pushLlscVal(e, m);
+            e.op(W.i64_and);
+        },
+        .or_ => {
+            e.get(l_old);
+            pushLlscVal(e, m);
+            e.op(W.i64_or);
+        },
+        .xor => {
+            e.get(l_old);
+            pushLlscVal(e, m);
+            e.op(W.i64_xor);
+        },
+        .bic => {
+            e.get(l_old);
+            pushLlscVal(e, m);
+            e.k64(~@as(u64, 0));
+            e.op(W.i64_xor);
+            e.op(W.i64_and);
+        },
+    }
+}
+
+/// Emit exact `CMP(a, b)` NZCV flags into `cm.l_nzcv` on a CAS mismatch path.
+/// Uses `l_v` (A), `l_cmp` (B), `l_old` (R) after `l_old` has been saved.
+fn emitCasMismatchNzcv(e: *Emit, m: LlscMatch) void {
+    const cw: u6 = if (m.op_w32) 32 else 0;
+    // A in l_v, B in l_cmp (both shifted left by cw for W-mode 64-bit compares).
+    if (m.cmp_swapped) {
+        if (m.exp_is_imm) {
+            e.k64(m.exp_imm << cw);
+        } else {
+            e.get(l_cmp);
+            if (cw != 0) {
+                e.k64(cw);
+                e.op(W.i64_shl);
+            }
+        }
+        e.set(l_v);
+        e.get(l_old);
+        if (cw != 0) {
+            e.k64(cw);
+            e.op(W.i64_shl);
+        }
+        e.set(l_cmp);
+    } else {
+        e.get(l_old);
+        if (cw != 0) {
+            e.k64(cw);
+            e.op(W.i64_shl);
+        }
+        e.set(l_v);
+        if (m.exp_is_imm) {
+            e.k64(m.exp_imm << cw);
+            e.set(l_cmp);
+        } else if (cw != 0) {
+            e.get(l_cmp);
+            e.k64(cw);
+            e.op(W.i64_shl);
+            e.set(l_cmp);
+        }
+    }
+    // R = A - B in l_old
+    e.get(l_v);
+    e.get(l_cmp);
+    e.op(W.i64_sub);
+    e.tee(l_old);
+    // N (bit 31)
+    e.k64(0);
+    e.op(W.i64_lt_s);
+    e.k32(31);
+    e.op(W.i32_shl);
+    // Z (bit 30)
+    e.get(l_old);
+    e.op(W.i64_eqz);
+    e.k32(30);
+    e.op(W.i32_shl);
+    e.op(W.i32_or);
+    // C (bit 29) = A >=u B
+    e.get(l_v);
+    e.get(l_cmp);
+    e.op(W.i64_ge_u);
+    e.k32(29);
+    e.op(W.i32_shl);
+    e.op(W.i32_or);
+    // V (bit 28) = ((A ^ B) & (A ^ R)) <s 0
+    e.get(l_v);
+    e.get(l_cmp);
+    e.op(W.i64_xor);
+    e.get(l_v);
+    e.get(l_old);
+    e.op(W.i64_xor);
+    e.op(W.i64_and);
+    e.k64(0);
+    e.op(W.i64_lt_s);
+    e.k32(28);
+    e.op(W.i32_shl);
+    e.op(W.i32_or);
+    e.op(W.i64_ext_u);
+    e.set(cm.l_nzcv);
+}
+
+fn emitFallthrough(e: *Emit, b: *const kwemu.Block) void {
+    if (e.rg) |rg| {
+        if (rg.memberAt(b.end_pc)) |t| {
+            e.toMember(rg, t);
+        } else {
+            e.exit(b.end_pc, jc.code_done);
+        }
+    } else {
+        e.exit(b.end_pc, jc.code_done);
+    }
+}
+
+pub fn emitLlscTail(e: *Emit, b: *const kwemu.Block, m: LlscMatch, self_loop: bool) void {
+    if (builtin.is_test) {
+        emitted += 1;
+        llsc_fused += 1;
+    }
+    const sz = m.ld.size;
+    const r_old = xs(m.ld.t);
+    const r_st = m.st.s;
+    const at_ld: At = .{ .k = m.k_start, .pc = m.loop_pc, .b = b, .self_loop = self_loop };
+
+    // Alignment + write-permission check (hand back at `k_start` on fault / RO / code page).
+    address(e, m.ld, at_ld, true);
+
+    switch (m.kind) {
+        .xchg, .rmw => {
+            const need_old = (r_old != ops.zr and r_old != m.r_new and r_old != r_st) or
+                (m.kind == .rmw and m.rmw_op != .mov and m.r_new != ops.zr and m.r_new != r_st);
+            if (isShared(e)) {
+                // SMP (`CAP_SHARED`): 1 single Wasm `i64.atomic.rmw.*`!
+                pushLlscVal(e, m);
+                if (m.kind == .rmw and m.rmw_op == .bic) {
+                    e.k64(~@as(u64, 0));
+                    e.op(W.i64_xor);
+                }
+                const rmw_code = if (m.kind == .xchg or m.rmw_op == .mov)
+                    at_xchg[sz]
+                else switch (m.rmw_op) {
+                    .add => at_add[sz],
+                    .sub => at_sub[sz],
+                    .and_, .bic => at_and[sz],
+                    .or_ => at_or[sz],
+                    .xor => at_xor[sz],
+                    .mov => at_xchg[sz],
+                };
+                guestAtom(e, rmw_code, sz);
+                if (need_old) e.set(l_old) else e.op(W.drop);
+            } else {
+                // UP (`!CAP_SHARED`): 1 plain non-atomic load + op + store (0 fences, 0 atomics)!
+                if ((m.kind == .xchg or m.rmw_op == .mov) and !need_old) {
+                    pushLlscVal(e, m);
+                    guestMem(e, pl_store[sz], sz, 0);
+                } else {
+                    hostSet(e);
+                    host(e);
+                    guestMem(e, pl_load[sz], sz, 0);
+                    e.set(l_old);
+                    host(e);
+                    if (m.kind == .xchg) pushLlscVal(e, m) else emitLlscOp(e, m);
+                    guestMem(e, pl_store[sz], sz, 0);
+                }
+            }
+            if (r_old != ops.zr and r_old != m.r_new and r_old != r_st) {
+                e.get(l_old);
+                cm.set(e, r_old);
+            }
+            if (m.kind == .rmw and m.r_new != ops.zr and m.r_new != r_st) {
+                emitLlscOp(e, m);
+                if (m.op_w32) {
+                    e.op(W.i32_wrap);
+                    e.op(W.i64_ext_u);
+                }
+                cm.set(e, m.r_new);
+            }
+            // STXR succeeded -> r_st = 0, exclusive monitor closed.
+            e.k64(0);
+            cm.set(e, r_st);
+            cpuAddr(e);
+            e.k64(core.no_resv);
+            e.mem(W.i64_store, 3, resv_off);
+            if (m.br_sets_nzcv) {
+                e.k64(0x6000_0000);
+                e.set(cm.l_nzcv);
+            }
+            if (m.is_term) emitFallthrough(e, b);
+        },
+        .cas_cbnz, .cas_cmp => {
+            if (isShared(e)) {
+                // SMP (`CAP_SHARED`): 1 single Wasm `i64.atomic.rmw*.cmpxchg`!
+                if (m.exp_is_imm) {
+                    e.k64(m.exp_imm);
+                } else {
+                    cm.get(e, m.exp_reg);
+                    zextVal(e, sz);
+                    e.tee(l_cmp);
+                }
+                pushLlscVal(e, m);
+                guestAtom(e, at_cmpxchg[sz], sz);
+                e.tee(l_old);
+                if (m.exp_is_imm and m.exp_imm == 0) {
+                    e.op(W.i64_eqz);
+                } else {
+                    if (m.exp_is_imm) e.k64(m.exp_imm) else e.get(l_cmp);
+                    e.op(W.i64_eq);
+                }
+                e.open(W.@"if", W.void_t);
+            } else {
+                // UP (`!CAP_SHARED`): 1 plain non-atomic load + compare + conditional store!
+                hostSet(e);
+                if (!m.exp_is_imm) {
+                    cm.get(e, m.exp_reg);
+                    zextVal(e, sz);
+                    e.set(l_cmp);
+                }
+                host(e);
+                guestMem(e, pl_load[sz], sz, 0);
+                e.tee(l_old);
+                if (m.exp_is_imm and m.exp_imm == 0) {
+                    e.op(W.i64_eqz);
+                } else {
+                    if (m.exp_is_imm) e.k64(m.exp_imm) else e.get(l_cmp);
+                    e.op(W.i64_eq);
+                }
+                e.open(W.@"if", W.void_t);
+                host(e);
+                pushLlscVal(e, m);
+                guestMem(e, pl_store[sz], sz, 0);
+            }
+            // Match arm (CAS succeeded!):
+            if (r_old != ops.zr and r_old != r_st) {
+                e.get(l_old);
+                cm.set(e, r_old);
+            }
+            e.k64(0);
+            cm.set(e, r_st);
+            cpuAddr(e);
+            e.k64(core.no_resv);
+            e.mem(W.i64_store, 3, resv_off);
+            if (m.kind == .cas_cmp or m.br_sets_nzcv) {
+                e.k64(0x6000_0000); // CMP(old, old) -> Z=1, C=1, N=0, V=0
+                e.set(cm.l_nzcv);
+            }
+            e.op(W.@"else");
+            // Mismatch arm (side exit to `m.out_pc`):
+            if (r_old != ops.zr) {
+                e.get(l_old);
+                cm.set(e, r_old);
+            }
+            // Exact monitor state left open by LDAXR/LDXR before B.NE/CBNZ exited.
+            cpuAddr(e);
+            e.get(cm.l_va);
+            e.mem(W.i64_store, 3, resv_off);
+            cpuAddr(e);
+            e.get(l_old);
+            e.mem(W.i64_store, 3, resv_val_off);
+            cpuAddr(e);
+            e.k32(@as(i32, 1) << sz);
+            e.mem(W.i32_store, 2, excl_size_off);
+            cpuAddr(e);
+            e.k64(0);
+            e.mem(W.i64_store, 3, excl_val2_off);
+            if (m.kind == .cas_cmp) emitCasMismatchNzcv(e, m);
+            if (e.rg) |rg| {
+                e.regionSide(rg, m.out_pc, m.cmp_exit_k, b);
+            } else {
+                e.exit(m.out_pc, jc.code_side + m.cmp_exit_k);
+                e.brExit();
+            }
+            e.close();
+            if (m.is_term) emitFallthrough(e, b);
         },
     }
 }
@@ -1083,10 +1962,12 @@ test "a64 jit atomic: decode against the reference" {
     try std.testing.expect(decode(0xc861_0441) == null); // ldxp with Rs != 31
     const stxpw = decode(0x8823_8441).?; // stlxp w3, w1, w1, [x2]
     try std.testing.expect(stxpw.kind == .stxp and stxpw.size == 2 and stxpw.s == 3);
-    try std.testing.expectEqual(!c.smp, decode(0xc823_8441) != null); // 128-bit stlxp: UP inline, SMP call
+    const stxpx = decode(0xc823_8441).?; // 128-bit stlxp: UP inline, SMP (`CAP_SHARED`) gated in `enabled`
+    try std.testing.expect(stxpx.kind == .stxp and stxpx.size == 3 and stxpx.s == 3);
     const caspw = decode(0x0820_7c42).?; // casp w0, w1, w2, w3, [x2]
     try std.testing.expect(caspw.kind == .casp and caspw.size == 2 and caspw.s == 0 and caspw.t == 2 and caspw.n == 2);
-    try std.testing.expectEqual(!c.smp, decode(0x4820_7c00) != null); // 128-bit casp: UP inline, SMP call
+    const caspx = decode(0x4820_7c00).?; // 128-bit casp: UP inline, SMP (`CAP_SHARED`) gated in `enabled`
+    try std.testing.expect(caspx.kind == .casp and caspx.size == 3 and caspx.s == 0 and caspx.t == 0 and caspx.n == 0);
     try std.testing.expect(decode(0x0821_7c00) == null); // casp odd Rs
     try std.testing.expect(decode(0x0820_7c01) == null); // casp odd Rt
     try std.testing.expect(decode(0x0820_7800) == null); // casp Rt2 != 31
@@ -1126,4 +2007,341 @@ test "a64 jit atomic: exclusives, ordered, LSE" {
     try kt.kind(.generic, genAtomicLoop, .{ .warm_tlb = true, .seed = 3, .words = 60, .budget = 20_000 });
     try kt.kind(.generic, genAtomic, .{ .rwx_code = true, .warm_tlb = true, .seed = 4, .rounds = 100, .words = 40 });
     if (jc.enabled) try std.testing.expect(emitted > before);
+}
+
+test "a64 jit atomic: UP !CAP_SHARED elision vs SMP CAP_SHARED atomics" {
+    if (!jc.enabled) return;
+    const mach = @import("../machine.zig");
+    var m = try mach.Machine.init(std.testing.allocator);
+    defer m.deinit();
+
+    const dummy_b = std.mem.zeroInit(kwemu.Block, .{
+        .pc = kt.code_va,
+        .end_pc = kt.code_va + 4,
+        .n = 1,
+        .ninsn = 1,
+    });
+    const at: At = .{ .k = 0, .pc = kt.code_va, .b = &dummy_b, .self_loop = false };
+
+    const hasAtomicPrefix = struct {
+        fn check(bytes: []const u8) bool {
+            for (bytes) |b| if (b == 0xfe) return true;
+            return false;
+        }
+    }.check;
+
+    const words = [_]u32{
+        0xd503_3bbf, // dmb ish
+        0xd503_3f9f, // dsb sy
+        0xd503_3fdf, // isb
+        0xc8df_fe80, // ldar x0, [x20]
+        0xc89f_fe81, // stlr x1, [x20]
+        0xd950_0282, // ldapur x2, [x20, #-256]
+        0xd91f_8283, // stlur x3, [x20, #-8]
+        0xc85f_7e84, // ldxr x4, [x20]
+        0xc805_fe84, // stlxr w5, x4, [x20]
+        0x887f_8686, // ldaxp w6, w1, [x20]
+        0x8827_8686, // stlxp w7, w6, w1, [x20]
+        0xf8e2_0283, // ldaddal x2, x3, [x20]
+        0xf8e2_1283, // ldclral x2, x3, [x20]
+        0xf8e2_2283, // ldeoral x2, x3, [x20]
+        0xf8e2_3283, // ldsetal x2, x3, [x20]
+        0xf8e2_4283, // ldsmaxal x2, x3, [x20]
+        0xf8e2_8283, // swpal x2, x3, [x20]
+        0xc8e6_fe87, // casal x6, x7, [x20]
+        0x08e6_fe88, // caspal w6, w7, w8, w9, [x20]
+    };
+
+    const stxpx = decode(0xc823_8441).?;
+    const caspx = decode(0x4820_7c00).?;
+
+    // 1) UP mode (`!CAP_SHARED`): ZERO 0xfe atomic opcodes, DMB/DSB/ISB emit 0 bytes, 128-bit inlined.
+    var e: Emit = .{ .buf = &m.cpu.priv.jit.buf, .mem32 = false, .shared = false, .nest = 1 };
+    try std.testing.expect(enabled(&e, stxpx));
+    try std.testing.expect(enabled(&e, caspx));
+    for (words) |w| {
+        const a = decode(w).?;
+        try std.testing.expect(enabled(&e, a));
+        e.pos = 0;
+        e.nest = 1;
+        emit(&e, a, at);
+        if (a.kind == .barrier or a.kind == .isb) {
+            try std.testing.expectEqual(@as(usize, 0), e.pos);
+        } else {
+            try std.testing.expect(e.pos > 0);
+            try std.testing.expect(!hasAtomicPrefix(e.buf[0..e.pos]));
+        }
+    }
+    // 128-bit STXP and CASP also emit 0 atomic opcodes in UP mode.
+    for ([_]A{ stxpx, caspx }) |a| {
+        e.pos = 0;
+        e.nest = 1;
+        emit(&e, a, at);
+        try std.testing.expect(e.pos > 0);
+        try std.testing.expect(!hasAtomicPrefix(e.buf[0..e.pos]));
+    }
+
+    // 2) SMP mode (`CAP_SHARED`): full 0xfe atomic opcodes + fence preserved, 128-bit stays call.
+    e.shared = true;
+    try std.testing.expect(!enabled(&e, stxpx));
+    try std.testing.expect(!enabled(&e, caspx));
+    for (words) |w| {
+        const a = decode(w).?;
+        try std.testing.expect(enabled(&e, a));
+        e.pos = 0;
+        e.nest = 1;
+        emit(&e, a, at);
+        if (a.kind == .isb) {
+            try std.testing.expectEqual(@as(usize, 0), e.pos);
+        } else {
+            try std.testing.expect(hasAtomicPrefix(e.buf[0..e.pos]));
+        }
+    }
+}
+
+test "a64 jit atomic: LL/SC loop fusion SMP (1 atomic.rmw) vs UP (plain non-atomic) & exact parity" {
+    const mach = @import("../machine.zig");
+    const tier = @import("../tier.zig");
+    const t = std.testing;
+    const svc0 = mach.svc0;
+
+    // 1) Bytecode verification on SMP (`CAP_SHARED`) vs UP (`!CAP_SHARED`) for every fused form!
+    if (jc.enabled) {
+        const Case = struct {
+            name: []const u8,
+            words: []const u32,
+            smp_atomic_op: u8, // expected 0xfe <subop> in SMP mode
+        };
+        const cases = [_]Case{
+            .{
+                .name = "xchg32",
+                .words = &.{
+                    0x885f_fd01, // 0x10000: ldaxr w1, [x8]
+                    0x880a_fd09, // 0x10004: stlxr w10, w9, [x8]
+                    0x35ff_ffca, // 0x10008: cbnz  w10, 0x10000
+                },
+                .smp_atomic_op = 0x47, // i64.atomic.rmw32.xchg_u
+            },
+            .{
+                .name = "add32_imm",
+                .words = &.{
+                    0x885f_fd01, // ldaxr w1, [x8]
+                    0x1100_1c22, // add   w2, w1, #7
+                    0x880a_fd02, // stlxr w10, w2, [x8]
+                    0x35ff_ffaa, // cbnz  w10, 0x10000
+                },
+                .smp_atomic_op = 0x24, // i64.atomic.rmw32.add_u
+            },
+            .{
+                .name = "add64_reg_swapped",
+                .words = &.{
+                    0xc85f_fd01, // ldaxr x1, [x8]
+                    0x8b01_0122, // add   x2, x9, x1
+                    0xc80a_fd02, // stlxr w10, x2, [x8]
+                    0x35ff_ffaa, // cbnz  w10, 0x10000
+                },
+                .smp_atomic_op = 0x1f, // i64.atomic.rmw.add
+            },
+            .{
+                .name = "sub64_reg",
+                .words = &.{
+                    0xc85f_fd01, // ldaxr x1, [x8]
+                    0xcb09_0022, // sub   x2, x1, x9
+                    0xc80a_fd02, // stlxr w10, x2, [x8]
+                    0x35ff_ffaa, // cbnz  w10, 0x10000
+                },
+                .smp_atomic_op = 0x26, // i64.atomic.rmw.sub
+            },
+            .{
+                .name = "and32_reg_inplace",
+                .words = &.{
+                    0x885f_fd0a, // ldaxr w10, [x8]
+                    0x0a09_014a, // and   w10, w10, w9
+                    0x880b_fd0a, // stlxr w11, w10, [x8]
+                    0x35ff_ffab, // cbnz  w11, 0x10000
+                },
+                .smp_atomic_op = 0x32, // i64.atomic.rmw32.and_u
+            },
+            .{
+                .name = "orr16_imm",
+                .words = &.{
+                    0x485f_fd01, // ldaxrh w1, [x8]
+                    0x3200_0022, // orr    w2, w1, #1
+                    0x480a_fd02, // stlxrh w10, w2, [x8]
+                    0x35ff_ffaa, // cbnz   w10, 0x10000
+                },
+                .smp_atomic_op = 0x38, // i64.atomic.rmw16.or_u
+            },
+            .{
+                .name = "eor8_reg",
+                .words = &.{
+                    0x085f_fd01, // ldaxrb w1, [x8]
+                    0x4a09_0022, // eor    w2, w1, w9
+                    0x080a_fd02, // stlxrb w10, w2, [x8]
+                    0x35ff_ffaa, // cbnz   w10, 0x10000
+                },
+                .smp_atomic_op = 0x3e, // i64.atomic.rmw8.xor_u
+            },
+            .{
+                .name = "cas32_cbnz_alias",
+                .words = &.{
+                    0x885f_fd2a, // ldaxr w10, [x9]
+                    0x3500_00aa, // cbnz  w10, +20
+                    0x880a_fd28, // stlxr w10, w8, [x9]
+                    0x35ff_ffaa, // cbnz  w10, 0x10000
+                },
+                .smp_atomic_op = 0x4e, // i64.atomic.rmw32.cmpxchg_u
+            },
+            .{
+                .name = "cas32_cmp_imm",
+                .words = &.{
+                    0x885f_fd01, // ldaxr w1, [x8]
+                    0x7100_143f, // cmp   w1, #5
+                    0x5400_0081, // b.ne  +16
+                    0x880a_fd09, // stlxr w10, w9, [x8]
+                    0x35ff_ff8a, // cbnz  w10, 0x10000
+                },
+                .smp_atomic_op = 0x4e, // i64.atomic.rmw32.cmpxchg_u
+            },
+            .{
+                .name = "cas64_cmp_reg",
+                .words = &.{
+                    0xc85f_fd01, // ldaxr x1, [x8]
+                    0xeb02_003f, // cmp   x1, x2
+                    0x5400_0081, // b.ne  +16
+                    0xc80a_fd09, // stlxr w10, x9, [x8]
+                    0x35ff_ff8a, // cbnz  w10, 0x10000
+                },
+                .smp_atomic_op = 0x49, // i64.atomic.rmw.cmpxchg
+            },
+        };
+
+        var m = try mach.Machine.init(t.allocator);
+        defer m.deinit();
+        const pa = m.frame();
+        m.map(0x10000, pa, 2 | 8);
+
+        for (cases) |tc| {
+            @memset(std.mem.bytesAsSlice(u32, m.bytes(pa)[0..4096]), svc0);
+            @memcpy(m.bytes(pa)[0 .. tc.words.len * 4], std.mem.sliceAsBytes(tc.words));
+            m.cpu.flushAll();
+            const blk = try m.cpu.lookupIn(tier.Blocks, 0x10000);
+            const blk_ops = jit.ops(m.cpu, blk);
+
+            // SMP (`CAP_SHARED`): MUST match and emit EXACTLY 1 `0xfe <smp_atomic_op>`!
+            var e_smp: Emit = .{ .buf = &m.cpu.priv.jit.buf, .mem32 = false, .shared = true, .nest = 2 };
+            const ms = matchLlscTail(&e_smp, blk, blk_ops) orelse return error.TestUnexpectedResult;
+            e_smp.pos = 0;
+            emitLlscTail(&e_smp, blk, ms, true);
+            var n_atom: usize = 0;
+            var saw_expected = false;
+            var bi: usize = 0;
+            while (bi + 1 < e_smp.pos) : (bi += 1) {
+                if (e_smp.buf[bi] == 0xfe) {
+                    n_atom += 1;
+                    if (e_smp.buf[bi + 1] == tc.smp_atomic_op) saw_expected = true;
+                    bi += 1;
+                }
+            }
+            try t.expectEqual(@as(usize, 1), n_atom);
+            try t.expect(saw_expected);
+
+            // UP (`!CAP_SHARED`): MUST match and emit ZERO `0xfe` atomic opcodes!
+            var e_up: Emit = .{ .buf = &m.cpu.priv.jit.buf, .mem32 = false, .shared = false, .nest = 2 };
+            const mu = matchLlscTail(&e_up, blk, blk_ops) orelse return error.TestUnexpectedResult;
+            e_up.pos = 0;
+            emitLlscTail(&e_up, blk, mu, true);
+            for (e_up.buf[0..e_up.pos]) |byte| try t.expect(byte != 0xfe);
+        }
+    }
+
+    // 2) End-to-end JIT vs Reference parity (including prefix-tail LL/SC, CAS match/mismatch,
+    //    exact NZCV, exact Hart.resv monitor state, misaligned & RO faults!).
+    const prog = [_]u32{
+        // Prefix + RMW ADD W (r_new != r_old, swapped operands) at 0x10000 (block tail!)
+        0x5280_00eb, // 0x10000: mov   w11, #7
+        0x885f_fd0a, // 0x10004: ldaxr w10, [x8]
+        0x0b0a_016c, // 0x10008: add   w12, w11, w10
+        0x880d_fd0c, // 0x1000c: stlxr w13, w12, [x8]
+        0x35ff_ffad, // 0x10010: cbnz  w13, 0x10004
+        // XCHG64 at 0x10014
+        0xc85f_fd01, // 0x10014: ldaxr x1, [x8]
+        0xc803_fd02, // 0x10018: stlxr w3, x2, [x8]
+        0x35ff_ffc3, // 0x1001c: cbnz  w3, 0x10014
+        // CAS32 CMP reg (tests BOTH match and mismatch!) at 0x10020
+        0x885f_fd04, // 0x10020: ldaxr w4, [x8]
+        0x6b05_009f, // 0x10024: cmp   w4, w5
+        0x5400_00a1, // 0x10028: b.ne  0x1003c (mismatch -> svc)
+        0x8807_fd06, // 0x1002c: stlxr w7, w6, [x8]
+        0x35ff_ff87, // 0x10030: cbnz  w7, 0x10020
+        0x5280_0020, // 0x10034: mov   w0, #1
+        svc0, //        0x10038: svc   #0
+        0x5280_0040, // 0x1003c: mov   w0, #2
+        svc0, //        0x10040: svc   #0
+    };
+
+    const m_jit = try t.allocator.create(mach.Machine);
+    defer t.allocator.destroy(m_jit);
+    m_jit.* = try mach.Machine.init(t.allocator);
+    defer m_jit.deinit();
+    const m_ref = try t.allocator.create(mach.Machine);
+    defer t.allocator.destroy(m_ref);
+    m_ref.* = try mach.Machine.init(t.allocator);
+    defer m_ref.deinit();
+
+    for ([_]*mach.Machine{ m_jit, m_ref }) |m| {
+        const cpa = m.frame();
+        const dpa = m.frame();
+        const rpa = m.frame();
+        @memcpy(m.bytes(cpa)[0 .. prog.len * 4], std.mem.sliceAsBytes(&prog));
+        m.map(0x10000, cpa, 2 | 8); // R | X
+        m.map(0x40000, dpa, 2 | 4); // R | W
+        m.map(0x50000, rpa, 2); // R only (must fault on STXR!)
+    }
+
+    const before_fused = llsc_fused;
+    // Case A: CAS match (w5 == low32(x2))
+    // Case B: CAS mismatch (w5 != low32(x2)) -> verifies mismatch NZCV + open monitor!
+    // Case C: misaligned address -> verifies exact EV_MISALIGNED!
+    // Case D: RO page -> verifies exact EV_FAULT!
+    const scenarios = [_]struct { addr: u64, init: u64, x2: u64, x5: u64, x6: u64 }{
+        .{ .addr = 0x40000, .init = 0x1111_2222_0000_0010, .x2 = 0xabcd_0000_1234_5678, .x5 = 0x1234_5678, .x6 = 0x9999_aaaa },
+        .{ .addr = 0x40008, .init = 0xffff_ffff_ffff_fff0, .x2 = 0x0000_0000_8000_0001, .x5 = 0x7fff_ffff, .x6 = 0x5555_6666 },
+        .{ .addr = 0x40002, .init = 0, .x2 = 1, .x5 = 1, .x6 = 2 }, // misaligned!
+        .{ .addr = 0x50000, .init = 0, .x2 = 1, .x5 = 1, .x6 = 2 }, // RO fault!
+    };
+    for (scenarios) |sc| {
+        for ([_]*mach.Machine{ m_jit, m_ref }) |m| {
+            if (sc.addr >= 0x40000 and sc.addr < 0x50000 and (sc.addr & 7) == 0) {
+                std.mem.writeInt(u64, m.at(sc.addr)[0..8], sc.init, .little);
+            }
+            m.regs = std.mem.zeroes(mach.Regs);
+            m.regs.pc = 0x10000;
+            m.regs.x[8] = sc.addr;
+            m.regs.x[2] = sc.x2;
+            m.regs.x[5] = sc.x5;
+            m.regs.x[6] = sc.x6;
+            m.cpu.priv.hart.resv = core.no_resv;
+            m.cpu.icount = 0;
+        }
+        const ej = m_jit.run(10_000);
+        const er = m_ref.runRef(10_000);
+        try t.expectEqual(er, ej);
+        try t.expectEqual(m_ref.regs.pc, m_jit.regs.pc);
+        try t.expectEqual(m_ref.regs.nzcv, m_jit.regs.nzcv);
+        try t.expectEqual(m_ref.cpu.icount, m_jit.cpu.icount);
+        try t.expectEqual(m_ref.cpu.priv.hart.resv, m_jit.cpu.priv.hart.resv);
+        if (m_ref.cpu.priv.hart.resv != core.no_resv) {
+            try t.expectEqual(m_ref.cpu.priv.hart.resv_val, m_jit.cpu.priv.hart.resv_val);
+            try t.expectEqual(m_ref.cpu.priv.a64.excl_size, m_jit.cpu.priv.a64.excl_size);
+        }
+        for (0..16) |r| try t.expectEqual(m_ref.regs.x[r], m_jit.regs.x[r]);
+        if (sc.addr >= 0x40000 and sc.addr < 0x50000 and (sc.addr & 7) == 0) {
+            try t.expectEqual(
+                std.mem.readInt(u64, m_ref.at(sc.addr)[0..8], .little),
+                std.mem.readInt(u64, m_jit.at(sc.addr)[0..8], .little),
+            );
+        }
+    }
+    if (jc.enabled) try t.expect(llsc_fused > before_fused);
 }

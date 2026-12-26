@@ -60,7 +60,15 @@ const max_span_hoist: i64 = 128;
 const hw_max_span_seg: i64 = 4095;
 const hw_max_span_xseg: i64 = 1024;
 const hw_max_span_hoist: i64 = 1024;
+const hw_max_span_sp: i64 = 4095;
+const hw_max_span_exact: i64 = 2048;
+const hw_max_span_spec: i64 = 4095;
 const max_sym_off: i64 = 0x1000_0000; // 256 MiB: keeps i64 off arithmetic overflow-free
+
+/// Speculative zero-`hw_perm` host-trap recovery capability bit (bit 20 = 1048576;
+/// opt-in via `--spec-zero-hwperm`, requires `CAP_HW_MMU` + `CAP_HW_MMU_EXACT` + host tramp).
+pub const cap_spec_zero_hwperm: u32 = 1 << 20;
+const mmu_op_spec_register: u32 = 11;
 
 const PlanMode = enum(u3) { normal, head, use, hoist_use, rg_hoist_head, rg_hoist_use, iv_use };
 
@@ -132,6 +140,22 @@ pub const Ext = struct {
     /// more than one access's bytes (`jc.spanHandBack`).
     narrow: u32 = 0,
     rg_in_loop: u32 = 0, // bit m = member m is in a region CFG loop
+    /// Bit m: member m is an SP-prologue member (writes SP once before frame uses,
+    /// in-degree 0 in cluster) eligible for frame-scoped SP `rg_hoist` after its last SP write.
+    rg_sp_prol: u32 = 0,
+    /// Bit m: member m is an SP-epilogue member (writes SP after frame uses,
+    /// out-degree 0 in cluster) eligible for frame-scoped SP `rg_hoist` before/at its first SP write.
+    rg_sp_epil: u32 = 0,
+    /// Bit m: member m has at least one incoming CFG edge from another member in the full region.
+    rg_in_deg: u32 = 0,
+    /// True if standalone single-block module is a self-loop (`beginModule`).
+    is_self_loop: bool = false,
+    /// True if host registered speculative zero-`hw_perm` trap-recovery trampoline (`beginModule`).
+    spec_hwperm: bool = false,
+    /// Bit m: member m has `x29` (FP) provably derived from `sp` via an entry prologue (`beginRegion`).
+    rg_fp_is_sp: u32 = 0,
+    /// Bit m: member m is trap-recoverable for speculative pre-store scalar loads (`beginRegion`).
+    rg_spec_safe: u32 = 0,
     // Self-loop page windows (set by loopPreheader, read by loopHead)
     iv: [max_iv]IvGroup = @splat(.{}),
     n_iv: u8 = 0,
@@ -961,6 +985,80 @@ fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16) void {
             }
             return;
         },
+        .adds_rr => {
+            if (o.a < 32 and (o.g & 2) != 0) {
+                if ((o.g & 8) == 0) {
+                    if (symOf(syms, o.b)) |sb| if (symOf(syms, o.c)) |sc| {
+                        const sub = (o.g & 1) != 0;
+                        if (sc.kind == .constant) {
+                            stepSymAddConst(syms, o.a, sb, if (sub) 0 -% sc.val else sc.val, next_id);
+                            return;
+                        } else if (!sub and sb.kind == .constant) {
+                            stepSymAddConst(syms, o.a, sc, sb.val, next_id);
+                            return;
+                        }
+                    };
+                }
+                syms[o.a] = .{ .kind = .reg_off, .root = next_id.*, .off = 0 };
+                next_id.* += 1;
+            }
+            return;
+        },
+        .addsubs_r => {
+            if (o.a < 32 and (o.g & 2) != 0) {
+                if ((o.g & 8) == 0) {
+                    if (symOf(syms, o.b)) |sb| if (symOf(syms, o.c)) |sc| {
+                        if (sc.kind == .constant) {
+                            const op2_u = evalOp2Const(sc.val, o.d, o.e, o.imm);
+                            stepSymAddConst(syms, o.a, sb, if ((o.g & 1) != 0) 0 -% op2_u else op2_u, next_id);
+                            return;
+                        }
+                    };
+                }
+                syms[o.a] = .{ .kind = .reg_off, .root = next_id.*, .off = 0 };
+                next_id.* += 1;
+            }
+            return;
+        },
+        .logic_i => {
+            if (o.a < 32) {
+                if (symOf(syms, o.b)) |sb| if (sb.kind == .constant) {
+                    const mask: u64 = if (o.d >= 64) 0 else (~@as(u64, 0)) >> @intCast(o.d & 63);
+                    const res: u64 = switch (o.e) {
+                        1 => sb.val & o.imm,
+                        2 => sb.val ^ o.imm,
+                        3 => sb.val | o.imm,
+                        else => {
+                            syms[o.a] = .{ .kind = .reg_off, .root = next_id.*, .off = 0 };
+                            next_id.* += 1;
+                            return;
+                        },
+                    };
+                    syms[o.a] = .{ .kind = .constant, .val = res & mask };
+                    return;
+                };
+                syms[o.a] = .{ .kind = .reg_off, .root = next_id.*, .off = 0 };
+                next_id.* += 1;
+            }
+            return;
+        },
+        .csel => {
+            if (o.a < 32) {
+                if ((o.imm & ((@as(u64, 1) << 16) | (@as(u64, 1) << 17) | (@as(u64, 1) << 18))) == 0) {
+                    if (symOf(syms, o.b)) |sb| if (symOf(syms, o.c)) |sc| {
+                        if (sb.kind == sc.kind and ((sb.kind == .constant and sb.val == sc.val) or
+                            (sb.kind == .reg_off and sb.root == sc.root and sb.off == sc.off)))
+                        {
+                            syms[o.a] = sb;
+                            return;
+                        }
+                    };
+                }
+                syms[o.a] = .{ .kind = .reg_off, .root = next_id.*, .off = 0 };
+                next_id.* += 1;
+            }
+            return;
+        },
         else => {},
     }
     if (memDesc(o)) |mi| {
@@ -1005,6 +1103,7 @@ const Node = struct {
     is_reg: bool = false,
     use_imm: bool = false, // is_reg op folded to constant-offset reg_off/const via sym[idx]
     from_reg_const: bool = false, // base != zr and sym[base] was constant
+    spec_elide: bool = false, // speculative zero-hw_perm direct memory 1 access (no hwPermCheck)
     size: u8 = 0,
     seg: u8 = 0,
     epoch: u8 = 0,
@@ -1017,6 +1116,7 @@ const Node = struct {
     idx_off: i64 = 0, // sym[idx].off (for is_reg)
     const_addr: u64 = 0, // full address (for is_const) or reg_mask (for is_reg)
     base_const: u64 = 0, // sym[base].val when is_reg and base is constant
+    reg_delta: u16 = 0, // offset delta from cluster head for is_reg coalescing
     cluster: u8 = 0xff,
 };
 
@@ -1047,10 +1147,14 @@ const Cand = struct {
     valid: bool = false,
     is_const: bool = false,
     is_write: bool = false,
+    has_loop: bool = false,
+    loop_is_write: bool = false,
     reg: u8 = 0,
     const_page: u64 = 0,
     min_off: i64 = 0,
     max_off: i64 = 0,
+    loop_min_off: i64 = 0,
+    loop_max_off: i64 = 0,
     member_mask: u32 = 0,
     hits: u16 = 0,
 };
@@ -1081,7 +1185,7 @@ const Tmp = struct {
     loop: union {
         pre: struct {
             syms: [32]SymVal,
-            cands: [8]HoistCand,
+            cands: [12]HoistCand,
             op_cand: [max_plan_ops]u8,
             op_off: [max_plan_ops]i64,
             op_const_off: [max_plan_ops]u16,
@@ -1093,18 +1197,71 @@ const Tmp = struct {
     },
     region: struct {
         syms: [32]SymVal,
-        cands: [16]Cand,
+        cands: [24]Cand,
     },
 };
+
+/// True iff `addr` is a non-cross-page `< 4 GiB` address whose ENTIRE host-granule
+/// superpage currently has uniform `>= need` (`1=R`, `3=R|W+D+!code`) in `hw_perm`.
+fn constPageUniformPerm(cpu: *const kwemu.Cpu, addr: u64, size: u8, is_write: bool) bool {
+    if (addr >= (@as(u64, 1) << 32) or (addr & 0xfff) + size > 4096) return false;
+    if (cpu.priv.hw_perm_base == 0 or cpu.priv.hw_gran < 4096) return false;
+    const n_sub: usize = @intCast(cpu.priv.hw_gran >> 12);
+    if (n_sub == 0 or n_sub > 16) return false;
+    const vpn_base: usize = @intCast((addr >> 12) & ~(@as(u64, n_sub) - 1));
+    if (vpn_base + n_sub > (1 << 20)) return false;
+    const perm: [*]const volatile u8 = @ptrFromInt(@as(usize, @intCast(cpu.priv.hw_perm_base)));
+    const need: u8 = if (is_write) 3 else 1;
+    for (0..n_sub) |k| {
+        if ((perm[vpn_base + k] & need) != need) return false;
+    }
+    return true;
+}
+
+/// True iff `addr` is on a uniformly mapped read-only (`R` without `W`, e.g. `.rodata`/`.text`)
+/// host-granule superpage `< 4 GiB` without crossing a 4 KiB page boundary.
+fn constPageUniformRo(cpu: *const kwemu.Cpu, addr: u64, size: u8) bool {
+    if (addr >= (@as(u64, 1) << 32) or (addr & 0xfff) + size > 4096) return false;
+    if (cpu.priv.hw_perm_base == 0 or cpu.priv.hw_gran < 4096) return false;
+    const n_sub: usize = @intCast(cpu.priv.hw_gran >> 12);
+    if (n_sub == 0 or n_sub > 16) return false;
+    const vpn_base: usize = @intCast((addr >> 12) & ~(@as(u64, n_sub) - 1));
+    if (vpn_base + n_sub > (1 << 20)) return false;
+    const perm: [*]const volatile u8 = @ptrFromInt(@as(usize, @intCast(cpu.priv.hw_perm_base)));
+    for (0..n_sub) |k| {
+        if ((perm[vpn_base + k] & 3) != 1) return false;
+    }
+    return true;
+}
 
 /// Before anything of a module is emitted.
 pub fn beginModule(e: *Emit, cpu: *kwemu.Cpu, b: *const kwemu.Block, rg: ?*const jc.Region) void {
     e.x.mem.narrow = 0;
     e.x.mem.n_rg_hoist = 0;
     e.x.mem.rg_in_loop = 0;
+    e.x.mem.rg_sp_prol = 0;
+    e.x.mem.rg_sp_epil = 0;
+    e.x.mem.rg_fp_is_sp = 0;
+    e.x.mem.rg_spec_safe = 0;
+    e.x.mem.rg_in_deg = 0;
+    e.x.mem.is_self_loop = false;
+    e.x.mem.spec_hwperm = false;
     for (0..if (rg) |r| r.n else 1) |m| {
         const pc = if (rg) |r| r.block(m).pc else b.pc;
         if (jc.narrowChecks(cpu, pc)) e.x.mem.narrow |= @as(u32, 1) << @intCast(m);
+    }
+    if (rg == null) {
+        const all = jit.ops(cpu, b);
+        if (all.len > 0 and jit.selfLoop(all[all.len - 1], b)) {
+            e.x.mem.is_self_loop = true;
+        }
+    }
+    if (e.hw_mmu and e.hw_mmu_exact and (cpu.priv.jit.caps & cap_spec_zero_hwperm) != 0 and cpu.priv.hw_perm_base != 0) {
+        const cur_off: u64 = @intFromPtr(&cpu.priv.jit.cur) - @intFromPtr(cpu);
+        const slot_off: u64 = @intFromPtr(&cpu.priv.jit.cur_slot) - @intFromPtr(cpu);
+        if (jc.hostMmu(mmu_op_spec_register, cpu.priv.hw_perm_base, cur_off, slot_off) == 1) {
+            e.x.mem.spec_hwperm = true;
+        }
     }
 }
 
@@ -1138,16 +1295,74 @@ fn candSubsumedBy(cr: Cand, cw: Cand) bool {
     return cr.reg == cw.reg and cr.min_off >= cw.min_off and cr.max_off <= cw.max_off;
 }
 
+fn isSpPostIndexMem(o: Op) bool {
+    const mi = memDesc(o) orelse return false;
+    return mi.is_wb and mi.base == 31 and mi.off == 0;
+}
+
+const SpWriteInfo = struct {
+    first_w: u8 = 0xff,
+    last_w: u8 = 0xff,
+    first_post_wb: bool = false,
+};
+
+fn scanSpWrites(o: []const Op) SpWriteInfo {
+    var info: SpWriteInfo = .{};
+    for (o, 0..) |op, k| {
+        if ((jit.usage(op).write & (@as(u32, 1) << 31)) != 0) {
+            if (info.first_w == 0xff) {
+                info.first_w = @intCast(k);
+                info.first_post_wb = isSpPostIndexMem(op);
+            }
+            info.last_w = @intCast(k);
+        }
+    }
+    return info;
+}
+
+fn candSubgraphSafe(
+    c: Cand,
+    mask: u32,
+    sp_prol_mask: u32,
+    sp_epil_mask: u32,
+    reach: *const [jc.max_members]u32,
+    cluster_mask: u32,
+    n_m: usize,
+    m_write: *const [jc.max_members]u32,
+    m_generic: *const [jc.max_members]bool,
+) bool {
+    const btw = betweenMask(mask, reach, cluster_mask, n_m);
+    for (0..n_m) |w| {
+        const wb = @as(u32, 1) << @intCast(w);
+        if ((btw & wb) == 0) continue;
+        if (m_generic[w]) return false;
+        if (!c.is_const) {
+            if (c.reg == 31) {
+                if ((m_write[w] & (@as(u32, 1) << 31)) != 0 and ((sp_prol_mask | sp_epil_mask) & wb) == 0) {
+                    return false;
+                }
+            } else if ((m_write[w] & (@as(u32, 1) << @intCast(c.reg))) != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 /// Region-level (or v2 cluster-level) invariant TLB/hw_perm hoisting planner
 /// (called before `locals` for v1 regions and each v2 cluster). Finds up to 4
 /// base registers or constant pages invariant across all members reachable
-/// between their uses (never clobbered by prologue/epilogue writes outside the
-/// hoisted subgraph, and supporting both CFG loops and acyclic multi-member
-/// `hw_mmu` reuse), and allocates `l_hoist + 0..3` slots for them.
+/// between their uses — including frame-scoped SP guards across prologue/body/epilogue
+/// and both CFG loops and acyclic multi-member `hw_mmu` dominator DAGs — and
+/// allocates `l_hoist + 0..3` slots for them.
 pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: Use) void {
     _ = region_use;
     e.x.mem.n_rg_hoist = 0;
     e.x.mem.rg_in_loop = 0;
+    e.x.mem.rg_sp_prol = 0;
+    e.x.mem.rg_sp_epil = 0;
+    e.x.mem.rg_fp_is_sp = 0;
+    e.x.mem.rg_spec_safe = 0;
     const n_m = rg.n;
     if (n_m < 2 or n_m > jc.max_members) return;
 
@@ -1162,29 +1377,55 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
     }
 
     // Step 1: Build exact region/cluster CFG reachability and per-member writes / generic-call flags.
+    // Also track `all_in_deg` across the ENTIRE region (including cross-cluster v2 edges) so
+    // `planMember` knows which members can ONLY be entered from region entry (`f0`).
     var succ: [jc.max_members]u32 = @splat(0);
     var m_write: [jc.max_members]u32 = @splat(0);
     var m_generic: [jc.max_members]bool = @splat(false);
+    var m_has_store: [jc.max_members]bool = @splat(false);
+    var all_in_deg: u32 = 0;
+    var other_cl_in: bool = false;
     for (0..n_m) |m| {
-        if ((cluster_mask & (@as(u32, 1) << @intCast(m))) == 0) continue;
+        const in_cl = (cluster_mask & (@as(u32, 1) << @intCast(m))) != 0;
         const blk = rg.block(m);
         const all = jit.ops(cpu, blk);
         var u: usize = 0;
         while (u < all.len and jit.supported(all[u])) u += 1;
         for (all[0..u]) |op| {
             if (isGenericCall(e, op)) {
-                m_generic[m] = true;
-                m_write[m] = std.math.maxInt(u32);
+                if (in_cl) {
+                    m_generic[m] = true;
+                    m_has_store[m] = true;
+                    m_write[m] = std.math.maxInt(u32);
+                }
                 continue;
             }
-            m_write[m] |= jit.usage(op).write;
+            if (in_cl) {
+                m_write[m] |= jit.usage(op).write;
+                if (memDesc(op)) |mi| {
+                    if (mi.is_write) m_has_store[m] = true;
+                } else if (op.h == .bl or op.h == .blr or op.h == .br) {
+                    // Calls, indirect jumps, and syscalls can perform arbitrary guest stores.
+                    m_has_store[m] = true;
+                } else if (jit.family(op.h) == .none and gen_ops.decode(op.aux()) == null and crc.decode(op.aux()) == null) {
+                    m_has_store[m] = true;
+                }
+            }
             switch (op.h) {
                 .bcond_x, .cbz_x, .tbz_x, .b, .bl, .goto => {
-                    if (rg.memberAt(op.imm)) |t| succ[m] |= (@as(u32, 1) << @intCast(t)) & cluster_mask;
+                    if (rg.memberAt(op.imm)) |t| {
+                        const tb = @as(u32, 1) << @intCast(t);
+                        all_in_deg |= tb;
+                        if (in_cl) succ[m] |= tb & cluster_mask else if ((cluster_mask & tb) != 0) other_cl_in = true;
+                    }
                 },
                 .bcond, .cbz, .tbz => {
                     for ([_]u64{ op.imm, blk.end_pc }) |pt| {
-                        if (rg.memberAt(pt)) |t| succ[m] |= (@as(u32, 1) << @intCast(t)) & cluster_mask;
+                        if (rg.memberAt(pt)) |t| {
+                            const tb = @as(u32, 1) << @intCast(t);
+                            all_in_deg |= tb;
+                            if (in_cl) succ[m] |= tb & cluster_mask else if ((cluster_mask & tb) != 0) other_cl_in = true;
+                        }
                     }
                 },
                 .br => {
@@ -1192,21 +1433,25 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
                     if (op.d != 0) {
                         for (0..n_m) |t| {
                             const tb = @as(u32, 1) << @intCast(t);
-                            if ((cluster_mask & tb) != 0 and jit.branch.isCallReturnSite(rg.block(t))) {
-                                succ[m] |= tb;
+                            if (jit.branch.isCallReturnSite(rg.block(t))) {
+                                all_in_deg |= tb;
+                                if (in_cl and (cluster_mask & tb) != 0) succ[m] |= tb else if (!in_cl and (cluster_mask & tb) != 0) other_cl_in = true;
                             }
                         }
                     } else {
-                        succ[m] |= cluster_mask;
+                        all_in_deg |= if (n_m == 32) std.math.maxInt(u32) else (@as(u32, 1) << @intCast(n_m)) - 1;
+                        if (in_cl) succ[m] |= cluster_mask else other_cl_in = true;
                     }
                 },
                 .blr => {
-                    succ[m] |= cluster_mask;
+                    all_in_deg |= if (n_m == 32) std.math.maxInt(u32) else (@as(u32, 1) << @intCast(n_m)) - 1;
+                    if (in_cl) succ[m] |= cluster_mask else other_cl_in = true;
                 },
                 else => {},
             }
         }
     }
+    e.x.mem.rg_in_deg = all_in_deg;
     var reach = succ;
     for (0..n_m) |k| {
         const kb = @as(u32, 1) << @intCast(k);
@@ -1215,45 +1460,86 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
         }
     }
     var in_loop_mask: u32 = 0;
+    var has_in_edge: u32 = 0;
     for (0..n_m) |m| {
         const mb = @as(u32, 1) << @intCast(m);
-        if ((cluster_mask & mb) != 0 and (reach[m] & mb) != 0) {
+        if ((cluster_mask & mb) == 0) continue;
+        has_in_edge |= reach[m];
+        if ((reach[m] & mb) != 0) {
             in_loop_mask |= mb;
         }
     }
     e.x.mem.rg_in_loop = in_loop_mask;
-    if (in_loop_mask == 0) return;
+    if (e.x.mem.spec_hwperm) {
+        var safe_mask: u32 = cluster_mask & ~all_in_deg;
+        if (!other_cl_in) {
+            // Any acyclic member inside an entry-only cluster with NO store-containing
+            // predecessor in the cluster can replay cleanly from cluster entry on trap!
+            var tainted: u32 = 0;
+            for (0..n_m) |m| {
+                const mb = @as(u32, 1) << @intCast(m);
+                if ((cluster_mask & mb) != 0 and m_has_store[m]) {
+                    tainted |= reach[m];
+                }
+            }
+            safe_mask |= cluster_mask & ~in_loop_mask & ~tainted;
+        }
+        e.x.mem.rg_spec_safe = safe_mask;
+    }
+    if (!e.hw_mmu and in_loop_mask == 0) return;
 
-    // Step 2: Scan loop members for accesses via base registers invariant in
-    // each accessing member (and constant pages).
+    // Step 2: Scan eligible members (all cluster members under `hw_mmu`, loop
+    // members under software TLB) for invariant base registers, frame-scoped SP
+    // accesses (including SP-prologue and SP-epilogue members), and constant pages.
     const cands = &e.x.mem.tmp.region.cands;
     cands.* = @splat(.{});
     var n_cand: usize = 0;
+    var sp_prol_mask: u32 = 0;
+    var sp_epil_mask: u32 = 0;
 
     for (0..n_m) |m| {
         const mb = @as(u32, 1) << @intCast(m);
-        if ((in_loop_mask & mb) == 0 or narrow(e, m) or m_generic[m]) continue;
+        if ((cluster_mask & mb) == 0 or narrow(e, m) or m_generic[m]) continue;
+        const in_loop = (in_loop_mask & mb) != 0;
+        if (!e.hw_mmu and !in_loop) continue;
         const blk = rg.block(m);
         const all = jit.ops(cpu, blk);
         var u: usize = 0;
         while (u < all.len and jit.supported(all[u])) u += 1;
         const lim = @min(u, max_plan_ops);
+        const weight: u16 = if (in_loop) 8 else 1;
+
+        const sp_dirty = (m_write[m] & (@as(u32, 1) << 31)) != 0;
+        const in_deg_zero = (has_in_edge & mb) == 0;
+        const out_deg_zero = (reach[m] & cluster_mask) == 0;
+        const sp_w: SpWriteInfo = if (e.hw_mmu and sp_dirty) scanSpWrites(all[0..lim]) else .{};
+        const is_sp_prol = e.hw_mmu and sp_dirty and in_deg_zero and !out_deg_zero and sp_w.last_w != 0xff and @as(usize, sp_w.last_w) + 1 < lim;
+        const is_sp_epil = e.hw_mmu and sp_dirty and out_deg_zero and !in_deg_zero and sp_w.first_w != 0xff and (sp_w.first_w > 0 or sp_w.first_post_wb);
+        if (is_sp_prol) sp_prol_mask |= mb;
+        if (is_sp_epil) sp_epil_mask |= mb;
 
         const syms = &e.x.mem.tmp.region.syms;
         for (0..32) |r| syms[r] = .{ .kind = .reg_off, .root = @intCast(r), .off = 0 };
         var next_id: u16 = 32;
-        for (all[0..lim]) |op| {
+        for (all[0..lim], 0..) |op, k| {
             if (memDesc(op)) |mi| {
                 if (!mi.is_reg and (mi.base == ops.zr or (mi.base < 32 and syms[mi.base].kind == .constant))) {
                     const addr: u64 = if (mi.base == ops.zr) @bitCast(mi.off) else syms[mi.base].val +% @as(u64, @bitCast(mi.off));
-                    if ((addr & 0xfff) + mi.size <= 4096) {
+                    if (e.x.mem.spec_hwperm and !mi.is_write and constPageUniformRo(cpu, addr, mi.size)) {
+                        // Directly elided in `planMember` (uniform RO `.rodata`/`.text`) — reserve `rg_hoist` slots for dynamic bases.
+                    } else if ((addr & 0xfff) + mi.size <= 4096) {
                         const pg = addr >> 12;
                         var found = false;
                         for (0..n_cand) |ci| {
                             const c = &cands[ci];
-                            if (c.is_const and c.const_page == pg and c.is_write == mi.is_write) {
+                            if (c.is_const and c.const_page == pg and (c.is_write == mi.is_write or e.hw_mmu)) {
+                                if (mi.is_write) c.is_write = true;
+                                if (in_loop) {
+                                    c.has_loop = true;
+                                    if (mi.is_write) c.loop_is_write = true;
+                                }
                                 c.member_mask |= mb;
-                                c.hits +|= 1;
+                                c.hits +|= weight;
                                 found = true;
                                 break;
                             }
@@ -1263,51 +1549,93 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
                                 .valid = true,
                                 .is_const = true,
                                 .is_write = mi.is_write,
+                                .has_loop = in_loop,
+                                .loop_is_write = in_loop and mi.is_write,
                                 .const_page = pg,
                                 .member_mask = mb,
-                                .hits = 1,
+                                .hits = weight,
                             };
                             n_cand += 1;
                         }
                     }
                 } else if (!mi.is_reg and mi.base < 32 and (e.hw_mmu or !e.table or !isVLoad(op.h))) {
                     const sv = syms[mi.base];
-                    if (sv.kind == .reg_off and sv.root < 32 and (m_write[m] & (@as(u32, 1) << @intCast(sv.root))) == 0 and inSymRange(mi.off)) {
-                        const eff = sv.off + mi.off;
-                        if (inSymRange(eff)) {
-                            const end_off = eff + @as(i64, mi.size) - 1;
-                            const reg: u8 = @intCast(sv.root);
-                            const hoist_lim: i64 = if (e.hw_mmu) hw_max_span_hoist else max_span_hoist;
-                            const sp_rw_merge = e.hw_mmu and reg == 31;
-                            var found = false;
-                            for (0..n_cand) |ci| {
-                                const c = &cands[ci];
-                                if (!c.is_const and c.reg == reg and (c.is_write == mi.is_write or sp_rw_merge)) {
-                                    const lo = @min(c.min_off, eff);
-                                    const hi = @max(c.max_off, end_off);
-                                    if (hi - lo <= hoist_lim) {
-                                        c.min_off = lo;
-                                        c.max_off = hi;
-                                        if (mi.is_write) c.is_write = true;
-                                        c.member_mask |= mb;
-                                        c.hits +|= 1;
-                                        found = true;
-                                        break;
+                    var reg_opt: ?u8 = null;
+                    var eff: i64 = 0;
+                    if (is_sp_prol and k > sp_w.last_w and sv.kind == .reg_off and syms[31].kind == .reg_off and sv.root == syms[31].root and inSymRange(mi.off)) {
+                        const rel = sv.off - syms[31].off;
+                        if (inSymRange(rel) and inSymRange(rel + mi.off)) {
+                            reg_opt = 31;
+                            eff = rel + mi.off;
+                        }
+                    } else if (is_sp_epil and (k < sp_w.first_w or (k == sp_w.first_w and sp_w.first_post_wb)) and sv.kind == .reg_off and sv.root == 31 and inSymRange(mi.off)) {
+                        if (inSymRange(sv.off + mi.off)) {
+                            reg_opt = 31;
+                            eff = sv.off + mi.off;
+                        }
+                    } else if (sv.kind == .reg_off and sv.root < 32 and (m_write[m] & (@as(u32, 1) << @intCast(sv.root))) == 0 and inSymRange(mi.off)) {
+                        if (inSymRange(sv.off + mi.off)) {
+                            reg_opt = @intCast(sv.root);
+                            eff = sv.off + mi.off;
+                        }
+                    }
+                    if (reg_opt) |reg| {
+                        const end_off = eff + @as(i64, mi.size) - 1;
+                        const hoist_lim: i64 = if (!e.hw_mmu)
+                            max_span_hoist
+                        else if (reg == 31)
+                            hw_max_span_sp
+                        else if (e.x.mem.spec_hwperm)
+                            hw_max_span_spec
+                        else if (e.hw_mmu_exact)
+                            hw_max_span_exact
+                        else
+                            hw_max_span_hoist;
+                        const rw_merge = e.hw_mmu and (reg == 31 or e.hw_mmu_exact);
+                        var found = false;
+                        for (0..n_cand) |ci| {
+                            const c = &cands[ci];
+                            if (!c.is_const and c.reg == reg and (c.is_write == mi.is_write or rw_merge)) {
+                                const lo = @min(c.min_off, eff);
+                                const hi = @max(c.max_off, end_off);
+                                if (hi - lo <= hoist_lim) {
+                                    c.min_off = lo;
+                                    c.max_off = hi;
+                                    if (mi.is_write) c.is_write = true;
+                                    if (in_loop) {
+                                        if (!c.has_loop) {
+                                            c.has_loop = true;
+                                            c.loop_min_off = eff;
+                                            c.loop_max_off = end_off;
+                                            c.loop_is_write = mi.is_write;
+                                        } else {
+                                            c.loop_min_off = @min(c.loop_min_off, eff);
+                                            c.loop_max_off = @max(c.loop_max_off, end_off);
+                                            if (mi.is_write) c.loop_is_write = true;
+                                        }
                                     }
+                                    c.member_mask |= mb;
+                                    c.hits +|= weight;
+                                    found = true;
+                                    break;
                                 }
                             }
-                            if (!found and n_cand < cands.len) {
-                                cands[n_cand] = .{
-                                    .valid = true,
-                                    .is_write = mi.is_write,
-                                    .reg = reg,
-                                    .min_off = eff,
-                                    .max_off = end_off,
-                                    .member_mask = mb,
-                                    .hits = 1,
-                                };
-                                n_cand += 1;
-                            }
+                        }
+                        if (!found and n_cand < cands.len) {
+                            cands[n_cand] = .{
+                                .valid = true,
+                                .is_write = mi.is_write,
+                                .has_loop = in_loop,
+                                .loop_is_write = in_loop and mi.is_write,
+                                .reg = reg,
+                                .min_off = eff,
+                                .max_off = end_off,
+                                .loop_min_off = eff,
+                                .loop_max_off = end_off,
+                                .member_mask = mb,
+                                .hits = weight,
+                            };
+                            n_cand += 1;
                         }
                     }
                 }
@@ -1317,13 +1645,35 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
     }
 
     // Step 3: Verify invariance across every member reachable between uses (`betweenMask`).
-    // Skip single-member self-loops so `invHoist` hoists them into the preheader with zero
-    // per-iteration `l_g` branch inside the loop body.
+    // If a non-loop member clobbers `reg`, shrink to the invariant loop subgraph instead
+    // of discarding the candidate. Skip single-member self-loops so `invHoist` hoists them
+    // into the preheader with zero per-iteration `l_g` branch inside the loop body.
     for (0..n_cand) |ci| {
         const c = &cands[ci];
         if (!c.valid) continue;
-        const mask = c.member_mask;
+        var mask = c.member_mask;
         if (mask == 0 or !hasReachableReuse(mask, &reach, n_m)) {
+            c.valid = false;
+            continue;
+        }
+        if (!candSubgraphSafe(c.*, mask, sp_prol_mask, sp_epil_mask, &reach, cluster_mask, n_m, &m_write, &m_generic)) {
+            const loop_sub = mask & in_loop_mask;
+            if (c.has_loop and loop_sub != 0 and loop_sub != mask and hasReachableReuse(loop_sub, &reach, n_m) and
+                candSubgraphSafe(c.*, loop_sub, sp_prol_mask, sp_epil_mask, &reach, cluster_mask, n_m, &m_write, &m_generic))
+            {
+                mask = loop_sub;
+                c.member_mask = mask;
+                if (!c.is_const) {
+                    c.min_off = c.loop_min_off;
+                    c.max_off = c.loop_max_off;
+                }
+                c.is_write = c.loop_is_write;
+            } else {
+                c.valid = false;
+                continue;
+            }
+        }
+        if ((mask & in_loop_mask) == 0 and @popCount(mask) < 2) {
             c.valid = false;
             continue;
         }
@@ -1338,21 +1688,11 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
                 continue;
             }
         }
-        const btw = betweenMask(mask, &reach, cluster_mask, n_m);
-        var safe = true;
-        for (0..n_m) |w| {
-            if ((btw & (@as(u32, 1) << @intCast(w))) == 0) continue;
-            if (m_generic[w] or (!c.is_const and (m_write[w] & (@as(u32, 1) << @intCast(c.reg))) != 0)) {
-                safe = false;
-                break;
-            }
-        }
-        if (!safe) c.valid = false;
     }
 
     // Credit W candidates with hits of any R candidate they completely subsume so
     // a single W hoist slot replaces redundant (R + W) slot pairs.
-    var score: [16]u16 = @splat(0);
+    var score: [24]u16 = @splat(0);
     for (0..n_cand) |ci| {
         score[ci] = cands[ci].hits;
         if (cands[ci].valid and cands[ci].is_write) {
@@ -1366,6 +1706,7 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
 
     // Pick up to n_hoist_slots candidates with highest effective score.
     var picked: usize = 0;
+    var picked_sp = false;
     while (picked < n_hoist_slots) {
         var best: ?usize = null;
         for (0..n_cand) |ci| {
@@ -1382,6 +1723,7 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
                 }
             }
         }
+        if (!c.is_const and c.reg == 31) picked_sp = true;
         e.x.mem.rg_hoist[picked] = if (c.is_const) .{
             .is_const = true,
             .is_write = c.is_write,
@@ -1400,6 +1742,10 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
         picked += 1;
     }
     e.x.mem.n_rg_hoist = @intCast(picked);
+    if (picked_sp) {
+        e.x.mem.rg_sp_prol = sp_prol_mask;
+        e.x.mem.rg_sp_epil = sp_epil_mask;
+    }
 }
 
 /// Self-loop preheader TLB hoisting: called right BEFORE `e.open(W.loop, W.void_t)`
@@ -1449,7 +1795,9 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
             if (!mi.is_reg) {
                 if (seg <= 1 and (mi.base == ops.zr or (mi.base < 32 and syms[mi.base].kind == .constant))) {
                     const addr: u64 = if (mi.base == ops.zr) @bitCast(mi.off) else syms[mi.base].val +% @as(u64, @bitCast(mi.off));
-                    if ((addr & 0xfff) + mi.size <= 4096) {
+                    if (e.x.mem.spec_hwperm and !mi.is_write and constPageUniformRo(e.cpu(), addr, mi.size)) {
+                        // Directly elided in `planMember` — save preheader checks & `l_hoist` slots!
+                    } else if ((addr & 0xfff) + mi.size <= 4096) {
                         const pg = addr >> 12;
                         var matched: ?usize = null;
                         for (0..n_cand) |ci| {
@@ -1481,14 +1829,21 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
                         if (inSymRange(eff)) {
                             const end_off = eff + @as(i64, mi.size) - 1;
                             const reg: u8 = @intCast(sv.root);
-                            const hoist_lim: i64 = if (e.hw_mmu) hw_max_span_hoist else max_span_hoist;
+                            const hoist_lim: i64 = if (!e.hw_mmu)
+                                max_span_hoist
+                            else if (reg == 31)
+                                hw_max_span_sp
+                            else if (e.hw_mmu_exact)
+                                hw_max_span_exact
+                            else
+                                hw_max_span_hoist;
                             var matched: ?usize = null;
                             for (0..n_cand) |ci| {
                                 const c = &cands[ci];
                                 if (!c.is_const and c.reg == reg) {
                                     // For seg >= 2, only join an already-unconditional seg-0 base (or SP).
                                     if (seg > 1 and reg != 31 and !c.from_seg0) continue;
-                                    const rw_ok = c.is_write == mi.is_write or (c.is_write and !mi.is_write) or (!c.is_write and mi.is_write and (seg == 0 or (e.hw_mmu and reg == 31)));
+                                    const rw_ok = c.is_write == mi.is_write or (c.is_write and !mi.is_write) or (!c.is_write and mi.is_write and (seg == 0 or (e.hw_mmu and (reg == 31 or c.from_seg0))));
                                     if (!rw_ok) continue;
                                     const lo = @min(c.min_off, eff);
                                     const hi = @max(c.max_off, end_off);
@@ -2064,8 +2419,14 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
     const own = narrow(e, cur_m);
     const cur_mbit: u32 = @as(u32, 1) << @intCast(cur_m);
     const use_rg_hoist = ext.n_rg_hoist > 0 and !own and e.rg != null;
+    const is_sp_prol = use_rg_hoist and (ext.rg_sp_prol & cur_mbit) != 0;
+    const is_sp_epil = use_rg_hoist and (ext.rg_sp_epil & cur_mbit) != 0;
+    const sp_w: SpWriteInfo = if (is_sp_prol or is_sp_epil) scanSpWrites(o[0..n]) else .{};
     var rg_hoist_seen: u8 = 0; // bit s = slot s already emitted rg_hoist_head in this member
     var eff_skip: u64 = skip_mask;
+    const spec_on = ext.spec_hwperm and !own;
+    const spec_entry_safe = spec_on and ((e.rg == null and !ext.is_self_loop) or (e.rg != null and (ext.rg_spec_safe & cur_mbit) != 0));
+    var seen_store: bool = false;
 
     const t = &ext.tmp.member;
     const syms = &t.syms;
@@ -2085,6 +2446,7 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
         if (isGenericCall(e, op)) {
             epoch +|= 1;
             n_loads = 0;
+            seen_store = true;
             for (0..32) |r| {
                 syms[r] = .{ .kind = .reg_off, .root = next_id, .off = 0 };
                 next_id += 1;
@@ -2148,31 +2510,104 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                         }
                     } else if (mi.base < 32 and (e.hw_mmu or !e.table or !isVLoad(op.h))) {
                         const sv = syms[mi.base];
-                        if (sv.kind == .reg_off and sv.root < 32 and inSymRange(mi.off)) {
-                            const eff = sv.off + mi.off;
-                            if (inSymRange(eff)) {
-                                const end_off = eff + @as(i64, mi.size) - 1;
-                                for (0..ext.n_rg_hoist) |s| {
-                                    const h = ext.rg_hoist[s];
-                                    if ((h.member_mask & cur_mbit) == 0) continue;
-                                    if (!h.is_const and h.reg == sv.root and (h.is_write == mi.is_write or (h.is_write and !mi.is_write))) {
-                                        if (eff >= h.min_off and end_off <= h.min_off + @as(i64, h.span)) {
-                                            const sbit = @as(u8, 1) << @intCast(s);
-                                            const is_first = (rg_hoist_seen & sbit) == 0;
-                                            rg_hoist_seen |= sbit;
-                                            ext.plan[k] = .{
-                                                .mode = if (is_first) .rg_hoist_head else .rg_hoist_use,
-                                                .slot = @intCast(s),
-                                                .delta = @intCast(eff - h.min_off),
-                                            };
-                                            eff_skip |= @as(u64, 1) << @intCast(k);
-                                            claimed_rg = true;
-                                            break;
-                                        }
+                        if (sv.kind == .reg_off and inSymRange(mi.off)) {
+                            for (0..ext.n_rg_hoist) |s| {
+                                const h = ext.rg_hoist[s];
+                                if ((h.member_mask & cur_mbit) == 0 or h.is_const) continue;
+                                if (!(h.is_write == mi.is_write or (h.is_write and !mi.is_write))) continue;
+                                var eff_opt: ?i64 = null;
+                                if (h.reg == 31 and is_sp_prol) {
+                                    if (k > sp_w.last_w and syms[31].kind == .reg_off and sv.root == syms[31].root) {
+                                        const rel = sv.off - syms[31].off;
+                                        if (inSymRange(rel) and inSymRange(rel + mi.off)) eff_opt = rel + mi.off;
+                                    }
+                                } else if (h.reg == 31 and is_sp_epil) {
+                                    if ((k < sp_w.first_w or (k == sp_w.first_w and sp_w.first_post_wb)) and sv.root == 31) {
+                                        if (inSymRange(sv.off + mi.off)) eff_opt = sv.off + mi.off;
+                                    }
+                                } else if (sv.root == h.reg) {
+                                    if (inSymRange(sv.off + mi.off)) eff_opt = sv.off + mi.off;
+                                }
+                                if (eff_opt) |eff| {
+                                    const end_off = eff + @as(i64, mi.size) - 1;
+                                    if (eff >= h.min_off and end_off <= h.min_off + @as(i64, h.span)) {
+                                        const sbit = @as(u8, 1) << @intCast(s);
+                                        const is_first = (rg_hoist_seen & sbit) == 0;
+                                        rg_hoist_seen |= sbit;
+                                        ext.plan[k] = .{
+                                            .mode = if (is_first) .rg_hoist_head else .rg_hoist_use,
+                                            .slot = @intCast(s),
+                                            .delta = @intCast(eff - h.min_off),
+                                        };
+                                        eff_skip |= @as(u64, 1) << @intCast(k);
+                                        claimed_rg = true;
+                                        break;
                                     }
                                 }
                             }
                         }
+                    }
+                }
+                if (!claimed_rg and spec_on) {
+                    // Sound speculative zero-`hw_perm` fast path:
+                    // 1. Uniform read-only constant loads (`.rodata`/`.text` verified mapped across
+                    //    the entire host granule) -> always safe (`i32.const` + `load 1`).
+                    // 2. Pre-store verified uniform constant loads/single-op stores in trap-recoverable
+                    //    entries (`spec_entry_safe && !seen_store`) -> 0 prior stores on trap.
+                    // 3. Pre-store scalar/pair loads in trap-recoverable entries (`spec_entry_safe &&
+                    //    !seen_store && !mi.is_write && (!mi.is_pair or mi.size <= 16)`) -> 0 memory
+                    //    mutations & 0 committed `cpu.x[]` on `Trap::MemoryOutOfBounds`, so
+                    //    `runner.rs::kw_spec_jit_tramp` returns `budget << 8` cleanly!
+                    // NEVER elide post-store/post-call/in-loop dynamic accesses (including SP)!
+                    var elide_const: ?u64 = null;
+                    var elide_dyn = false;
+                    if (!mi.is_reg) {
+                        if (mi.base == ops.zr) {
+                            const addr: u64 = @bitCast(mi.off);
+                            if (!mi.is_write and constPageUniformRo(e.cpu(), addr, mi.size)) {
+                                elide_const = addr;
+                            } else if (spec_entry_safe and !seen_store and (!mi.is_write or !mi.is_pair) and constPageUniformPerm(e.cpu(), addr, mi.size, mi.is_write)) {
+                                elide_const = addr;
+                            }
+                        } else if (mi.base < 32) {
+                            const sv = syms[mi.base];
+                            if (sv.kind == .constant) {
+                                const addr = sv.val +% @as(u64, @bitCast(mi.off));
+                                if (!mi.is_write and constPageUniformRo(e.cpu(), addr, mi.size)) {
+                                    elide_const = addr;
+                                } else if (spec_entry_safe and !seen_store and (!mi.is_write or !mi.is_pair) and constPageUniformPerm(e.cpu(), addr, mi.size, mi.is_write)) {
+                                    elide_const = addr;
+                                }
+                            } else if (spec_entry_safe and !seen_store and !mi.is_write and (!mi.is_pair or mi.size <= 16) and mi.size <= 16) {
+                                elide_dyn = true;
+                            }
+                        }
+                    } else if (spec_entry_safe and !seen_store and !mi.is_write and mi.size <= 8) {
+                        elide_dyn = true;
+                    }
+                    if (elide_const) |caddr| {
+                        nodes[k] = .{
+                            .eligible = false,
+                            .is_write = mi.is_write,
+                            .is_const = true,
+                            .spec_elide = true,
+                            .size = mi.size,
+                            .seg = seg,
+                            .epoch = epoch,
+                            .const_addr = caddr,
+                        };
+                        claimed_rg = true;
+                    } else if (elide_dyn) {
+                        nodes[k] = .{
+                            .eligible = false,
+                            .is_write = mi.is_write,
+                            .is_const = false,
+                            .spec_elide = true,
+                            .size = mi.size,
+                            .seg = seg,
+                            .epoch = epoch,
+                        };
+                        claimed_rg = true;
                     }
                 }
                 if (!claimed_rg and mi.is_reg and mi.base < 32 and op.c < 32 and (e.hw_mmu or !e.table or !isVLoad(op.h))) {
@@ -2283,6 +2718,13 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                 }
             }
         }
+        if (op_mi) |mi| {
+            if (mi.is_write) seen_store = true;
+        } else if (op.h == .bl or op.h == .blr or op.h == .br) {
+            seen_store = true;
+        } else if (jit.family(op.h) == .none and gen_ops.decode(op.aux()) == null and crc.decode(op.aux()) == null) {
+            seen_store = true;
+        }
         stepSym(syms, op, &next_id);
         if (!e.shared) {
             if (op_mi) |mi| {
@@ -2301,7 +2743,8 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
         }
         if (op.h == .bcond_x or op.h == .cbz_x or op.h == .tbz_x) seg +|= 1;
     }
-    if (mem_count == 0 or n < 2) return;
+    if (mem_count == 0 and !spec_on) return;
+    if (n < 2 and !spec_on) return;
 
     // Form clusters greedily
     const clusters = &t.clusters;
@@ -2327,14 +2770,23 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                 if (nd.is_const) {
                     if (nd.base_const != c.base_const) continue;
                 } else {
-                    if (nd.root != c.root or nd.eff_off != c.base_off) continue;
+                    if (nd.root != c.root) continue;
                 }
-                if (nd.idx_root != c.idx_root or nd.idx_off != c.idx_off or
-                    nd.s1 != c.s1 or nd.s2 != c.s2 or nd.const_addr != c.const_page) continue;
-                const hi = @max(c.max_off, @as(i64, nd.size) - 1);
+                if (nd.idx_root != c.idx_root or nd.s1 != c.s1 or nd.s2 != c.s2 or nd.const_addr != c.const_page) continue;
+                var eff_delta: i64 = 0;
+                if ((if (nd.is_const) false else nd.eff_off != c.base_off) or nd.idx_off != c.idx_off) {
+                    if (!e.hw_mmu_exact or own or nd.seg != c.seg or nd.s2 != 0 or nd.const_addr != std.math.maxInt(u64) or nd.s1 > 4) continue;
+                    const idx_diff = nd.idx_off - c.idx_off;
+                    if (idx_diff < -1024 or idx_diff > 1024) continue;
+                    const base_diff: i64 = if (nd.is_const) 0 else nd.eff_off - c.base_off;
+                    eff_delta = base_diff + (idx_diff << @intCast(nd.s1));
+                    if (eff_delta < 0 or eff_delta + @as(i64, nd.size) - 1 > hw_max_span_seg) continue;
+                }
+                const hi = @max(c.max_off, eff_delta + @as(i64, nd.size) - 1);
                 if (own and hi != c.max_off) continue;
                 if (nd.seg != c.seg and hi != c.max_off) continue;
                 c.max_off = hi;
+                nd.reg_delta = @intCast(eff_delta);
                 if (need_rw_upgrade) c.is_write = true;
                 c.last_k = @intCast(k);
                 c.count += 1;
@@ -2355,7 +2807,16 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                 const span = hi - lo;
                 if (own and (lo != c.min_off or hi != c.max_off)) continue;
                 const seg_lim: i64 = if (e.hw_mmu) hw_max_span_seg else max_span_seg;
-                const xseg_lim: i64 = if (e.hw_mmu) hw_max_span_xseg else max_span_xseg;
+                const xseg_lim: i64 = if (!e.hw_mmu)
+                    max_span_xseg
+                else if (nd.root == 31)
+                    hw_max_span_sp
+                else if (e.x.mem.spec_hwperm)
+                    hw_max_span_spec
+                else if (e.hw_mmu_exact)
+                    hw_max_span_exact
+                else
+                    hw_max_span_xseg;
                 if (nd.seg == c.seg) {
                     if (span > seg_lim) continue;
                 } else {
@@ -2441,15 +2902,38 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
         }
     }
 
-    // Populate ext.plan for clustered ops and opportunistic 1-op const address folding
+    // Populate ext.plan for clustered ops, speculative zero-`hw_perm` ops, and 1-op const folding
     for (0..n) |k| {
         const nd = &nodes[k];
+        if (nd.spec_elide) {
+            if (nd.is_const) {
+                if (head_used < max_clusters) {
+                    const hi = head_used;
+                    head_used += 1;
+                    ext.head_lo[hi] = @bitCast(nd.const_addr);
+                    ext.plan[k] = .{
+                        .mode = .use,
+                        .slot = no_cache_slot,
+                        .is_const = true,
+                        .cluster = @intCast(hi),
+                        .delta = 0,
+                    };
+                }
+            } else {
+                ext.plan[k] = .{
+                    .mode = .use,
+                    .slot = no_cache_slot,
+                    .is_const = false,
+                };
+            }
+            continue;
+        }
         if (nd.cluster != 0xff) {
             const ci = nd.cluster;
             const c = &clusters[ci];
             if (c.slot != 0xff) {
                 const hi = cl_head_idx[ci];
-                const delta: u16 = if (c.is_reg) 0 else if (c.is_const) @intCast(nd.const_addr & 0xfff) else @intCast(nd.eff_off - c.min_off);
+                const delta: u16 = if (c.is_reg) nd.reg_delta else if (c.is_const) @intCast(nd.const_addr & 0xfff) else @intCast(nd.eff_off - c.min_off);
                 ext.plan[k] = .{
                     .mode = if (k == c.first_k) .head else .use,
                     .slot = @intCast(c.slot),
@@ -3141,4 +3625,81 @@ test "a64 jit mem: page windows under index updates they must not model, address
     while (seed < 106) : (seed += 1) {
         try kt.kind(.ldr64_r, genIvMixed, .{ .words = 1, .rounds = 400, .budget = 300_000, .seed = seed, .warm_tlb = seed & 1 == 0, .rwx_code = seed % 3 == 0, .translated = false });
     }
+}
+
+/// Multi-block frame-scoped SP guard + acyclic/cyclic dominator hoisting +
+/// `is_reg` delta coalescing differential stress test:
+/// - prologue allocates a stack frame (`sub sp, sp, #frame` or pre-index `stp`)
+/// - diamond branches & inner loop read/write `[sp + off]` (up to >1 KiB spans),
+///   invariant struct pointer `[x20 + off]` (mixed R+W), and strided `[x20, x2, lsl #3]`
+/// - epilogue restores via `add sp, sp, #frame` or post-index `ldp ..., [sp], #frame`.
+fn genFrameAndDomHoist(r: std.Random, out: []u32, pc: u64) usize {
+    _ = pc;
+    var n: usize = 0;
+    const frame_sizes = [_]u32{ 0x40, 0x80, 0x200, 0x600 };
+    const frame = frame_sizes[r.uintLessThan(usize, frame_sizes.len)];
+    const pre_stp = frame <= 0x80 and r.boolean();
+    const post_ldp = frame <= 0x80 and r.boolean();
+
+    out[n] = 0xd280_0000 | ((2 + r.uintLessThan(u32, 6)) << 5); // movz x0, #outer_iters
+    n += 1;
+    const outer_loop = n;
+
+    // Prologue: allocate frame on SP and spill
+    if (pre_stp) {
+        const imm7: u32 = @truncate(@as(u64, @bitCast(-@as(i64, frame >> 3))) & 0x7f);
+        out[n] = 0xa980_0000 | (imm7 << 15) | (30 << 10) | (31 << 5) | 29; // stp x29, x30, [sp, #-frame]!
+        n += 1;
+    } else {
+        out[n] = 0xd100_0000 | ((frame & 0xfff) << 10) | (31 << 5) | 31; // sub sp, sp, #frame
+        n += 1;
+    }
+    out[n] = 0xf900_0000 | ((2) << 10) | (31 << 5) | 5; // str x5, [sp, #16]
+    out[n + 1] = 0xf940_0000 | ((1) << 10) | (20 << 5) | 6; // ldr x6, [x20, #8]
+    out[n + 2] = 0x3700_0006 | (4 << 5); // tbnz w6, #0, +4 insns (diamond else)
+    n += 3;
+
+    // Diamond then-branch: write SP high slot & x20 write
+    const hi_slot: u32 = (frame - 16) >> 3;
+    out[n] = 0xf900_0000 | (hi_slot << 10) | (31 << 5) | 6; // str x6, [sp, #(frame-16)]
+    out[n + 1] = 0xf900_0000 | ((3) << 10) | (20 << 5) | 5; // str x5, [x20, #24]
+    out[n + 2] = 0x1400_0003; // b +3 (join)
+    n += 3;
+
+    // Diamond else-branch: read SP + write x20
+    out[n] = 0xf940_0000 | (hi_slot << 10) | (31 << 5) | 7; // ldr x7, [sp, #(frame-16)]
+    out[n + 1] = 0xf900_0000 | ((4) << 10) | (20 << 5) | 7; // str x7, [x20, #32]
+    n += 2;
+
+    // Join block: read SP + `is_reg` delta coalescing on `[x20, x2, lsl #3]`
+    out[n] = 0xd280_0000 | (r.uintLessThan(u32, 16) << 5) | 2; // movz x2, #idx
+    out[n + 1] = 0xf862_7a88; // ldr x8, [x20, x2, lsl #3]
+    out[n + 2] = 0x9100_0442; // add x2, x2, #1
+    out[n + 3] = 0xf862_7a89; // ldr x9, [x20, x2, lsl #3]
+    out[n + 4] = 0xf940_0000 | ((2) << 10) | (31 << 5) | 10; // ldr x10, [sp, #16]
+    out[n + 5] = 0x8b09_0105; // add x5, x8, x9
+    out[n + 6] = 0x8b0a_00a5; // add x5, x5, x10
+    n += 7;
+
+    // Epilogue: restore SP
+    if (post_ldp) {
+        const imm7: u32 = (frame >> 3) & 0x7f;
+        out[n] = 0xa8c0_0000 | (imm7 << 15) | (30 << 10) | (31 << 5) | 29; // ldp x29, x30, [sp], #frame
+        n += 1;
+    } else {
+        out[n] = 0xf940_0000 | (hi_slot << 10) | (31 << 5) | 11; // ldr x11, [sp, #(frame-16)]
+        out[n + 1] = 0x9100_0000 | ((frame & 0xfff) << 10) | (31 << 5) | 31; // add sp, sp, #frame
+        n += 2;
+    }
+
+    out[n] = 0xf100_0400; // subs x0, x0, #1
+    n += 1;
+    const back: u32 = @truncate((@as(u64, outer_loop) -% @as(u64, n)) & 0x7ffff);
+    out[n] = 0x5400_0001 | (back << 5); // b.ne outer_loop
+    return n + 1;
+}
+
+test "a64 jit mem: frame-scoped SP guard, acyclic/cyclic dominator hoist, and exact is_reg delta coalescing" {
+    try kt.kind(.ldr64_i, genFrameAndDomHoist, .{ .words = 1, .rounds = 200, .budget = 200_000, .seed = 71, .translated = false });
+    try kt.kind(.ldr64_i, genFrameAndDomHoist, .{ .words = 1, .rounds = 200, .budget = 200_000, .seed = 72, .warm_tlb = true, .translated = false });
 }

@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const fd = @import("a64/fn_discover.zig");
+const emit = @import("a64/aot_emit.zig");
 const Allocator = std.mem.Allocator;
 
 pub const ReportTiming = struct {
@@ -328,10 +329,293 @@ pub fn formatTextReport(
     }
 }
 
+fn parseUintAuto(tok: []const u8) ?u64 {
+    const s = std.mem.trim(u8, tok, " \t\r\n\"',:{}[]");
+    if (s.len == 0) return null;
+    if (s.len > 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')) {
+        return std.fmt.parseInt(u64, s[2..], 16) catch null;
+    }
+    return std.fmt.parseInt(u64, s, 10) catch null;
+}
+
+/// Parse a PGO PC-count profile from either plain text (`0xPC count` / `0xPC:count` lines)
+/// or JSON (`{"0xPC": count, ...}` or `[{"pc": ..., "count": ...}]`).
+pub fn parseProfileCounts(allocator: Allocator, text: []const u8) !std.AutoHashMapUnmanaged(u64, u64) {
+    var map: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+    errdefer map.deinit(allocator);
+
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return map;
+
+    if (trimmed[0] == '{' or trimmed[0] == '[') {
+        // Lightweight zero-dependency JSON scanner for `"0x...": N` or `"pc": ..., "count": ...`
+        var pending_pc: ?u64 = null;
+        var pos: usize = 0;
+        while (pos < trimmed.len) {
+            if (trimmed[pos] == '"') {
+                const start = pos + 1;
+                pos += 1;
+                while (pos < trimmed.len and trimmed[pos] != '"') : (pos += 1) {}
+                const key = trimmed[start..@min(pos, trimmed.len)];
+                if (pos < trimmed.len) pos += 1;
+                while (pos < trimmed.len and (trimmed[pos] == ' ' or trimmed[pos] == '\t' or trimmed[pos] == '\r' or trimmed[pos] == '\n')) : (pos += 1) {}
+                if (pos < trimmed.len and trimmed[pos] == ':') {
+                    pos += 1;
+                    while (pos < trimmed.len and (trimmed[pos] == ' ' or trimmed[pos] == '\t' or trimmed[pos] == '\r' or trimmed[pos] == '\n')) : (pos += 1) {}
+                    const vstart = pos;
+                    while (pos < trimmed.len and trimmed[pos] != ',' and trimmed[pos] != '}' and trimmed[pos] != ']' and trimmed[pos] != '\n') : (pos += 1) {}
+                    const val_tok = trimmed[vstart..pos];
+                    if (std.mem.eql(u8, key, "pc") or std.mem.eql(u8, key, "va") or std.mem.eql(u8, key, "addr")) {
+                        pending_pc = parseUintAuto(val_tok);
+                    } else if (std.mem.eql(u8, key, "count") or std.mem.eql(u8, key, "hits") or std.mem.eql(u8, key, "samples")) {
+                        if (pending_pc) |pc| {
+                            if (parseUintAuto(val_tok)) |cnt| {
+                                const gop = try map.getOrPut(allocator, pc);
+                                if (gop.found_existing) gop.value_ptr.* +|= cnt else gop.value_ptr.* = cnt;
+                            }
+                            pending_pc = null;
+                        }
+                    } else if (parseUintAuto(key)) |pc| {
+                        if (parseUintAuto(val_tok)) |cnt| {
+                            const gop = try map.getOrPut(allocator, pc);
+                            if (gop.found_existing) gop.value_ptr.* +|= cnt else gop.value_ptr.* = cnt;
+                        }
+                    }
+                }
+            } else {
+                pos += 1;
+            }
+        }
+        return map;
+    }
+
+    var lines = std.mem.splitScalar(u8, trimmed, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var toks = std.mem.tokenizeAny(u8, line, " \t,:=");
+        const t1 = toks.next() orelse continue;
+        const t2 = toks.next() orelse continue;
+        const pc = parseUintAuto(t1) orelse continue;
+        const cnt = parseUintAuto(t2) orelse continue;
+        const gop = try map.getOrPut(allocator, pc);
+        if (gop.found_existing) gop.value_ptr.* +|= cnt else gop.value_ptr.* = cnt;
+    }
+    return map;
+}
+
+fn runEmitSubcommand(io: std.Io, gpa: Allocator, args: []const []const u8) !u8 {
+    var input_path: ?[]const u8 = null;
+    var out_wasm_path: ?[]const u8 = null;
+    var out_manifest_path: ?[]const u8 = null;
+    var profile_path: ?[]const u8 = null;
+    var hot_only = false;
+    var hot_pct: u32 = 10;
+    var show_stats = false;
+    var json_mode = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if ((std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--out")) and i + 1 < args.len) {
+            i += 1;
+            out_wasm_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--manifest") and i + 1 < args.len) {
+            i += 1;
+            out_manifest_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--profile") and i + 1 < args.len) {
+            i += 1;
+            profile_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--hot-only")) {
+            hot_only = true;
+        } else if (std.mem.eql(u8, arg, "--hot-pct") and i + 1 < args.len) {
+            i += 1;
+            hot_pct = std.fmt.parseInt(u32, args[i], 10) catch 10;
+        } else if (std.mem.eql(u8, arg, "--stats")) {
+            show_stats = true;
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            json_mode = true;
+        } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            try std.Io.File.stdout().writeStreamingAll(
+                io,
+                "usage: kwemu-aot emit <input.elf> -o <out.wasm> [--manifest <out.manifest.json>] [--profile <pc_counts.txt|json>] [--hot-only] [--hot-pct N] [--stats] [--json]\n",
+            );
+            return 0;
+        } else if (input_path == null) {
+            input_path = arg;
+        }
+    }
+
+    const elf_path = input_path orelse {
+        std.Io.File.stderr().writeStreamingAll(
+            io,
+            "usage: kwemu-aot emit <input.elf> -o <out.wasm> [--manifest <out.manifest.json>] [--stats] [--json]\n",
+        ) catch {};
+        return 2;
+    };
+    const wasm_path = out_wasm_path orelse {
+        std.Io.File.stderr().writeStreamingAll(io, "error: missing required -o <out.wasm>\n") catch {};
+        return 2;
+    };
+
+    const file_bytes = std.Io.Dir.cwd().readFileAlloc(io, elf_path, gpa, .limited(256 << 20)) catch |err| {
+        var ebuf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&ebuf, "error reading '{s}': {}\n", .{ elf_path, err }) catch "read error\n";
+        std.Io.File.stderr().writeStreamingAll(io, msg) catch {};
+        return 1;
+    };
+    defer gpa.free(file_bytes);
+
+    const t0 = nowNs(io);
+    var elf = fd.ElfImage.parse(gpa, file_bytes) catch |err| {
+        var ebuf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&ebuf, "error parsing ELF '{s}': {}\n", .{ elf_path, err }) catch "parse error\n";
+        std.Io.File.stderr().writeStreamingAll(io, msg) catch {};
+        return 1;
+    };
+    defer elf.deinit();
+    const t1 = nowNs(io);
+
+    var analysis = try fd.analyzeElf(gpa, &elf);
+    defer analysis.deinit();
+    const t2 = nowNs(io);
+
+    var profile_map: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+    defer profile_map.deinit(gpa);
+    if (profile_path) |pp| {
+        const pbytes = std.Io.Dir.cwd().readFileAlloc(io, pp, gpa, .limited(64 << 20)) catch |err| {
+            var ebuf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&ebuf, "error reading profile '{s}': {}\n", .{ pp, err }) catch "profile read error\n";
+            std.Io.File.stderr().writeStreamingAll(io, msg) catch {};
+            return 1;
+        };
+        defer gpa.free(pbytes);
+        profile_map = try parseProfileCounts(gpa, pbytes);
+    }
+
+    const base_name = std.fs.path.basename(elf_path);
+    var res = try emit.emitElfToWasmWithOpts(gpa, io, &elf, &analysis, base_name, .{
+        .hot_only = hot_only,
+        .hot_budget_pct = hot_pct,
+        .profile_counts = if (profile_path != null) &profile_map else null,
+    });
+    defer res.deinit();
+    const t3 = nowNs(io);
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = wasm_path, .data = res.wasm_bytes });
+    if (out_manifest_path) |mp| {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mp, .data = res.manifest_json });
+    }
+    const t4 = nowNs(io);
+
+    const parse_ms = @as(f64, @floatFromInt(t1 -| t0)) / 1_000_000.0;
+    const cfg_ms = @as(f64, @floatFromInt(t2 -| t1)) / 1_000_000.0;
+    const dec_ms = @as(f64, @floatFromInt(res.stats.decode_analyze_ns)) / 1_000_000.0;
+    const emit_ms = @as(f64, @floatFromInt(res.stats.emit_ns)) / 1_000_000.0;
+    const compile_total_ms = @as(f64, @floatFromInt(t3 -| t0)) / 1_000_000.0;
+    const write_ms = @as(f64, @floatFromInt(t4 -| t3)) / 1_000_000.0;
+
+    if (show_stats or json_mode) {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        const s = res.stats;
+        const lifted_pct: f64 = if (s.total_functions > 0)
+            100.0 * @as(f64, @floatFromInt(s.lifted_functions)) / @as(f64, @floatFromInt(s.total_functions))
+        else
+            100.0;
+        if (json_mode) {
+            try out.print(gpa,
+                \\{{"elf":"{s}","wasm":"{s}","lifted":{d},"total":{d},"lifted_pct":{d:.2},"pure_native":{d},"short_leaves":{d},"sroa_fns":{d},"sroa_field_sensitive":{d},"sroa_slots":{d},"elided_cs":{d},"dead_sp":{d},"ro_folds":{d},"simd_intrinsics":{d},"simd_loops":{d},"outlined_cold_helpers":{d},"outlined_cold_sites":{d},"br_tables":{d},"jt_helpers":{d},"addr_taken":{d},"native_calls":{d},"fallback_insns":{d},"total_insns":{d},"wasm_bytes":{d},"parse_ms":{d:.3},"cfg_ms":{d:.3},"decode_analyze_ms":{d:.3},"emit_ms":{d:.3},"total_ms":{d:.3},"write_ms":{d:.3}}}
+                \\
+            , .{
+                base_name,
+                wasm_path,
+                s.lifted_functions,
+                s.total_functions,
+                lifted_pct,
+                s.pure_native_functions,
+                s.short_leaf_functions,
+                s.sroa_functions,
+                s.sroa_field_sensitive_fns,
+                s.sroa_slots,
+                s.elided_callee_saves,
+                s.dead_sp_functions,
+                s.ro_const_folds,
+                s.simd_intrinsics,
+                s.simd_loops,
+                s.outlined_cold_helpers,
+                s.outlined_cold_sites,
+                s.br_table_count,
+                s.br_table_helpers,
+                s.addr_taken_functions,
+                s.native_calls,
+                s.fallback_insns,
+                s.total_insns,
+                s.wasm_bytes,
+                parse_ms,
+                cfg_ms,
+                dec_ms,
+                emit_ms,
+                compile_total_ms,
+                write_ms,
+            });
+        } else {
+            try out.print(gpa,
+                \\=== kwemu-aot emit: {s} -> {s} ===
+                \\  Lifted         : {d}/{d} ({d:.1}%) | pure-native={d} | short-leaf(<=32)={d}
+                \\  Optimizations  : SROA={d} fns ({d} field-sensitive, {d} slots, {d} cs elided, {d} dead-sp) | rodata-folds={d}
+                \\  SIMD & Outline : simd_intrinsics={d} | simd_loops={d} | cold_helpers={d} ({d} outlined sites)
+                \\  Control Flow   : br_tables={d} ({d} dedup helpers) | addr_taken={d} | native_calls={d} | fallback_insns={d}/{d}
+                \\  Output         : {d} bytes ({d:.1} KiB)
+                \\  Wall Time      : {d:.3} ms total (parse={d:.3} ms, cfg={d:.3} ms, decode+analyze={d:.3} ms, wasm_emit={d:.3} ms, write={d:.3} ms)
+                \\
+            , .{
+                base_name,
+                wasm_path,
+                s.lifted_functions,
+                s.total_functions,
+                lifted_pct,
+                s.pure_native_functions,
+                s.short_leaf_functions,
+                s.sroa_functions,
+                s.sroa_field_sensitive_fns,
+                s.sroa_slots,
+                s.elided_callee_saves,
+                s.dead_sp_functions,
+                s.ro_const_folds,
+                s.simd_intrinsics,
+                s.simd_loops,
+                s.outlined_cold_helpers,
+                s.outlined_cold_sites,
+                s.br_table_count,
+                s.br_table_helpers,
+                s.addr_taken_functions,
+                s.native_calls,
+                s.fallback_insns,
+                s.total_insns,
+                s.wasm_bytes,
+                @as(f64, @floatFromInt(s.wasm_bytes)) / 1024.0,
+                compile_total_ms,
+                parse_ms,
+                cfg_ms,
+                dec_ms,
+                emit_ms,
+                write_ms,
+            });
+        }
+        try std.Io.File.stdout().writeStreamingAll(io, out.items);
+    }
+    return 0;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "emit")) {
+        return runEmitSubcommand(io, gpa, args[2..]);
+    }
 
     var json_mode = false;
     var top_n: usize = 5;
@@ -339,6 +623,10 @@ pub fn main(init: std.process.Init) !u8 {
     defer paths.deinit(gpa);
 
     var i: usize = 1;
+    if (args.len >= 2 and (std.mem.eql(u8, args[1], "discover") or std.mem.eql(u8, args[1], "manifest"))) {
+        if (std.mem.eql(u8, args[1], "manifest")) json_mode = true;
+        i = 2;
+    }
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--json")) {
@@ -349,7 +637,7 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             try std.Io.File.stdout().writeStreamingAll(
                 io,
-                "usage: aot_cli [--json] [--top N] <elf-path> [<elf-path> ...]\n",
+                "usage:\n  kwemu-aot [discover|manifest] [--json] [--top N] <elf-path> [<elf-path> ...]\n  kwemu-aot emit <input.elf> -o <out.wasm> [--manifest <out.manifest.json>] [--stats] [--json]\n",
             );
             return 0;
         } else {
@@ -471,4 +759,20 @@ test "aot_cli JSON & text formatting end-to-end" {
     try formatTextReport(std.testing.allocator, &text_out, "synthetic.elf", &elf, &analysis, timing, 5);
     try std.testing.expect(std.mem.indexOf(u8, text_out.items, "ET_DYN (is_pie=true)") != null);
     try std.testing.expect(std.mem.indexOf(u8, text_out.items, "2 functions") != null);
+}
+
+test "parseProfileCounts handles text and JSON profile formats" {
+    var m1 = try parseProfileCounts(std.testing.allocator, "# comment\n0x101283c 5000\n0x1012d54:12000\n");
+    defer m1.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 5000), m1.get(0x101283c).?);
+    try std.testing.expectEqual(@as(u64, 12000), m1.get(0x1012d54).?);
+
+    var m2 = try parseProfileCounts(std.testing.allocator, "{\"0x101283c\": 99, \"0x1013a20\": 42}");
+    defer m2.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 99), m2.get(0x101283c).?);
+    try std.testing.expectEqual(@as(u64, 42), m2.get(0x1013a20).?);
+
+    var m3 = try parseProfileCounts(std.testing.allocator, "[{\"pc\":\"0x1000\",\"count\":77}]");
+    defer m3.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 77), m3.get(0x1000).?);
 }

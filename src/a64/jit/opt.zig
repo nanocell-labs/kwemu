@@ -96,12 +96,20 @@ fn evalFlags(buf: *const IrBuf, fv: Val) ?u64 {
     }
 }
 
+pub const OptConfig = struct {
+    wide_mul: bool = false,
+};
+
 pub fn run(buf: *IrBuf) void {
+    runWith(buf, .{});
+}
+
+pub fn runWith(buf: *IrBuf, cfg: OptConfig) void {
     if (buf.overflow or buf.len == 0) return;
     if (verify_on) verify(buf, false);
     forward(buf);
     gvnPass(buf);
-    backward(buf);
+    backward(buf, cfg);
     if (verify_on and !buf.overflow) verify(buf, true);
 }
 
@@ -2891,6 +2899,17 @@ fn forward(buf: *IrBuf) void {
                 buf.zmask[i] = 0xf000_0000;
                 continue;
             },
+            .refund_jl => {
+                if (ka) |kc| {
+                    if (@as(u32, @truncate(kc)) == 0) {
+                        inst.op = .nop;
+                        inst.fl.side_fx = false;
+                        inst.fl.dead = true;
+                        continue;
+                    }
+                }
+                continue;
+            },
             .side_exit => {
                 if (ka) |kc| {
                     if (@as(u32, @truncate(kc)) == 0) {
@@ -3170,11 +3189,12 @@ fn gvnPass(buf: *IrBuf) void {
 ///    inline at their sole consumer cannot cross an ordering hazard (e.g. a
 ///    `get_x` read cannot cross a `set_x` / `legacy_op` / exit that writes that
 ///    slot; a `get_nzcv` cannot cross `set_nzcv` / `legacy_op`).
-fn backward(buf: *IrBuf) void {
+fn backward(buf: *IrBuf, cfg: OptConfig) void {
     const n: usize = buf.len;
     for (0..n) |i| {
         buf.uses[i] = 0;
         buf.loc[i] = ir_mod.loc_none;
+        buf.tomb[i] = .{};
         buf.insts[i].fl.tree = false;
     }
 
@@ -3264,20 +3284,57 @@ fn backward(buf: *IrBuf) void {
             },
             else => {},
         }
-        const no_sub_tree = inst.ty == .flags or inst.op == .udiv32 or inst.op == .sdiv32 or
-            inst.op == .udiv64 or inst.op == .sdiv64 or inst.op == .rev1 or
-            inst.op == .mulhu64 or inst.op == .mulhs64;
+        var forbid_a = false;
+        var forbid_b = false;
+        var forbid_c = false;
+        if (inst.ty == .flags or inst.op == .rev1) {
+            forbid_a = true;
+            forbid_b = true;
+            forbid_c = true;
+        } else switch (inst.op) {
+            .udiv32, .udiv64 => {
+                // When unsafe, `lower.zig` holds divisor `b` in `l_e32`/`l_t` while
+                // evaluating dividend `a`, so forbid treeifying both unless known non-zero const.
+                const kb = buf.constVal(inst.b);
+                const safe_b = if (kb) |k| (if (inst.op == .udiv32) @as(u32, @truncate(k)) != 0 else k != 0) else false;
+                if (!safe_b) {
+                    forbid_a = true;
+                    forbid_b = true;
+                }
+            },
+            .sdiv32, .sdiv64 => {
+                const kb = buf.constVal(inst.b);
+                const safe_b = if (kb) |k|
+                    (if (inst.op == .sdiv32)
+                        (@as(u32, @truncate(k)) != 0 and @as(u32, @truncate(k)) != 0xffff_ffff)
+                    else
+                        (k != 0 and k != u64_all))
+                else
+                    false;
+                if (!safe_b) {
+                    forbid_a = true;
+                    forbid_b = true;
+                }
+            },
+            .mulhu64, .mulhs64 => {
+                if (!cfg.wide_mul) {
+                    forbid_a = true;
+                    forbid_b = true;
+                }
+            },
+            else => {},
+        }
         if (IrBuf.hasA(inst.op) and inst.a != no_val) {
             buf.uses[inst.a] +|= 1;
-            if (no_sub_tree) forbid_expr_tree[inst.a] = true;
+            if (forbid_a) forbid_expr_tree[inst.a] = true;
         }
         if (IrBuf.hasB(inst.op) and inst.b != no_val) {
             buf.uses[inst.b] +|= 1;
-            if (no_sub_tree) forbid_expr_tree[inst.b] = true;
+            if (forbid_b) forbid_expr_tree[inst.b] = true;
         }
         if (IrBuf.hasC(inst.op) and inst.c != no_val) {
             buf.uses[inst.c] +|= 1;
-            if (no_sub_tree) forbid_expr_tree[inst.c] = true;
+            if (forbid_c) forbid_expr_tree[inst.c] = true;
         }
     }
 
@@ -3481,16 +3538,153 @@ fn backward(buf: *IrBuf) void {
         buf.loc[v] = @intCast(cm.local(s));
         slot_busy_until[s] = @max(end_v, @as(Val, @intCast(set_idx)));
     }
+
+    // Compute exact O(N) Zig `Liveness.zig`-style `tomb_bits` in reverse
+    // lowering execution order (zero heap allocation, 64-byte stack bitset).
+    computeTombBits(buf);
+}
+
+inline fn bitTestAndSet(bits: *[max_inst / 64]u64, v: Val) bool {
+    const w: usize = v >> 6;
+    const m: u64 = @as(u64, 1) << @intCast(v & 63);
+    if ((bits[w] & m) != 0) return false;
+    bits[w] |= m;
+    return true;
+}
+
+inline fn bitTest(bits: *const [max_inst / 64]u64, v: Val) bool {
+    return (bits[v >> 6] & (@as(u64, 1) << @intCast(v & 63))) != 0;
+}
+
+fn markTombOperands(buf: *IrBuf, seen: *[max_inst / 64]u64, v: Val) void {
+    const inst = buf.insts[v];
+    // For unsafe `udiv`/`sdiv`, `b` is evaluated before `a` in `lower.zig`;
+    // for all other ops, operands evaluate in `a`, `b`, `c` order (reverse: `c`, `b`, `a`).
+    if (inst.op == .udiv32 or inst.op == .sdiv32 or inst.op == .udiv64 or inst.op == .sdiv64) {
+        if (inst.a != no_val and bitTestAndSet(seen, inst.a)) {
+            buf.tomb[v].dead_a = true;
+            if (buf.insts[inst.a].fl.tree) markTombOperands(buf, seen, inst.a);
+        }
+        if (inst.b != no_val and bitTestAndSet(seen, inst.b)) {
+            buf.tomb[v].dead_b = true;
+            if (buf.insts[inst.b].fl.tree) markTombOperands(buf, seen, inst.b);
+        }
+        return;
+    }
+    if (IrBuf.hasC(inst.op) and inst.c != no_val) {
+        if (bitTestAndSet(seen, inst.c)) {
+            buf.tomb[v].dead_c = true;
+            if (buf.insts[inst.c].fl.tree) markTombOperands(buf, seen, inst.c);
+        }
+    }
+    if (IrBuf.hasB(inst.op) and inst.b != no_val) {
+        if (bitTestAndSet(seen, inst.b)) {
+            buf.tomb[v].dead_b = true;
+            if (buf.insts[inst.b].fl.tree) markTombOperands(buf, seen, inst.b);
+        }
+    }
+    if (IrBuf.hasA(inst.op) and inst.a != no_val) {
+        if (bitTestAndSet(seen, inst.a)) {
+            buf.tomb[v].dead_a = true;
+            if (buf.insts[inst.a].fl.tree) markTombOperands(buf, seen, inst.a);
+        }
+    }
+}
+
+fn computeTombBits(buf: *IrBuf) void {
+    const n: usize = buf.len;
+    var seen: [max_inst / 64]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    var idx: usize = n;
+    while (idx > 0) {
+        idx -= 1;
+        const inst = buf.insts[idx];
+        if (inst.fl.dead or inst.op == .nop or inst.fl.tree) continue;
+        if (inst.op == .set_x and inst.fl.sub) continue; // emitted inside following side_exit
+
+        if (inst.op == .side_exit) {
+            // Exact reverse lowering order of side_exit: flags `b`, then deferred
+            // cold-arm `set_x` (reverse), then condition `a`.
+            if (inst.b != no_val and bitTestAndSet(&seen, inst.b)) {
+                buf.tomb[idx].dead_b = true;
+                if (buf.insts[inst.b].fl.tree) markTombOperands(buf, &seen, inst.b);
+            }
+            var first_sub: usize = idx;
+            while (first_sub > 0) {
+                const prev = buf.insts[first_sub - 1];
+                if (prev.fl.dead or prev.op == .nop) {
+                    first_sub -= 1;
+                    continue;
+                }
+                if (prev.op == .set_x and prev.fl.sub) {
+                    first_sub -= 1;
+                    continue;
+                }
+                break;
+            }
+            var sj: usize = idx;
+            while (sj > first_sub) {
+                sj -= 1;
+                const si = buf.insts[sj];
+                if (si.fl.dead or si.op == .nop) continue;
+                if (si.a != no_val and bitTestAndSet(&seen, si.a)) {
+                    buf.tomb[sj].dead_a = true;
+                    if (buf.insts[si.a].fl.tree) markTombOperands(buf, &seen, si.a);
+                }
+            }
+            if (inst.a != no_val and bitTestAndSet(&seen, inst.a)) {
+                buf.tomb[idx].dead_a = true;
+                if (buf.insts[inst.a].fl.tree) markTombOperands(buf, &seen, inst.a);
+            }
+        } else {
+            markTombOperands(buf, &seen, @intCast(idx));
+        }
+    }
+
+    for (0..n) |k| {
+        const inst = buf.insts[k];
+        if (!inst.fl.dead and inst.op != .nop) {
+            buf.tomb[k].self_dead = (!inst.fl.side_fx and buf.uses[k] == 0) or (inst.fl.tree and buf.uses[k] == 1);
+        }
+    }
 }
 
 /// Returns true iff a single-use `mem_load` at `def` can be emitted inline
 /// at its sole non-tree consumer `use` with 100% identical fault & memory order.
 fn safeToSinkMemLoad(buf: *const IrBuf, def: usize, use: usize) bool {
     if (use <= def or use >= buf.len) return false;
-    if (buf.insts[def].b != no_val) return false; // keep lazy-flag loads anchored
+    const di = buf.insts[def];
+    if (di.b != no_val) return false; // keep lazy-flag loads anchored
     const consumer = buf.insts[use];
+    if (di.fl.sub) {
+        // Non-faulting lifted `mem_load` (`use`/`hoist_use`/`rg_hoist_use`/`iv_use`):
+        // never faults, never writes memory or guest locals. Safe to sink across
+        // pure ops, `set_x`, `set_nzcv`, `refund_jl`, and other non-faulting `mem_load`s
+        // (never across `mem_store`, faulting `mem_load`, `legacy_op`, pair ops, or CF).
+        if ((di.aux16 & (ir_mod.mem_pair_lo | ir_mod.mem_pair_hi)) != 0) return false;
+        switch (consumer.op) {
+            .legacy_op, .term_goto => return false,
+            .set_x => if (consumer.fl.sub) return false,
+            else => {},
+        }
+        for (def + 1 .. use) |j| {
+            const mid = buf.insts[j];
+            if (mid.fl.dead or mid.op == .nop) continue;
+            if (!mid.fl.side_fx) continue;
+            switch (mid.op) {
+                .set_x, .set_nzcv, .refund_jl => {},
+                .mem_load => if (!mid.fl.sub or (mid.aux16 & (ir_mod.mem_pair_lo | ir_mod.mem_pair_hi)) != 0) return false,
+                else => return false,
+            }
+        }
+        return true;
+    }
+    if ((di.aux16 & (ir_mod.mem_pair_lo | ir_mod.mem_pair_hi)) != 0) return false;
     switch (consumer.op) {
-        .mem_load, .mem_store, .legacy_op, .side_exit, .term_cond, .term_goto, .term_indirect => return false,
+        .mem_load, .mem_store, .legacy_op, .term_cond, .term_goto, .term_indirect => return false,
+        .side_exit => {
+            if (buf.constVal(consumer.a)) |kc| if (@as(u32, @truncate(kc)) != 0) return false;
+        },
         .set_x => if (consumer.fl.sub) return false,
         else => {},
     }
@@ -3517,7 +3711,7 @@ fn safeToSink(buf: *const IrBuf, def: usize, use: usize) bool {
             .set_nzcv => {
                 if (inst.op == .get_nzcv) return false;
             },
-            .side_exit, .mem_load, .mem_store => {}, // does not clobber architectural locals
+            .side_exit, .refund_jl, .mem_load, .mem_store => {}, // does not clobber architectural locals
             .legacy_op => {
                 if (mid.fl.clobber_all) return false;
                 if (inst.op == .get_x) {
@@ -3667,6 +3861,10 @@ pub fn verify(buf: *const IrBuf, after_opt: bool) void {
                 std.debug.assert(inst.ty == .void and inst.fl.side_fx);
                 if (inst.b != no_val) std.debug.assert(buf.insts[inst.b].ty == .flags);
             },
+            .refund_jl => {
+                std.debug.assert(inst.ty == .void and inst.fl.side_fx);
+                std.debug.assert(buf.insts[inst.a].ty == .i32);
+            },
             .side_exit, .term_cond => {
                 std.debug.assert(inst.ty == .void and inst.fl.side_fx);
                 std.debug.assert(buf.insts[inst.a].ty == .i32);
@@ -3696,6 +3894,94 @@ pub fn verify(buf: *const IrBuf, after_opt: bool) void {
             if (!inst.fl.dead and inst.op != .nop) {
                 std.debug.assert(actual_uses[i] == buf.uses[i]);
             }
+        }
+        verifyTombBits(buf);
+    }
+}
+
+fn verifyTombVisit(buf: *const IrBuf, killed: *[max_inst / 64]u64, v: Val) void {
+    const inst = buf.insts[v];
+    const tb = buf.tomb[v];
+    if (inst.op == .udiv32 or inst.op == .sdiv32 or inst.op == .udiv64 or inst.op == .sdiv64) {
+        if (inst.b != no_val) {
+            std.debug.assert(!bitTest(killed, inst.b));
+            if (buf.insts[inst.b].fl.tree and tb.dead_b) verifyTombVisit(buf, killed, inst.b);
+            if (tb.dead_b) std.debug.assert(bitTestAndSet(killed, inst.b));
+        }
+        if (inst.a != no_val) {
+            std.debug.assert(!bitTest(killed, inst.a));
+            if (buf.insts[inst.a].fl.tree and tb.dead_a) verifyTombVisit(buf, killed, inst.a);
+            if (tb.dead_a) std.debug.assert(bitTestAndSet(killed, inst.a));
+        }
+        return;
+    }
+    if (IrBuf.hasA(inst.op) and inst.a != no_val) {
+        std.debug.assert(!bitTest(killed, inst.a));
+        if (buf.insts[inst.a].fl.tree and tb.dead_a) verifyTombVisit(buf, killed, inst.a);
+        if (tb.dead_a) std.debug.assert(bitTestAndSet(killed, inst.a));
+    }
+    if (IrBuf.hasB(inst.op) and inst.b != no_val) {
+        std.debug.assert(!bitTest(killed, inst.b));
+        if (buf.insts[inst.b].fl.tree and tb.dead_b) verifyTombVisit(buf, killed, inst.b);
+        if (tb.dead_b) std.debug.assert(bitTestAndSet(killed, inst.b));
+    }
+    if (IrBuf.hasC(inst.op) and inst.c != no_val) {
+        std.debug.assert(!bitTest(killed, inst.c));
+        if (buf.insts[inst.c].fl.tree and tb.dead_c) verifyTombVisit(buf, killed, inst.c);
+        if (tb.dead_c) std.debug.assert(bitTestAndSet(killed, inst.c));
+    }
+}
+
+fn verifyTombBits(buf: *const IrBuf) void {
+    const n: usize = buf.len;
+    var killed: [max_inst / 64]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    for (0..n) |i| {
+        const inst = buf.insts[i];
+        if (inst.fl.dead or inst.op == .nop or inst.fl.tree) continue;
+        if (inst.op == .set_x and inst.fl.sub) continue;
+        if (inst.op == .side_exit) {
+            const tb = buf.tomb[i];
+            if (inst.a != no_val) {
+                std.debug.assert(!bitTest(&killed, inst.a));
+                if (buf.insts[inst.a].fl.tree and tb.dead_a) verifyTombVisit(buf, &killed, inst.a);
+                if (tb.dead_a) std.debug.assert(bitTestAndSet(&killed, inst.a));
+            }
+            var first_sub: usize = i;
+            while (first_sub > 0) {
+                const prev = buf.insts[first_sub - 1];
+                if (prev.fl.dead or prev.op == .nop) {
+                    first_sub -= 1;
+                    continue;
+                }
+                if (prev.op == .set_x and prev.fl.sub) {
+                    first_sub -= 1;
+                    continue;
+                }
+                break;
+            }
+            for (first_sub..i) |sj| {
+                const si = buf.insts[sj];
+                if (si.fl.dead or si.op == .nop) continue;
+                const stb = buf.tomb[sj];
+                if (si.a != no_val) {
+                    std.debug.assert(!bitTest(&killed, si.a));
+                    if (buf.insts[si.a].fl.tree and stb.dead_a) verifyTombVisit(buf, &killed, si.a);
+                    if (stb.dead_a) std.debug.assert(bitTestAndSet(&killed, si.a));
+                }
+            }
+            if (inst.b != no_val) {
+                std.debug.assert(!bitTest(&killed, inst.b));
+                if (buf.insts[inst.b].fl.tree and tb.dead_b) verifyTombVisit(buf, &killed, inst.b);
+                if (tb.dead_b) std.debug.assert(bitTestAndSet(&killed, inst.b));
+            }
+        } else {
+            verifyTombVisit(buf, &killed, @intCast(i));
+        }
+    }
+    for (0..n) |i| {
+        const inst = buf.insts[i];
+        if (!inst.fl.dead and inst.op != .nop and !inst.fl.tree and buf.uses[i] > 0) {
+            std.debug.assert(bitTest(&killed, @intCast(i)));
         }
     }
 }
@@ -4243,12 +4529,12 @@ test "a64 jit ir opt: mem_load/mem_store zmask, sext drop, i32 narrowing, coales
     try std.testing.expectEqual(Op.nop, buf.insts[sx32].op);
     try std.testing.expectEqual(ldsw, buf.insts[set3].a);
 
-    // (3) Dead set4 eliminated across no_fault store; ld32 narrowed to .i32 (stays anchored before mem_store); st32 narrowed to .i32!
+    // (3) Dead set4 eliminated across no_fault store; ld32 narrowed to .i32 AND treeifies into st32_nf (read-modify-write with 0 temp local!); st32 narrowed to .i32!
     try std.testing.expect(buf.insts[set4_dead].fl.dead);
     try std.testing.expect(!buf.insts[set4_live].fl.dead);
     try std.testing.expectEqual(Ty.i32, buf.insts[ld32_scratch].ty);
     try std.testing.expect(buf.insts[ld32_scratch].fl.w32);
-    try std.testing.expect(!buf.insts[ld32_scratch].fl.tree);
+    try std.testing.expect(buf.insts[ld32_scratch].fl.tree);
     try std.testing.expect(buf.insts[w4].fl.dead);
     try std.testing.expect(buf.insts[st32_nf].fl.w32);
     try std.testing.expect(buf.insts[zx4].fl.dead);
@@ -4362,4 +4648,329 @@ test "a64 jit mem ssa: local.tee emission, zmask preservation across ldr/str, an
     try t.expectEqual(@as(u64, 0xad), m2.regs.x[3]);
     try t.expectEqual(@as(u64, 0xCAFE_BABE), m2.regs.x[4]); // destination untouched on fault!
     try t.expectEqual(@as(u32, 0x2000_0000), m2.regs.nzcv); // exact C=1 flag on fault!
+}
+
+test "a64 jit ir opt: tomb_bits last-use liveness, non-faulting mem_load treeification, and wide_mul" {
+    var buf: IrBuf = .{};
+    buf.reset();
+    const x0 = buf.getX(0);
+    const x1 = buf.getX(1);
+    // Multi-use value `v1 = x0 + x1` used twice -> dead ONLY at its second consumer!
+    const v1 = buf.bin(.add64, .i64, x0, x1);
+    const v2 = buf.bin(.mul64, .i64, v1, buf.k64(3));
+    const v3 = buf.bin(.xor64, .i64, v1, buf.k64(7));
+    // Non-faulting mem_load (`fl.sub = true`) consumed across set_x by add64!
+    const ld = buf.append(.{
+        .op = .mem_load,
+        .ty = .i64,
+        .fl = .{ .side_fx = true, .sub = true },
+        .aux = 0,
+        .a = x0,
+        .aux16 = 3,
+    });
+    _ = buf.setX(2, v2);
+    const v4 = buf.bin(.add64, .i64, ld, v3);
+    // wide_mul: single-use operands treeify when wide_mul=true!
+    const w_a = buf.bin(.add64, .i64, x0, buf.k64(5));
+    const mh = buf.bin(.mulhu64, .i64, w_a, v4);
+    _ = buf.setX(3, mh);
+
+    runWith(&buf, .{ .wide_mul = true });
+
+    // `v1` is non-tree (2 uses: v2 and v3), so `tomb[v2].dead_a == false` and `tomb[v3].dead_a == true`!
+    try std.testing.expect(!buf.insts[v1].fl.tree);
+    try std.testing.expect(!buf.tomb[v2].dead_a);
+    try std.testing.expect(buf.tomb[v3].dead_a);
+    // Non-faulting `mem_load` treeified across `set_x(2, v2)` straight into `v4`!
+    try std.testing.expect(buf.insts[ld].fl.tree);
+    // `w_a` treeified into `mulhu64` when `wide_mul = true`!
+    try std.testing.expect(buf.insts[w_a].fl.tree);
+}
+
+test "a64 jit w17: LDP/STP SSA lifting, writeback/Rt2 ordering, SSA zero-pair, and exact fault visibility" {
+    const mach = @import("../machine.zig");
+    const Machine = mach.Machine;
+    const t = std.testing;
+
+    // 1. Pre-index STP, signed-offset LDP64, post-index LDP64, LDP32 zmask, LDPSW,
+    //    Rt == Rt2 (Rt2 wins), and SSA-folded zero-pair STP (MOV x9, #0; STP x9, xzr, [x0, #32])!
+    const prog1 = [_]u32{
+        0xa9bf_0c01, // stp x1, x3, [x0, #-16]!    (x0 -= 16; [x0]=x1, [x0+8]=x3)
+        0xd280_0009, // movz x9, #0
+        0xa902_7c09, // stp x9, xzr, [x0, #32]     (SSA zero-pair store at [x0+32..x0+48])
+        0xa940_1404, // ldp x4, x5, [x0]           (x4=x1, x5=x3)
+        0x2941_1c06, // ldp w6, w7, [x0, #8]       (w6=lo32(x3), w7=hi32(x3), zero-extended)
+        0x6941_2008, // ldpsw x8, x8, [x0, #8]     (Rt==Rt2: x8 = sext32(hi32(x3)))
+        0xa8c1_2c0a, // ldp x10, x11, [x0], #16    (post-index: x10=x1, x11=x3, x0 += 16)
+        mach.svc0,
+    };
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x40000, 1);
+        // Pre-fill [0x40120..0x40130] with non-zero bytes to prove zero-pair STP zeroes all 16 bytes.
+        std.mem.writeInt(u64, m.at(0x40120)[0..8], 0xdead_beef_cafe_babe, .little);
+        std.mem.writeInt(u64, m.at(0x40128)[0..8], 0x1111_2222_3333_4444, .little);
+        m.regs.x[0] = 0x40110;
+        m.regs.x[1] = 0x1122_3344_5566_7788;
+        m.regs.x[3] = 0x8000_0005_0000_0007; // lo32 = 7, hi32 = 0x80000005 (negative i32!)
+        m.code(0x10000, &prog1);
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(@as(u64, 0x40110), m.regs.x[0]);
+        try t.expectEqual(@as(u64, 0x1122_3344_5566_7788), m.regs.x[4]);
+        try t.expectEqual(@as(u64, 0x8000_0005_0000_0007), m.regs.x[5]);
+        try t.expectEqual(@as(u64, 0x0000_0007), m.regs.x[6]);
+        try t.expectEqual(@as(u64, 0x8000_0005), m.regs.x[7]);
+        try t.expectEqual(@as(u64, 0xffff_ffff_8000_0005), m.regs.x[8]);
+        try t.expectEqual(@as(u64, 0x1122_3344_5566_7788), m.regs.x[10]);
+        try t.expectEqual(@as(u64, 0x8000_0005_0000_0007), m.regs.x[11]);
+        try t.expectEqual(@as(u64, 0), std.mem.readInt(u64, m.at(0x40120)[0..8], .little));
+        try t.expectEqual(@as(u64, 0), std.mem.readInt(u64, m.at(0x40128)[0..8], .little));
+    }
+
+    // 2. Exact fault-time architectural visibility on faulting LDP64_w (unmapped page):
+    //    x1/x2 updated before LDP must be visible, while x4/x5/x7 (base) stay untouched!
+    const prog2 = [_]u32{
+        0xd280_1101, // movz x1, #0x88
+        0x9100_0422, // add x2, x1, #1
+        0xa8c1_14e4, // ldp x4, x5, [x7], #16  (FAULTS when x7 = 0x90000!)
+        0xd280_0021, // movz x1, #1
+        mach.svc0,
+    };
+    var m2 = try Machine.init(t.allocator);
+    defer m2.deinit();
+    m2.mapData(0x40000, 1);
+    m2.code(0x10000, &prog2);
+    // Warm up with mapped x7 so JIT compiles the block
+    m2.regs.x[7] = 0x40000;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m2.run(100));
+    // Re-enter compiled block with unmapped x7 = 0x90000
+    m2.regs.pc = 0x10000;
+    m2.regs.x[1] = 0;
+    m2.regs.x[2] = 0;
+    m2.regs.x[4] = 0xAAAA;
+    m2.regs.x[5] = 0xBBBB;
+    m2.regs.x[7] = 0x90000;
+    try t.expectEqual(@as(u32, mach.EV_FAULT), m2.run(100));
+    try t.expectEqual(@as(u64, 0x10008), m2.regs.pc);
+    try t.expectEqual(@as(u64, 0x88), m2.regs.x[1]);
+    try t.expectEqual(@as(u64, 0x89), m2.regs.x[2]);
+    try t.expectEqual(@as(u64, 0xAAAA), m2.regs.x[4]);
+    try t.expectEqual(@as(u64, 0xBBBB), m2.regs.x[5]);
+    try t.expectEqual(@as(u64, 0x90000), m2.regs.x[7]); // writeback NOT applied on fault!
+}
+
+test "a64 jit w17: short diamond if-conversion to branchless select with exact instret" {
+    const mach = @import("../machine.zig");
+    const Machine = mach.Machine;
+    const t = std.testing;
+
+    // Superblock with two short diamonds:
+    //   0x10000: cmp x0, #5
+    //   0x10004: b.ge +12 (-> 0x10010)    ;; skips 2 insns when x0 >= 5
+    //   0x10008: add x1, x1, #10
+    //   0x1000c: add x2, x2, #20
+    //   0x10010: cbz x3, +8 (-> 0x10018)  ;; skips 1 insn when x3 == 0
+    //   0x10014: add x1, x1, #1
+    //   0x10018: svc #0
+    const prog = [_]u32{
+        0xf100_141f, // cmp x0, #5
+        0x5400_006a, // b.ge .+12
+        0x9100_2821, // add x1, x1, #10
+        0x9100_5042, // add x2, x2, #20
+        0xb400_0043, // cbz x3, .+8
+        0x9100_0421, // add x1, x1, #1
+        mach.svc0,
+    };
+    const cases = [_]struct { x0: u64, x3: u64, exp1: u64, exp2: u64, exp_ic: u64 }{
+        .{ .x0 = 3, .x3 = 1, .exp1 = 11, .exp2 = 20, .exp_ic = 7 }, // neither skipped
+        .{ .x0 = 5, .x3 = 1, .exp1 = 1, .exp2 = 0, .exp_ic = 5 }, // first skipped (-2)
+        .{ .x0 = 3, .x3 = 0, .exp1 = 10, .exp2 = 20, .exp_ic = 6 }, // second skipped (-1)
+        .{ .x0 = 9, .x3 = 0, .exp1 = 0, .exp2 = 0, .exp_ic = 4 }, // both skipped (-3)
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &prog);
+    for (cases) |tc| {
+        m.regs.pc = 0x10000;
+        m.regs.x[0] = tc.x0;
+        m.regs.x[1] = 0;
+        m.regs.x[2] = 0;
+        m.regs.x[3] = tc.x3;
+        const ic0 = m.cpu.icount;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(tc.exp1, m.regs.x[1]);
+        try t.expectEqual(tc.exp2, m.regs.x[2]);
+        try t.expectEqual(tc.exp_ic, m.cpu.icount - ic0);
+    }
+    const jc = @import("../../emu/jitcore.zig");
+    if (jc.enabled) {
+        const st = &m.cpu.priv.jit;
+        try t.expect(st.compiles >= 1);
+        const wasm = st.buf[0..st.max_bytes];
+        // Branchless Wasm `select` (0x1b) emitted for the if-converted diamonds!
+        try t.expect(std.mem.indexOfScalar(u8, wasm, jc.W.select) != null);
+    }
+}
+
+test "a64 jit w17: SIMD self-loop loop_lazy parity with CNT + CMP + UADALP + B.NE" {
+    const mach = @import("../machine.zig");
+    const Machine = mach.Machine;
+    const t = std.testing;
+
+    // Exact mem_scan_simd inner loop pattern:
+    //   loop:
+    //     ldr q1, [x19, x8]
+    //     add x8, x8, #16
+    //     cnt v1.16b, v1.16b
+    //     cmp x8, #128
+    //     uadalp v0.8h, v1.16b
+    //     b.ne loop
+    //   svc #0
+    const prog = [_]u32{
+        0x3ce8_6a61, // ldr q1, [x19, x8]
+        0x9100_4108, // add x8, x8, #16
+        0x4e20_5821, // cnt v1.16b, v1.16b
+        0xf102_011f, // cmp x8, #128
+        0x6e20_6820, // uadalp v0.8h, v1.16b
+        0x54ff_ff61, // b.ne .-20
+        mach.svc0,
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x40000, 1);
+    for (0..128) |idx| m.at(0x40000)[idx] = 0x55; // 4 set bits per byte -> 8 bits per 2 bytes -> 64 per u16 lane over 8 iters!
+    m.code(0x10000, &prog);
+    // Run 1: full loop to SVC (compiles and runs)
+    const exp_v: u128 = (@as(u128, 0x0040_0040_0040_0040) << 64) | 0x0040_0040_0040_0040;
+    m.regs.x[19] = 0x40000;
+    m.regs.x[8] = 0;
+    m.regs.v[0] = 0;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
+    try t.expectEqual(@as(u64, 128), m.regs.x[8]);
+    // Z=1, C=1 after x8 == 128 (`0x6000_0000`)!
+    try t.expectEqual(@as(u32, 0x6000_0000), m.regs.nzcv);
+    try t.expectEqual(exp_v, m.regs.v[0]);
+
+    // Run 2: mid-loop budget stop (budget = 18 -> 3 iterations = 48 bytes), verify exact NZCV (`N=1`, `0x8000_0000`)!
+    m.regs.pc = 0x10000;
+    m.regs.x[8] = 0;
+    m.regs.v[0] = 0;
+    m.regs.nzcv = 0;
+    try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(18));
+    try t.expectEqual(@as(u64, 48), m.regs.x[8]);
+    try t.expectEqual(@as(u32, 0x8000_0000), m.regs.nzcv); // 48 - 128 = -80 -> N=1, Z=0, C=0, V=0!
+    // Finish remaining 5 iterations + svc
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
+    try t.expectEqual(@as(u64, 128), m.regs.x[8]);
+    try t.expectEqual(@as(u32, 0x6000_0000), m.regs.nzcv);
+    try t.expectEqual(exp_v, m.regs.v[0]);
+}
+
+test "a64 jit w18: LocalMap v128 Reg-ABI layout, gemm_lu FMLA+LDP loop_lazy, and cross-cluster v0..v7 parity" {
+    const locals_mod = @import("locals.zig");
+    const mach = @import("../machine.zig");
+    const Machine = mach.Machine;
+    const t = std.testing;
+
+    // 1. LocalMap with KV = 0 keeps exact identity params 0..3 and core locals 4..7.
+    var lm: locals_mod.LocalMap = .{};
+    lm.v2_param_vmask = 0;
+    lm.v2_force_v128 = 0;
+    lm.build(.{ .read = 1, .write = 1, .vread = 0b101, .vwrite = 0b101 }, .{
+        .mem32 = true,
+        .simd = true,
+        .need_flags = false,
+        .need_tpidr = false,
+        .has_self_loop = false,
+        .fp_level = 0,
+        .fp_has_vec = false,
+    });
+    try t.expectEqual(@as(u32, 4), lm.resolve(cm.l_npc));
+    try t.expectEqual(@as(u32, 5), lm.resolve(cm.l_code));
+    try t.expectEqual(@as(u32, 6), lm.resolve(cm.l_va));
+    try t.expectEqual(@as(u32, 7), lm.resolve(cm.l_e));
+
+    // 2. LocalMap with KV = 3 (`v0, v2, v5` -> mask 0b0010_0101) maps them to params 4, 5, 6
+    //    and shifts core locals `l_npc..l_e` to 7..10, while excluding them from Group 4 locals.
+    lm.v2_param_vmask = 0b0010_0101;
+    lm.v2_force_v128 = 0b0010_0101;
+    lm.build(.{ .read = 1, .write = 1, .vread = 0b0011_0101, .vwrite = 0b0010_0101 }, .{
+        .mem32 = true,
+        .simd = true,
+        .need_flags = false,
+        .need_tpidr = false,
+        .has_self_loop = false,
+        .fp_level = 0,
+        .fp_has_vec = false,
+        .d_only = 0b0000_0101, // v0, v2 forced out of d_only into v128 params!
+        .n_q = 0,
+    });
+    try t.expectEqual(@as(u32, 4), lm.resolve(cm.vloc(0)));
+    try t.expectEqual(@as(u32, 5), lm.resolve(cm.vloc(2)));
+    try t.expectEqual(@as(u32, 6), lm.resolve(cm.vloc(5)));
+    try t.expectEqual(@as(u32, 7), lm.resolve(cm.l_npc));
+    try t.expectEqual(@as(u32, 8), lm.resolve(cm.l_code));
+    try t.expectEqual(@as(u32, 9), lm.resolve(cm.l_va));
+    try t.expectEqual(@as(u32, 10), lm.resolve(cm.l_e));
+    // v4 (not in param_vmask) is still allocated in Group 4, and d_only was cleared!
+    try t.expectEqual(@as(u16, 0), lm.n_f64);
+    try t.expect(lm.resolve(cm.vloc(4)) >= 11);
+
+    // 3. Exact gemm_lu inner-loop pattern (`ldp q17,q18; ldr d16; add x30; cmp x30,#32; fmla; ldp; b.ne`):
+    //    verifies exact V2 accumulator & NZCV on full run AND mid-loop budget stop!
+    const gemm_prog = [_]u32{
+        0xad40_49f1, // ldp q17, q18, [x15]
+        0xfc7e_6910, // ldr d16, [x8, x30]
+        0x9100_23de, // add x30, x30, #8
+        0xf100_83df, // cmp x30, #32
+        0x4fd0_1222, // fmla v2.2d, v17.2d, v16.d[0]
+        0x4fd0_1243, // fmla v3.2d, v18.2d, v16.d[0]
+        0x54ff_ff41, // b.ne .-24
+        mach.svc0,
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x40000, 1);
+    m.mapData(0x41000, 1);
+    const f2: u64 = @bitCast(@as(f64, 2.0));
+    const f3: u64 = @bitCast(@as(f64, 3.0));
+    const f5: u64 = @bitCast(@as(f64, 5.0));
+    // q17 = {2.0, 3.0}, q18 = {3.0, 5.0}, d16[0..4] = {2.0, 2.0, 2.0, 2.0}
+    const qmem = m.at(0x40000);
+    std.mem.writeInt(u64, qmem[0..8], f2, .little);
+    std.mem.writeInt(u64, qmem[8..16], f3, .little);
+    std.mem.writeInt(u64, qmem[16..24], f3, .little);
+    std.mem.writeInt(u64, qmem[24..32], f5, .little);
+    const amem = m.at(0x41000);
+    for (0..4) |k| std.mem.writeInt(u64, amem[k * 8 ..][0..8], f2, .little);
+    m.code(0x10000, &gemm_prog);
+
+    m.regs.x[15] = 0x40000;
+    m.regs.x[8] = 0x41000;
+    m.regs.x[30] = 0;
+    m.regs.v[2] = 0;
+    m.regs.v[3] = 0;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
+    try t.expectEqual(@as(u64, 32), m.regs.x[30]);
+    try t.expectEqual(@as(u32, 0x6000_0000), m.regs.nzcv);
+    const exp_v2_lo: u64 = @bitCast(@as(f64, 16.0)); // 4 * (2*2)
+    const exp_v2_hi: u64 = @bitCast(@as(f64, 24.0)); // 4 * (3*2)
+    const exp_v3_lo: u64 = @bitCast(@as(f64, 24.0)); // 4 * (3*2)
+    const exp_v3_hi: u64 = @bitCast(@as(f64, 40.0)); // 4 * (5*2)
+    try t.expectEqual((@as(u128, exp_v2_hi) << 64) | exp_v2_lo, m.regs.v[2]);
+    try t.expectEqual((@as(u128, exp_v3_hi) << 64) | exp_v3_lo, m.regs.v[3]);
+
+    // Mid-loop budget stop after 2 iterations (14 insns -> x30 == 16, N=1 -> 0x8000_0000)!
+    m.regs.pc = 0x10000;
+    m.regs.x[30] = 0;
+    m.regs.v[2] = 0;
+    m.regs.v[3] = 0;
+    m.regs.nzcv = 0;
+    try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(14));
+    try t.expectEqual(@as(u64, 16), m.regs.x[30]);
+    try t.expectEqual(@as(u32, 0x8000_0000), m.regs.nzcv);
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
+    try t.expectEqual((@as(u128, exp_v2_hi) << 64) | exp_v2_lo, m.regs.v[2]);
+    try t.expectEqual((@as(u128, exp_v3_hi) << 64) | exp_v3_lo, m.regs.v[3]);
 }

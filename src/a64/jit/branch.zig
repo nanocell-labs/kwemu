@@ -106,8 +106,8 @@ fn takenInv(e: *Emit, o: Op, invert: bool) void {
                 e.op(W.i32_wrap);
                 if (!nz) e.op(W.i32_eqz);
             } else if (nz) {
-                e.k64(0);
-                e.op(W.i64_ne);
+                e.op(W.i64_eqz);
+                e.op(W.i32_eqz);
             } else {
                 e.op(W.i64_eqz);
             }
@@ -133,8 +133,8 @@ fn takenInv(e: *Emit, o: Op, invert: bool) void {
                 e.k64(@as(u64, 1) << bit);
                 e.op(W.i64_and);
                 if (nz) {
-                    e.k64(0);
-                    e.op(W.i64_ne);
+                    e.op(W.i64_eqz);
+                    e.op(W.i32_eqz);
                 } else {
                     e.op(W.i64_eqz);
                 }
@@ -286,14 +286,22 @@ pub fn selfLoop(last: Op, b: *const Block) bool {
     };
 }
 
+/// True when op `o` is an inline `SVC #0` (generic.zig `.svc`).
+fn isSvc(o: Op) bool {
+    return o.h == .generic and (o.aux() & 0xffe0_001f) == 0xd400_0001;
+}
+
 /// Where op o of block b may continue that could join b's region: branch
-/// targets, the fall-through of a conditional terminator, call return sites.
+/// targets, the fall-through of a conditional terminator, call return sites,
+/// and the post-SVC continuation block (`b.end_pc`, so syscall return stubs
+/// join the caller's region and return directly on re-entry).
 pub fn targets(o: Op, b: *const Block) [2]?u64 {
     return switch (o.h) {
         .bcond_x, .cbz_x, .tbz_x, .b, .goto => .{ o.imm, null },
         .bcond, .cbz, .tbz, .bl => .{ o.imm, b.end_pc },
         .bl_f => .{ link(o), null },
         .blr => .{ b.end_pc, null },
+        .generic => if (isSvc(o)) .{ b.end_pc, null } else .{ null, null },
         else => .{ null, null },
     };
 }
@@ -559,6 +567,8 @@ pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) bool {
             dispatchIndirect(e, rg, false);
             return false;
         },
+        // SVC already emitted unconditional `e.exit(pc + 4, code_syscall); e.brExit();`.
+        .generic => return isSvc(last),
         else => return false,
     }
 }
@@ -1437,4 +1447,45 @@ test "a64 jit branch: RO-sealed small leaf BL callee guest inlining and SMC inva
         try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r, 100_000));
         try tt.expectEqual(@as(u64, 990), T.regs.x[0]);
     }
+}
+
+test "a64 jit branch: SVC #0 targets continuation block & slims region memberTail" {
+    var p = try Pair.init();
+    defer p.deinit();
+    // Caller calls a tiny syscall wrapper:
+    //   0x10000: mov w8, #172; svc #0
+    //   0x10008: add x0, x0, #1; ret
+    //   0x10010: bl 0x10000; add x0, x0, #10; svc #0
+    const page0 = [_]u32{
+        0x5280_1588, // 0x10000: mov w8, #172
+        svc, //        0x10004: svc #0
+        0x9100_0400, // 0x10008: add x0, x0, #1
+        encRet(30), // 0x1000c: ret
+        encBl(0x10010, 0x10000), // 0x10010: bl 0x10000
+        0x9100_2800, // 0x10014: add x0, x0, #10
+        svc, //        0x10018: svc #0
+    };
+    p.load(&page0, &.{});
+    const T = &p.m[0];
+    const R_m = &p.m[1];
+
+    // Verify `targets` returns `b.end_pc` (0x10008) for the SVC #0 op.
+    const blk_svc = try T.cpu.lookupIn(tier.Blocks, 0x10000);
+    const ops_svc = jit.ops(T.cpu, blk_svc);
+    const ts = targets(ops_svc[ops_svc.len - 1], blk_svc);
+    try tt.expectEqual(@as(?u64, 0x10008), ts[0]);
+    try tt.expectEqual(@as(?u64, null), ts[1]);
+
+    // Execute full call -> SVC #0 -> kernel sets x0=42 -> post-SVC continuation -> ret -> caller -> SVC #0!
+    const r: Regs = .{ .pc = 0x10010 };
+    try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r, 1000));
+    try tt.expectEqual(@as(u64, 0x10008), T.regs.pc);
+    try tt.expectEqual(@as(u64, 172), T.regs.x[8]);
+    // Kernel sets syscall return x0 = 42 on both machines and resumes at 0x10008.
+    T.regs.x[0] = 42;
+    R_m.regs.x[0] = 42;
+    try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(T.regs, 1000));
+    try tt.expectEqual(@as(u64, 53), T.regs.x[0]); // 42 + 1 + 10
+    try tt.expectEqual(R_m.regs.x[0], T.regs.x[0]);
+    try tt.expectEqual(R_m.regs.pc, T.regs.pc);
 }

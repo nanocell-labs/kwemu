@@ -192,6 +192,11 @@ pub const cap_fast_fp: u32 = 1 << 17; // 131072
 /// Immutable RO `.text` zero-SMC sealing (`pte_x && !pte_w` skips `markCode`
 /// and `checkedEntry` `op`/`tgen` checks; traps & upgrades on write/`mprotect`).
 pub const cap_ro_zero_smc: u32 = 1 << 18; // 262144
+/// Exact 4 KiB hardware-MMU mode (`CAP_HW_MMU_EXACT`, only with `cap_hw_mmu`):
+/// enables wider cross-segment/dominator spans, general-reg R+W hoist merging,
+/// same-segment `is_reg` delta coalescing, and exact-mode slot tagging
+/// (`page_hw_exact`) for safe mixed-page deopt.
+pub const cap_hw_mmu_exact: u32 = 1 << 19; // 524288
 /// Modest region limit for `cap_fast_jit` single-pass backends.
 pub const fast_jit_max_members: u32 = 15;
 /// Exits that stay in compiled code (`chainOut`) cost little, so a region
@@ -203,12 +208,17 @@ pub const chain_grow_shift = options.jit_chain_grow_shift;
 pub const v2_depth = 64;
 /// v2 DAG cluster coalescing limits (tuned to eliminate `transferV2` spills
 /// while keeping Cranelift regalloc fast and modules under `buf_size`).
-pub const v2_cluster_max: u8 = 8;
+pub const v2_cluster_max: u8 = 10;
 pub const v2_cluster_insns_max: u16 = 384;
-/// Maximum guest instructions for an already-compiled RO-sealed leaf callee
+/// Maximum guest instructions for an already-compiled RO-sealed callee
 /// pulled into a caller's region as a guest member (`expandRegion`).
-const ro_leaf_max_insns: u8 = 20;
-const max_guest_callees: usize = 4;
+/// Supports 2-level non-recursive inlining: level-1 mid callee (`<= 28` insns)
+/// calling a level-2 pure leaf (`<= 16` insns), bounded strictly by `max_guest_insns`.
+const ro_leaf_max_insns: u8 = 24;
+const ro_mid_max_insns: u8 = 28;
+const ro_leaf2_max_insns: u8 = 16;
+const max_guest_callees: usize = 6;
+const max_guest_insns: u16 = 84;
 /// v2: a cluster function's jl carries the position of the member to enter
 /// (bits 55..62; `max_jl` keeps jl below them) and, from `f`, bit 63: the
 /// member was validated and charged by `run` (enter it unchecked).
@@ -227,6 +237,8 @@ pub var fma_ok: bool = false;
 pub var sdot_ok: bool = false;
 /// The host provides multi-memory hardware MMU aperture (cap_hw_mmu, with cap_mem32).
 pub var hw_mmu_ok: bool = false;
+/// The host provides exact 4 KiB hardware-MMU semantics (cap_hw_mmu_exact, with cap_hw_mmu).
+pub var hw_mmu_exact_ok: bool = false;
 /// FP guard hoisting (the ISA's `fpBegin`/`fpEntry`; A64: emit.zig): a
 /// module is compiled a level lower after this many failed checks within
 /// 2^fp_window_shift retired instructions (of the CPU, not of the module:
@@ -669,6 +681,7 @@ pub fn applyCaps(cpu: *Cpu, caps: u32) void {
     fma_ok = simd_ok and st.caps & cap_fma != 0;
     sdot_ok = simd_ok and st.caps & cap_sdot != 0;
     hw_mmu_ok = st.caps & cap_available != 0 and st.caps & cap_mem32 != 0 and st.caps & cap_hw_mmu != 0 and cpu.priv.hw_perm_base != 0 and cpu.priv.hw_gran != 0;
+    hw_mmu_exact_ok = hw_mmu_ok and st.caps & cap_hw_mmu_exact != 0;
     st.threshold = if (st.caps & cap_available == 0)
         never
     else if (st.caps & cap_eager != 0)
@@ -1842,7 +1855,24 @@ const page_ro_sealed: u64 = 1 << 62;
 const page_ro_cross: u64 = 1 << 61;
 const page_ro_has_guest: u64 = 1 << 60;
 const page_no_hw_mmu: u64 = 1 << 59;
-const page_flags_mask: u64 = page_closed | page_ro_sealed | page_ro_cross | page_ro_has_guest | page_no_hw_mmu;
+const page_hw_exact: u64 = 1 << 58;
+const page_flags_mask: u64 = page_closed | page_ro_sealed | page_ro_cross | page_ro_has_guest | page_no_hw_mmu | page_hw_exact;
+
+/// Invalidate and deopt every compiled pool slot tagged `page_hw_exact`
+/// (e.g. when a coarse host transitions from homogeneous to mixed 4 KiB
+/// sub-page protection via `mprotect`). Leaves non-exact slots untouched.
+pub fn invalidateExactBlocks(cpu: *Cpu) void {
+    if (!enabled) return;
+    var dropped = false;
+    const entries = pool(cpu);
+    for (entries, 0..) |*p, i| {
+        if (p.owner != 0 and (p.page & page_hw_exact) != 0) {
+            freeSlot(cpu, i, .other);
+            dropped = true;
+        }
+    }
+    if (dropped) clearXfer(cpu);
+}
 /// Bit 15 of `State.cur_slot` and `Xfer.info[32..47]`: this slot is closed
 /// (`page_closed`), letting `chainOut` skip growth checks without loading
 /// `PoolEntry`.
@@ -1972,6 +2002,8 @@ pub fn Jit(comptime I: type) type {
             no_branch_hint: bool = false,
             /// Multi-memory hardware MMU guest VA aperture (`memory 1`, cap_hw_mmu & cap_mem32).
             hw_mmu: bool = false,
+            /// Exact 4 KiB hardware-MMU mode (`cap_hw_mmu_exact`, with `hw_mmu`).
+            hw_mmu_exact: bool = false,
             /// Drop software `l_jl` countdown/refund/pack in loops (`cap_no_budget`).
             no_budget: bool = false,
             /// Relaxed fast-FP mode (`cap_fast_fp`, consumed by `src/a64/jit/`).
@@ -2036,6 +2068,7 @@ pub fn Jit(comptime I: type) type {
             fn init(c: *Cpu, region: ?*Region) Emit {
                 const st = &c.priv.jit;
                 const has_simd = st.caps & cap_simd != 0;
+                const has_hw_mmu = st.caps & cap_mem32 != 0 and st.caps & cap_hw_mmu != 0 and c.priv.hw_perm_base != 0 and c.priv.hw_gran != 0;
                 return .{
                     .buf = &st.buf,
                     .mem32 = st.caps & cap_mem32 != 0,
@@ -2047,7 +2080,8 @@ pub fn Jit(comptime I: type) type {
                     .relocatable = st.caps & cap_relocatable != 0,
                     .fast_jit = st.caps & cap_fast_jit != 0,
                     .no_branch_hint = st.caps & cap_no_branch_hint != 0,
-                    .hw_mmu = st.caps & cap_mem32 != 0 and st.caps & cap_hw_mmu != 0 and c.priv.hw_perm_base != 0 and c.priv.hw_gran != 0,
+                    .hw_mmu = has_hw_mmu,
+                    .hw_mmu_exact = has_hw_mmu and st.caps & cap_hw_mmu_exact != 0,
                     .no_budget = st.caps & cap_no_budget != 0,
                     .fast_fp = st.caps & cap_fast_fp != 0,
                     .ro_zero_smc = st.caps & cap_ro_zero_smc != 0,
@@ -2759,17 +2793,18 @@ pub fn Jit(comptime I: type) type {
             }
 
             /// Push `perm_base + (va32 >> 12)` (`i32` address in memory 0), caching
-            /// `va32 = i32.wrap_i64(I.l_va)` in `I.lE32()` when `hasPtrs()`.
+            /// `va32 = i32.wrap_i64(va_loc)` in `I.lE32()` when `hasPtrs()`.
             /// `(va32 >> 12)` is unsigned 20-bit `[0, 0xfffff]` — always in bounds of
             /// `hw_perm[(1<<20)+2]` with zero `& 0xfffff` mask and zero 64-bit shift.
-            fn hwPermAddrFromVa32(e: *Emit) void {
-                if (e.hasPtrs()) {
-                    e.get(I.l_va);
+            fn hwPermAddrFromLoc(e: *Emit, va_loc: u32, va_on_stack: bool, hi32_zero: bool) void {
+                if (va_on_stack) {
+                    if (!hi32_zero) e.tee(va_loc);
                     e.op(W.i32_wrap);
-                    e.tee(I.lE32());
+                    if (e.hasPtrs()) e.tee(I.lE32());
                 } else {
-                    e.get(I.l_va);
+                    e.get(va_loc);
                     e.op(W.i32_wrap);
+                    if (e.hasPtrs()) e.tee(I.lE32());
                 }
                 e.k32(12);
                 e.op(W.i32_shr_u);
@@ -2777,55 +2812,93 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i32_add);
             }
 
-            fn hwGetVa32(e: *Emit) void {
+            fn hwGetVa32From(e: *Emit, va_loc: u32) void {
                 if (e.hasPtrs()) {
                     e.get(I.lE32());
                 } else {
-                    e.get(I.l_va);
+                    e.get(va_loc);
                     e.op(W.i32_wrap);
                 }
             }
 
-            fn hwPermHi32(e: *Emit) void {
-                e.get(I.l_va);
+            /// Fuse an `i32` failure mask on top of stack with `va_loc >= 4 GiB`
+            /// (`(u64(fail32) | (va_loc >>u 32)) != 0`), compiling on ARM64 to
+            /// `orr x, x, xVa, lsr #32; cbnz x, cold` with ZERO `i32.wrap_i64`!
+            fn hwPermOrHi32From(e: *Emit, va_loc: u32) void {
+                e.op(W.i64_ext_u);
+                e.get(va_loc);
                 e.k64(32);
                 e.op(W.i64_shr_u);
-                e.op(W.i32_wrap);
+                e.op(W.i64_or);
+                e.k64(0);
+                e.op(W.i64_ne);
             }
 
-            fn hwPermCheckImpl(e: *Emit, k: usize, pc: u64, is_write: bool, size: u64, span: u64, set_span_flag: bool) void {
+            fn hwPermCheckImpl(
+                e: *Emit,
+                k: usize,
+                pc: u64,
+                is_write: bool,
+                size: u64,
+                span: u64,
+                set_span_flag: bool,
+                va_loc: u32,
+                va_on_stack: bool,
+                hi32_zero: bool,
+            ) void {
                 std.debug.assert(e.hw_mmu);
                 const len = @max(size, span);
                 std.debug.assert(len >= 1 and len <= 4096);
                 const bit: i32 = if (is_write) 2 else 1;
-                // Hot path: single-byte `i32.load8_u(perm + (va32 >> 12))` — never touches
-                // `perm[vpn + 1]` on non-straddling accesses (0% false cold trips on stack
-                // top page `0xeffff` or mapping end pages before unmapped guard pages!).
-                e.hwPermAddrFromVa32();
-                e.mem(W.i32_load8_u, 0, 0);
-                e.k32(bit);
-                e.op(W.i32_and);
-                e.op(W.i32_eqz);
-                e.hwPermHi32();
-                e.op(W.i32_or);
-                if (len > 1) {
-                    e.hwGetVa32();
+                // Hot path: for `size >= 16` SIMD/vector accesses, perform a single
+                // 16-bit permission load (`hw_perm` is `(1<<20)+2` bytes with a zero
+                // guard sentinel at `1<<20`) and branchlessly select `both` vs `bit`
+                // on page straddle: `(p16 ^ both) & select(both, bit, crosses) != 0`.
+                // Eliminates the second `i32.load16_u` and nested straddle branch with
+                // zero false trips on adjacent unmapped guard pages!
+                // For scalar accesses (`size < 16`), keep `i32.load8_u` so `countHwPermLoads`
+                // and scalar hot paths stay unchanged.
+                const single_load_straddle = len > 1 and size >= 16 and !set_span_flag;
+                e.hwPermAddrFromLoc(va_loc, va_on_stack, hi32_zero);
+                if (single_load_straddle) {
+                    const both: i32 = if (is_write) 0x0202 else 0x0101;
+                    e.mem(W.i32_load16_u, 0, 0);
+                    e.k32(both);
+                    e.op(W.i32_xor);
+                    e.k32(both);
+                    e.k32(bit);
+                    e.hwGetVa32From(va_loc);
                     e.k32(4095);
                     e.op(W.i32_and);
                     e.k32(@intCast(4096 - len));
                     e.op(W.i32_gt_u);
-                    e.op(W.i32_or);
+                    e.op(W.select);
+                    e.op(W.i32_and);
+                } else {
+                    e.mem(W.i32_load8_u, 0, 0);
+                    e.k32(bit);
+                    e.op(W.i32_and);
+                    e.k32(bit);
+                    e.op(W.i32_xor);
+                    if (len > 1) {
+                        e.hwGetVa32From(va_loc);
+                        e.k32(4095);
+                        e.op(W.i32_and);
+                        e.k32(@intCast(4096 - len));
+                        e.op(W.i32_gt_u);
+                        e.op(W.i32_or);
+                    }
                 }
+                if (!hi32_zero) e.hwPermOrHi32From(va_loc);
                 e.hintUnlikely();
                 e.open(W.@"if", W.void_t);
-                // Inline cross-page straddle recovery for SIMD/vector accesses (`size >= 16`)
-                // and coalesced multi-access spans (`span > size` or `set_span_flag`).
-                // Plain scalar accesses (`size <= 8`, non-coalesced) hand back directly with
-                // 0 extra cold-arm bytes (keeps hot regions compact under the 32 KiB cap!).
-                const inline_straddle = len > 1 and (size >= 16 or span > size or set_span_flag);
+                // Inline cross-page straddle recovery for coalesced multi-access scalar spans
+                // (`size < 16` with `span > size` or `set_span_flag`). `single_load_straddle`
+                // already handled both pages inline above!
+                const inline_straddle = !single_load_straddle and len > 1 and (span > size or set_span_flag);
                 if (inline_straddle) {
                     const both: i32 = if (is_write) 0x0202 else 0x0101;
-                    e.hwGetVa32();
+                    e.hwGetVa32From(va_loc);
                     e.k32(12);
                     e.op(W.i32_shr_u);
                     e.ptrPerm32();
@@ -2834,13 +2907,12 @@ pub fn Jit(comptime I: type) type {
                     e.k32(both);
                     e.op(W.i32_and);
                     e.k32(both);
-                    e.op(W.i32_ne);
-                    e.hwPermHi32();
-                    e.op(W.i32_or);
+                    e.op(W.i32_xor);
+                    if (!hi32_zero) e.hwPermOrHi32From(va_loc);
                     e.open(W.@"if", W.void_t);
                     if (set_span_flag) {
                         e.ptrCpu();
-                        e.hwGetVa32();
+                        e.hwGetVa32From(va_loc);
                         e.k32(4095);
                         e.op(W.i32_and);
                         e.k32(@intCast(len - 1));
@@ -2852,23 +2924,141 @@ pub fn Jit(comptime I: type) type {
                     e.handBack(k, pc);
                     e.close();
                 } else {
+                    if (single_load_straddle and set_span_flag) {
+                        e.ptrCpu();
+                        e.hwGetVa32From(va_loc);
+                        e.k32(4095);
+                        e.op(W.i32_and);
+                        e.k32(@intCast(len - 1));
+                        e.op(W.i32_add);
+                        e.k32(12);
+                        e.op(W.i32_shr_u);
+                        e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "span_flag"));
+                    }
                     e.handBack(k, pc);
                 }
                 e.close();
-                e.hwGetVa32();
+                e.hwGetVa32From(va_loc);
+            }
+
+            /// Fast `hwPermCheck` when the guest VA is already an `i32` on top of
+            /// the Wasm operand stack (provably `< 4 GiB`, e.g. from `zext32(v32)`):
+            /// ZERO `i32.wrap_i64`, ZERO `hi32` check, ZERO `l_va` write!
+            pub fn hwPermCheckVa32(e: *Emit, k: usize, pc: u64, is_write: bool, size: u64, span: u64, set_span_flag: bool) void {
+                std.debug.assert(e.hw_mmu and e.hasPtrs());
+                const len = @max(size, span);
+                std.debug.assert(len >= 1 and len <= 4096);
+                const bit: i32 = if (is_write) 2 else 1;
+                const single_load_straddle = len > 1 and size >= 16 and !set_span_flag;
+                e.tee(I.lE32());
+                e.k32(12);
+                e.op(W.i32_shr_u);
+                e.ptrPerm32();
+                e.op(W.i32_add);
+                if (single_load_straddle) {
+                    const both: i32 = if (is_write) 0x0202 else 0x0101;
+                    e.mem(W.i32_load16_u, 0, 0);
+                    e.k32(both);
+                    e.op(W.i32_xor);
+                    e.k32(both);
+                    e.k32(bit);
+                    e.get(I.lE32());
+                    e.k32(4095);
+                    e.op(W.i32_and);
+                    e.k32(@intCast(4096 - len));
+                    e.op(W.i32_gt_u);
+                    e.op(W.select);
+                    e.op(W.i32_and);
+                } else {
+                    e.mem(W.i32_load8_u, 0, 0);
+                    e.k32(bit);
+                    e.op(W.i32_and);
+                    e.k32(bit);
+                    e.op(W.i32_xor);
+                    if (len > 1) {
+                        e.get(I.lE32());
+                        e.k32(4095);
+                        e.op(W.i32_and);
+                        e.k32(@intCast(4096 - len));
+                        e.op(W.i32_gt_u);
+                        e.op(W.i32_or);
+                    }
+                }
+                e.hintUnlikely();
+                e.open(W.@"if", W.void_t);
+                const inline_straddle = !single_load_straddle and len > 1 and (span > size or set_span_flag);
+                if (inline_straddle) {
+                    const both: i32 = if (is_write) 0x0202 else 0x0101;
+                    e.get(I.lE32());
+                    e.k32(12);
+                    e.op(W.i32_shr_u);
+                    e.ptrPerm32();
+                    e.op(W.i32_add);
+                    e.mem(W.i32_load16_u, 0, 0);
+                    e.k32(both);
+                    e.op(W.i32_and);
+                    e.k32(both);
+                    e.op(W.i32_xor);
+                    e.open(W.@"if", W.void_t);
+                    if (set_span_flag) {
+                        e.ptrCpu();
+                        e.get(I.lE32());
+                        e.k32(4095);
+                        e.op(W.i32_and);
+                        e.k32(@intCast(len - 1));
+                        e.op(W.i32_add);
+                        e.k32(12);
+                        e.op(W.i32_shr_u);
+                        e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "span_flag"));
+                    }
+                    e.handBack(k, pc);
+                    e.close();
+                } else {
+                    if (single_load_straddle and set_span_flag) {
+                        e.ptrCpu();
+                        e.get(I.lE32());
+                        e.k32(4095);
+                        e.op(W.i32_and);
+                        e.k32(@intCast(len - 1));
+                        e.op(W.i32_add);
+                        e.k32(12);
+                        e.op(W.i32_shr_u);
+                        e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "span_flag"));
+                    }
+                    e.handBack(k, pc);
+                }
+                e.close();
+                e.get(I.lE32());
+            }
+
+            /// Generalized `hwPermCheck` reading directly from `va_loc` (or top of stack
+            /// when `va_on_stack`) and omitting the `hi32` test when `hi32_zero`.
+            pub fn hwPermCheckVal(
+                e: *Emit,
+                k: usize,
+                pc: u64,
+                is_write: bool,
+                size: u64,
+                span: u64,
+                set_span_flag: bool,
+                va_loc: u32,
+                va_on_stack: bool,
+                hi32_zero: bool,
+            ) void {
+                e.hwPermCheckImpl(k, pc, is_write, size, span, set_span_flag, va_loc, va_on_stack, hi32_zero);
             }
 
             /// Hardware-MMU permission check for `[I.l_va, I.l_va + max(size, span))`
             /// (`memory 1`). Hands back op `k` at `pc` on miss and leaves `(i32)I.l_va`
             /// on the stack (1:1 contract with `tlbCheck`).
             pub fn hwPermCheck(e: *Emit, k: usize, pc: u64, is_write: bool, size: u64, span: u64) void {
-                e.hwPermCheckImpl(k, pc, is_write, size, span, false);
+                e.hwPermCheckImpl(k, pc, is_write, size, span, false, I.l_va, false, false);
             }
 
             /// Coalesced span variant of `hwPermCheck`: sets `span_flag` on a
             /// page-crossing miss so `jc.spanHandBack` can narrow repeated guard-page straddles.
             pub fn hwPermCheckSpan(e: *Emit, k: usize, pc: u64, is_write: bool, span: u64) void {
-                e.hwPermCheckImpl(k, pc, is_write, span, span, true);
+                e.hwPermCheckImpl(k, pc, is_write, span, span, true, I.l_va, false, false);
             }
 
             /// Compile-time constant VA hardware-MMU permission check: no `I.l_va`
@@ -2890,14 +3080,15 @@ pub fn Jit(comptime I: type) type {
                     e.mem(W.i32_load8_u, 0, vpn);
                     e.k32(bit);
                     e.op(W.i32_and);
-                    e.op(W.i32_eqz);
+                    e.k32(bit);
+                    e.op(W.i32_xor);
                 } else {
                     const both: i32 = if (is_write) 0x0202 else 0x0101;
                     e.mem(W.i32_load16_u, 0, vpn);
                     e.k32(both);
                     e.op(W.i32_and);
                     e.k32(both);
-                    e.op(W.i32_ne);
+                    e.op(W.i32_xor);
                 }
                 e.hintUnlikely();
                 e.open(W.@"if", W.void_t);
@@ -2912,39 +3103,29 @@ pub fn Jit(comptime I: type) type {
                 std.debug.assert(e.hw_mmu);
                 std.debug.assert(span >= 1 and span <= 4096);
                 const bit: i32 = if (is_write) 2 else 1;
-                e.hwPermAddrFromVa32();
-                e.mem(W.i32_load8_u, 0, 0);
-                e.k32(bit);
-                e.op(W.i32_and);
-                e.op(W.i32_eqz);
-                e.hwPermHi32();
-                e.op(W.i32_or);
+                e.hwPermAddrFromLoc(I.l_va, false, false);
                 if (span > 1) {
-                    e.hwGetVa32();
+                    const both: i32 = if (is_write) 0x0202 else 0x0101;
+                    e.mem(W.i32_load16_u, 0, 0);
+                    e.k32(both);
+                    e.op(W.i32_xor);
+                    e.k32(both);
+                    e.k32(bit);
+                    e.hwGetVa32From(I.l_va);
                     e.k32(4095);
                     e.op(W.i32_and);
                     e.k32(@intCast(4096 - span));
                     e.op(W.i32_gt_u);
-                    e.op(W.i32_or);
-                    e.hintUnlikely();
-                    e.open(W.@"if", W.i32_t);
-                    const both: i32 = if (is_write) 0x0202 else 0x0101;
-                    e.hwGetVa32();
-                    e.k32(12);
-                    e.op(W.i32_shr_u);
-                    e.ptrPerm32();
-                    e.op(W.i32_add);
-                    e.mem(W.i32_load16_u, 0, 0);
-                    e.k32(both);
+                    e.op(W.select);
                     e.op(W.i32_and);
-                    e.k32(both);
-                    e.op(W.i32_ne);
-                    e.hwPermHi32();
-                    e.op(W.i32_or);
-                    e.op(W.@"else");
-                    e.k32(0);
-                    e.close();
+                } else {
+                    e.mem(W.i32_load8_u, 0, 0);
+                    e.k32(bit);
+                    e.op(W.i32_and);
+                    e.k32(bit);
+                    e.op(W.i32_xor);
                 }
+                e.hwPermOrHi32From(I.l_va);
             }
 
             /// The test of `tlbCheck` without leaving: pushes an i32, nonzero
@@ -3111,11 +3292,29 @@ pub fn Jit(comptime I: type) type {
                 e.brExit();
             }
 
-            fn emitV2Call(e: *Emit, tc: u8) void {
+            fn emitV2Call(e: *Emit, tc: u8, vmask: u8, src_v_live: u32) void {
                 e.get(l_x);
                 e.get(l_cpu);
                 e.get(l_irq);
                 e.get(l_jl);
+                if (vmask != 0) {
+                    if (comptime @hasField(@TypeOf(e.x), "lm")) {
+                        const locals_a64 = @import("../a64/jit/locals.zig");
+                        for (0..8) |n| {
+                            const bit: u8 = @as(u8, 1) << @intCast(n);
+                            if (vmask & bit != 0) {
+                                if ((src_v_live & bit) != 0) {
+                                    e.get(locals_a64.vregLoc(@intCast(n)));
+                                } else {
+                                    e.ptrX();
+                                    e.vop(0x00); // v128.load
+                                    e.uleb(3);
+                                    e.uleb(locals_a64.vOff(@intCast(n)));
+                                }
+                            }
+                        }
+                    }
+                }
                 if (e.tail) {
                     e.op(W.return_call);
                     e.uleb(1 + @as(u64, tc));
@@ -3131,7 +3330,10 @@ pub fn Jit(comptime I: type) type {
 
             /// Shared post-epilogue dispatcher for `transferV2` exits in a v2
             /// cluster function (emitted once per cluster instead of per branch).
-            fn emitV2XferDispatch(e: *Emit, nc: u8) void {
+            /// When `!e.tail` and nesting depth reached `v2_depth`, skips the call
+            /// so the caller flushes any remaining promoted V-regs (`tail_epi`)
+            /// before returning `code_done_stop`.
+            fn emitV2XferDispatch(e: *Emit, nc: u8, cl_vmask: []const u8, src_v_live: u32) void {
                 const mask = e.v2_xfer_mask;
                 var targets: [max_members]u8 = undefined;
                 var nt: usize = 0;
@@ -3144,6 +3346,12 @@ pub fn Jit(comptime I: type) type {
                 e.get(I.l_code);
                 e.k64(code_v2_xfer);
                 e.op(W.i64_eq);
+                if (!e.tail) {
+                    e.gget();
+                    e.k32(v2_depth);
+                    e.op(W.i32_lt_u);
+                    e.op(W.i32_and);
+                }
                 e.open(W.@"if", W.void_t);
                 // Name the running member in cpu.jit.cur in case target's checkedEntry stops.
                 e.ptrCpu();
@@ -3152,25 +3360,6 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_add);
                 e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
                 if (!e.tail) {
-                    e.gget();
-                    e.k32(v2_depth);
-                    e.op(W.i32_ge_u);
-                    e.hintUnlikely();
-                    e.open(W.@"if", W.void_t);
-                    e.ptrX();
-                    e.get(I.l_npc);
-                    e.mem(W.i64_store, 3, 32 * 8);
-                    if (e.no_budget) {
-                        e.k64(code_done_stop);
-                    } else {
-                        e.get(l_jl);
-                        e.k64(8);
-                        e.op(W.i64_shl);
-                        e.k64(code_done_stop);
-                        e.op(W.i64_or);
-                    }
-                    e.op(W.@"return");
-                    e.close();
                     e.gget();
                     e.k32(1);
                     e.op(W.i32_add);
@@ -3198,7 +3387,7 @@ pub fn Jit(comptime I: type) type {
                     e.set(l_jl);
                 }
                 if (nt == 1) {
-                    e.emitV2Call(targets[0]);
+                    e.emitV2Call(targets[0], cl_vmask[targets[0]], src_v_live);
                 } else if (nt == 2) {
                     e.get(l_next);
                     if (e.v2_xfer_has_pos) {
@@ -3208,9 +3397,9 @@ pub fn Jit(comptime I: type) type {
                     e.k64(targets[0]);
                     e.op(W.i64_eq);
                     e.open(W.@"if", W.void_t);
-                    e.emitV2Call(targets[0]);
+                    e.emitV2Call(targets[0], cl_vmask[targets[0]], src_v_live);
                     e.close();
-                    e.emitV2Call(targets[1]);
+                    e.emitV2Call(targets[1], cl_vmask[targets[1]], src_v_live);
                 } else {
                     for (0..nt) |_| e.open(W.block, W.void_t);
                     e.get(l_next);
@@ -3234,7 +3423,7 @@ pub fn Jit(comptime I: type) type {
                     e.uleb(nt - 1);
                     for (targets[0..nt]) |tc| {
                         e.close();
-                        e.emitV2Call(tc);
+                        e.emitV2Call(tc, cl_vmask[tc], src_v_live);
                     }
                 }
                 e.close();
@@ -3987,8 +4176,10 @@ pub fn Jit(comptime I: type) type {
             // loop: 457 MIPS as a member, 540 on its own).
             if (rg.n == 1 and selfLoop(cpu, b)) closed = true;
             if (rg.n >= @min(st.region_max, max_members)) closed = true;
-            const em_ro = @as(*const Emit, @ptrCast(&cpu.priv.emit)).ro_sealed;
-            const em_no_hw = !@as(*const Emit, @ptrCast(&cpu.priv.emit)).hw_mmu;
+            const em_ptr = @as(*const Emit, @ptrCast(&cpu.priv.emit));
+            const em_ro = em_ptr.ro_sealed;
+            const em_no_hw = !em_ptr.hw_mmu;
+            const em_hw_exact = em_ptr.hw_mmu_exact;
             const ro_cross = em_ro and rg.n > 1 and regionCrossPage(rg);
             var has_guest = false;
             for (0..max_members) |m| {
@@ -4009,7 +4200,8 @@ pub fn Jit(comptime I: type) type {
                 (if (em_ro) page_ro_sealed else 0) |
                 (if (ro_cross) page_ro_cross else 0) |
                 (if (ro_guest) page_ro_has_guest else 0) |
-                (if (em_no_hw) page_no_hw_mmu else 0);
+                (if (em_no_hw) page_no_hw_mmu else 0) |
+                (if (em_hw_exact) page_hw_exact else 0);
             if (ro_guest) st.ro_guest_slots += 1;
             st.slot_ref[i] = 1;
             st.members_total += rg.n;
@@ -4415,7 +4607,10 @@ pub fn Jit(comptime I: type) type {
             const can_grow = !closed and !self_loop and (if (rg) |r| r.n < max_m else max_m > 1);
 
             const e = newEmit(cpu, rg);
-            if (e.hw_mmu and anyHwMmuDisabled(cpu, b, rg)) e.hw_mmu = false;
+            if (e.hw_mmu and anyHwMmuDisabled(cpu, b, rg)) {
+                e.hw_mmu = false;
+                e.hw_mmu_exact = false;
+            }
             e.ro_sealed = e.ro_zero_smc and allRoSealed(cpu, b, rg);
             if (@hasDecl(I, "beginModule")) I.beginModule(e, cpu, b, rg);
             if (@hasDecl(I, "fpBegin")) I.fpBegin(e, cpu, b, rg);
@@ -4466,7 +4661,25 @@ pub fn Jit(comptime I: type) type {
             e.close();
             if (@hasDecl(I, "initPtrs")) I.initPtrs(e);
 
-            I.prologue(e, use);
+            var pro_use = use;
+            if (comptime @hasField(@TypeOf(e.x), "lm") and @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
+                const lower_a64 = @import("../a64/jit/lower.zig");
+                var kill_v: u32 = std.math.maxInt(u32);
+                if (rg) |r| {
+                    for (0..r.n) |m| {
+                        const ma = I.ops(cpu, r.block(m));
+                        var mu: usize = 0;
+                        while (mu < ma.len and I.supported(ma[mu])) mu += 1;
+                        kill_v &= lower_a64.entryKills(e, ma[0..mu]).v;
+                        if (kill_v == 0) break;
+                    }
+                } else {
+                    kill_v = lower_a64.entryKills(e, all[0..u]).v;
+                }
+                pro_use.vread &= ~kill_v;
+                pro_use.vwrite &= ~kill_v;
+            }
+            I.prologue(e, pro_use);
             const has_fp_tramp = @hasDecl(I, "hasFpTramp") and I.hasFpTramp(e);
             e.open(W.block, W.void_t); // exit (nest == 1)
             if (has_fp_tramp) {
@@ -4573,6 +4786,19 @@ pub fn Jit(comptime I: type) type {
                         const sc = @max(@as(u8, 1), edgeScore(prof, b, o, k, ti));
                         if (sc > edge_w[m][x]) edge_w[m][x] = sc;
                     };
+                    // Boost cluster affinity between an inlined direct `BL` callee and
+                    // its caller's return site so caller + callee + return stay in ONE
+                    // v2 cluster (zero X/V register spills across `transferV2`)!
+                    if (comptime @hasField(@TypeOf(o.h), "bl")) {
+                        if (o.h == .bl) {
+                            if (rg.memberAt(o.imm)) |callee_m| {
+                                if (rg.memberAt(b.end_pc)) |ret_m| {
+                                    if (240 > edge_w[m][callee_m]) edge_w[m][callee_m] = 240;
+                                    if (240 > edge_w[callee_m][ret_m]) edge_w[callee_m][ret_m] = 240;
+                                }
+                            }
+                        }
+                    }
                 }
                 reach[m] = r;
             }
@@ -4582,9 +4808,17 @@ pub fn Jit(comptime I: type) type {
             var nc: u8 = 0;
             var size: [max_members]u8 = undefined;
             var cl_insns: [max_members]u16 = undefined;
+            var cl_vm: [max_members]u32 = @splat(0);
             for (0..n) |m| {
                 const me = @as(u32, 1) << @intCast(m);
                 const mi: u16 = rg.block(m).ninsn;
+                const mv: u32 = if (comptime @hasField(Use, "vread") and @hasField(Use, "vwrite")) blk: {
+                    const all = I.ops(cpu, rg.block(m));
+                    var u: usize = 0;
+                    while (u < all.len and I.supported(all[u])) u += 1;
+                    const bu = I.blockUse(all[0..u]);
+                    break :blk bu.vread | bu.vwrite;
+                } else 0;
                 var c: ?u8 = null;
                 for (0..m) |j| {
                     const jb = @as(u32, 1) << @intCast(j);
@@ -4598,32 +4832,38 @@ pub fn Jit(comptime I: type) type {
                     rg.pos[m] = size[x];
                     size[x] += 1;
                     cl_insns[x] +|= mi;
+                    cl_vm[x] |= mv;
                 } else {
                     rg.cl[m] = nc;
                     rg.pos[m] = 0;
                     size[nc] = 1;
                     cl_insns[nc] = mi;
+                    cl_vm[nc] = mv;
                     nc += 1;
                 }
             }
             // Profile-guided DAG cluster coalescing up to `v2_cluster_max` members
-            // and `v2_cluster_insns_max` guest instructions: greedily merge the
-            // highest-weight connected cluster pair first so hot traces stay in
-            // ONE cluster (zero `transferV2` spill/reload) without creating huge
-            // 30 KiB functions that slow Cranelift regalloc.
+            // and `v2_cluster_insns_max` guest instructions (relaxed to 12 / 512 when
+            // connected FP/SIMD clusters share >= 6 live V-registers to eliminate
+            // heavy cross-cluster `cpu.v[]` spill/reload storms without touching
+            // pure-integer clusters).
             while (nc > 1) {
                 var best_w: u16 = 0;
                 var best_a: u8 = 0;
                 var best_b: u8 = 0;
                 for (0..n) |m| {
                     const ca = rg.cl[m];
-                    if (size[ca] >= v2_cluster_max) continue;
+                    if (size[ca] >= v2_cluster_max + 2) continue;
                     for (0..n) |x| {
                         const w_mx: u16 = edge_w[m][x];
                         if (w_mx == 0) continue;
                         const cb = rg.cl[x];
-                        if (cb == ca or size[ca] + size[cb] > v2_cluster_max) continue;
-                        if (cl_insns[ca] + cl_insns[cb] > v2_cluster_insns_max) continue;
+                        if (cb == ca) continue;
+                        const shared_v: u32 = @popCount(cl_vm[ca] & cl_vm[cb]);
+                        const max_sz: u8 = if (shared_v >= 6) v2_cluster_max + 2 else v2_cluster_max;
+                        const max_in: u16 = if (shared_v >= 6) 512 else v2_cluster_insns_max;
+                        if (size[ca] + size[cb] > max_sz) continue;
+                        if (cl_insns[ca] + cl_insns[cb] > max_in) continue;
                         const pair_w: u16 = w_mx + @as(u16, edge_w[x][m]);
                         if (pair_w > best_w) {
                             best_w = pair_w;
@@ -4637,6 +4877,7 @@ pub fn Jit(comptime I: type) type {
                 const drop_c: u8 = @max(best_a, best_b);
                 size[keep] += size[drop_c];
                 cl_insns[keep] +|= cl_insns[drop_c];
+                cl_vm[keep] |= cl_vm[drop_c];
                 for (0..n) |j| {
                     if (rg.cl[j] == drop_c) {
                         rg.cl[j] = keep;
@@ -4648,6 +4889,7 @@ pub fn Jit(comptime I: type) type {
                 while (ci + 1 < nc) : (ci += 1) {
                     size[ci] = size[ci + 1];
                     cl_insns[ci] = cl_insns[ci + 1];
+                    cl_vm[ci] = cl_vm[ci + 1];
                 }
                 nc -= 1;
             }
@@ -4661,21 +4903,197 @@ pub fn Jit(comptime I: type) type {
             }
 
             const e = newEmit(cpu, rg);
-            if (e.hw_mmu and anyHwMmuDisabled(cpu, rg.block(0), rg)) e.hw_mmu = false;
+            if (e.hw_mmu and anyHwMmuDisabled(cpu, rg.block(0), rg)) {
+                e.hw_mmu = false;
+                e.hw_mmu_exact = false;
+            }
             e.ro_sealed = e.ro_zero_smc and allRoSealed(cpu, rg.block(0), rg);
             if (@hasDecl(I, "beginModule")) I.beginModule(e, cpu, rg.block(0), rg);
             if (@hasDecl(I, "fpBegin")) I.fpBegin(e, cpu, rg.block(0), rg);
             e.v2 = true;
 
+            // Precompute per-cluster register usage and exact conservative inter-cluster
+            // transfer edges so cross-cluster v128 (`v0..v7`) Reg-ABI signatures and
+            // dirty-ownership propagation are exact before emitting the type section.
+            var cl_use: [max_members]Use = @splat(.{});
+            var cl_in: [max_members]u32 = @splat(0);
+            var cl_out: [max_members]u32 = @splat(0);
+            var ret_site_cl_mask: u32 = 0;
+            for (0..n) |m| {
+                const tb = rg.block(m);
+                const is_ret_site = if (comptime @hasField(@TypeOf(I.ops(cpu, tb)[0].h), "br")) blk: {
+                    if ((tb.pc & 0xfff) == 0) break :blk true;
+                    const prev = Cpu.hostRead(u32, tb.host - 4);
+                    break :blk (prev & 0xfc00_0000 == 0x9400_0000) or (prev & 0xffff_fc1f == 0xd63f_0000);
+                } else true;
+                if (is_ret_site) ret_site_cl_mask |= @as(u32, 1) << @intCast(rg.cl[m]);
+            }
+            const all_cl_mask: u32 = if (nc == 32) std.math.maxInt(u32) else (@as(u32, 1) << @intCast(nc)) - 1;
+            for (0..n) |m| {
+                const mc = rg.cl[m];
+                const b = rg.block(m);
+                const all = I.ops(cpu, b);
+                var u: usize = 0;
+                while (u < all.len and I.supported(all[u])) u += 1;
+                cl_use[mc].add(I.blockUse(all[0..u]));
+                var pc = b.pc;
+                for (all[0..u]) |o| {
+                    const ed = I.clusterEdges(o, b);
+                    if (ed.all) {
+                        cl_out[mc] |= all_cl_mask & ~(@as(u32, 1) << @intCast(mc));
+                    } else if (I.indirect(o)) {
+                        const is_ret = if (comptime @hasField(@TypeOf(o.h), "br")) (o.h == .br and o.d == 1) else false;
+                        const targets_m = if (is_ret) ret_site_cl_mask else all_cl_mask;
+                        cl_out[mc] |= targets_m & ~(@as(u32, 1) << @intCast(mc));
+                    } else {
+                        for (ed.t) |t| if (t) |tpc| if (rg.memberAt(tpc)) |x| {
+                            if (rg.cl[x] != mc) cl_out[mc] |= @as(u32, 1) << @intCast(rg.cl[x]);
+                        };
+                    }
+                    if (comptime @hasField(@TypeOf(o.h), "bl")) {
+                        if (o.h == .bl) {
+                            if (rg.memberAt(o.imm)) |x| {
+                                if (rg.cl[x] != mc) cl_out[mc] |= @as(u32, 1) << @intCast(rg.cl[x]);
+                            }
+                        }
+                    }
+                    if (rg.memberAt(pc +% 4)) |x| {
+                        if (rg.cl[x] != mc) cl_out[mc] |= @as(u32, 1) << @intCast(rg.cl[x]);
+                    }
+                    pc = I.nextPc(o, pc);
+                }
+                if (rg.memberAt(b.end_pc)) |x| {
+                    if (rg.cl[x] != mc) cl_out[mc] |= @as(u32, 1) << @intCast(rg.cl[x]);
+                }
+            }
+            for (0..nc) |s| {
+                var om = cl_out[s];
+                while (om != 0) : (om &= om - 1) {
+                    const dst: usize = @ctz(om);
+                    cl_in[dst] |= @as(u32, 1) << @intCast(s);
+                }
+            }
+
+            // Cross-cluster v128 (`v0..v7`) Reg-ABI: promote `v0..v7` registers that
+            // are live in cluster `c` AND in all incoming predecessor clusters `s`.
+            // Pure-integer clusters (`KV == 0`) keep unchanged `(i64*4)->i64` type 0.
+            var cl_vmask: [max_members]u8 = @splat(0);
+            var cl_force_v128: [max_members]u8 = @splat(0);
+            var cl_eff_use: [max_members]Use = cl_use;
+            if (comptime @hasField(@TypeOf(e.x), "lm") and @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
+                if (e.simd) {
+                    for (0..nc) |c| {
+                        if (cl_in[c] == 0) continue;
+                        const dst_v: u8 = @truncate((cl_use[c].vread | cl_use[c].vwrite) & 0xff);
+                        if (dst_v == 0) continue;
+                        var common_src: u8 = 0xff;
+                        var im = cl_in[c];
+                        while (im != 0) : (im &= im - 1) {
+                            const s: usize = @ctz(im);
+                            common_src &= @truncate((cl_use[s].vread | cl_use[s].vwrite) & 0xff);
+                        }
+                        cl_vmask[c] = dst_v & common_src;
+                    }
+                    // Exact dirty-ownership fixed point: if predecessor `s` writes `v[n]`
+                    // (or holds dirty `v[n]` from an ancestor) and skips storing it on
+                    // `transferV2 -> c`, `c` takes ownership of storing `v[n]` on non-xfer exits.
+                    var cl_vdirty_in: [max_members]u8 = @splat(0);
+                    var changed = true;
+                    while (changed) {
+                        changed = false;
+                        for (0..nc) |c| {
+                            if (cl_vmask[c] == 0) continue;
+                            var im = cl_in[c];
+                            while (im != 0) : (im &= im - 1) {
+                                const s: usize = @ctz(im);
+                                const src_dirty: u8 = @as(u8, @truncate(cl_use[s].vwrite & 0xff)) | cl_vdirty_in[s];
+                                const pass_dirty: u8 = src_dirty & cl_vmask[c];
+                                if ((cl_vdirty_in[c] | pass_dirty) != cl_vdirty_in[c]) {
+                                    cl_vdirty_in[c] |= pass_dirty;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    for (0..nc) |c| {
+                        cl_eff_use[c].vread |= cl_vmask[c];
+                        cl_eff_use[c].vwrite |= cl_vdirty_in[c];
+                        var fv: u8 = cl_vmask[c];
+                        var om = cl_out[c];
+                        while (om != 0) : (om &= om - 1) {
+                            const dst: usize = @ctz(om);
+                            fv |= cl_vmask[dst];
+                        }
+                        cl_force_v128[c] = fv;
+                    }
+                }
+            }
+
+            // Build compact Wasm type table and deduplicated per-vmask entry groups
+            // in `f` so clusters sharing the same `cl_vmask` share ONE set of `v128.load`s!
+            var kv_type_idx: [9]u8 = @splat(0);
+            var n_types: u8 = 1;
+            var uniq_vm: [max_members]u8 = undefined;
+            var uniq_cnt: [max_members]u8 = @splat(0);
+            var uniq_cls: [max_members][max_members]u8 = undefined;
+            var cl_grp: [max_members]u8 = @splat(0);
+            var cl_grp_slot: [max_members]u8 = @splat(0);
+            var n_uniq_vm: usize = 0;
+            var max_shared_kv: u8 = 0;
+            for (0..nc) |c| {
+                const vm = cl_vmask[c];
+                const kv: usize = @popCount(vm);
+                if (kv > 0) {
+                    if (kv_type_idx[kv] == 0) {
+                        kv_type_idx[kv] = n_types;
+                        n_types += 1;
+                    }
+                    var gi: usize = 0;
+                    while (gi < n_uniq_vm) : (gi += 1) {
+                        if (uniq_vm[gi] == vm) break;
+                    }
+                    if (gi == n_uniq_vm) {
+                        uniq_vm[gi] = vm;
+                        uniq_cnt[gi] = 0;
+                        n_uniq_vm += 1;
+                    }
+                    cl_grp[c] = @intCast(gi);
+                    cl_grp_slot[c] = uniq_cnt[gi];
+                    uniq_cls[gi][uniq_cnt[gi]] = @intCast(c);
+                    uniq_cnt[gi] += 1;
+                    if (uniq_cnt[gi] >= 2 and kv > max_shared_kv) max_shared_kv = @intCast(kv);
+                }
+            }
+
             e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
-            // type 0: (i64 i64 i64 i64) -> i64: f, the clusters, env.table's kwemu functions
-            e.ops(&.{ 0x01, 0x09, 0x01, 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
+            // Type section: type 0 = (i64 i64 i64 i64) -> i64, plus any used v128 Reg-ABI types.
+            e.op(0x01);
+            const tsec = e.reserve();
+            e.uleb(n_types);
+            e.ops(&.{ 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
+            if (n_types > 1) {
+                var ti: u8 = 1;
+                while (ti < n_types) : (ti += 1) {
+                    for (1..9) |kv| {
+                        if (kv_type_idx[kv] == ti) {
+                            e.op(0x60);
+                            e.uleb(4 + kv);
+                            e.ops(&.{ W.i64_t, W.i64_t, W.i64_t, W.i64_t });
+                            for (0..kv) |_| e.op(0x7b); // v128
+                            e.ops(&.{ 0x01, W.i64_t });
+                            break;
+                        }
+                    }
+                }
+            }
+            e.patch(tsec);
             e.emitImports();
-            // functions: f and the clusters, all type 0
+            // Function section: f (type 0) and clusters (type 0 or their KV Reg-ABI type).
             e.op(0x03);
             const fsec = e.reserve();
             e.uleb(1 + @as(u64, nc));
-            for (0..1 + @as(usize, nc)) |_| e.op(0x00);
+            e.op(0x00); // f
+            for (0..nc) |c| e.op(kv_type_idx[@popCount(cl_vmask[c])]);
             e.patch(fsec);
             // without tail calls: global 0, the nesting depth of cluster calls
             if (!e.tail) e.ops(&.{ 0x06, 0x06, 0x01, 0x7f, 0x01, W.i32_const, 0x00, W.end });
@@ -4689,17 +5107,33 @@ pub fn Jit(comptime I: type) type {
             // f: the cpu == 0 call (kw_host_jit_compile) calls every cluster
             // the same way, so a lazy engine compiles all of them there.
             {
+                if (comptime @hasField(@TypeOf(e.x), "lm")) e.x.lm.active = false;
                 const body = e.reserve();
                 e.body = e.pos;
                 e.last_if_nest = 0;
                 e.fn_hint_start = @intCast(e.nhints);
-                e.op(0x00); // no locals
+                // Locals in `f`:
+                //   4 = l_f_jl (i64, when n_uniq_vm > 0)
+                //   5 = l_f_cl (i32, when max_shared_kv > 0)
+                //   6..6+max_shared_kv-1 = shared v128 loader temps
+                if (max_shared_kv > 0) {
+                    e.ops(&.{ 0x03, 0x01, W.i64_t, 0x01, W.i32_t, max_shared_kv, 0x7b });
+                } else if (n_uniq_vm > 0) {
+                    e.ops(&.{ 0x01, 0x01, W.i64_t });
+                } else {
+                    e.op(0x00); // no locals
+                }
                 e.get(l_cpu);
                 e.op(W.i64_eqz);
                 e.hintUnlikely();
                 e.open(W.@"if", W.void_t);
                 for (0..nc) |c| {
                     for (0..4) |_| e.k64(0);
+                    const kv: usize = @popCount(cl_vmask[c]);
+                    for (0..kv) |_| {
+                        e.vop(0x0c); // v128.const 0
+                        for (0..16) |_| e.op(0);
+                    }
                     e.call(@intCast(1 + c));
                     e.op(W.drop);
                 }
@@ -4710,6 +5144,7 @@ pub fn Jit(comptime I: type) type {
                     e.k32(0);
                     e.gset();
                 }
+                for (0..n_uniq_vm) |_| e.open(W.block, W.void_t);
                 for (0..n) |_| e.open(W.block, W.void_t);
                 // the entered member: byte 2 of cur.jx.st ((st >> 16) & 0xff)
                 e.get(l_cpu);
@@ -4726,23 +5161,114 @@ pub fn Jit(comptime I: type) type {
                 e.uleb(n - 1);
                 for (0..n) |m| {
                     e.close();
-                    e.get(l_x);
-                    e.get(l_cpu);
-                    e.get(l_irq);
-                    if (e.no_budget) {
-                        e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
+                    const mc = rg.cl[m];
+                    if (cl_vmask[mc] == 0) {
+                        e.get(l_x);
+                        e.get(l_cpu);
+                        e.get(l_irq);
+                        if (e.no_budget) {
+                            e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
+                        } else {
+                            e.get(l_jl);
+                            // unchecked, at its position
+                            e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
+                            e.op(W.i64_or);
+                        }
+                        if (e.tail) {
+                            e.op(W.return_call);
+                            e.uleb(1 + @as(u64, mc));
+                        } else {
+                            e.call(1 + @as(u32, mc));
+                            e.op(W.@"return");
+                        }
                     } else {
-                        e.get(l_jl);
-                        // unchecked, at its position
-                        e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
-                        e.op(W.i64_or);
+                        const gi = cl_grp[mc];
+                        if (e.no_budget) {
+                            e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
+                        } else {
+                            e.get(l_jl);
+                            e.k64(@as(u64, 1) << 63 | @as(u64, rg.pos[m]) << v2_pos_shift);
+                            e.op(W.i64_or);
+                        }
+                        e.set(4);
+                        if (uniq_cnt[gi] >= 2) {
+                            e.k32(@intCast(cl_grp_slot[mc]));
+                            e.set(5);
+                        }
+                        e.op(W.br);
+                        e.uleb((n - 1 - m) + @as(usize, gi));
                     }
-                    if (e.tail) {
-                        e.op(W.return_call);
-                        e.uleb(1 + @as(u64, rg.cl[m]));
+                }
+                // Deduplicated per-vmask v128 Reg-ABI entry trampolines:
+                // emits ONE set of `v128.load`s per distinct `cl_vmask` across all clusters!
+                for (0..n_uniq_vm) |gi| {
+                    e.close();
+                    const vm = uniq_vm[gi];
+                    const cnt = uniq_cnt[gi];
+                    const kv: usize = @popCount(vm);
+                    if (cnt == 1) {
+                        const kc = uniq_cls[gi][0];
+                        e.get(l_x);
+                        e.get(l_cpu);
+                        e.get(l_irq);
+                        e.get(4);
+                        if (comptime @hasField(@TypeOf(e.x), "lm")) {
+                            const locals_a64 = @import("../a64/jit/locals.zig");
+                            for (0..8) |vn| {
+                                if (vm & (@as(u8, 1) << @intCast(vn)) != 0) {
+                                    e.get(l_x);
+                                    e.addr();
+                                    e.vop(0x00); // v128.load
+                                    e.uleb(3);
+                                    e.uleb(locals_a64.vOff(@intCast(vn)));
+                                }
+                            }
+                        }
+                        if (e.tail) {
+                            e.op(W.return_call);
+                            e.uleb(1 + @as(u64, kc));
+                        } else {
+                            e.call(1 + @as(u32, kc));
+                            e.op(W.@"return");
+                        }
                     } else {
-                        e.call(1 + @as(u32, rg.cl[m]));
-                        e.op(W.@"return");
+                        if (comptime @hasField(@TypeOf(e.x), "lm")) {
+                            const locals_a64 = @import("../a64/jit/locals.zig");
+                            var vi: u32 = 0;
+                            for (0..8) |vn| {
+                                if (vm & (@as(u8, 1) << @intCast(vn)) != 0) {
+                                    e.get(l_x);
+                                    e.addr();
+                                    e.vop(0x00); // v128.load
+                                    e.uleb(3);
+                                    e.uleb(locals_a64.vOff(@intCast(vn)));
+                                    e.set(6 + vi);
+                                    vi += 1;
+                                }
+                            }
+                        }
+                        for (0..cnt) |_| e.open(W.block, W.void_t);
+                        e.get(5);
+                        e.op(W.br_table);
+                        e.uleb(cnt);
+                        for (0..cnt) |si| e.uleb(si);
+                        e.uleb(cnt - 1);
+                        for (0..cnt) |si| {
+                            e.close();
+                            const kc = uniq_cls[gi][si];
+                            e.get(l_x);
+                            e.get(l_cpu);
+                            e.get(l_irq);
+                            e.get(4);
+                            for (0..kv) |vi| e.get(6 + @as(u32, @intCast(vi)));
+                            if (e.tail) {
+                                e.op(W.return_call);
+                                e.uleb(1 + @as(u64, kc));
+                            } else {
+                                e.call(1 + @as(u32, kc));
+                                e.op(W.@"return");
+                            }
+                        }
                     }
                 }
                 e.op(W.end);
@@ -4758,13 +5284,7 @@ pub fn Jit(comptime I: type) type {
                     list[k] = @intCast(m);
                     k += 1;
                 };
-                var use: Use = .{};
-                for (list[0..k]) |m| {
-                    const all = I.ops(cpu, rg.block(m));
-                    var u: usize = 0;
-                    while (u < all.len and I.supported(all[u])) u += 1;
-                    use.add(I.blockUse(all[0..u]));
-                }
+                var use = cl_eff_use[c];
                 e.top = 0;
                 e.nest = 0;
                 e.v2_xfer_mask = 0;
@@ -4776,6 +5296,10 @@ pub fn Jit(comptime I: type) type {
                 e.fn_hint_start = @intCast(e.nhints);
                 e.use = &use;
                 if (@hasDecl(I, "beginRegion")) I.beginRegion(e, cpu, rg, use);
+                if (comptime @hasField(@TypeOf(e.x), "lm")) {
+                    e.x.lm.v2_param_vmask = cl_vmask[c];
+                    e.x.lm.v2_force_v128 = cl_force_v128[c];
+                }
                 I.locals(e, true);
                 e.get(l_cpu);
                 e.op(W.i64_eqz);
@@ -4837,7 +5361,42 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i64_and);
                     e.set(l_jl);
                 }
-                I.prologue(e, use);
+                // Trim prologue loads for:
+                // 1) `cl_vmask[c]` V-registers already passed in Wasm v128 params;
+                // 2) registers unconditionally killed before read/exit on entry-only
+                //    clusters (`cl_in[c] == 0`, always entered unchecked from `f`).
+                var pro_use = use;
+                if (comptime @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
+                    pro_use.vread &= ~@as(u32, cl_vmask[c]);
+                    pro_use.vwrite &= ~@as(u32, cl_vmask[c]);
+                }
+                if (cl_in[c] == 0) {
+                    if (comptime @hasField(@TypeOf(e.x), "lm") and @hasField(Use, "read") and @hasField(Use, "write") and @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
+                        const lower_a64 = @import("../a64/jit/lower.zig");
+                        var kx: u32 = std.math.maxInt(u32);
+                        var kv_kill: u32 = std.math.maxInt(u32);
+                        var kf: bool = true;
+                        for (list[0..k]) |m| {
+                            const ma = I.ops(cpu, rg.block(m));
+                            var mu: usize = 0;
+                            while (mu < ma.len and I.supported(ma[mu])) mu += 1;
+                            const ek = lower_a64.entryKills(e, ma[0..mu]);
+                            kx &= ek.x;
+                            kv_kill &= ek.v;
+                            kf = kf and ek.flags;
+                            if (kx == 0 and kv_kill == 0 and !kf) break;
+                        }
+                        pro_use.read &= ~kx;
+                        pro_use.write &= ~kx;
+                        pro_use.vread &= ~kv_kill;
+                        pro_use.vwrite &= ~kv_kill;
+                        if (kf) {
+                            pro_use.flags_read = false;
+                            pro_use.flags_write = false;
+                        }
+                    }
+                }
+                I.prologue(e, pro_use);
                 const has_fp_tramp = @hasDecl(I, "hasFpTramp") and I.hasFpTramp(e);
                 e.open(W.block, W.void_t); // exit (nest == 1)
                 if (has_fp_tramp) {
@@ -4852,8 +5411,65 @@ pub fn Jit(comptime I: type) type {
                     if (@hasDecl(I, "emitFpFailTramp")) I.emitFpFailTramp(e);
                 }
                 e.close();
-                I.epilogue(e, use);
-                if (e.v2_xfer_mask != 0) e.emitV2XferDispatch(nc);
+
+                // Split epilogue around `emitV2XferDispatch` with ZERO static duplication:
+                // 1) `common_epi` stores GPRs, TPIDR, NZCV, and V-regs not live-in-param on all xfer targets;
+                // 2) `emitV2XferDispatch` tail-calls target cluster passing `cl_vmask[tc]` in v128 params;
+                // 3) `tail_epi` stores `shared_vmask` V-regs ONLY on non-xfer exits!
+                var shared_vmask: u8 = 0;
+                if (e.v2_xfer_mask != 0) {
+                    var first_t = true;
+                    for (0..nc) |ci| {
+                        if (e.v2_xfer_mask & (@as(u32, 1) << @intCast(ci)) != 0) {
+                            if (first_t) {
+                                shared_vmask = cl_vmask[ci];
+                                first_t = false;
+                            } else {
+                                shared_vmask &= cl_vmask[ci];
+                            }
+                        }
+                    }
+                }
+                var common_epi = use;
+                if (comptime @hasField(Use, "vwrite")) {
+                    common_epi.vwrite &= ~@as(u32, shared_vmask);
+                }
+                I.epilogue(e, common_epi);
+                const src_v_live: u32 = if (comptime @hasField(Use, "vread") and @hasField(Use, "vwrite")) (use.vread | use.vwrite) else 0;
+                if (e.v2_xfer_mask != 0) e.emitV2XferDispatch(nc, cl_vmask[0..nc], src_v_live);
+                if (shared_vmask != 0) {
+                    if (comptime @hasField(Use, "vwrite")) {
+                        var tail_epi: Use = .{};
+                        tail_epi.vwrite = use.vwrite & @as(u32, shared_vmask);
+                        if (tail_epi.vwrite != 0) I.epilogue(e, tail_epi);
+                    }
+                }
+                if (!e.tail and e.v2_xfer_mask != 0) {
+                    e.get(I.l_code);
+                    e.k64(code_v2_xfer);
+                    e.op(W.i64_eq);
+                    e.hintUnlikely();
+                    e.open(W.@"if", W.void_t);
+                    e.ptrCpu();
+                    e.get(l_cpu);
+                    e.get(l_cur);
+                    e.op(W.i64_add);
+                    e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
+                    e.ptrX();
+                    e.get(I.l_npc);
+                    e.mem(W.i64_store, 3, 32 * 8);
+                    if (e.no_budget) {
+                        e.k64(code_done_stop);
+                    } else {
+                        e.get(l_jl);
+                        e.k64(8);
+                        e.op(W.i64_shl);
+                        e.k64(code_done_stop);
+                        e.op(W.i64_or);
+                    }
+                    e.op(W.@"return");
+                    e.close();
+                }
                 e.chainOut(null, !closed);
                 e.ptrX();
                 e.get(I.l_npc);
@@ -4869,7 +5485,9 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i64_or);
                 }
                 e.op(W.end);
-                I.emitHelpers(e); // patches this function's local counts
+                // `emitHelpers` (`optimizeFnBody`) assumes 4 params and `l_npc == 4`;
+                // run it on all KV == 0 clusters (unchanged!) and skip on KV > 0 Reg-ABI clusters.
+                if (cl_vmask[c] == 0) I.emitHelpers(e);
                 e.patch(body);
                 fn_hint_end[1 + c] = @intCast(e.nhints);
                 e.body = 0;
@@ -4972,11 +5590,11 @@ pub fn Jit(comptime I: type) type {
             return null;
         }
 
-        /// Whether already-compiled block `c` is a small, RO-sealed leaf callee
-        /// eligible to join a caller's region as a guest member (`CAP_RO_ZERO_SMC`
-        /// tracks `page_ro_has_guest` & `ro_guest_slots` for exact SMC safety).
-        fn isRoLeafCallee(cpu: *Cpu, c: *const Block) bool {
-            if (c.jx.st < compiled or c.ninsn == 0 or c.ninsn > ro_leaf_max_insns) return false;
+        /// Whether already-compiled block `c` is a small, RO-sealed pure leaf callee
+        /// (no `BL`/`BLR`, `<= max_insns`) eligible to join a caller's region as a
+        /// guest member (`CAP_RO_ZERO_SMC` tracks `page_ro_has_guest` & `ro_guest_slots`).
+        fn isRoLeafCallee(cpu: *Cpu, c: *const Block, max_insns: u8) bool {
+            if (c.jx.st < compiled or c.ninsn == 0 or c.ninsn > max_insns) return false;
             if (c.op == kwemu.op_gone or !cpu.isBlockRoSealed(c)) return false;
             const all = I.ops(cpu, c);
             if (all.len == 0 or !I.supported(all[0])) return false;
@@ -4991,17 +5609,46 @@ pub fn Jit(comptime I: type) type {
             return true;
         }
 
-        /// Already-compiled small RO leaf callee at pc `t` that may join RO-sealed
+        /// Whether already-compiled block `c` is a small, non-recursive RO-sealed
+        /// level-1 callee (`<= ro_mid_max_insns`) that may call at most one small
+        /// RO-sealed level-2 leaf callee (`<= ro_leaf2_max_insns`) via direct `BL`.
+        fn isRoMidCallee(cpu: *Cpu, b: *const Block, c: *const Block, rg: *const Region) bool {
+            if (c.jx.st < compiled or c.ninsn == 0 or c.ninsn > ro_mid_max_insns) return false;
+            if (c.op == kwemu.op_gone or !cpu.isBlockRoSealed(c)) return false;
+            const all = I.ops(cpu, c);
+            if (all.len == 0 or !I.supported(all[0])) return false;
+            if (I.selfLoop(all[all.len - 1], c)) return false;
+            const H = @TypeOf(all[0].h);
+            var n_bl: u8 = 0;
+            for (all) |o| {
+                if (!I.supported(o)) return false;
+                if (comptime @hasField(H, "bl") and @hasField(H, "blr")) {
+                    if (o.h == .blr) return false;
+                    if (o.h == .bl) {
+                        n_bl += 1;
+                        if (n_bl > 1) return false;
+                        // Reject direct or region-level recursion.
+                        if (o.imm == c.pc or rg.memberAt(o.imm) != null) return false;
+                        // Require the nested BL target to already be a valid small RO leaf!
+                        if (guestCalleeCandidate(cpu, b, o.imm, rg, false, ro_leaf2_max_insns) == null) return false;
+                    }
+                }
+            }
+            return n_bl == 0 or c.ninsn <= ro_mid_max_insns;
+        }
+
+        /// Already-compiled small RO callee at pc `t` that may join RO-sealed
         /// block `b`'s region as a guest member.
-        fn guestCalleeCandidate(cpu: *Cpu, b: *const Block, t: u64) ?u32 {
+        fn guestCalleeCandidate(cpu: *Cpu, b: *const Block, t: u64, rg: *const Region, allow_mid: bool, max_leaf_insns: u8) ?u32 {
             const set = cpu.blockSet(t);
             for (cpu.blocks()[set..][0..kwemu.block_ways], set..) |*c, i| {
                 if (c.pc != t) continue;
                 if ((t ^ b.pc) >> 12 == 0) {
                     if (c.tgen != b.tgen or c.host >> 12 != b.host >> 12) continue;
                 } else if (!current(cpu, c)) continue;
-                if (!isRoLeafCallee(cpu, c)) return null;
-                return @intCast(i);
+                if (isRoLeafCallee(cpu, c, max_leaf_insns)) return @intCast(i);
+                if (allow_mid and isRoMidCallee(cpu, b, c, rg)) return @intCast(i);
+                return null;
             }
             return null;
         }
@@ -5012,10 +5659,11 @@ pub fn Jit(comptime I: type) type {
         /// - Excludes strongly cold edges (`< 2%` with `>= 8` samples, score 0) so
         ///   rare error/slow blocks stay as compact side exits and never bloat the
         ///   32 KiB emit budget or evict hot loops;
-        /// - Under `CAP_RO_ZERO_SMC` (non-FastJIT), also pulls already-compiled
-        ///   small RO leaf direct `BL` callees as guest members (tracked by
-        ///   `page_ro_has_guest` & `ro_guest_slots`) so `BL` + `RET` lowers to
-        ///   zero-spill intra-function jumps;
+        /// - Under `CAP_RO_ZERO_SMC` (non-FastJIT), pulls already-compiled small
+        ///   RO direct `BL` callees up to 2 levels deep (caller -> mid <= 28 insns
+        ///   -> leaf <= 16 insns + small continuation) as guest members, strictly
+        ///   bounded by `max_guest_callees` and `max_guest_insns` so `BL` + `RET`
+        ///   lowers to zero-spill intra-cluster jumps without regalloc spill blowup;
         /// - Expands unprofiled (`< 8` samples) / lukewarm (`2%..5%`) edges only
         ///   after hot edges are exhausted (preserving eager-test compatibility).
         fn expandRegion(cpu: *Cpu, b: *const Block, rg: *Region, limit: usize, start_q: usize) void {
@@ -5026,13 +5674,24 @@ pub fn Jit(comptime I: type) type {
             var c_idx: [cand_cap]u32 = undefined;
             var c_score: [cand_cap]u8 = undefined;
             var c_guest: [cand_cap]bool = undefined;
+            var c_depth: [cand_cap]u8 = undefined;
             var c_n: usize = 0;
+            var rg_depth: [max_members]u8 = @splat(0);
             var guests_added: usize = 0;
+            var guest_insns: u16 = 0;
+            for (0..rg.n) |mi| {
+                if (rg.block(mi).jx.st >= compiled) {
+                    rg_depth[mi] = 1;
+                    guests_added += 1;
+                    guest_insns +|= rg.block(mi).ninsn;
+                }
+            }
             var scanned: usize = start_q;
             while (rg.n < limit) {
                 while (scanned < rg.n) : (scanned += 1) {
                     const m = rg.block(scanned);
-                    const m_is_home = m.jx.st < compiled;
+                    const m_depth = rg_depth[scanned];
+                    const m_is_home = m.jx.st < compiled and m_depth == 0;
                     for (I.ops(cpu, m), 0..) |o, k| {
                         const is_direct_bl = comptime @hasField(@TypeOf(o.h), "bl");
                         const op_is_bl = is_direct_bl and o.h == .bl;
@@ -5041,12 +5700,29 @@ pub fn Jit(comptime I: type) type {
                             var sc = edgeScore(prof, m, o, k, ti);
                             if (sc == 0) continue; // Hot-cold split: exclude < 2% cold edge
                             var is_guest = false;
+                            var g_depth: u8 = 0;
                             const ci = candidate(cpu, b, pc) orelse blk_g: {
-                                if (ro_guest_ok and m_is_home and op_is_bl and ti == 0 and guests_added < max_guest_callees) {
-                                    if (guestCalleeCandidate(cpu, b, pc)) |gi| {
-                                        is_guest = true;
-                                        sc = 160; // Below unconditional/hot home edges, above lukewarm/unprofiled
-                                        break :blk_g gi;
+                                if (ro_guest_ok and guests_added < max_guest_callees and guest_insns < max_guest_insns) {
+                                    if (m_is_home and op_is_bl and ti == 0) {
+                                        if (guestCalleeCandidate(cpu, b, pc, rg, true, ro_leaf_max_insns)) |gi| {
+                                            if (guest_insns +| cpu.blocks()[gi].ninsn <= max_guest_insns) {
+                                                is_guest = true;
+                                                g_depth = 1;
+                                                sc = 160; // Below unconditional/hot home edges, above lukewarm/unprofiled
+                                                break :blk_g gi;
+                                            }
+                                        }
+                                    } else if (m_depth == 1 and op_is_bl and (ti == 0 or ti == 1)) {
+                                        // Level-2 non-recursive leaf callee (ti == 0) OR small
+                                        // post-BL continuation block inside the level-1 callee (ti == 1).
+                                        if (guestCalleeCandidate(cpu, b, pc, rg, false, ro_leaf2_max_insns)) |gi| {
+                                            if (guest_insns +| cpu.blocks()[gi].ninsn <= max_guest_insns) {
+                                                is_guest = true;
+                                                g_depth = 2;
+                                                sc = 155;
+                                                break :blk_g gi;
+                                            }
+                                        }
                                     }
                                 }
                                 continue;
@@ -5063,7 +5739,12 @@ pub fn Jit(comptime I: type) type {
                             for (0..c_n) |fi| {
                                 if (c_idx[fi] == ci) {
                                     if (sc > c_score[fi]) c_score[fi] = sc;
-                                    if (!is_guest) c_guest[fi] = false;
+                                    if (!is_guest) {
+                                        c_guest[fi] = false;
+                                        c_depth[fi] = 0;
+                                    } else if (g_depth < c_depth[fi]) {
+                                        c_depth[fi] = g_depth;
+                                    }
                                     found = true;
                                     break;
                                 }
@@ -5072,6 +5753,7 @@ pub fn Jit(comptime I: type) type {
                                 c_idx[c_n] = ci;
                                 c_score[c_n] = sc;
                                 c_guest[c_n] = is_guest;
+                                c_depth[c_n] = g_depth;
                                 c_n += 1;
                             }
                         }
@@ -5080,7 +5762,10 @@ pub fn Jit(comptime I: type) type {
                 var best: ?usize = null;
                 var best_sc: u8 = 0;
                 for (0..c_n) |fi| {
-                    if (c_guest[fi] and guests_added >= max_guest_callees) continue;
+                    if (c_guest[fi]) {
+                        if (guests_added >= max_guest_callees) continue;
+                        if (guest_insns +| cpu.blocks()[c_idx[fi]].ninsn > max_guest_insns) continue;
+                    }
                     if (c_score[fi] > best_sc) {
                         best_sc = c_score[fi];
                         best = fi;
@@ -5089,15 +5774,22 @@ pub fn Jit(comptime I: type) type {
                 const pick = best orelse break;
                 const ci = c_idx[pick];
                 const is_g = c_guest[pick];
+                const gd = c_depth[pick];
                 var j = pick;
                 while (j + 1 < c_n) : (j += 1) {
                     c_idx[j] = c_idx[j + 1];
                     c_score[j] = c_score[j + 1];
                     c_guest[j] = c_guest[j + 1];
+                    c_depth[j] = c_depth[j + 1];
                 }
                 c_n -= 1;
-                if (is_g) guests_added += 1;
+                if (is_g) {
+                    guests_added += 1;
+                    guest_insns +|= cpu.blocks()[ci].ninsn;
+                }
+                const slot_m = rg.n;
                 addMember(rg, ci);
+                if (rg.n > slot_m) rg_depth[slot_m] = gd;
             }
         }
 

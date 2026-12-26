@@ -310,6 +310,12 @@ const v128_bitselect = 0x52;
 const v128_any_true = 0x53;
 const i8x16_popcnt = 0x62;
 const i8x16_swizzle = 0x0e;
+const i8x16_relaxed_swizzle: u16 = 0x100;
+const op_relaxed_laneselect = [4]u16{ 0x109, 0x10a, 0x10b, 0x10c };
+const f32x4_relaxed_min: u16 = 0x10d;
+const f32x4_relaxed_max: u16 = 0x10e;
+const f64x2_relaxed_min: u16 = 0x10f;
+const f64x2_relaxed_max: u16 = 0x110;
 const i8x16_lt_u = 0x26;
 const i32x4_splat = 0x11;
 const i32x4_dot_i16x8_s = 0xba;
@@ -1997,6 +2003,86 @@ fn vop(e: *Emit, code: u16) void {
     std.debug.assert(code != none);
     e.vop(code);
 }
+
+/// Emit `i8x16.relaxed_swizzle` when Relaxed-SIMD is enabled (`jc.fma_ok`) and
+/// indices are statically proven in `0..15`, else exact `i8x16.swizzle`.
+fn emitSwizzleInRange(e: *Emit) void {
+    vop(e, if (jc.fma_ok) i8x16_relaxed_swizzle else i8x16_swizzle);
+}
+
+/// Emit `i*x*.relaxed_laneselect` when Relaxed-SIMD is enabled (`jc.fma_ok`)
+/// and the mask is statically guaranteed all-0s/all-1s per lane of size `z`,
+/// else exact `v128.bitselect`.
+fn emitLaneSelect(e: *Emit, z: u2) void {
+    vop(e, if (jc.fma_ok) op_relaxed_laneselect[z] else v128_bitselect);
+}
+
+/// Map `f32x4/f64x2.min/max` to `relaxed_min/max` under `CAP_FAST_FP` + `CAP_FMA`.
+fn fpMinmaxCode(code: u16) u16 {
+    if (!jc.fma_ok) return code;
+    return switch (code) {
+        cm.S.f32x4_min => f32x4_relaxed_min,
+        cm.S.f32x4_max => f32x4_relaxed_max,
+        cm.S.f64x2_min => f64x2_relaxed_min,
+        cm.S.f64x2_max => f64x2_relaxed_max,
+        else => code,
+    };
+}
+
+fn isCmpBinCode(code: u16, z: u2) bool {
+    return code == op_eq[z] or code == op_gt_s[z] or code == op_ge_s[z] or code == op_gt_u[z] or code == op_ge_u[z];
+}
+
+/// If `mask_reg` was produced earlier in the current straight-line member by a
+/// vector compare (every lane guaranteed all-0s or all-1s), return its lane size.
+fn laneMaskSize(e: *const Emit, at: At, mask_reg: u8) ?u2 {
+    if (!jc.fma_ok or at.k == 0 or at.k > e.x.member.len) return null;
+    const target = mask_reg & 31;
+    const tbit = @as(u32, 1) << @intCast(target);
+    const start: usize = if (at.k > 16) at.k - 16 else 0;
+    var i = at.k;
+    while (i > start) {
+        i -= 1;
+        const o = e.x.member[i];
+        const fam = jit.family(o.h);
+        if (fam == .branch) return null;
+        const u = jit.usage(o);
+        if (u.vwrite & tbit == 0) continue;
+        if (fam != .none) return null;
+        const w = decode(@truncate(o.aux())) orelse return null;
+        if ((w.d & 31) != target) return null;
+        return switch (w.k) {
+            .cmtst, .cmhu64, .cmz, .fp_cmp, .fp_cmp0 => w.size,
+            .bin => if (isCmpBinCode(w.code, w.size)) w.size else null,
+            else => null,
+        };
+    }
+    return null;
+}
+
+/// True iff `idx_reg` was produced earlier in the current straight-line member
+/// with every byte statically in `0..15` (so `i8x16.relaxed_swizzle` is 100%
+/// bit-exact on both AArch64 `tbl` and x86 `pshufb`).
+fn swizzleIdxInRange(e: *const Emit, at: At, idx_reg: u8) bool {
+    if (!jc.fma_ok or at.k == 0 or at.k > e.x.member.len) return false;
+    const target = idx_reg & 31;
+    const tbit = @as(u32, 1) << @intCast(target);
+    const start: usize = if (at.k > 8) at.k - 8 else 0;
+    var i = at.k;
+    while (i > start) {
+        i -= 1;
+        const o = e.x.member[i];
+        const fam = jit.family(o.h);
+        if (fam == .branch) return false;
+        const u = jit.usage(o);
+        if (u.vwrite & tbit == 0) continue;
+        if (fam != .none) return false;
+        const w = decode(@truncate(o.aux())) orelse return false;
+        if ((w.d & 31) != target) return false;
+        return w.k == .shift and w.size == 0 and w.code == op_shr_u[0] and w.sh >= 4;
+    }
+    return false;
+}
 /// Rotate every 32-bit (64-bit) lane of the v128 in local l right by k.
 fn ror(e: *Emit, l: u32, k: u8, wide: bool) void {
     const w: u8 = if (wide) 64 else 32;
@@ -2039,18 +2125,19 @@ fn dot(e: *Emit, v: V, at: At) void {
     const extmul_lo: u16 = if (v.x == 1) op_extmul[0][2] else op_extmul[0][0];
     const extmul_hi: u16 = if (v.x == 1) op_extmul[0][3] else op_extmul[0][1];
     const extadd_p: u16 = op_extadd[1][v.x];
-    if (v.bc) {
+    const save_bc = v.bc and v.q;
+    if (save_bc) {
         getMAt(e, v, at);
         e.set(lq + 2);
     }
     get(e, v.n);
-    if (v.bc) e.get(lq + 2) else get(e, v.m);
+    if (save_bc) e.get(lq + 2) else getMAt(e, v, at);
     vop(e, extmul_lo);
     vop(e, extadd_p);
     e.set(lq);
     if (v.q) {
         get(e, v.n);
-        if (v.bc) e.get(lq + 2) else get(e, v.m);
+        if (save_bc) e.get(lq + 2) else get(e, v.m);
         vop(e, extmul_hi);
         vop(e, extadd_p);
         e.set(lq + 1);
@@ -2113,6 +2200,7 @@ pub fn emit(e: *Emit, v: V, at: At) void {
         },
         .bsl => {
             // bitselect(a, b, mask) = a & mask | b & ~mask
+            const mask_reg: u8 = if (v.x == 0) v.d else v.m;
             switch (v.x) {
                 0 => { // BSL: n where d, m elsewhere
                     get(e, v.n);
@@ -2130,7 +2218,7 @@ pub fn emit(e: *Emit, v: V, at: At) void {
                     get(e, v.m);
                 },
             }
-            vop(e, v128_bitselect);
+            if (laneMaskSize(e, at, mask_reg)) |mz| emitLaneSelect(e, mz) else vop(e, v128_bitselect);
             cm.setVq(e, v.d, v.q);
         },
         .un => {
@@ -2218,6 +2306,7 @@ pub fn emit(e: *Emit, v: V, at: At) void {
             cm.setVq(e, v.d, v.q);
         },
         .tbl => {
+            const safe_relaxed = v.sh == 1 and swizzleIdxInRange(e, at, v.m);
             for (0..v.sh) |j| {
                 get(e, v.n + @as(u8, @intCast(j)));
                 get(e, v.m);
@@ -2226,7 +2315,7 @@ pub fn emit(e: *Emit, v: V, at: At) void {
                     k128(e, k, k);
                     vop(e, op_sub[0]);
                 }
-                vop(e, i8x16_swizzle);
+                if (safe_relaxed) emitSwizzleInRange(e) else vop(e, i8x16_swizzle);
                 if (j > 0) vop(e, v128_or);
             }
             if (v.x == 1) {
@@ -2235,7 +2324,7 @@ pub fn emit(e: *Emit, v: V, at: At) void {
                 const k = c.replicate(16 * @as(u64, v.sh), 8);
                 k128(e, k, k);
                 vop(e, i8x16_lt_u);
-                vop(e, v128_bitselect);
+                emitLaneSelect(e, 0);
             }
             cm.setVq(e, v.d, v.q);
         },
@@ -2640,7 +2729,7 @@ fn shlRegBH(e: *Emit, v: V) void {
     vop(e, op_min_u[0]);
     vop(e, op_sub[0]);
     e.get(lq + 1);
-    vop(e, v128_bitselect);
+    emitLaneSelect(e, 0);
     e.set(lq + 2);
     // the multiplier
     if (h) {
@@ -2692,7 +2781,7 @@ fn shlRegBH(e: *Emit, v: V) void {
         vop(e, op_add[z]);
     }
     e.get(lq + 1);
-    vop(e, v128_bitselect);
+    emitLaneSelect(e, z);
     cm.setVq(e, v.d, v.q);
 }
 
@@ -2930,9 +3019,10 @@ fn emitHalve(e: *Emit, v: V) void {
     cm.setVq(e, v.d, v.q);
 }
 
-/// clz of each 4-bit value (4 for 0), and each 4-bit value reversed.
+/// clz of each 4-bit value (4 for 0), and each 4-bit value reversed (low and pre-shifted high nibbles).
 const clz4_tab: [2]u64 = .{ 0x0101_0101_0202_0304, 0 };
 const rev4_tab: [2]u64 = .{ 0x0e06_0a02_0c04_0800, 0x0f07_0b03_0d05_0901 };
+const rev4_hi_tab: [2]u64 = .{ 0xe060_a020_c040_8000, 0xf070_b030_d050_9010 };
 
 /// CLZ: per byte from the nibbles (clz4(hi), plus clz4(lo) where hi is 0),
 /// then twice as wide from the two halves (hi, plus lo where hi is the half
@@ -2953,13 +3043,13 @@ fn emitClz(e: *Emit, v: V) void {
     e.get(lq);
     e.k32(4);
     vop(e, op_shr_u[0]);
-    vop(e, i8x16_swizzle);
+    emitSwizzleInRange(e);
     e.set(lq + 1); // clz of the high nibbles
     k128(e, clz4_tab[0], clz4_tab[1]);
     e.get(lq);
     kLanes(e, 0x0f, 0);
     vop(e, v128_and);
-    vop(e, i8x16_swizzle);
+    emitSwizzleInRange(e);
     e.get(lq + 1);
     kLanes(e, 4, 0);
     vop(e, op_eq[0]);
@@ -2991,22 +3081,20 @@ fn emitClz(e: *Emit, v: V) void {
     cm.setVq(e, v.d, v.q);
 }
 
-/// RBIT: each byte's nibbles reversed by table and swapped.
+/// RBIT: each byte's nibbles reversed by dual pre-shifted LUTs (no i8x16.shl).
 fn emitRbit(e: *Emit, v: V) void {
     get(e, v.n);
     e.set(lq);
-    k128(e, rev4_tab[0], rev4_tab[1]);
+    k128(e, rev4_hi_tab[0], rev4_hi_tab[1]);
     e.get(lq);
     kLanes(e, 0x0f, 0);
     vop(e, v128_and);
-    vop(e, i8x16_swizzle);
-    e.k32(4);
-    vop(e, op_shl[0]);
+    emitSwizzleInRange(e);
     k128(e, rev4_tab[0], rev4_tab[1]);
     e.get(lq);
     e.k32(4);
     vop(e, op_shr_u[0]);
-    vop(e, i8x16_swizzle);
+    emitSwizzleInRange(e);
     vop(e, v128_or);
     cm.setVq(e, v.d, v.q);
 }
@@ -3673,7 +3761,7 @@ fn emitFpMinmax(e: *Emit, v: V, at: At) void {
     if (e.x.fp_checked and e.x.fp_level == 3) {
         if (v.x == 1) pairOperand(e, v, 0) else get(e, v.n);
         if (v.x == 1) pairOperand(e, v, 1) else getM(e, v);
-        vop(e, v.code);
+        vop(e, fpMinmaxCode(v.code));
         setFpRes(e, v);
         return;
     }
@@ -4743,7 +4831,7 @@ fn roundV(e: *Emit, l: u32, dbl: bool, rnd: u8, t: u32) void {
             e.vop(if (dbl) cm.S.f64x2_abs else cm.S.f32x4_abs);
             if (dbl) k64x2(e, 0x3fe0_0000_0000_0000) else k32x4(e, 0x3f00_0000);
             e.vop(if (dbl) cm.S.f64x2_ge else cm.S.f32x4_ge);
-            e.vop(v128_bitselect);
+            emitLaneSelect(e, if (dbl) 3 else 2);
         },
         else => {
             // RMode RN nearest, RP ceil, RM floor, RZ trunc: bit 1 picks
@@ -4753,15 +4841,15 @@ fn roundV(e: *Emit, l: u32, dbl: bool, rnd: u8, t: u32) void {
             e.get(l);
             e.vop(floor);
             rmodeMask(e, 0);
-            e.vop(v128_bitselect);
+            emitLaneSelect(e, 2);
             e.get(l);
             e.vop(ceil);
             e.get(l);
             e.vop(nearest);
             rmodeMask(e, 0);
-            e.vop(v128_bitselect);
+            emitLaneSelect(e, 2);
             rmodeMask(e, 1);
-            e.vop(v128_bitselect);
+            emitLaneSelect(e, 2);
         },
     }
 }
@@ -4830,14 +4918,16 @@ fn emitFpCvti(e: *Emit, v: V, at: At) void {
         }
         if (dbl) {
             e.set(r_loc);
-            k128(e, 0, 0);
-            for (0..2) |i| {
-                e.get(r_loc);
-                e.vlane(cm.S.f64x2_extract_lane, @intCast(i));
-                e.op(0xfc);
-                e.op(if (unsigned) 0x07 else 0x06); // i64.trunc_sat_f64_u / _s
-                e.vlane(cm.S.i64x2_replace_lane, @intCast(i));
-            }
+            e.get(r_loc);
+            e.vlane(cm.S.f64x2_extract_lane, 0);
+            e.op(0xfc);
+            e.op(if (unsigned) 0x07 else 0x06); // i64.trunc_sat_f64_u / _s
+            e.vop(cm.S.i64x2_splat);
+            e.get(r_loc);
+            e.vlane(cm.S.f64x2_extract_lane, 1);
+            e.op(0xfc);
+            e.op(if (unsigned) 0x07 else 0x06);
+            e.vlane(cm.S.i64x2_replace_lane, 1);
         } else {
             e.vop(if (unsigned) cm.S.i32x4_trunc_sat_f32x4_u else cm.S.i32x4_trunc_sat_f32x4_s);
         }
@@ -4897,14 +4987,15 @@ fn emitFpCvti(e: *Emit, v: V, at: At) void {
 fn emitFpCvtf2(e: *Emit, v: V, at: At) void {
     const unsigned = v.x == 1;
     if (e.x.fp_checked) {
-        // RMode == nearest and FPSR.IXC already set: unconditional conversion!
-        k128(e, 0, 0);
-        for (0..2) |i| {
-            get(e, v.n);
-            e.vlane(cm.S.i64x2_extract_lane, @intCast(i));
-            e.op(if (unsigned) W.f64_convert_i64_u else W.f64_convert_i64_s);
-            e.vlane(cm.S.f64x2_replace_lane, @intCast(i));
-        }
+        // RMode == nearest and FPSR.IXC already set: unconditional conversion (no 18B v128.const 0!).
+        get(e, v.n);
+        e.vlane(cm.S.i64x2_extract_lane, 0);
+        e.op(if (unsigned) W.f64_convert_i64_u else W.f64_convert_i64_s);
+        e.vop(0x14); // f64x2.splat
+        get(e, v.n);
+        e.vlane(cm.S.i64x2_extract_lane, 1);
+        e.op(if (unsigned) W.f64_convert_i64_u else W.f64_convert_i64_s);
+        e.vlane(cm.S.f64x2_replace_lane, 1);
         cm.setV(e, v.d);
         return;
     }
@@ -5095,20 +5186,20 @@ fn emitFpCvtn(e: *Emit, v: V, at: At) void {
 /// NaNs (wasm's result is then not a NaN; with FZ no lane a denormal) the
 /// order of the reduction does not matter, also for signed zeros.
 fn emitFpAcross(e: *Emit, v: V, at: At) void {
+    const fast = e.x.fp_checked and e.x.fp_level == 3;
+    const mm_code = if (fast) fpMinmaxCode(v.code) else v.code;
     get(e, v.n);
-    e.set(lq + 1);
-    e.get(lq + 1);
+    e.tee(lq + 1);
     e.get(lq + 1);
     e.get(lq + 1);
     shuffle(e, .{ 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7 });
-    vop(e, v.code);
-    e.set(lq);
-    e.get(lq);
+    vop(e, mm_code);
+    e.tee(lq);
     e.get(lq);
     e.get(lq);
     shuffle(e, .{ 4, 5, 6, 7, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15 });
-    vop(e, v.code);
-    if (e.x.fp_checked and e.x.fp_level == 3) {
+    vop(e, mm_code);
+    if (fast) {
         k128(e, 0xffff_ffff, 0);
         e.vop(v128_and);
         cm.setV(e, v.d);
@@ -5120,13 +5211,15 @@ fn emitFpAcross(e: *Emit, v: V, at: At) void {
     e.vop(cm.S.f32x4_eq);
     e.vlane(cm.S.i32x4_extract_lane, 0);
     andFzClear(e);
+    e.op(W.i32_eqz);
+    e.hintUnlikely();
     e.open(W.@"if", W.void_t);
+    vecFpSlow(e, v, at);
+    e.op(W.@"else");
     e.get(lq);
     k128(e, 0xffff_ffff, 0);
     e.vop(v128_and);
     cm.setV(e, v.d);
-    e.op(W.@"else");
-    vecFpSlow(e, v, at);
     e.close();
 }
 
@@ -6298,12 +6391,11 @@ fn tabAddr(e: *Emit, l: u32, b: u8, shift: u5) void {
         e.op(W.i32_shl);
     }
     if (e.mem32) {
-        e.get(jc.l_cpu);
-        e.op(W.i32_wrap);
+        e.ptrCpu();
         e.op(0x6a); // i32.add
     } else {
         e.op(W.i64_ext_u);
-        e.get(jc.l_cpu);
+        e.ptrCpu();
         e.op(W.i64_add);
     }
 }
@@ -6340,20 +6432,14 @@ fn buildI32x4(e: *Emit, l: [4]u32) void {
 
 // ---- PMULL (64-bit lanes) -------------------------------------------------------------
 
-/// Push clmul(x, y) of two values below 2^32 (i64 locals xa ^ xb, ya ^ yb;
-/// xb, yb: none = 0xffff_ffff): core.bitmanip.clmul's sequence on 32-bit
-/// operands (each column of a product has at most 8 terms, and the 64-bit
-/// product is exact). Scratch: l_t + 0..7.
-fn clmul32(e: *Emit, xa: u32, xb: u32, ya: u32, yb: u32) void {
+/// Push clmul(x, y) of two values below 2^32 (i64 locals xa, ya):
+/// core.bitmanip.clmul's sequence on 32-bit operands (each column of a product
+/// has at most 8 terms, and the 64-bit product is exact). Scratch: l_t + 0..7.
+fn clmul32(e: *Emit, xa: u32, ya: u32) void {
     const m0: u64 = 0x1111_1111;
     for (0..2) |s| {
         for (0..4) |i| {
             e.get(if (s == 0) xa else ya);
-            const b = if (s == 0) xb else yb;
-            if (b != 0xffff_ffff) {
-                e.get(b);
-                e.op(W.i64_xor);
-            }
             e.k64(m0 << @intCast(i));
             e.op(W.i64_and);
             e.set(lt + @as(u32, @intCast(4 * s + i)));
@@ -6376,26 +6462,33 @@ fn clmul32(e: *Emit, xa: u32, xb: u32, ya: u32, yb: u32) void {
 /// PMULL/PMULL2 .1Q: the 128-bit carry-less product of lane x of Vn and Vm,
 /// Karatsuba over 32-bit halves: lo*lo, hi*hi, (lo^hi)*(lo^hi).
 fn pmull(e: *Emit, v: V) void {
-    const nf = 0xffff_ffff;
+    const lane_base: u8 = 2 * v.x;
     for (0..2) |s| {
-        get(e, if (s == 0) v.n else v.m);
-        e.vlane(i64x2_extract, v.x);
-        e.set(lu + 4);
-        e.get(lu + 4);
-        e.k64(0xffff_ffff);
-        e.op(W.i64_and);
+        const reg = if (s == 0) v.n else v.m;
+        get(e, reg);
+        e.vlane(i32x4_extract, lane_base);
+        e.op(W.i64_ext_u);
         e.set(lu + 2 * @as(u32, @intCast(s)));
-        e.get(lu + 4);
-        e.k64(32);
-        e.op(W.i64_shr_u);
+        get(e, reg);
+        e.vlane(i32x4_extract, lane_base + 1);
+        e.op(W.i64_ext_u);
         e.set(lu + 2 * @as(u32, @intCast(s)) + 1);
     }
     // lu + 0, 1: a0, a1; lu + 2, 3: b0, b1
-    clmul32(e, lu, nf, lu + 2, nf);
+    clmul32(e, lu, lu + 2);
     e.set(lu + 4); // L
-    clmul32(e, lu + 1, nf, lu + 3, nf);
+    clmul32(e, lu + 1, lu + 3);
     e.set(lu + 5); // H
-    clmul32(e, lu, lu + 1, lu + 2, lu + 3);
+    // Precompute a0 ^ a1 and b0 ^ b1 once (saves 6 gets + 6 xors inside clmul32!).
+    e.get(lu);
+    e.get(lu + 1);
+    e.op(W.i64_xor);
+    e.set(lu);
+    e.get(lu + 2);
+    e.get(lu + 3);
+    e.op(W.i64_xor);
+    e.set(lu + 2);
+    clmul32(e, lu, lu + 2);
     e.get(lu + 4);
     e.op(W.i64_xor);
     e.get(lu + 5);
@@ -6750,7 +6843,7 @@ fn qaddsubBits(e: *Emit, z: u2, uns: bool, sub: bool, a: u32, b: u32, w: u32, f:
         signBound(e, a, z);
         e.get(w);
         e.get(f);
-        vop(e, v128_bitselect);
+        emitLaneSelect(e, z);
     }
 }
 
@@ -6886,7 +6979,7 @@ fn emitQshli(e: *Emit, v: V) void {
             signBound(e, a, z);
             e.get(w);
             e.get(f);
-            vop(e, v128_bitselect);
+            emitLaneSelect(e, z);
         },
         1 => {
             e.get(w);
@@ -8230,5 +8323,98 @@ test "a64 jit vec: Q=0 TRN/ZIP native 16-byte shuffles, narrow uzp, shlreg i32, 
             try t.expectEqual(m_ref.regs.fpsr, m_jit.regs.fpsr);
             for (0..18) |r| try t.expectEqual(m_ref.regs.v[r], m_jit.regs.v[r]);
         }
+    }
+}
+
+test "a64 jit vec: relaxed-SIMD fast_fp minmax, compare+BSL laneselect, in-range swizzle, fallback" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const t = std.testing;
+    const mach = @import("../machine.zig");
+    var m = try mach.Machine.init(t.allocator);
+    defer m.deinit();
+    const buf = &m.cpu.priv.jit.buf;
+    const block = std.mem.zeroes(kwemu.Block);
+
+    const saved_simd = jc.simd_ok;
+    const saved_fma = jc.fma_ok;
+    defer {
+        jc.simd_ok = saved_simd;
+        jc.fma_ok = saved_fma;
+    }
+    jc.simd_ok = true;
+
+    const hasSub = struct {
+        fn f(hay: []const u8, needle: []const u8) bool {
+            return std.mem.indexOf(u8, hay, needle) != null;
+        }
+    }.f;
+
+    // 1. FMIN/FMAX .4s/.2d under fp_level == 3 + fma_ok emit relaxed_min/max (0x10d..0x110);
+    //    when fma_ok == false or fp_level < 3, fall back to standard f32x4/f64x2.min/max.
+    // fmin v0.4s, v1.4s, v2.4s = 0x4ea2_f420; fmax v0.2d, v1.2d, v2.2d = 0x4e62_f420
+    const v_fmin_4s = decode(0x4ea2_f420).?;
+    const v_fmax_2d = decode(0x4e62_f420).?;
+    for ([_]bool{ true, false }) |fma| {
+        jc.fma_ok = fma;
+        var e: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+        e.x.fp_checked = true;
+        e.x.fp_level = 3;
+        emit(&e, v_fmin_4s, .{ .k = 0, .pc = 0, .b = &block, .self_loop = false });
+        // 0x10d ULEB128 = 0x8d, 0x02
+        try t.expectEqual(fma, hasSub(buf[0..e.pos], &.{ 0xfd, 0x8d, 0x02 }));
+        try t.expectEqual(!fma, hasSub(buf[0..e.pos], &.{ 0xfd, 0xe8, 0x01 }));
+
+        var e2: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+        e2.x.fp_checked = true;
+        e2.x.fp_level = 3;
+        emit(&e2, v_fmax_2d, .{ .k = 0, .pc = 0, .b = &block, .self_loop = false });
+        // 0x110 ULEB128 = 0x90, 0x02
+        try t.expectEqual(fma, hasSub(buf[0..e2.pos], &.{ 0xfd, 0x90, 0x02 }));
+        try t.expectEqual(!fma, hasSub(buf[0..e2.pos], &.{ 0xfd, 0xf5, 0x01 }));
+    }
+
+    // 2. FCMGT.4S + BSL.16B emits i32x4.relaxed_laneselect (0x10b = 0x8b 0x02) when fma_ok,
+    //    and falls back to v128.bitselect (0x52) when !fma_ok OR when mask is NOT from a compare!
+    const mkGeneric = struct {
+        fn f(raw: u32) ops.Op {
+            return .{
+                .h = .generic,
+                .d = @truncate(raw),
+                .e = @truncate(raw >> 8),
+                .f = @truncate(raw >> 16),
+                .g = @truncate(raw >> 24),
+            };
+        }
+    }.f;
+    const fcmgt_w: u32 = 0x6ea2_e420; // fcmgt v0.4s, v1.4s, v2.4s
+    const bsl_w: u32 = 0x6e64_1c60; // bsl v0.16b, v3.16b, v4.16b
+    const seq_cmp = [_]ops.Op{ mkGeneric(fcmgt_w), mkGeneric(bsl_w) };
+    const v_bsl = decode(bsl_w).?;
+    for ([_]bool{ true, false }) |fma| {
+        jc.fma_ok = fma;
+        var e: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+        e.x.member = &seq_cmp;
+        emit(&e, v_bsl, .{ .k = 1, .pc = 4, .b = &block, .self_loop = false });
+        try t.expectEqual(fma, hasSub(buf[0..e.pos], &.{ 0xfd, 0x8b, 0x02 }));
+        try t.expectEqual(!fma, hasSub(buf[0..e.pos], &.{ 0xfd, 0x52 }));
+    }
+    // Without a preceding compare producer, BSL MUST keep exact bitwise v128.bitselect!
+    {
+        jc.fma_ok = true;
+        var e: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+        emit(&e, v_bsl, .{ .k = 0, .pc = 0, .b = &block, .self_loop = false });
+        try t.expect(hasSub(buf[0..e.pos], &.{ 0xfd, 0x52 }));
+        try t.expect(!hasSub(buf[0..e.pos], &.{ 0xfd, 0x8b, 0x02 }));
+    }
+
+    // 3. RBIT.16B uses dual pre-shifted LUTs (no i8x16.shl!) and i8x16.relaxed_swizzle (0x100) when fma_ok.
+    const v_rbit = decode(0x6e60_5820).?; // rbit v0.16b, v1.16b
+    for ([_]bool{ true, false }) |fma| {
+        jc.fma_ok = fma;
+        var e: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+        emit(&e, v_rbit, .{ .k = 0, .pc = 0, .b = &block, .self_loop = false });
+        try t.expect(!hasSub(buf[0..e.pos], &.{ 0xfd, 0x6b })); // no i8x16.shl!
+        try t.expectEqual(fma, hasSub(buf[0..e.pos], &.{ 0xfd, 0x80, 0x02 }));
+        try t.expectEqual(!fma, hasSub(buf[0..e.pos], &.{ 0xfd, 0x0e }));
     }
 }

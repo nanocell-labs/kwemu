@@ -611,15 +611,82 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             cm.set(e, xs(f.d));
         },
         .fcmp, .fccmp => {
+            const dbl = f.h == 1;
+            const checked = e.x.fp_checked; // FZ is clear
+            const fl_base: u32 = if (dbl) cm.l_irf64 else cm.l_irf32;
+            const n_unboxed = (dbl and cm.isDOnly(e, f.n)) or (!dbl and cm.isSOnly(e, f.n));
+            const m_unboxed = f.zero or (dbl and cm.isDOnly(e, f.m)) or (!dbl and cm.isSOnly(e, f.m));
+            const need_fl: u32 = @as(u32, @intFromBool(!n_unboxed)) + @as(u32, @intFromBool(!m_unboxed));
+            const use_loc = need_fl == 0 or (e.x.lm.active and e.x.lm.map[fl_base + need_fl - 1] != 0xffff);
+            // At fp_level >= 2 (strict with all FPSR flags already sticky, or --fast-fp),
+            // FCMP/FCMPE/FCCMP/FCCMPE never write FPSR and never hand back: emit 100%
+            // branchless 3-select IEEE-754 NZCV (and 1 extra select for FCCMP).
+            if (checked and e.x.fp_level >= 2) {
+                if (use_loc) {
+                    var next_fl = fl_base;
+                    const la: u32 = if (n_unboxed) cm.vloc(f.n) else blk: {
+                        fp(e, f.n, dbl);
+                        e.set(next_fl);
+                        const l = next_fl;
+                        next_fl += 1;
+                        break :blk l;
+                    };
+                    const lb: u32 = if (f.zero) 0 else if (m_unboxed) cm.vloc(f.m) else blk: {
+                        fp(e, f.m, dbl);
+                        e.set(next_fl);
+                        break :blk next_fl;
+                    };
+                    // < : N; == : Z|C; > : C; unordered(NaN) : C|V
+                    e.k64(c.N);
+                    e.k64(c.Z | c.C);
+                    e.k64(c.C);
+                    e.k64(c.C | c.V);
+                    e.get(la);
+                    if (f.zero) fzero(e, dbl) else e.get(lb);
+                    e.op(if (dbl) Fo.f64_gt else Fo.f32_gt);
+                    e.op(W.select);
+                    e.get(la);
+                    if (f.zero) fzero(e, dbl) else e.get(lb);
+                    e.op(if (dbl) Fo.f64_eq else Fo.f32_eq);
+                    e.op(W.select);
+                    e.get(la);
+                    if (f.zero) fzero(e, dbl) else e.get(lb);
+                    e.op(if (dbl) Fo.f64_lt else Fo.f32_lt);
+                    e.op(W.select);
+                } else {
+                    e.k64(c.N);
+                    e.k64(c.Z | c.C);
+                    e.k64(c.C);
+                    e.k64(c.C | c.V);
+                    fp(e, f.n, dbl);
+                    if (f.zero) fzero(e, dbl) else fp(e, f.m, dbl);
+                    e.op(if (dbl) Fo.f64_gt else Fo.f32_gt);
+                    e.op(W.select);
+                    fp(e, f.n, dbl);
+                    if (f.zero) fzero(e, dbl) else fp(e, f.m, dbl);
+                    e.op(if (dbl) Fo.f64_eq else Fo.f32_eq);
+                    e.op(W.select);
+                    fp(e, f.n, dbl);
+                    if (f.zero) fzero(e, dbl) else fp(e, f.m, dbl);
+                    e.op(if (dbl) Fo.f64_lt else Fo.f32_lt);
+                    e.op(W.select);
+                }
+                if (f.kind == .fccmp) {
+                    e.k64(@as(u64, f.d) << 28);
+                    alu.cond(e, @intCast(f.k));
+                    e.op(W.select);
+                }
+                e.set(cm.l_nzcv);
+                alu.exactNow(e);
+                return;
+            }
             if (f.kind == .fccmp) {
                 alu.cond(e, @intCast(f.k));
                 e.open(W.@"if", W.void_t);
             }
-            const dbl = f.h == 1;
             // Denormals flushed by FZ need the interpreter for IDC before NaN
             // handling (FPCompare flushes inputs first). NaN operands are
             // handled inline (unordered = C|V, IOC on FCMPE/FCCMPE or sNaN).
-            const checked = e.x.fp_checked; // FZ is clear
             if (!checked) {
                 e.ptrX();
                 e.mem(W.i32_load, 2, fpcr_off);
@@ -644,11 +711,6 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
                 e.close();
                 e.close();
             }
-            const fl_base: u32 = if (dbl) cm.l_irf64 else cm.l_irf32;
-            const n_unboxed = (dbl and cm.isDOnly(e, f.n)) or (!dbl and cm.isSOnly(e, f.n));
-            const m_unboxed = f.zero or (dbl and cm.isDOnly(e, f.m)) or (!dbl and cm.isSOnly(e, f.m));
-            const need_fl: u32 = @as(u32, @intFromBool(!n_unboxed)) + @as(u32, @intFromBool(!m_unboxed));
-            const use_loc = need_fl == 0 or (e.x.lm.active and e.x.lm.map[fl_base + need_fl - 1] != 0xffff);
             if (use_loc) {
                 var next_fl = fl_base;
                 const la: u32 = if (n_unboxed) cm.vloc(f.n) else blk: {
@@ -766,14 +828,14 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
         },
         .fjcvtzs => fjcvtzs(e, f, at),
         .fcvt, .fminmax => {
-            if (at.k >= e.x.scalar_end and !emitRangeRun(e, f, at) and (f.kind != .fminmax or !emitFpScalarRun(e, f, at))) fpFast(e, f, at);
+            if (at.k >= e.x.scalar_end and !emitRangeRun(e, f, at) and ((f.kind != .fminmax and !(f.kind == .fcvt and f.h == 0)) or !emitFpScalarRun(e, f, at))) fpFast(e, f, at);
         },
         .farith, .fsqrt, .fmadd => {
             if (e.x.vec.seg.on) {
                 if (e.x.vec.seg.scalar) return emitScalarSegOp(e, f, at);
                 return @import("vec.zig").emitGenInVecSeg(e, f, at);
             }
-            if (at.k >= e.x.scalar_end and !emitFpScalarRun(e, f, at)) fpFast(e, f, at);
+            if (at.k >= e.x.scalar_end and !(f.kind == .fmadd and emitFastFmaRun(e, f, at)) and !emitFpScalarRun(e, f, at)) fpFast(e, f, at);
         },
         .cvtf => {
             if (at.k < e.x.scalar_end) return;
@@ -1356,12 +1418,16 @@ const RangeValue = union(enum) {
 /// scalar FP op in `member[k + 1 .. end]` before any overwrite of `d`. Any Inf or
 /// NaN in `d` is guaranteed to propagate into that consumer's result.
 fn scalarResultConsumed(member: []const ops.Op, k: usize, end: usize, d: u8, seg_h: u8) bool {
+    return scalarResultConsumedOpt(member, k, end, d, seg_h, false);
+}
+
+fn scalarResultConsumedOpt(member: []const ops.Op, k: usize, end: usize, d: u8, seg_h: u8, allow_div: bool) bool {
     const dbit = @as(u32, 1) << @intCast(d);
     for (member[k + 1 .. end]) |o| {
         if (o.h == .generic) {
             if (decode(o.aux())) |f| {
                 if (f.h == seg_h) {
-                    const is_checked = (f.kind == .farith and f.op != 1) or f.kind == .fsqrt or (f.kind == .fmadd and jc.fma_ok);
+                    const is_checked = (f.kind == .farith and (allow_div or f.op != 1)) or f.kind == .fsqrt or (f.kind == .fmadd and jc.fma_ok) or f.kind == .fminmax;
                     if (is_checked) {
                         if (f.n == d or (f.kind != .fsqrt and f.m == d) or (f.kind == .fmadd and f.a == d)) return true;
                     }
@@ -1411,6 +1477,78 @@ fn scalarFmaDeadExtract(member: []const ops.Op, k: usize, end: usize, d: u8, seg
     return false;
 }
 
+/// Like `scalarFmaDeadExtract`, but allows intervening `.fmadd` ops that do not
+/// touch `d` (interleaved 2-accumulator FMA chains when the caller preserves `l_q`
+/// while `q_dead` is true).
+fn scalarFmaDeadExtractAny(member: []const ops.Op, k: usize, end: usize, d: u8, seg_h: u8) bool {
+    const dbit = @as(u32, 1) << @intCast(d);
+    for (member[k + 1 .. end]) |o| {
+        if (o.h == .generic) {
+            if (decode(o.aux())) |f| {
+                if (f.kind == .fmadd and f.h == seg_h) {
+                    if (f.d == d or f.a == d or f.n == d or f.m == d) {
+                        return f.d == d and f.a == d and f.n != d and f.m != d;
+                    }
+                    continue;
+                }
+            }
+        }
+        const u = jit.usage(o);
+        if ((u.vread | u.vwrite) & dbit != 0) return false;
+    }
+    return false;
+}
+
+/// True if `vloc(d)`'s upper lanes (bits 64..127 if `dbl`, 32..127 if `!dbl`)
+/// written at `k` under `fp_level == 3` cannot be observed before `d` is
+/// completely overwritten by a later pure scalar FP op in the same straight-line
+/// block (no faulting/branching/vector/slow-path ops in between).
+fn deadUpperLane(member: []const ops.Op, k: usize, d: u8, dbl: bool) bool {
+    const want_h: u8 = if (dbl) 1 else 0;
+    for (member[k + 1 ..]) |o| {
+        if (o.h == .generic) {
+            const f = decode(o.aux()) orelse return false;
+            switch (f.kind) {
+                .farith, .fsqrt, .fmadd, .fminmax, .fmov1, .fcsel => {
+                    const reads_d = f.n == d or ((f.kind != .fsqrt and f.kind != .fmov1) and f.m == d) or (f.kind == .fmadd and f.a == d);
+                    if (reads_d and f.h != want_h) return false;
+                    if (f.d == d) return f.h == want_h;
+                },
+                .fcmp, .fccmp => {
+                    const reads_d = f.n == d or (!f.zero and f.m == d);
+                    if (reads_d and f.h != want_h) return false;
+                },
+                .fcvt => {
+                    if (f.n == d and f.h != want_h) return false;
+                    if (f.d == d) return true;
+                },
+                .fimm, .movi, .from_x => {
+                    if (f.d == d) return true;
+                },
+                .cvtf => {
+                    if (f.vr and f.n == d) return false;
+                    if (f.d == d) return true;
+                },
+                .to_x => {
+                    if (f.n == d) return false;
+                },
+                .mrs_fp, .mrs_nzcv, .mrs_k => {},
+                else => return false,
+            }
+            continue;
+        }
+        switch (o.h) {
+            .nop, .movi, .movk, .mov, .add_i, .adds_i, .logic_i, .ands_i,
+            .addsub_r, .addsubs_r, .add_rr, .adds_rr, .logic_r, .ands_r, .logic_ror,
+            .ubfm, .sbfm, .bfm, .extr, .lslv, .lsrv, .asrv, .rorv, .csel, .ccmp,
+            .madd, .maddl, .umulh, .smulh, .udiv, .sdiv,
+            => {},
+            else => return false,
+        }
+    }
+    return false;
+}
+
 /// True if scalar FP register `r` is already provably safe (zero or |r| >= thresh
 /// and finite) at `at_k` from a prior `.fimm`, `.cvtf`, `.movi`, `.fmov1`, or
 /// `.fsqrt` in `member[0 .. at_k]` given already-checked factor mask `checked`
@@ -1455,6 +1593,12 @@ fn isSafeSegFactor(member: []const ops.Op, checked_start: usize, at_k: usize, r_
                     if (f.h != seg_h) return false;
                     const nbit = @as(u32, 1) << @intCast(f.n);
                     return k >= checked_start and (overwritten & nbit) == 0 and (checked & nbit) != 0;
+                },
+                .fcsel, .fminmax => {
+                    if (f.h != seg_h) return false;
+                    const nbit = @as(u32, 1) << @intCast(f.n);
+                    const mbit = @as(u32, 1) << @intCast(f.m);
+                    return k >= checked_start and (overwritten & (nbit | mbit)) == 0 and (checked & nbit) != 0 and (checked & mbit) != 0;
                 },
                 else => return false,
             }
@@ -1634,14 +1778,113 @@ fn storeRunScalar(e: *Emit, d: u8, dbl: bool, track_max: bool, max_loc: u32, hav
     have_max.* = true;
 }
 
+/// Under `--fast-fp` (`fp_level == 3`) with host FMA and `cm.l_q` mapped,
+/// chain contiguous same-precision `.fmadd` ops so unboxed `d_only`/`s_only`
+/// accumulators stay in `cm.l_q` across steps (including interleaved 2-acc
+/// chains), eliminating intermediate `extract_lane` + `set(vloc)` + `splat`.
+fn emitFastFmaRun(e: *Emit, first: Fast, at: At) bool {
+    if (!e.simd or !jc.fma_ok or !e.x.fp_checked or e.x.fp_level != 3) return false;
+    if (!e.x.lm.active or e.x.lm.map[cm.l_q] == 0xffff) return false;
+    const dbl = first.h == 1;
+    var run: [32]Fast = undefined;
+    var count: usize = 0;
+    var has_unboxed = false;
+    for (e.x.member[at.k..]) |o| {
+        if (count == run.len or o.h != .generic) break;
+        const f = if (count == 0) first else decode(o.aux()) orelse break;
+        if (f.kind != .fmadd or f.h != first.h) break;
+        if (if (dbl) cm.isDOnly(e, f.d) else cm.isSOnly(e, f.d)) has_unboxed = true;
+        run[count] = f;
+        count += 1;
+    }
+    if (count < 2 or !has_unboxed) return false;
+
+    e.x.scalar_end = at.k + count;
+    if (e.x.vec.seg.end < at.k + count) e.x.vec.seg.end = at.k + count;
+    var q_reg: u8 = 0xff;
+    var q_dead = false;
+    for (run[0..count], 0..) |f, ri| {
+        const neg_a = (f.op & 2) != 0;
+        const neg_p = ((f.op >> 1) ^ (f.op & 1)) != 0;
+        const d_unboxed = if (dbl) cm.isDOnly(e, f.d) else cm.isSOnly(e, f.d);
+        const sq = f.n == f.m and (if (dbl) cm.isDOnly(e, f.n) else cm.isSOnly(e, f.n));
+        if (sq and (q_reg == f.n or (!q_dead and q_reg != f.a))) {
+            if (q_reg == f.n) {
+                e.get(cm.l_q);
+                e.get(cm.l_q);
+            } else {
+                e.get(cm.vloc(f.n));
+                e.vop(if (dbl) 0x14 else 0x13);
+                e.tee(cm.l_q);
+                e.get(cm.l_q);
+                q_reg = f.n;
+            }
+        } else {
+            for ([_]u8{ f.n, f.m }) |r| {
+                if (q_reg == r) {
+                    e.get(cm.l_q);
+                } else if (dbl and cm.isDOnly(e, r)) {
+                    e.get(cm.vloc(r));
+                    e.vop(0x14);
+                } else if (!dbl and cm.isSOnly(e, r)) {
+                    e.get(cm.vloc(r));
+                    e.vop(0x13);
+                } else cm.getV(e, r);
+            }
+        }
+        if (q_reg == f.a) {
+            e.get(cm.l_q);
+        } else if (dbl and cm.isDOnly(e, f.a)) {
+            e.get(cm.vloc(f.a));
+            e.vop(0x14);
+        } else if (!dbl and cm.isSOnly(e, f.a)) {
+            e.get(cm.vloc(f.a));
+            e.vop(0x13);
+        } else cm.getV(e, f.a);
+        if (neg_a) e.vop(if (dbl) cm.S.f64x2_neg else cm.S.f32x4_neg);
+        e.vop(if (dbl)
+            (if (neg_p) cm.S.f64x2_relaxed_nmadd else cm.S.f64x2_relaxed_madd)
+        else if (neg_p) cm.S.f32x4_relaxed_nmadd else cm.S.f32x4_relaxed_madd);
+
+        if (q_reg == f.d or (q_dead and q_reg == f.a)) {
+            q_reg = 0xff;
+            q_dead = false;
+        }
+        if (d_unboxed) {
+            if (!q_dead and scalarFmaDeadExtractAny(e.x.member, at.k + ri, at.k + count, f.d, first.h)) {
+                e.set(cm.l_q);
+                q_reg = f.d;
+                q_dead = true;
+                continue;
+            }
+            if (!q_dead and scalarFmaNextReads(e.x.member, at.k + ri, at.k + count, f.d, first.h)) {
+                e.tee(cm.l_q);
+                q_reg = f.d;
+            }
+            e.vlane(if (dbl) cm.S.f64x2_extract_lane else cm.S.f32x4_extract_lane, 0);
+            e.set(cm.vloc(f.d));
+        } else {
+            if (!deadUpperLane(e.x.member, at.k + ri, f.d, dbl)) {
+                k128(e, if (dbl) ~@as(u64, 0) else 0xffff_ffff, 0);
+                e.vop(cm.S.v128_and);
+            }
+            cm.setV(e, f.d);
+        }
+    }
+    std.debug.assert(!q_dead);
+    return true;
+}
+
 /// Batch a contiguous run of >= 2 scalar FP arithmetic / FMADD / FMINMAX ops
 /// (all same precision `f64` or `f32`, writing unboxed `d_only`/`s_only` regs,
-/// bridging pure `.fmov1`/`.fimm`/`.from_x`/`.fcsel`/`.cvtf`/`.movi`) behind
+/// bridging pure `.fmov1`/`.fimm`/`.from_x`/`.fcsel`/`.cvtf`/`.movi`, plus
+/// `FDIV` at `fp_level == 2` and widening `FCVT Dd, Sn` in `f64` runs) behind
 /// an FP entry check (`fp_checked and !fp_calls`) with ONE end-of-run check
 /// and register rollback on failure.
 fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
     if (!e.simd or !e.x.fp_checked or e.x.fp_calls or e.x.fp_level == 3) return false;
-    const dbl = first.h == 1;
+    const run_h: u8 = if (first.kind == .fcvt and first.h == 0) 1 else first.h;
+    const dbl = run_h == 1;
     const fl_base: u32 = if (dbl) cm.l_irf64 else cm.l_irf32;
     if (!e.x.lm.active or e.x.lm.map[fl_base + 7] == 0xffff) return false;
     const max_loc = fl_base;
@@ -1667,13 +1910,14 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
         const unboxed_d = if (dbl) cm.isDOnly(e, f.d) else cm.isSOnly(e, f.d);
         if (!unboxed_d) break;
         const is_checked_op = switch (f.kind) {
-            .farith => if (f.h != first.h or f.op == 1) break else true, // FADD/FSUB/FMUL/FNMUL (leave FDIV per-op)
-            .fsqrt => if (f.h != first.h) break else true,
-            .fmadd => if (f.h != first.h or !jc.fma_ok) break else true,
-            .fminmax => if (f.h != first.h) break else true,
-            .fmov1, .fimm, .fcsel => if (f.h != first.h) break else false,
+            .farith => if (f.h != run_h or (!lvl2 and f.op == 1)) break else true, // FADD/FSUB/FMUL/FNMUL (+ FDIV at lvl2)
+            .fsqrt => if (f.h != run_h) break else true,
+            .fmadd => if (f.h != run_h or !jc.fma_ok) break else true,
+            .fminmax => if (f.h != run_h) break else true,
+            .fcvt => if (dbl and f.h == 0) true else break, // widening FCVT Dd, Sn
+            .fmov1, .fimm, .fcsel => if (f.h != run_h) break else false,
             .from_x => if ((dbl and f.mask == ~@as(u64, 0)) or (!dbl and f.mask == 0xffff_ffff)) false else break,
-            .cvtf => if (f.vr or f.h != first.h) break else false,
+            .cvtf => if (f.vr or f.h != run_h) break else false,
             .movi => if (!f.q and f.k == 0) false else break,
             else => break,
         };
@@ -1699,7 +1943,7 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
                     if ((sim_checked & rbit) != 0) continue;
                     const prev = sim_checked;
                     sim_checked |= rbit;
-                    if (!isSafeSegFactor(e.x.member, at.k, cur_k, r, first.h, prev)) {
+                    if (!isSafeSegFactor(e.x.member, at.k, cur_k, r, run_h, prev)) {
                         n_fac_checks += 1;
                     }
                 }
@@ -1731,7 +1975,7 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
     // Trim trailing pure/bridged ops so the last op in the run is always checked.
     while (count > 0) {
         const lk = run[count - 1].kind;
-        if (lk == .farith or lk == .fsqrt or lk == .fmadd or lk == .fminmax) break;
+        if (lk == .farith or lk == .fsqrt or lk == .fmadd or lk == .fminmax or lk == .fcvt) break;
         count -= 1;
     }
     if (fp_ops < 2) return false;
@@ -1765,6 +2009,7 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
     var have_min = false;
     var checked_factors: u32 = 0;
     var q_reg: u8 = 0xff;
+    var q_dead = false;
     for (run[0..count], 0..) |f, ri| {
         const dbit = @as(u32, 1) << @intCast(f.d);
         // At level 1, check each distinct unchecked factor of FMUL/FNMUL/FMADD once
@@ -1776,7 +2021,7 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
                 if ((checked_factors & rbit) != 0) continue;
                 const prev_checked = checked_factors;
                 checked_factors |= rbit;
-                if (isSafeSegFactor(e.x.member, at.k, at.k + ri, r, first.h, prev_checked)) continue;
+                if (isSafeSegFactor(e.x.member, at.k, at.k + ri, r, run_h, prev_checked)) continue;
                 const unboxed_r = if (dbl) cm.isDOnly(e, r) else cm.isSOnly(e, r);
                 if (dbl) e.kf(1.0) else kf32(e, 0x3f80_0000);
                 if (unboxed_r) {
@@ -1880,12 +2125,22 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
                     checked_factors &= ~dbit;
                 continue;
             },
+            .fcvt => {
+                // Widening FCVT Dd, Sn (FZ=0): exact for all non-NaNs; NaN propagates to max_loc.
+                cm.getF32(e, f.n);
+                e.op(Fo.f64_promote);
+                if (q_reg == f.d) q_reg = 0xff;
+                checked_factors &= ~dbit;
+                const track = !scalarResultConsumedOpt(e.x.member, at.k + ri, at.k + count, f.d, run_h, lvl2);
+                storeRunScalar(e, f.d, true, track, max_loc, &have_max, lvl2);
+                continue;
+            },
             .fminmax => {
                 if (dbl) cm.getF64(e, f.n) else cm.getF32(e, f.n);
                 if (dbl) cm.getF64(e, f.m) else cm.getF32(e, f.m);
                 fop(e, dbl, if (f.op & 1 != 0) Fo.f64_min else Fo.f64_max, if (f.op & 1 != 0) Fo.f32_min else Fo.f32_max);
                 if (q_reg == f.d) q_reg = 0xff;
-                const track = !scalarResultConsumed(e.x.member, at.k + ri, at.k + count, f.d, first.h);
+                const track = !scalarResultConsumedOpt(e.x.member, at.k + ri, at.k + count, f.d, run_h, lvl2);
                 storeRunScalar(e, f.d, dbl, track, max_loc, &have_max, lvl2);
                 if ((checked_factors & (@as(u32, 1) << @intCast(f.n))) != 0 and (checked_factors & (@as(u32, 1) << @intCast(f.m))) != 0)
                     checked_factors |= dbit
@@ -1900,7 +2155,7 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
                 if (f.neg) e.op(if (dbl) Fo.f64_neg else Fo.f32_neg);
                 if (q_reg == f.d) q_reg = 0xff;
                 checked_factors &= ~dbit;
-                const track = !scalarResultConsumed(e.x.member, at.k + ri, at.k + count, f.d, first.h);
+                const track = !scalarResultConsumedOpt(e.x.member, at.k + ri, at.k + count, f.d, run_h, lvl2);
                 storeRunScalar(e, f.d, dbl, track, max_loc, &have_max, lvl2);
                 continue;
             },
@@ -1909,7 +2164,7 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
                 e.op(if (dbl) Fo.f64_sqrt else Fo.f32_sqrt);
                 if (q_reg == f.d) q_reg = 0xff;
                 checked_factors &= ~dbit;
-                const track = !scalarResultConsumed(e.x.member, at.k + ri, at.k + count, f.d, first.h);
+                const track = !scalarResultConsumedOpt(e.x.member, at.k + ri, at.k + count, f.d, run_h, lvl2);
                 storeRunScalar(e, f.d, dbl, track, max_loc, &have_max, lvl2);
                 continue;
             },
@@ -1917,7 +2172,7 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
                 const neg_a = (f.op & 2) != 0;
                 const neg_p = ((f.op >> 1) ^ (f.op & 1)) != 0;
                 const sq = f.n == f.m and ((dbl and cm.isDOnly(e, f.n)) or (!dbl and cm.isSOnly(e, f.n)));
-                if (sq and (q_reg == f.n or q_reg != f.a)) {
+                if (sq and (q_reg == f.n or (!q_dead and q_reg != f.a))) {
                     if (q_reg == f.n) {
                         e.get(cm.l_q);
                         e.get(cm.l_q);
@@ -1954,25 +2209,30 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
                 e.vop(if (dbl)
                     (if (neg_p) cm.S.f64x2_relaxed_nmadd else cm.S.f64x2_relaxed_madd)
                 else if (neg_p) cm.S.f32x4_relaxed_nmadd else cm.S.f32x4_relaxed_madd);
-                q_reg = 0xff;
+                if (q_reg == f.d or (q_dead and q_reg == f.a)) {
+                    q_reg = 0xff;
+                    q_dead = false;
+                }
                 checked_factors &= ~dbit;
-                if (scalarFmaDeadExtract(e.x.member, at.k + ri, at.k + count, f.d, first.h)) {
+                if (!q_dead and scalarFmaDeadExtractAny(e.x.member, at.k + ri, at.k + count, f.d, run_h)) {
                     e.set(cm.l_q);
                     q_reg = f.d;
+                    q_dead = true;
                     continue;
                 }
-                if (scalarFmaNextReads(e.x.member, at.k + ri, at.k + count, f.d, first.h)) {
+                if (!q_dead and scalarFmaNextReads(e.x.member, at.k + ri, at.k + count, f.d, run_h)) {
                     e.tee(cm.l_q);
                     q_reg = f.d;
                 }
                 e.vlane(if (dbl) cm.S.f64x2_extract_lane else cm.S.f32x4_extract_lane, 0);
-                const track = !scalarResultConsumed(e.x.member, at.k + ri, at.k + count, f.d, first.h);
+                const track = !scalarResultConsumedOpt(e.x.member, at.k + ri, at.k + count, f.d, run_h, lvl2);
                 storeRunScalar(e, f.d, dbl, track, max_loc, &have_max, lvl2);
                 continue;
             },
             else => unreachable,
         }
     }
+    std.debug.assert(!q_dead);
 
     // Single end-of-run check!
     if (lvl2) {
@@ -2507,8 +2767,10 @@ fn fpDomain(e: *Emit, f: Fast, at: At) void {
                 else => cm.S.f32x4_sub,
             });
             if (f.neg) e.vop(if (dbl) cm.S.f64x2_neg else cm.S.f32x4_neg);
-            k128(e, if (dbl) ~@as(u64, 0) else 0xffff_ffff, 0);
-            e.vop(cm.S.v128_and);
+            if (!deadUpperLane(e.x.member, at.k, f.d, dbl)) {
+                k128(e, if (dbl) ~@as(u64, 0) else 0xffff_ffff, 0);
+                e.vop(cm.S.v128_and);
+            }
             cm.setV(e, f.d);
         } else {
             const rep: u32 = if (dbl) cm.S.f64x2_replace_lane else cm.S.f32x4_replace_lane;
@@ -2524,6 +2786,9 @@ fn fpDomain(e: *Emit, f: Fast, at: At) void {
         }
         return;
     }
+    const fl_sc: u32 = if (dbl) cm.l_irf64 else cm.l_irf32;
+    const use_fl_sc = !vec_direct and e.x.fp_checked and (e.x.fp_level == 2 or f.kind != .farith or f.op > 1) and
+        e.x.lm.active and e.x.lm.map[fl_sc] != 0xffff;
     if (vec_direct) {
         cm.getV(e, f.n);
         cm.getV(e, f.m);
@@ -2547,14 +2812,20 @@ fn fpDomain(e: *Emit, f: Fast, at: At) void {
             if (dbl) cm.getF64(e, f.m) else cm.getF32(e, f.m);
             farithOp(e, f.op, dbl);
         } else fop(e, dbl, Fo.f64_sqrt, Fo.f32_sqrt);
+        if (use_fl_sc) e.tee(fl_sc);
         e.vlane(rep, 0);
-        e.tee(vr);
+        if (use_fl_sc) e.set(vr) else e.tee(vr);
     }
     if (e.x.fp_checked) {
         if (e.x.fp_level == 2) {
-            e.vlane(if (dbl) cm.S.f64x2_extract_lane else cm.S.f32x4_extract_lane, 0);
-            e.get(vr);
-            e.vlane(if (dbl) cm.S.f64x2_extract_lane else cm.S.f32x4_extract_lane, 0);
+            if (use_fl_sc) {
+                e.get(fl_sc);
+                e.get(fl_sc);
+            } else {
+                e.vlane(if (dbl) cm.S.f64x2_extract_lane else cm.S.f32x4_extract_lane, 0);
+                e.get(vr);
+                e.vlane(if (dbl) cm.S.f64x2_extract_lane else cm.S.f32x4_extract_lane, 0);
+            }
             fop(e, dbl, Fo.f64_ne, Fo.f32_ne);
             e.hintUnlikely();
             e.open(W.@"if", W.void_t);
@@ -2566,20 +2837,19 @@ fn fpDomain(e: *Emit, f: Fast, at: At) void {
             return;
         }
         if (f.kind != .farith or f.op > 1) {
-            // Finite sum or root raises nothing but IXC (direct stack check, no t0 store/load).
-            if (dbl) {
-                e.vlane(cm.S.i64x2_extract_lane, 0);
-                e.k64(1);
-                e.op(W.i64_shl);
-                e.k64(@as(u64, 0x7ff) << 53);
-                e.op(W.i64_ge_u);
+            // Finite check 100% in FP domain: (r - r) != 0.0 iff Inf or NaN
+            // (zero cross-bank i64x2.extract_lane -> GPR move).
+            if (use_fl_sc) {
+                e.get(fl_sc);
+                e.get(fl_sc);
             } else {
-                e.vlane(cm.S.i32x4_extract_lane, 0);
-                e.k32(1);
-                e.op(W.i32_shl);
-                e.k32(@bitCast(@as(u32, 0xff << 24)));
-                e.op(W.i32_ge_u);
+                e.vlane(if (dbl) cm.S.f64x2_extract_lane else cm.S.f32x4_extract_lane, 0);
+                e.get(vr);
+                e.vlane(if (dbl) cm.S.f64x2_extract_lane else cm.S.f32x4_extract_lane, 0);
             }
+            fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
+            fzero(e, dbl);
+            fop(e, dbl, Fo.f64_ne, Fo.f32_ne);
             e.hintUnlikely();
             e.open(W.@"if", W.void_t);
             checkFailed(e, f, at);
@@ -2853,6 +3123,33 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
             }
             return;
         }
+    }
+    // Direct FP-domain widening FCVT Dd, Sn when !e.x.fp_checked (e.simd):
+    // exact for all non-NaN inputs when FPCR.FZ == 0 (zero i64 reinterprets!).
+    if (f.kind == .fcvt and f.h == 0 and e.simd and !e.x.fp_checked) {
+        cm.getF32(e, f.n);
+        cm.getF32(e, f.n);
+        e.op(Fo.f32_eq);
+        fzClear(e);
+        e.op(W.i32_and);
+        e.op(W.i32_eqz);
+        e.hintUnlikely();
+        e.open(W.@"if", W.void_t);
+        fpSlow(e, f, at);
+        e.op(W.@"else");
+        if (cm.isDOnly(e, f.d)) {
+            cm.getF32(e, f.n);
+            e.op(Fo.f64_promote);
+            e.set(cm.vloc(f.d));
+        } else {
+            k128(e, 0, 0);
+            cm.getF32(e, f.n);
+            e.op(Fo.f64_promote);
+            e.vlane(cm.S.f64x2_replace_lane, 0);
+            cm.setV(e, f.d);
+        }
+        e.close();
+        return;
     }
     if (f.kind == .fcvt and e.simd and e.x.fp_checked) {
         if (e.x.fp_level == 3) {
@@ -3902,8 +4199,10 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
             e.vlane(cm.S.f32x4_extract_lane, 0);
             e.set(cm.vloc(f.d));
         } else {
-            k128(e, if (dbl) ~@as(u64, 0) else 0xffff_ffff, 0);
-            e.vop(cm.S.v128_and);
+            if (!deadUpperLane(e.x.member, at.k, f.d, dbl)) {
+                k128(e, if (dbl) ~@as(u64, 0) else 0xffff_ffff, 0);
+                e.vop(cm.S.v128_and);
+            }
             cm.setV(e, f.d);
         }
         return;
@@ -4036,6 +4335,24 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
     e.close();
 }
 
+fn fmaCheckedZeroGuard(e: *Emit, f: Fast, dbl: bool) void {
+    const ln = srcLocal(e, vlo(f.n), cm.l_t + 4);
+    const lm = if (f.m == f.n) ln else srcLocal(e, vlo(f.m), cm.l_t + 5);
+    if (dbl) cm.getF64(e, f.a) else cm.getF32(e, f.a);
+    fzero(e, dbl);
+    e.op(if (dbl) Fo.f64_eq else Fo.f32_eq);
+    isZero(e, ln, dbl);
+    if (f.m != f.n) {
+        isZero(e, lm, dbl);
+        e.op(W.i32_or);
+    }
+    e.op(W.i32_and);
+    fineProduct(e, ln, lm, dbl);
+    e.op(W.i32_or);
+    e.op(W.i32_and);
+    e.op(W.i32_eqz);
+}
+
 fn fmaCheckedVecCold(e: *Emit, f: Fast, at: At, dbl: bool) void {
     e.hintUnlikely();
     e.open(W.@"if", W.void_t);
@@ -4043,18 +4360,7 @@ fn fmaCheckedVecCold(e: *Emit, f: Fast, at: At, dbl: bool) void {
     e.vlane(if (dbl) cm.S.f64x2_extract_lane else cm.S.f32x4_extract_lane, 0);
     fzero(e, dbl);
     e.op(if (dbl) Fo.f64_eq else Fo.f32_eq);
-    const ln = srcLocal(e, vlo(f.n), cm.l_t + 4);
-    const lm = srcLocal(e, vlo(f.m), cm.l_t + 5);
-    const la = srcLocal(e, vlo(f.a), cm.l_t + 6);
-    isZero(e, la, dbl);
-    isZero(e, ln, dbl);
-    isZero(e, lm, dbl);
-    e.op(W.i32_or);
-    e.op(W.i32_and);
-    fineProduct(e, ln, lm, dbl);
-    e.op(W.i32_or);
-    e.op(W.i32_and);
-    e.op(W.i32_eqz);
+    fmaCheckedZeroGuard(e, f, dbl);
     e.open(W.@"if", W.void_t);
     if (e.x.fp_calls) {
         fpSlow(e, f, at);
@@ -4078,18 +4384,7 @@ fn fmaCheckedUnboxedCold(e: *Emit, f: Fast, at: At, dbl: bool, ft: u32) void {
     e.get(ft);
     fzero(e, dbl);
     e.op(if (dbl) Fo.f64_eq else Fo.f32_eq);
-    const ln = srcLocal(e, vlo(f.n), cm.l_t + 4);
-    const lm = srcLocal(e, vlo(f.m), cm.l_t + 5);
-    const la = srcLocal(e, vlo(f.a), cm.l_t + 6);
-    isZero(e, la, dbl);
-    isZero(e, ln, dbl);
-    isZero(e, lm, dbl);
-    e.op(W.i32_or);
-    e.op(W.i32_and);
-    fineProduct(e, ln, lm, dbl);
-    e.op(W.i32_or);
-    e.op(W.i32_and);
-    e.op(W.i32_eqz);
+    fmaCheckedZeroGuard(e, f, dbl);
     e.open(W.@"if", W.void_t);
     if (e.x.fp_calls) {
         fpSlow(e, f, at);
@@ -4155,18 +4450,7 @@ fn fmaChecked(e: *Emit, f: Fast, at: At, dbl: bool) void {
     e.hintUnlikely();
     e.open(W.@"if", W.void_t);
     isZero(e, t0, dbl);
-    const ln = srcLocal(e, vlo(f.n), cm.l_t + 4);
-    const lm = srcLocal(e, vlo(f.m), cm.l_t + 5);
-    const la = srcLocal(e, vlo(f.a), cm.l_t + 6);
-    isZero(e, la, dbl);
-    isZero(e, ln, dbl);
-    isZero(e, lm, dbl);
-    e.op(W.i32_or);
-    e.op(W.i32_and);
-    fineProduct(e, ln, lm, dbl);
-    e.op(W.i32_or);
-    e.op(W.i32_and);
-    e.op(W.i32_eqz);
+    fmaCheckedZeroGuard(e, f, dbl);
     e.open(W.@"if", W.void_t);
     if (e.x.fp_calls) {
         fpSlow(e, f, at);
@@ -5000,6 +5284,16 @@ fn ixcSet(e: *Emit, l: u32) void {
 /// 1075) >= 2^-1074); a denormal or zero factor counts as exponent 0, less
 /// than its own, so the test is conservative.
 fn fineProduct(e: *Emit, la: u32, lb: u32, dbl: bool) void {
+    if (la == lb) {
+        e.get(la);
+        e.k64(if (dbl) 52 else 23);
+        e.op(W.i64_shr_u);
+        e.k64(if (dbl) 0x7ff else 0xff);
+        e.op(W.i64_and);
+        e.k64(if (dbl) 538 else 76);
+        e.op(W.i64_ge_u);
+        return;
+    }
     for ([_]u32{ la, lb }, 0..) |l, i| {
         e.get(l);
         e.k64(if (dbl) 52 else 23);
@@ -5374,6 +5668,85 @@ test "a64 jit: generic, widened strict-mode FP batching and trunc_sat parity" {
             init_r.fpsr = fpsr0;
             init_r.v[0] = raw_bits;
             _ = try runParity(&prog, &init_r);
+        }
+    }
+}
+
+test "a64 jit: generic, Wave 16 branchless FCMP/FCCMP, interleaved FMA, lvl2 FDIV, widening FCVT parity" {
+    // 1. Branchless FCMP/FCMPE/FCCMP/FCCMPE at fp_level 0, 1, 2 across <, ==, >, unordered, +-0, qNaN, sNaN.
+    const fcmp_prog = [_]u32{
+        0x1e61_2000, // fcmp d0, d1
+        0xd53b_4200, // mrs x0, nzcv
+        0x1e61_2010, // fcmpe d0, d1
+        0xd53b_4201, // mrs x1, nzcv
+        0x1e60_2008, // fcmp d0, #0.0
+        0xd53b_4202, // mrs x2, nzcv
+        0x1e61_040a, // fccmp d0, d1, #0xa, eq
+        0xd53b_4203, // mrs x3, nzcv
+        0x1e61_1415, // fccmpe d0, d1, #0x5, ne
+        0xd53b_4204, // mrs x4, nzcv
+        0x1e23_2040, // fcmp s2, s3
+        0xd53b_4205, // mrs x5, nzcv
+        0x1e20_2048, // fcmp s2, #0.0
+        0xd53b_4206, // mrs x6, nzcv
+        0x1e23_044c, // fccmp s2, s3, #0xc, eq
+        0xd53b_4207, // mrs x7, nzcv
+    };
+    const f64_vals = [_]u64{
+        0x0000_0000_0000_0000, // +0.0
+        0x8000_0000_0000_0000, // -0.0
+        0x3ff0_0000_0000_0000, // +1.0
+        0xbff0_0000_0000_0000, // -1.0
+        0x7ff0_0000_0000_0000, // +Inf
+        0xfff0_0000_0000_0000, // -Inf
+        0x7ff8_0000_0000_1234, // qNaN
+        0x7ff0_0000_0000_5678, // sNaN
+    };
+    for ([_]u32{ 0, c.FPSR_IXC, c.FPSR_CUMULATIVE }) |fpsr0| {
+        for (f64_vals) |a| {
+            for ([_]u64{ f64_vals[0], f64_vals[2], f64_vals[6], f64_vals[7] }) |b| {
+                var init_r: c.Regs = .{};
+                init_r.fpsr = fpsr0;
+                init_r.v[0] = a;
+                init_r.v[1] = b;
+                init_r.v[2] = @as(u32, @truncate(a >> 32));
+                init_r.v[3] = @as(u32, @truncate(b >> 32));
+                _ = try runParity(&fcmp_prog, &init_r);
+            }
+        }
+    }
+
+    // 2. Interleaved 2-accumulator FMA + sq (f.n == f.m) + FDIV at lvl2 + widening FCVT D, S
+    const chain_prog = [_]u32{
+        0x1e22_c100, // fcvt d0, s8
+        0x1e22_c121, // fcvt d1, s9
+        0x1f43_0040, // fmadd d0, d2, d3, d0
+        0x1f45_0481, // fmadd d1, d4, d5, d1
+        0x1f42_0040, // fmadd d0, d2, d2, d0  (sq + interleaved q_dead!)
+        0x1f44_0481, // fmadd d1, d4, d4, d1
+        0x1e61_1800, // fdiv d0, d0, d1       (batched at lvl2!)
+        0x1e62_2800, // fadd d0, d0, d2
+    };
+    const pairs = [_][4]u64{
+        .{ 0x3f80_0000, 0x4000_0000, 0x3ff8_0000_0000_0000, 0x4004_0000_0000_0000 }, // normals
+        .{ 0x0000_0001, 0x0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000 }, // subnormal & zero -> 0/0 NaN
+        .{ 0x7fc0_0001, 0x3f80_0000, 0x3ff0_0000_0000_0000, 0x3ff0_0000_0000_0000 }, // NaN widen
+        .{ 0x7f80_0000, 0x3f80_0000, 0x3ff0_0000_0000_0000, 0x3ff0_0000_0000_0000 }, // +Inf widen
+    };
+    for ([_]u32{ 0, c.FPSR_IXC, c.FPSR_CUMULATIVE }) |fpsr0| {
+        for ([_]u32{ 0, c.FPCR_FZ }) |fpcr0| {
+            for (pairs) |p| {
+                var init_r: c.Regs = .{};
+                init_r.fpcr = fpcr0;
+                init_r.fpsr = fpsr0;
+                init_r.v[8] = p[0];
+                init_r.v[9] = p[1];
+                init_r.v[2] = p[2];
+                init_r.v[3] = p[3];
+                init_r.v[4] = p[2];
+                init_r.v[5] = p[3];
+                _ = try runParity(&chain_prog, &init_r);
+            }
         }
     }
 }

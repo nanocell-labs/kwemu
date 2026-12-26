@@ -95,8 +95,10 @@ pub const InstFlags = packed struct(u8) {
 };
 
 pub const mem_sz_mask: u16 = 3; // 0=1B, 1=2B, 2=4B, 3=8B
-pub const mem_signed: u16 = 1 << 2; // LDRSB/LDRSH/LDRSW
+pub const mem_signed: u16 = 1 << 2; // LDRSB/LDRSH/LDRSW/LDPSW
 pub const mem_w32_mask: u16 = 1 << 3; // LDRSB W / LDRSH W (sign-ext then mask to 32)
+pub const mem_pair_lo: u16 = 1 << 4; // first half of lifted LDP/STP pair (checks 2*size)
+pub const mem_pair_hi: u16 = 1 << 5; // second half of lifted LDP/STP pair (reuses base, no check)
 
 pub const Op = enum(u8) {
     nop,
@@ -214,6 +216,9 @@ pub const Op = enum(u8) {
     /// Conditional side exit at member op index `aux`: if `a: i32` != 0,
     /// leave to target `imm64[aux16]`. `b` holds live `flags` (or `no_val`).
     side_exit,
+    /// Branchless budget refund for an if-converted short diamond: if `a: i32` != 0,
+    /// add `aux` (skipped guest insns) back to `l_jl`. No-op under `cap_no_budget`.
+    refund_jl,
     /// Unconditional branch / goto terminator (`aux` = op_k, target `imm64[aux16]`,
     /// `fl.sub` = is_self_loop). `b` holds live `flags`.
     term_goto,
@@ -241,8 +246,24 @@ pub const Inst = struct {
     }
 };
 
+/// Per-instruction operand last-use death flags (Zig `Liveness.zig`-inspired).
+/// `dead_a`/`dead_b`/`dead_c` is true iff this instruction is the final
+/// evaluation-order consumer of operand `a`/`b`/`c` (including through
+/// transitive treeified subexpressions), enabling O(1) immediate local
+/// recycling and stackification without growing `@sizeOf(Inst) > 12`.
+pub const TombBits = packed struct(u8) {
+    dead_a: bool = false,
+    dead_b: bool = false,
+    dead_c: bool = false,
+    /// True iff the instruction's result is dead immediately after evaluation
+    /// (either `uses == 0`, or single-use treeified inline).
+    self_dead: bool = false,
+    _pad: u4 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(Inst) == 12);
+    std.debug.assert(@sizeOf(TombBits) == 1);
 }
 
 /// Fixed-capacity flat IR buffer for one member (lives in `Emit.x.ir`).
@@ -261,6 +282,8 @@ pub const IrBuf = struct {
     uses: [max_inst]u16 = undefined,
     /// Assigned Wasm local index, `loc_tree`, or `loc_none` (populated by lowerer).
     loc: [max_inst]u16 = undefined,
+    /// Exact per-instruction operand last-use death flags (populated by `opt.backward`).
+    tomb: [max_inst]TombBits = undefined,
     /// Per-op X0..X30/SP read & write bitmasks for `.legacy_op` (indexed by `inst.aux`),
     /// enabling `safeToSink` and coalescing across non-clobbering loads/stores/pure SIMD ops.
     op_rmask: [66]u32 = undefined,

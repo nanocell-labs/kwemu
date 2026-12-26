@@ -203,6 +203,7 @@ const W = struct {
     pub const i64_ge_s = 0x59;
     pub const i64_ge_u = 0x5a;
     pub const i32_add = 0x6a;
+    pub const i32_ctz = 0x68;
     pub const i32_and = 0x71;
     pub const i32_shr_u = 0x76;
     pub const i64_add = 0x7c;
@@ -211,6 +212,7 @@ const W = struct {
     pub const i64_div_u = 0x80;
     pub const i64_rem_u = 0x82;
     pub const i64_and = 0x83;
+    pub const i64_or = 0x84;
     pub const i64_shl = 0x86;
     pub const i64_shr_u = 0x88;
     pub const i32_wrap = 0xa7;
@@ -229,10 +231,13 @@ const S = struct {
     pub const i64x2_extract_lane = 0x1d;
     pub const i8x16_eq = 0x23;
     pub const i8x16_ne = 0x24;
+    pub const i8x16_gt_u = 0x2a;
+    pub const i8x16_le_u = 0x2c;
     pub const v128_or = 0x50;
     pub const v128_xor = 0x51;
     pub const v128_any_true = 0x53;
     pub const i8x16_bitmask = 0x64;
+    pub const i8x16_sub = 0x71;
 };
 
 /// Minimum bulk iterations before taking the `memory.fill` / `memory.copy` path
@@ -336,6 +341,7 @@ pub const MemsetPattern = struct {
     /// Individual store element width in bytes (1, 2, 4, 8, or 16).
     elem_width: u8,
     ctrl: LoopCtrl,
+    aux: AuxStep = .{},
     n_ops: u16,
 };
 
@@ -358,6 +364,7 @@ pub const MemcpyPattern = struct {
     /// `dst > src` for backward) produces identical bytes to iterative execution.
     overlap_safe_same_dir: bool,
     ctrl: LoopCtrl,
+    aux: AuxStep = .{},
     n_ops: u16,
 };
 
@@ -371,6 +378,11 @@ pub const Needle = struct {
     uxtb: bool = false,
     /// True if 32-bit `W` comparison, false if 64-bit `X` comparison.
     w32: bool = true,
+    /// When `is_range == true`, tests membership in `[range_lo, range_lo + range_span]`
+    /// with `range_lo + range_span < 256` (exact 8-bit modular subtraction equivalence).
+    is_range: bool = false,
+    range_lo: u8 = 0,
+    range_span: u8 = 0,
 };
 
 pub const AuxStep = struct {
@@ -378,6 +390,15 @@ pub const AuxStep = struct {
     reg: u8 = 0,
     w32: bool = false,
     step: i64 = 0,
+};
+
+pub const EntryByteGuard = struct {
+    present: bool = false,
+    reg: u8 = 0,
+    imm: u8 = 0,
+    w32: bool = true,
+    /// False: exit on `reg == imm`. True: exit on `reg != imm`.
+    invert: bool = false,
 };
 
 pub const StrlenPattern = struct {
@@ -389,12 +410,18 @@ pub const StrlenPattern = struct {
     off: i64,
     /// Primary stop needle (for `strlen`: `is_imm = true, imm = 0`).
     needle: Needle,
-    /// False: stop on `byte == needle` (`strlen`/`strchr`).
-    /// True: stop on `byte != needle` (skip-while-equal).
+    /// False: stop on `byte == needle` (or in range).
+    /// True: stop on `byte != needle` (or outside range, e.g. `isdigit`).
     invert: bool = false,
-    /// Optional secondary stop needle (only when `!invert`; e.g. `strchr` stopping on `0` or `c`).
+    /// Optional secondary & tertiary stop needles (only when `!invert` or range-stop).
     has_needle2: bool = false,
     needle2: Needle = .{},
+    invert2: bool = false,
+    has_needle3: bool = false,
+    needle3: Needle = .{},
+    invert3: bool = false,
+    /// Optional op-0 entry byte check (`cmp w8, #0x25; b.eq exit; ldrb w8, [x25, #1]!`).
+    entry_guard: EntryByteGuard = .{},
     /// Optional companion affine counter (e.g. `sub x8, x8, #1` in `strlen`).
     aux: AuxStep = .{},
     n_ops: u16,
@@ -406,12 +433,17 @@ pub const MemchrPattern = struct {
     idx_reg: u8 = 0,
     off: i64,
     needle: Needle,
-    /// False: stop on `byte == needle` (`memchr`/`strnlen`).
-    /// True: stop on `byte != needle` (bounded skip-while-equal).
+    /// False: stop on `byte == needle` (or in range).
+    /// True: stop on `byte != needle` (or outside range).
     invert: bool = false,
-    /// Optional secondary stop needle (only when `!invert`).
+    /// Optional secondary & tertiary stop needles.
     has_needle2: bool = false,
     needle2: Needle = .{},
+    invert2: bool = false,
+    has_needle3: bool = false,
+    needle3: Needle = .{},
+    invert3: bool = false,
+    entry_guard: EntryByteGuard = .{},
     ctrl: LoopCtrl,
     /// True when the bound check is a pre-load post-update side exit (`subs cnt, #1; b.eq exit; ldrb`)
     /// requiring `extra - 1` so at least 1 full load iteration runs before the bound exit.
@@ -445,6 +477,25 @@ pub const StrcmpPattern = struct {
     has_entry_nul: bool = false,
     entry_nul_reg: u8 = 0,
     entry_nul_w32: bool = true,
+    /// True for bounded `strncmp` (stops on NUL, byte diff, OR bound expiry).
+    has_ctrl: bool = false,
+    ctrl: LoopCtrl = undefined,
+    pre_bound_post_update: bool = false,
+    aux: AuxStep = .{},
+    n_ops: u16,
+};
+
+pub const StrcpyPattern = struct {
+    addr_mode: AddrMode,
+    dst_reg: u8,
+    src_reg: u8,
+    idx_reg: u8 = 0,
+    dst_off: i64,
+    src_off: i64,
+    /// Optional bound control for NUL-or-bound `strncpy`-like loops.
+    has_ctrl: bool = false,
+    ctrl: LoopCtrl = undefined,
+    pre_bound_post_update: bool = false,
     aux: AuxStep = .{},
     n_ops: u16,
 };
@@ -456,6 +507,7 @@ pub const Intrinsic = union(enum) {
     memchr: MemchrPattern,
     memcmp: MemcmpPattern,
     strcmp: StrcmpPattern,
+    strcpy: StrcpyPattern,
 };
 
 // ---- Condition masks (exact AArch64 NZCV bitmask table) -----------------------
@@ -685,22 +737,39 @@ fn analyzeLoop(block_ops: anytype) ?Analysis {
         const op_idx: u8 = @intCast(idx);
         switch (o.h) {
             .nop => {},
+            .mov => {
+                if (o.a >= 32 or o.b >= 32) return null;
+                if (o.imm == std.math.maxInt(u64)) {
+                    const sb = st.gpr[o.b];
+                    if (sb.kind != .affine and sb.kind != .loaded) return null;
+                    st.gpr[o.a] = sb;
+                    st.gpr_written |= @as(u32, 1) << @intCast(o.a);
+                } else if (o.imm == 0xffff_ffff) {
+                    const sb = st.gpr[o.b];
+                    if (sb.kind == .loaded and sb.load.width <= 4) {
+                        st.gpr[o.a] = sb;
+                        st.gpr_written |= @as(u32, 1) << @intCast(o.a);
+                    } else if (sb.kind == .affine32) {
+                        st.gpr[o.a] = sb;
+                        st.gpr_written |= @as(u32, 1) << @intCast(o.a);
+                    } else return null;
+                } else return null;
+            },
             .add_i => {
                 if (o.a >= 32 or o.b >= 32) return null;
-                if (o.a != o.b) return null; // only in-place induction step supported
                 const delta: i64 = @bitCast(o.imm);
                 if (delta == 0 or delta > 4096 or delta < -4096) return null;
                 const w32 = (o.d == 32);
-                const cur = st.gpr[o.a];
+                const src = st.gpr[o.b];
                 if (w32) {
-                    if (cur.kind == .affine and cur.delta == 0 and cur.root == o.a) {
-                        st.gpr[o.a] = .{ .kind = .affine32, .root = o.a, .delta = delta };
-                    } else if (cur.kind == .affine32 and cur.root == o.a) {
-                        st.gpr[o.a].delta += delta;
+                    if (src.kind == .affine and src.delta == 0) {
+                        st.gpr[o.a] = .{ .kind = .affine32, .root = src.root, .delta = delta };
+                    } else if (src.kind == .affine32) {
+                        st.gpr[o.a] = .{ .kind = .affine32, .root = src.root, .delta = src.delta + delta };
                     } else return null;
                 } else {
-                    if (cur.kind != .affine or cur.root != o.a) return null;
-                    st.gpr[o.a].delta += delta;
+                    if (src.kind != .affine) return null;
+                    st.gpr[o.a] = .{ .kind = .affine, .root = src.root, .delta = src.delta + delta };
                 }
                 st.gpr_written |= @as(u32, 1) << @intCast(o.a);
             },
@@ -740,10 +809,9 @@ fn analyzeLoop(block_ops: anytype) ?Analysis {
                     if (!is_sub) return null;
                     const cur = st.gpr[o.b];
                     if (cur.kind != .affine and cur.kind != .affine32) return null;
-                    if (cur.root != o.b) return null;
                     st.flag_setter = .{
                         .kind = .cmp_imm,
-                        .reg = o.b,
+                        .reg = cur.root,
                         .w32 = w32,
                         .lim_imm = imm_val,
                         .delta_at_cmp = cur.delta,
@@ -764,22 +832,22 @@ fn analyzeLoop(block_ops: anytype) ?Analysis {
                 if (o.b >= 32 or o.c >= 32 or o.b == o.c) return null;
                 const sb = st.gpr[o.b];
                 const sc = st.gpr[o.c];
-                const b_moved = (sb.kind == .affine or sb.kind == .affine32) and sb.root == o.b and sb.delta != 0;
-                const c_moved = (sc.kind == .affine or sc.kind == .affine32) and sc.root == o.c and sc.delta != 0;
-                if (b_moved and !c_moved and sc.kind == .affine and sc.delta == 0) {
+                const b_moved = (sb.kind == .affine or sb.kind == .affine32) and sb.delta != 0;
+                const c_moved = (sc.kind == .affine or sc.kind == .affine32) and sc.delta != 0;
+                if (b_moved and !c_moved and sc.kind == .affine and sc.delta == 0 and sc.root == o.c) {
                     st.flag_setter = .{
                         .kind = .cmp_reg,
-                        .reg = o.b,
+                        .reg = sb.root,
                         .w32 = w32,
                         .lim_reg = o.c,
                         .swapped = false,
                         .delta_at_cmp = sb.delta,
                         .op_idx = op_idx,
                     };
-                } else if (c_moved and !b_moved and sb.kind == .affine and sb.delta == 0) {
+                } else if (c_moved and !b_moved and sb.kind == .affine and sb.delta == 0 and sb.root == o.b) {
                     st.flag_setter = .{
                         .kind = .cmp_reg,
-                        .reg = o.c,
+                        .reg = sc.root,
                         .w32 = w32,
                         .lim_reg = o.b,
                         .swapped = true,
@@ -923,17 +991,17 @@ fn resolveLoadAddr(
     op_idx: u8,
 ) ?LoadOrigin {
     const sb = st.gpr[base];
-    if (sb.kind != .affine or sb.root != base) return null;
+    if (sb.kind != .affine) return null;
     if (is_reg) {
-        if (idx_reg >= 32 or idx_reg == base) return null;
+        if (sb.root != base or idx_reg >= 32 or idx_reg == base) return null;
         const scale = addrOfRegOffset(s1, s2, imm) orelse return null;
         const si = st.gpr[idx_reg];
-        if (si.kind != .affine or si.root != idx_reg) return null;
+        if (si.kind != .affine) return null;
         if (sb.delta != 0) return null; // indexed base must be loop-invariant
         return .{
             .addr_mode = .indexed,
             .base = base,
-            .idx_reg = idx_reg,
+            .idx_reg = si.root,
             .idx_scale = scale,
             .off = si.delta << scale,
             .width = width,
@@ -944,13 +1012,13 @@ fn resolveLoadAddr(
     if (imm_s > 4096 or imm_s < -4096) return null;
     const access_off = sb.delta + (if (!is_wb or pre) imm_s else 0);
     if (is_wb) {
-        if (imm_s == 0) return null;
+        if (sb.root != base or imm_s == 0) return null;
         st.gpr[base].delta += imm_s;
         st.gpr_written |= @as(u32, 1) << @intCast(base);
     }
     return .{
         .addr_mode = .ptr_step,
-        .base = base,
+        .base = sb.root,
         .idx_reg = 0,
         .idx_scale = 0,
         .off = access_off,
@@ -1007,18 +1075,18 @@ fn recordStore(
 ) bool {
     if (st.n_stores >= max_stores) return false;
     const sb = st.gpr[base];
-    if (sb.kind != .affine or sb.root != base) return false;
+    if (sb.kind != .affine) return false;
     const val = classifyStoreVal(st, val_slot, width) orelse return false;
     if (is_reg) {
-        if (idx_reg >= 32 or idx_reg == base) return false;
+        if (sb.root != base or idx_reg >= 32 or idx_reg == base) return false;
         const scale = addrOfRegOffset(s1, s2, imm) orelse return false;
         const si = st.gpr[idx_reg];
-        if (si.kind != .affine or si.root != idx_reg) return false;
+        if (si.kind != .affine) return false;
         if (sb.delta != 0) return false;
         st.stores[st.n_stores] = .{
             .addr_mode = .indexed,
             .base = base,
-            .idx_reg = idx_reg,
+            .idx_reg = si.root,
             .idx_scale = scale,
             .off = (si.delta << scale) + extra_off,
             .width = width,
@@ -1034,13 +1102,13 @@ fn recordStore(
     if (imm_s > 4096 or imm_s < -4096) return false;
     const access_off = sb.delta + (if (!is_wb or pre) imm_s else 0) + extra_off;
     if (is_wb) {
-        if (imm_s == 0) return false;
+        if (sb.root != base or imm_s == 0) return false;
         st.gpr[base].delta += imm_s;
         st.gpr_written |= @as(u32, 1) << @intCast(base);
     }
     st.stores[st.n_stores] = .{
         .addr_mode = .ptr_step,
-        .base = base,
+        .base = sb.root,
         .idx_reg = 0,
         .idx_scale = 0,
         .off = access_off,
@@ -1288,7 +1356,25 @@ pub fn matchMemset(block_ops: anytype) ?MemsetPattern {
             }
         },
     }
-    if ((st.gpr_written & ~allowed_written) != 0) return null;
+    var aux: AuxStep = .{};
+    var extra = st.gpr_written & ~allowed_written;
+    const forbidden: u32 = (if (val_kind == .gpr_byte or val_kind == .gpr_wide) (@as(u32, 1) << @intCast(val_reg)) else 0) |
+        (if (!ctrl.lim_is_imm and (ctrl.kind == .cmp_up_lo or ctrl.kind == .cmp_up_ne or ctrl.kind == .cmp_up_lt or
+            ctrl.kind == .cmp_down_hi or ctrl.kind == .cmp_down_ne)) (@as(u32, 1) << @intCast(ctrl.lim_reg)) else 0);
+    while (extra != 0) {
+        const r: u5 = @intCast(@ctz(extra));
+        extra &= extra - 1;
+        const rbit: u32 = @as(u32, 1) << r;
+        if ((forbidden & rbit) != 0) return null;
+        const sr = st.gpr[r];
+        if ((sr.kind == .affine or sr.kind == .affine32) and sr.root != r) {
+            // Unconditionally-written derived temp (e.g. `add xTmp, xIdx, #1; ...; mov xIdx, xTmp`):
+            // trailing iteration recomputes it verbatim from its root!
+            if ((allowed_written & (@as(u32, 1) << @intCast(sr.root))) == 0) return null;
+        } else if ((sr.kind == .affine or sr.kind == .affine32) and sr.root == r and sr.delta != 0 and !aux.present) {
+            aux = .{ .present = true, .reg = r, .w32 = (sr.kind == .affine32), .step = sr.delta };
+        } else return null;
+    }
 
     const abs_stride: u64 = @abs(stride);
     if (abs_stride == 0 or abs_stride > 4096) return null;
@@ -1306,6 +1392,7 @@ pub fn matchMemset(block_ops: anytype) ?MemsetPattern {
         .val_reg = val_reg,
         .elem_width = elem_width,
         .ctrl = ctrl,
+        .aux = aux,
         .n_ops = @intCast(block_ops.len),
     };
 }
@@ -1381,16 +1468,32 @@ pub fn matchMemcpy(block_ops: anytype) ?MemcpyPattern {
         },
     }
 
-    // Any other written GPR must strictly be a loaded temporary register (and not
-    // `lim_reg`, `dst_reg`, `src_reg`, `idx_reg`, or `ctrl.reg`).
+    // Any other written GPR must be a loaded temp, a derived temp of an induction reg,
+    // or at most ONE independent companion affine counter (`aux`).
+    var aux: AuxStep = .{};
     var extra_written = st.gpr_written & ~struct_written;
+    const forbidden_mc: u32 = if (!ctrl.lim_is_imm and (ctrl.kind == .cmp_up_lo or ctrl.kind == .cmp_up_ne or
+        ctrl.kind == .cmp_up_lt or ctrl.kind == .cmp_down_hi or ctrl.kind == .cmp_down_ne))
+        (@as(u32, 1) << @intCast(ctrl.lim_reg))
+    else
+        0;
     while (extra_written != 0) {
         const r: u5 = @intCast(@ctz(extra_written));
         extra_written &= extra_written - 1;
-        if (st.gpr[r].kind != .loaded) return null;
-        if (!ctrl.lim_is_imm and ctrl.kind != .sub_ne and ctrl.kind != .add_ne and
-            ctrl.kind != .sub_hi and ctrl.kind != .sub_hs and ctrl.kind != .sub_gt and ctrl.kind != .sub_pl and
-            r == ctrl.lim_reg) return null;
+        const rbit: u32 = @as(u32, 1) << r;
+        if ((forbidden_mc & rbit) != 0) return null;
+        const sr = st.gpr[r];
+        switch (sr.kind) {
+            .loaded => {},
+            .affine, .affine32 => {
+                if (sr.root != r) {
+                    if ((struct_written & (@as(u32, 1) << @intCast(sr.root))) == 0) return null;
+                } else if (sr.delta != 0 and !aux.present) {
+                    aux = .{ .present = true, .reg = r, .w32 = (sr.kind == .affine32), .step = sr.delta };
+                } else return null;
+            },
+            .unknown => return null,
+        }
     }
 
     const abs_stride: u64 = @abs(stride);
@@ -1434,16 +1537,19 @@ pub fn matchMemcpy(block_ops: anytype) ?MemcpyPattern {
         .idx_step = idx_step,
         .overlap_safe_same_dir = overlap_safe,
         .ctrl = ctrl,
+        .aux = aux,
         .n_ops = @intCast(block_ops.len),
     };
 }
 
-// ---- Read-only byte-scan symbolic analyzer (`strlen`/`memchr`/`memcmp`/`strcmp`) ----
+// ---- Read-only byte-scan & strcpy symbolic analyzer (`strlen`/`memchr`/`memcmp`/`strcmp`/`strncmp`/`strcpy`) ----
 
 const ScanRegKind = enum(u8) {
     affine,
     affine32,
     loaded,
+    /// Result of `sub wD, w_loaded, #sub_lo` (for range checks like `isdigit`).
+    loaded_sub,
     byte_diff,
 };
 
@@ -1452,6 +1558,7 @@ const ScanRegSym = struct {
     root: u8 = 0,
     delta: i64 = 0,
     load_idx: u8 = 0,
+    sub_lo: u8 = 0,
 };
 
 const ByteLoad = struct {
@@ -1463,6 +1570,15 @@ const ByteLoad = struct {
     op_idx: u8,
 };
 
+const ByteStore = struct {
+    addr_mode: AddrMode,
+    base: u8,
+    idx_reg: u8,
+    off: i64,
+    src_load_idx: u8,
+    op_idx: u8,
+};
+
 const ScanFlagKind = enum(u8) {
     none,
     ctrl_subs_imm,
@@ -1470,6 +1586,7 @@ const ScanFlagKind = enum(u8) {
     ctrl_cmp_imm,
     ctrl_cmp_reg,
     cmp_byte,
+    cmp_byte_sub,
     cmp_two_bytes,
 };
 
@@ -1483,8 +1600,9 @@ const ScanFlag = struct {
     lim_imm: u64 = 0,
     swapped: bool = false,
     delta_at_cmp: i64 = 0,
-    // For cmp_byte:
+    // For cmp_byte / cmp_byte_sub:
     load_idx: u8 = 0,
+    sub_lo: u8 = 0,
     needle: Needle = .{},
     // For cmp_two_bytes:
     load0: u8 = 0,
@@ -1494,7 +1612,8 @@ const ScanFlag = struct {
 const ByteCheck = struct {
     load_idx: u8,
     needle: Needle,
-    /// False: stop on `byte == needle`. True: stop on `byte != needle`.
+    /// False: stop on `byte == needle` (or byte in `[lo, lo+span]`).
+    /// True: stop on `byte != needle` (or byte outside `[lo, lo+span]`).
     invert: bool,
 };
 
@@ -1503,10 +1622,12 @@ const ScanAnalysis = struct {
     gpr_written: u32 = 0,
     loads: [2]ByteLoad = undefined,
     n_loads: u8 = 0,
+    byte_store: ByteStore = undefined,
+    n_byte_stores: u8 = 0,
     last_flag: ScanFlag = .{},
 
-    // Recognized byte-stop checks (from side exits & terminator)
-    byte_checks: [2]ByteCheck = undefined,
+    // Recognized byte-stop checks (from side exits & terminator; up to 3 e.g. JSON quote/ctrl/escape)
+    byte_checks: [3]ByteCheck = undefined,
     n_byte_checks: u8 = 0,
     has_diff_check: bool = false,
 
@@ -1514,6 +1635,9 @@ const ScanAnalysis = struct {
     has_entry_nul: bool = false,
     entry_nul_reg: u8 = 0,
     entry_nul_w32: bool = true,
+
+    // Entry byte-compare side-exit (`printf_core`: `cmp w8, #0x25; b.eq exit; ldrb w8, [x25, #1]!`)
+    entry_guard: EntryByteGuard = .{},
 
     // Bound control (from either pre-load side exit OR terminator)
     has_bound_flag: bool = false,
@@ -1535,10 +1659,77 @@ fn isPlainXform(s1: u8, s2: u8, mask: u64, w32: bool) bool {
 }
 
 fn addByteCheck(st: *ScanAnalysis, chk: ByteCheck) bool {
-    if (st.n_byte_checks >= 2) return false;
+    if (st.n_byte_checks >= 3) return false;
     st.byte_checks[st.n_byte_checks] = chk;
     st.n_byte_checks += 1;
     return true;
+}
+
+/// Convert a side-exit condition (`exit_cond`: branch taken => exit loop) on a
+/// `cmp_byte` / `cmp_byte_sub` flag into a `ByteCheck`.
+fn byteCheckFromExitCond(fl: ScanFlag, exit_cond: Cond) ?ByteCheck {
+    switch (fl.kind) {
+        .cmp_byte => {
+            if (exit_cond == .eq or exit_cond == .ne) {
+                return .{ .load_idx = fl.load_idx, .needle = fl.needle, .invert = (exit_cond == .ne) };
+            }
+            // Unsigned range against compile-time byte immediate (`cmp w, #imm; b.ls/b.lo/b.hi/b.hs`).
+            if (!fl.needle.is_imm) return null;
+            const imm = fl.needle.imm;
+            return switch (exit_cond) {
+                .ls => if (imm < 255) .{
+                    .load_idx = fl.load_idx,
+                    .needle = .{ .is_imm = true, .is_range = true, .range_lo = 0, .range_span = imm, .w32 = fl.needle.w32 },
+                    .invert = false,
+                } else null,
+                .lo => if (imm >= 1) .{
+                    .load_idx = fl.load_idx,
+                    .needle = .{ .is_imm = true, .is_range = true, .range_lo = 0, .range_span = imm - 1, .w32 = fl.needle.w32 },
+                    .invert = false,
+                } else null,
+                .hi => if (imm < 255) .{
+                    .load_idx = fl.load_idx,
+                    .needle = .{ .is_imm = true, .is_range = true, .range_lo = 0, .range_span = imm, .w32 = fl.needle.w32 },
+                    .invert = true,
+                } else null,
+                .hs => if (imm >= 1) .{
+                    .load_idx = fl.load_idx,
+                    .needle = .{ .is_imm = true, .is_range = true, .range_lo = 0, .range_span = imm - 1, .w32 = fl.needle.w32 },
+                    .invert = true,
+                } else null,
+                else => null,
+            };
+        },
+        .cmp_byte_sub => {
+            const lo = fl.sub_lo;
+            if (fl.lim_imm > 255) return null;
+            const lim: u8 = @intCast(fl.lim_imm);
+            return switch (exit_cond) {
+                .hi => if (@as(u16, lo) + @as(u16, lim) < 256) .{
+                    .load_idx = fl.load_idx,
+                    .needle = .{ .is_imm = true, .is_range = true, .range_lo = lo, .range_span = lim, .w32 = true },
+                    .invert = true,
+                } else null,
+                .hs => if (lim >= 1 and @as(u16, lo) + @as(u16, lim - 1) < 256) .{
+                    .load_idx = fl.load_idx,
+                    .needle = .{ .is_imm = true, .is_range = true, .range_lo = lo, .range_span = lim - 1, .w32 = true },
+                    .invert = true,
+                } else null,
+                .ls => if (@as(u16, lo) + @as(u16, lim) < 256) .{
+                    .load_idx = fl.load_idx,
+                    .needle = .{ .is_imm = true, .is_range = true, .range_lo = lo, .range_span = lim, .w32 = true },
+                    .invert = false,
+                } else null,
+                .lo => if (lim >= 1 and @as(u16, lo) + @as(u16, lim - 1) < 256) .{
+                    .load_idx = fl.load_idx,
+                    .needle = .{ .is_imm = true, .is_range = true, .range_lo = lo, .range_span = lim - 1, .w32 = true },
+                    .invert = false,
+                } else null,
+                else => null,
+            };
+        },
+        else => return null,
+    }
 }
 
 fn analyzeScanLoop(block_ops: anytype) ?ScanAnalysis {
@@ -1559,22 +1750,33 @@ fn analyzeScanLoop(block_ops: anytype) ?ScanAnalysis {
         switch (o.h) {
             .nop => {},
             .add_i => {
-                if (o.a >= 32 or o.b >= 32 or o.a != o.b) return null;
+                if (o.a >= 32 or o.b >= 32) return null;
                 const delta: i64 = @bitCast(o.imm);
                 if (delta == 0 or delta > 4096 or delta < -4096) return null;
                 const w32 = (o.d == 32);
-                const cur = st.gpr[o.a];
-                if (w32) {
-                    if (cur.kind == .affine and cur.delta == 0 and cur.root == o.a) {
-                        st.gpr[o.a] = .{ .kind = .affine32, .root = o.a, .delta = delta };
-                    } else if (cur.kind == .affine32 and cur.root == o.a) {
-                        st.gpr[o.a].delta += delta;
-                    } else return null;
+                const cur = st.gpr[o.b];
+                if (cur.kind == .loaded and w32 and delta < 0 and delta >= -255) {
+                    // `sub wD, w_loaded, #lo` (e.g. `sub w12, w12, #0x30` for `isdigit`)!
+                    if (o.a != o.b) {
+                        const sa = st.gpr[o.a];
+                        if ((sa.kind == .affine and sa.delta != 0) or sa.kind == .affine32) return null;
+                    }
+                    st.gpr[o.a] = .{ .kind = .loaded_sub, .load_idx = cur.load_idx, .sub_lo = @intCast(-delta) };
+                    st.gpr_written |= @as(u32, 1) << @intCast(o.a);
                 } else {
-                    if (cur.kind != .affine or cur.root != o.a) return null;
-                    st.gpr[o.a].delta += delta;
+                    if (o.a != o.b) return null;
+                    if (w32) {
+                        if (cur.kind == .affine and cur.delta == 0 and cur.root == o.a) {
+                            st.gpr[o.a] = .{ .kind = .affine32, .root = o.a, .delta = delta };
+                        } else if (cur.kind == .affine32 and cur.root == o.a) {
+                            st.gpr[o.a].delta += delta;
+                        } else return null;
+                    } else {
+                        if (cur.kind != .affine or cur.root != o.a) return null;
+                        st.gpr[o.a].delta += delta;
+                    }
+                    st.gpr_written |= @as(u32, 1) << @intCast(o.a);
                 }
-                st.gpr_written |= @as(u32, 1) << @intCast(o.a);
             },
             .adds_i => {
                 const w32 = (o.d == 32);
@@ -1614,6 +1816,13 @@ fn analyzeScanLoop(block_ops: anytype) ?ScanAnalysis {
                             .kind = .cmp_byte,
                             .load_idx = cur.load_idx,
                             .needle = .{ .is_imm = true, .imm = @intCast(imm_val), .w32 = w32 },
+                        };
+                    } else if (cur.kind == .loaded_sub and w32 and imm_val <= 255) {
+                        st.last_flag = .{
+                            .kind = .cmp_byte_sub,
+                            .load_idx = cur.load_idx,
+                            .sub_lo = cur.sub_lo,
+                            .lim_imm = imm_val,
                         };
                     } else if ((cur.kind == .affine or cur.kind == .affine32) and cur.root == o.b) {
                         st.last_flag = .{
@@ -1769,6 +1978,63 @@ fn analyzeScanLoop(block_ops: anytype) ?ScanAnalysis {
                 st.gpr[o.a] = .{ .kind = .loaded, .load_idx = li };
                 st.gpr_written |= @as(u32, 1) << @intCast(o.a);
             },
+            .str8_i, .str8_w, .str8_r => {
+                // Single byte store of a loaded byte (for `strcpy` / `stpcpy` / bounded `strncpy`).
+                if (st.n_byte_stores >= 1 or o.a >= 32 or o.b >= 32) return null;
+                const sv = st.gpr[o.a];
+                if (sv.kind != .loaded) return null;
+                const sb = st.gpr[o.b];
+                if (sb.kind != .affine or sb.root != o.b) return null;
+                var bs: ByteStore = undefined;
+                switch (o.h) {
+                    .str8_r => {
+                        if (o.c >= 32 or o.c == o.b) return null;
+                        const scale = addrOfRegOffset(o.e, o.f, o.imm) orelse return null;
+                        if (scale != 0 or sb.delta != 0) return null;
+                        const si = st.gpr[o.c];
+                        if (si.kind != .affine or si.root != o.c) return null;
+                        bs = .{
+                            .addr_mode = .indexed,
+                            .base = o.b,
+                            .idx_reg = o.c,
+                            .off = si.delta,
+                            .src_load_idx = sv.load_idx,
+                            .op_idx = op_idx,
+                        };
+                    },
+                    .str8_w => {
+                        const imm_s: i64 = @bitCast(o.imm);
+                        if (imm_s == 0 or imm_s > 4096 or imm_s < -4096) return null;
+                        const pre = (o.f != 0);
+                        const access_off = sb.delta + (if (pre) imm_s else 0);
+                        st.gpr[o.b].delta += imm_s;
+                        st.gpr_written |= @as(u32, 1) << @intCast(o.b);
+                        bs = .{
+                            .addr_mode = .ptr_step,
+                            .base = o.b,
+                            .idx_reg = 0,
+                            .off = access_off,
+                            .src_load_idx = sv.load_idx,
+                            .op_idx = op_idx,
+                        };
+                    },
+                    .str8_i => {
+                        const imm_s: i64 = @bitCast(o.imm);
+                        if (imm_s > 4096 or imm_s < -4096) return null;
+                        bs = .{
+                            .addr_mode = .ptr_step,
+                            .base = o.b,
+                            .idx_reg = 0,
+                            .off = sb.delta + imm_s,
+                            .src_load_idx = sv.load_idx,
+                            .op_idx = op_idx,
+                        };
+                    },
+                    else => unreachable,
+                }
+                st.byte_store = bs;
+                st.n_byte_stores = 1;
+            },
             .cbz_x => {
                 if (o.a >= 32) return null;
                 const sr = st.gpr[o.a];
@@ -1799,13 +2065,9 @@ fn analyzeScanLoop(block_ops: anytype) ?ScanAnalysis {
                 const m: u16 = @as(u16, o.d) | (@as(u16, o.e) << 8);
                 const cond = Cond.fromMask(m) orelse return null;
                 switch (st.last_flag.kind) {
-                    .cmp_byte => {
-                        if (cond != .eq and cond != .ne) return null;
-                        if (!addByteCheck(&st, .{
-                            .load_idx = st.last_flag.load_idx,
-                            .needle = st.last_flag.needle,
-                            .invert = (cond == .ne),
-                        })) return null;
+                    .cmp_byte, .cmp_byte_sub => {
+                        const chk = byteCheckFromExitCond(st.last_flag, cond) orelse return null;
+                        if (!addByteCheck(&st, chk)) return null;
                     },
                     .cmp_two_bytes => {
                         if (cond != .ne or st.has_diff_check) return null;
@@ -1843,6 +2105,30 @@ fn analyzeScanLoop(block_ops: anytype) ?ScanAnalysis {
         } else return null;
     }
 
+    // Disambiguate pre-load `cmp wR, #imm; b.eq/b.ne exit` (`printf_core` entry byte check)!
+    if (st.has_bound_flag and st.bound_is_pre_load and st.bound_flag.kind == .ctrl_cmp_imm and
+        st.bound_flag.delta_at_cmp == 0 and st.bound_flag.lim_imm <= 255 and
+        (st.bound_cont_cond == .ne or st.bound_cont_cond == .eq))
+    {
+        const er = st.gpr[st.bound_flag.reg];
+        if (er.kind == .loaded and !st.has_entry_nul) {
+            const exit_invert = (st.bound_cont_cond == .eq); // cont==eq => exit==ne
+            st.entry_guard = .{
+                .present = true,
+                .reg = st.bound_flag.reg,
+                .imm = @intCast(st.bound_flag.lim_imm),
+                .w32 = st.bound_flag.w32,
+                .invert = exit_invert,
+            };
+            if (!addByteCheck(&st, .{
+                .load_idx = er.load_idx,
+                .needle = .{ .is_imm = true, .imm = @intCast(st.bound_flag.lim_imm), .w32 = st.bound_flag.w32 },
+                .invert = exit_invert,
+            })) return null;
+            st.has_bound_flag = false;
+        }
+    }
+
     // Analyze terminator (last op).
     switch (last.h) {
         .cbz => {
@@ -1868,16 +2154,10 @@ fn analyzeScanLoop(block_ops: anytype) ?ScanAnalysis {
             const m: u16 = @as(u16, last.d) | (@as(u16, last.e) << 8);
             const cond = Cond.fromMask(m) orelse return null;
             switch (st.last_flag.kind) {
-                .cmp_byte => {
-                    // Loop continues while `cond` holds:
-                    // `b.ne loop` -> stop on `byte == needle` (`invert = false`)
-                    // `b.eq loop` -> stop on `byte != needle` (`invert = true`)
-                    if (cond != .ne and cond != .eq) return null;
-                    if (!addByteCheck(&st, .{
-                        .load_idx = st.last_flag.load_idx,
-                        .needle = st.last_flag.needle,
-                        .invert = (cond == .eq),
-                    })) return null;
+                .cmp_byte, .cmp_byte_sub => {
+                    const exit_cond = cond.invert() orelse return null;
+                    const chk = byteCheckFromExitCond(st.last_flag, exit_cond) orelse return null;
+                    if (!addByteCheck(&st, chk)) return null;
                 },
                 .cmp_two_bytes => {
                     // Loop continues while bytes are equal (`b.eq loop`).
@@ -2029,7 +2309,7 @@ fn extractScanAuxAndCheckWrites(st: *const ScanAnalysis, struct_written: u32, fo
         if ((forbidden_mask & rbit) != 0) return null;
         const sr = st.gpr[r];
         switch (sr.kind) {
-            .loaded, .byte_diff => {},
+            .loaded, .loaded_sub, .byte_diff => {},
             .affine, .affine32 => {
                 if (sr.root != r or sr.delta == 0 or aux.present) return null;
                 aux = .{
@@ -2049,30 +2329,42 @@ fn checkNeedleInvariant(st: *const ScanAnalysis, n: Needle) bool {
     return (st.gpr_written & (@as(u32, 1) << @intCast(n.reg))) == 0;
 }
 
-/// Match an unbounded forward unit-stride AArch64 `strlen` / `strchr` / skip-byte self-loop.
+/// Match an unbounded forward unit-stride AArch64 `strlen` / `strchr` / range-scan / skip-byte self-loop.
 pub fn matchStrlen(block_ops: anytype) ?StrlenPattern {
     const st = analyzeScanLoop(block_ops) orelse return null;
-    if (st.n_loads != 1 or st.has_diff_check or st.has_entry_nul) return null;
+    if (st.n_loads != 1 or st.n_byte_stores != 0 or st.has_diff_check or st.has_entry_nul) return null;
     if (st.has_bound_flag or st.has_bound_cbz) return null;
-    if (st.n_byte_checks == 0 or st.n_byte_checks > 2) return null;
+    if (st.n_byte_checks == 0 or st.n_byte_checks > 3) return null;
 
     const ld = st.loads[0];
     const c0 = st.byte_checks[0];
     if (c0.load_idx != 0 or !checkNeedleInvariant(&st, c0.needle)) return null;
     var has_n2 = false;
     var n2: Needle = .{};
-    if (st.n_byte_checks == 2) {
+    var inv2 = false;
+    var has_n3 = false;
+    var n3: Needle = .{};
+    var inv3 = false;
+    if (st.n_byte_checks >= 2) {
         const c1 = st.byte_checks[1];
-        // Two-needle scan only when BOTH stop on equality (e.g. `strchr`: stop on `0` OR `c`).
-        if (c0.invert or c1.invert or c1.load_idx != 0 or !checkNeedleInvariant(&st, c1.needle)) return null;
+        if (c1.load_idx != 0 or !checkNeedleInvariant(&st, c1.needle)) return null;
         has_n2 = true;
         n2 = c1.needle;
+        inv2 = c1.invert;
+    }
+    if (st.n_byte_checks >= 3) {
+        const c2 = st.byte_checks[2];
+        if (c2.load_idx != 0 or !checkNeedleInvariant(&st, c2.needle)) return null;
+        has_n3 = true;
+        n3 = c2.needle;
+        inv3 = c2.invert;
     }
 
     var struct_written: u32 = 0;
     var forbidden: u32 = 0;
     if (!c0.needle.is_imm) forbidden |= @as(u32, 1) << @intCast(c0.needle.reg);
     if (has_n2 and !n2.is_imm) forbidden |= @as(u32, 1) << @intCast(n2.reg);
+    if (has_n3 and !n3.is_imm) forbidden |= @as(u32, 1) << @intCast(n3.reg);
 
     switch (ld.addr_mode) {
         .ptr_step => {
@@ -2100,16 +2392,21 @@ pub fn matchStrlen(block_ops: anytype) ?StrlenPattern {
         .invert = c0.invert,
         .has_needle2 = has_n2,
         .needle2 = n2,
+        .invert2 = inv2,
+        .has_needle3 = has_n3,
+        .needle3 = n3,
+        .invert3 = inv3,
+        .entry_guard = st.entry_guard,
         .aux = aux,
         .n_ops = @intCast(block_ops.len),
     };
 }
 
-/// Match a bounded forward unit-stride AArch64 `memchr` / `strnlen` self-loop.
+/// Match a bounded forward unit-stride AArch64 `memchr` / `strnlen` / range-scan self-loop.
 pub fn matchMemchr(block_ops: anytype) ?MemchrPattern {
     const st = analyzeScanLoop(block_ops) orelse return null;
-    if (st.n_loads != 1 or st.has_diff_check or st.has_entry_nul) return null;
-    if (st.n_byte_checks == 0 or st.n_byte_checks > 2) return null;
+    if (st.n_loads != 1 or st.n_byte_stores != 0 or st.has_diff_check or st.has_entry_nul) return null;
+    if (st.n_byte_checks == 0 or st.n_byte_checks > 3) return null;
 
     const ctrl_res = extractScanCtrl(&st) orelse return null;
     const ctrl = ctrl_res.ctrl;
@@ -2118,17 +2415,30 @@ pub fn matchMemchr(block_ops: anytype) ?MemchrPattern {
     if (c0.load_idx != 0 or !checkNeedleInvariant(&st, c0.needle)) return null;
     var has_n2 = false;
     var n2: Needle = .{};
-    if (st.n_byte_checks == 2) {
+    var inv2 = false;
+    var has_n3 = false;
+    var n3: Needle = .{};
+    var inv3 = false;
+    if (st.n_byte_checks >= 2) {
         const c1 = st.byte_checks[1];
-        if (c0.invert or c1.invert or c1.load_idx != 0 or !checkNeedleInvariant(&st, c1.needle)) return null;
+        if (c1.load_idx != 0 or !checkNeedleInvariant(&st, c1.needle)) return null;
         has_n2 = true;
         n2 = c1.needle;
+        inv2 = c1.invert;
+    }
+    if (st.n_byte_checks >= 3) {
+        const c2 = st.byte_checks[2];
+        if (c2.load_idx != 0 or !checkNeedleInvariant(&st, c2.needle)) return null;
+        has_n3 = true;
+        n3 = c2.needle;
+        inv3 = c2.invert;
     }
 
     var struct_written: u32 = @as(u32, 1) << @intCast(ctrl.reg);
     var forbidden: u32 = 0;
     if (!c0.needle.is_imm) forbidden |= @as(u32, 1) << @intCast(c0.needle.reg);
     if (has_n2 and !n2.is_imm) forbidden |= @as(u32, 1) << @intCast(n2.reg);
+    if (has_n3 and !n3.is_imm) forbidden |= @as(u32, 1) << @intCast(n3.reg);
     if (!ctrl.lim_is_imm and (ctrl.kind == .cmp_up_lo or ctrl.kind == .cmp_up_ne or ctrl.kind == .cmp_up_lt or
         ctrl.kind == .cmp_down_hi or ctrl.kind == .cmp_down_ne))
     {
@@ -2167,6 +2477,11 @@ pub fn matchMemchr(block_ops: anytype) ?MemchrPattern {
         .invert = c0.invert,
         .has_needle2 = has_n2,
         .needle2 = n2,
+        .invert2 = inv2,
+        .has_needle3 = has_n3,
+        .needle3 = n3,
+        .invert3 = inv3,
+        .entry_guard = st.entry_guard,
         .ctrl = ctrl,
         .pre_bound_post_update = ctrl_res.pre_bound_post_update,
         .aux = aux,
@@ -2177,7 +2492,7 @@ pub fn matchMemchr(block_ops: anytype) ?MemchrPattern {
 /// Match a bounded forward unit-stride AArch64 `memcmp` / `bcmp` self-loop.
 pub fn matchMemcmp(block_ops: anytype) ?MemcmpPattern {
     const st = analyzeScanLoop(block_ops) orelse return null;
-    if (st.n_loads != 2 or !st.has_diff_check or st.n_byte_checks != 0 or st.has_entry_nul) return null;
+    if (st.n_loads != 2 or st.n_byte_stores != 0 or !st.has_diff_check or st.n_byte_checks != 0 or st.has_entry_nul or st.entry_guard.present) return null;
 
     const ctrl_res = extractScanCtrl(&st) orelse return null;
     const ctrl = ctrl_res.ctrl;
@@ -2234,11 +2549,10 @@ pub fn matchMemcmp(block_ops: anytype) ?MemcmpPattern {
     };
 }
 
-/// Match a NUL-terminated forward unit-stride AArch64 `strcmp` self-loop.
+/// Match a NUL-terminated forward unit-stride AArch64 `strcmp` OR bounded `strncmp` self-loop.
 pub fn matchStrcmp(block_ops: anytype) ?StrcmpPattern {
     const st = analyzeScanLoop(block_ops) orelse return null;
-    if (st.n_loads != 2 or !st.has_diff_check) return null;
-    if (st.has_bound_flag or st.has_bound_cbz) return null;
+    if (st.n_loads != 2 or st.n_byte_stores != 0 or !st.has_diff_check or st.entry_guard.present) return null;
 
     // Require EXACTLY one NUL stop condition: either post-load (`n_byte_checks == 1`, needle == 0, !invert)
     // OR entry-NUL (`has_entry_nul == true` and `n_byte_checks == 0`, SQLite-style).
@@ -2250,15 +2564,31 @@ pub fn matchStrcmp(block_ops: anytype) ?StrcmpPattern {
     } else {
         if (st.n_byte_checks != 1) return null;
         const bc = st.byte_checks[0];
-        if (bc.invert or !bc.needle.is_imm or bc.needle.imm != 0) return null;
+        if (bc.invert or !bc.needle.is_imm or bc.needle.is_range or bc.needle.imm != 0) return null;
+    }
+
+    var has_ctrl = false;
+    var ctrl: LoopCtrl = undefined;
+    var pre_bound = false;
+    var struct_written: u32 = 0;
+    var forbidden: u32 = 0;
+    if (st.has_bound_flag or st.has_bound_cbz) {
+        const ctrl_res = extractScanCtrl(&st) orelse return null;
+        has_ctrl = true;
+        ctrl = ctrl_res.ctrl;
+        pre_bound = ctrl_res.pre_bound_post_update;
+        struct_written |= @as(u32, 1) << @intCast(ctrl.reg);
+        if (!ctrl.lim_is_imm and (ctrl.kind == .cmp_up_lo or ctrl.kind == .cmp_up_ne or ctrl.kind == .cmp_up_lt or
+            ctrl.kind == .cmp_down_hi or ctrl.kind == .cmp_down_ne))
+        {
+            forbidden |= @as(u32, 1) << @intCast(ctrl.lim_reg);
+        }
     }
 
     const l0 = st.loads[0];
     const l1 = st.loads[1];
     if (l0.addr_mode != l1.addr_mode) return null;
 
-    var struct_written: u32 = 0;
-    var forbidden: u32 = 0;
     switch (l0.addr_mode) {
         .ptr_step => {
             if (l0.base == l1.base) return null;
@@ -2267,6 +2597,9 @@ pub fn matchStrcmp(block_ops: anytype) ?StrcmpPattern {
             if (s0.kind != .affine or s0.root != l0.base or s0.delta != 1) return null;
             if (s1.kind != .affine or s1.root != l1.base or s1.delta != 1) return null;
             struct_written |= (@as(u32, 1) << @intCast(l0.base)) | (@as(u32, 1) << @intCast(l1.base));
+            if (has_ctrl and (ctrl.reg == l0.base or ctrl.reg == l1.base)) {
+                if (ctrl.w32 or ctrl.kind.isDecrement() or ctrl.step != 1) return null;
+            }
         },
         .indexed => {
             if (l0.idx_reg != l1.idx_reg) return null;
@@ -2275,6 +2608,9 @@ pub fn matchStrcmp(block_ops: anytype) ?StrcmpPattern {
             if (si.kind != .affine or si.root != l0.idx_reg or si.delta != 1) return null;
             struct_written |= @as(u32, 1) << @intCast(l0.idx_reg);
             forbidden |= (@as(u32, 1) << @intCast(l0.base)) | (@as(u32, 1) << @intCast(l1.base));
+            if (has_ctrl and ctrl.reg == l0.idx_reg) {
+                if (ctrl.w32 or ctrl.kind.isDecrement() or ctrl.step != 1) return null;
+            }
         },
     }
 
@@ -2290,12 +2626,87 @@ pub fn matchStrcmp(block_ops: anytype) ?StrcmpPattern {
         .has_entry_nul = st.has_entry_nul,
         .entry_nul_reg = st.entry_nul_reg,
         .entry_nul_w32 = st.entry_nul_w32,
+        .has_ctrl = has_ctrl,
+        .ctrl = ctrl,
+        .pre_bound_post_update = pre_bound,
         .aux = aux,
         .n_ops = @intCast(block_ops.len),
     };
 }
 
-/// Combined recognizer: tries `memset`, `memcpy`, `strlen`, `memchr`, `memcmp`, `strcmp`.
+/// Match a NUL-terminated forward unit-stride AArch64 `strcpy` / `stpcpy` (or bounded `strncpy`) self-loop.
+pub fn matchStrcpy(block_ops: anytype) ?StrcpyPattern {
+    const st = analyzeScanLoop(block_ops) orelse return null;
+    if (st.n_loads != 1 or st.n_byte_stores != 1 or st.has_diff_check or st.has_entry_nul or st.entry_guard.present) return null;
+    if (st.n_byte_checks != 1) return null;
+    const bc = st.byte_checks[0];
+    if (bc.load_idx != 0 or bc.invert or !bc.needle.is_imm or bc.needle.is_range or bc.needle.imm != 0) return null;
+
+    const ld = st.loads[0];
+    const bs = st.byte_store;
+    if (bs.src_load_idx != 0 or ld.addr_mode != bs.addr_mode) return null;
+
+    var has_ctrl = false;
+    var ctrl: LoopCtrl = undefined;
+    var pre_bound = false;
+    var struct_written: u32 = 0;
+    var forbidden: u32 = 0;
+    if (st.has_bound_flag or st.has_bound_cbz) {
+        const ctrl_res = extractScanCtrl(&st) orelse return null;
+        has_ctrl = true;
+        ctrl = ctrl_res.ctrl;
+        pre_bound = ctrl_res.pre_bound_post_update;
+        struct_written |= @as(u32, 1) << @intCast(ctrl.reg);
+        if (!ctrl.lim_is_imm and (ctrl.kind == .cmp_up_lo or ctrl.kind == .cmp_up_ne or ctrl.kind == .cmp_up_lt or
+            ctrl.kind == .cmp_down_hi or ctrl.kind == .cmp_down_ne))
+        {
+            forbidden |= @as(u32, 1) << @intCast(ctrl.lim_reg);
+        }
+    }
+
+    switch (ld.addr_mode) {
+        .ptr_step => {
+            if (ld.base == bs.base) return null;
+            const ss = st.gpr[ld.base];
+            const sd = st.gpr[bs.base];
+            if (ss.kind != .affine or ss.root != ld.base or ss.delta != 1) return null;
+            if (sd.kind != .affine or sd.root != bs.base or sd.delta != 1) return null;
+            struct_written |= (@as(u32, 1) << @intCast(ld.base)) | (@as(u32, 1) << @intCast(bs.base));
+            if (has_ctrl and (ctrl.reg == ld.base or ctrl.reg == bs.base)) {
+                if (ctrl.w32 or ctrl.kind.isDecrement() or ctrl.step != 1) return null;
+            }
+        },
+        .indexed => {
+            if (ld.idx_reg != bs.idx_reg or ld.base == bs.base) return null;
+            if ((st.gpr_written & ((@as(u32, 1) << @intCast(ld.base)) | (@as(u32, 1) << @intCast(bs.base)))) != 0) return null;
+            const si = st.gpr[ld.idx_reg];
+            if (si.kind != .affine or si.root != ld.idx_reg or si.delta != 1) return null;
+            struct_written |= @as(u32, 1) << @intCast(ld.idx_reg);
+            forbidden |= (@as(u32, 1) << @intCast(ld.base)) | (@as(u32, 1) << @intCast(bs.base));
+            if (has_ctrl and ctrl.reg == ld.idx_reg) {
+                if (ctrl.w32 or ctrl.kind.isDecrement() or ctrl.step != 1) return null;
+            }
+        },
+    }
+
+    const aux = extractScanAuxAndCheckWrites(&st, struct_written, forbidden) orelse return null;
+
+    return .{
+        .addr_mode = ld.addr_mode,
+        .dst_reg = bs.base,
+        .src_reg = ld.base,
+        .idx_reg = ld.idx_reg,
+        .dst_off = bs.off,
+        .src_off = ld.off,
+        .has_ctrl = has_ctrl,
+        .ctrl = ctrl,
+        .pre_bound_post_update = pre_bound,
+        .aux = aux,
+        .n_ops = @intCast(block_ops.len),
+    };
+}
+
+/// Combined recognizer: tries `memset`, `memcpy`, `strlen`, `memchr`, `memcmp`, `strcmp`/`strncmp`, `strcpy`.
 pub fn match(block_ops: anytype) ?Intrinsic {
     if (matchMemset(block_ops)) |ms| return .{ .memset = ms };
     if (matchMemcpy(block_ops)) |mc| return .{ .memcpy = mc };
@@ -2303,6 +2714,7 @@ pub fn match(block_ops: anytype) ?Intrinsic {
     if (matchMemchr(block_ops)) |mh| return .{ .memchr = mh };
     if (matchMemcmp(block_ops)) |mp| return .{ .memcmp = mp };
     if (matchStrcmp(block_ops)) |sc| return .{ .strcmp = sc };
+    if (matchStrcpy(block_ops)) |cp| return .{ .strcpy = cp };
     return null;
 }
 
@@ -3316,6 +3728,7 @@ pub fn emitMemsetWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemsetP
             if (pat.ctrl.reg != pat.idx_reg) emitUpdateCtrlReg(e, pat.ctrl);
         },
     }
+    emitUpdateAuxFrom(e, pat.aux, l_k);
 
     e.close(); // end $skip
 }
@@ -3491,6 +3904,7 @@ pub fn emitMemcpyWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemcpyP
             }
         },
     }
+    emitUpdateAuxFrom(e, pat.aux, l_k);
 
     e.close(); // end $skip
 }
@@ -3521,7 +3935,7 @@ const l_s_safe1: u32 = l_npc;
 const l_s_safe2: u32 = l_code;
 
 fn emitNeedleRangeGuard(e: anytype, n: Needle) void {
-    if (n.is_imm or n.uxtb) return;
+    if (n.is_imm or n.is_range or n.uxtb) return;
     // Plain `cmp w_loaded, w_needle` without `uxtb`: if `needle > 255`, byte equality
     // can never hold (skip SIMD so `i8x16.splat` truncation cannot diverge!).
     getReg(e, n.reg);
@@ -3541,6 +3955,27 @@ fn emitNeedleSplat(e: anytype, n: Needle) void {
         e.op(W.i32_wrap);
     }
     e.vop(S.i8x16_splat);
+}
+
+/// Emit a 16-byte SIMD stop-condition mask on `ptr_loc` (`v128` result on stack:
+/// 0xff in lanes where the loop MUST stop, 0x00 in lanes where it continues).
+fn emitByteCheckSimd(e: anytype, ptr_loc: u32, needle: Needle, invert: bool) void {
+    e.get(ptr_loc);
+    e.op(W.i32_wrap);
+    emitV128Load1(e);
+    if (needle.is_range) {
+        if (needle.range_lo != 0) {
+            e.k32(@as(i32, needle.range_lo));
+            e.vop(S.i8x16_splat);
+            e.vop(S.i8x16_sub);
+        }
+        e.k32(@as(i32, needle.range_span));
+        e.vop(S.i8x16_splat);
+        e.vop(if (invert) S.i8x16_gt_u else S.i8x16_le_u);
+    } else {
+        emitNeedleSplat(e, needle);
+        e.vop(if (invert) S.i8x16_ne else S.i8x16_eq);
+    }
 }
 
 /// Compute effective start address into `ptr_loc`, verify `ptr_loc < 0xffff_fff0`
@@ -3635,13 +4070,17 @@ fn emitScanPageGuard(e: anytype, ptr_loc: u32, safe_loc: u32) void {
     e.close();
 }
 
-/// Emit `l_s_rem` setup (guaranteed `>= 16` and already aligned down to a multiple of 16)
+/// Minimum byte count before taking the SIMD byte-scan path (`i32.ctz` handles
+/// short 4..15-byte buffers in ONE `v128.load 1` with zero scalar remainder!).
+pub const min_scan_bytes: u64 = 4;
+
+/// Emit `l_s_rem` setup (guaranteed `>= min_scan_bytes`, exact unrounded count!)
 /// for bounded or unbounded byte-scan loops (inside `$skip`, depth 0 = `$skip`).
 /// Fuses `l_jl` budget into `l_s_rem` up-front (using ZERO `i64.div_u`!) so the 16-byte
 /// SIMD loop never checks or updates `l_jl` on every iteration!
 fn emitScanBudgetInit(e: anytype, ninsn: u64, ctrl_opt: ?LoopCtrl, pre_bound_post_update: bool) void {
     const no_budget = isNoBudget(e);
-    const step_insns: u64 = 16 * ninsn;
+    const min_insns: u64 = min_scan_bytes * ninsn;
     const max_rem: u64 = if (no_budget or ninsn <= 1 or std.math.isPowerOfTwo(ninsn))
         max_chunk_bytes
     else
@@ -3650,7 +4089,7 @@ fn emitScanBudgetInit(e: anytype, ninsn: u64, ctrl_opt: ?LoopCtrl, pre_bound_pos
     if (ctrl_opt) |ctrl| {
         emitTripCount(e, ctrl); // sets `l_s_rem` (`l_k`) = extra AND leaves it on stack
         if (pre_bound_post_update) {
-            e.k64(17);
+            e.k64(min_scan_bytes + 1);
             e.op(W.i64_lt_u);
             e.op(W.br_if);
             e.uleb(0);
@@ -3659,7 +4098,7 @@ fn emitScanBudgetInit(e: anytype, ninsn: u64, ctrl_opt: ?LoopCtrl, pre_bound_pos
             e.op(W.i64_sub);
             e.tee(l_s_rem);
         } else {
-            e.k64(16);
+            e.k64(min_scan_bytes);
             e.op(W.i64_lt_u);
             e.op(W.br_if);
             e.uleb(0);
@@ -3681,18 +4120,12 @@ fn emitScanBudgetInit(e: anytype, ninsn: u64, ctrl_opt: ?LoopCtrl, pre_bound_pos
             e.get(l_jl);
             emitDivConstU31(e, ninsn);
             e.tee(l_s_rem);
-            e.k64(16);
+            e.k64(min_scan_bytes);
             e.op(W.i64_lt_u);
             e.op(W.br_if);
             e.uleb(1); // -> $skip (past if)
             e.close();
-            e.get(l_s_rem);
-            e.k64(~@as(u64, 15));
-            e.op(W.i64_and);
-            e.set(l_s_rem);
         } else {
-            e.k64(~@as(u64, 15));
-            e.op(W.i64_and);
             e.set(l_s_rem);
         }
     } else if (no_budget) {
@@ -3700,11 +4133,11 @@ fn emitScanBudgetInit(e: anytype, ninsn: u64, ctrl_opt: ?LoopCtrl, pre_bound_pos
         e.set(l_s_rem);
     } else {
         e.get(l_jl);
-        e.k64(step_insns);
+        e.k64(min_insns);
         e.op(W.i64_lt_u);
         e.op(W.br_if);
         e.uleb(0);
-        // `l_s_rem = (min(l_jl, max_rem * ninsn) / ninsn) & ~15` (guaranteed >= 16, 0 i64.div_u!).
+        // `l_s_rem = min(l_jl, max_rem * ninsn) / ninsn` (guaranteed >= min_scan_bytes, 0 i64.div_u!).
         const max_budget: u64 = max_rem * ninsn;
         e.get(l_jl);
         e.k64(max_budget);
@@ -3713,8 +4146,6 @@ fn emitScanBudgetInit(e: anytype, ninsn: u64, ctrl_opt: ?LoopCtrl, pre_bound_pos
         e.op(W.i64_lt_u);
         e.op(W.select);
         emitDivConstU31(e, ninsn);
-        e.k64(~@as(u64, 15));
-        e.op(W.i64_and);
         e.set(l_s_rem);
     }
 }
@@ -3731,6 +4162,11 @@ fn emitStrScanWith(
     invert: bool,
     has_needle2: bool,
     needle2: Needle,
+    invert2: bool,
+    has_needle3: bool,
+    needle3: Needle,
+    invert3: bool,
+    entry_guard: EntryByteGuard,
     ctrl_opt: ?LoopCtrl,
     pre_bound_post_update: bool,
     aux: AuxStep,
@@ -3745,18 +4181,32 @@ fn emitStrScanWith(
     e.op(W.br_if);
     e.uleb(0);
 
+    // 1b. Optional op-0 entry byte check (`printf_core`: skip if entry byte already stops!).
+    if (entry_guard.present) {
+        getReg(e, entry_guard.reg);
+        if (entry_guard.w32) {
+            e.k64(0xffff_ffff);
+            e.op(W.i64_and);
+        }
+        e.k64(entry_guard.imm);
+        e.op(if (entry_guard.invert) W.i64_ne else W.i64_eq);
+        e.op(W.br_if);
+        e.uleb(0);
+    }
+
     // 2. Guard register needle(s) when comparison lacks `uxtb`.
     emitNeedleRangeGuard(e, needle);
     if (has_needle2) emitNeedleRangeGuard(e, needle2);
+    if (has_needle3) emitNeedleRangeGuard(e, needle3);
 
-    // 3. Budget & (optional) bound trip-count init -> `l_s_rem` (multiple of 16, >= 16).
+    // 3. Budget & (optional) bound trip-count init -> `l_s_rem` (exact count >= min_scan_bytes).
     emitScanBudgetInit(e, b.ninsn, ctrl_opt, pre_bound_post_update);
 
     // 4. Effective start address -> `l_s_p1` and initial 4 KiB page check -> `l_s_safe1`.
     emitEffAddrAndPageInit(e, addr_mode, ptr_reg, idx_reg, off, l_s_p1, l_s_safe1);
 
     // 5. Save `start_p1` in unused `l_s_p2`, set loop-invariant `l_s_rem = start_p1 + rem`,
-    //    and run bottom-tested 16-byte `v128` SIMD scan loop (ONLY `l_s_p1` mutated per 16 B!).
+    //    and run 16-byte `v128` SIMD scan loop with `i32.ctz` partial-chunk tail advance!
     e.get(l_s_p1);
     e.tee(l_s_p2);
     e.get(l_s_rem);
@@ -3770,24 +4220,44 @@ fn emitStrScanWith(
     emitScanPageGuard(e, l_s_p1, l_s_safe1);
 
     // 16-byte SIMD probe on memory 1 (`env.guest_va`), strictly on operand stack (0 v128 locals!).
-    e.get(l_s_p1);
-    e.op(W.i32_wrap);
-    emitV128Load1(e);
-    emitNeedleSplat(e, needle);
-    e.vop(if (invert) S.i8x16_ne else S.i8x16_eq);
+    emitByteCheckSimd(e, l_s_p1, needle, invert);
     if (has_needle2) {
-        e.get(l_s_p1);
-        e.op(W.i32_wrap);
-        emitV128Load1(e);
-        emitNeedleSplat(e, needle2);
-        e.vop(S.i8x16_eq);
+        emitByteCheckSimd(e, l_s_p1, needle2, invert2);
+        e.vop(S.v128_or);
+    }
+    if (has_needle3) {
+        emitByteCheckSimd(e, l_s_p1, needle3, invert3);
         e.vop(S.v128_or);
     }
     e.vop(S.i8x16_bitmask);
-    e.op(W.br_if);
-    e.uleb(1); // match found in these 16 bytes -> exit to normal scalar loop!
+    e.op(W.i64_ext_u);
+    e.tee(l_s_adv);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.hintUnlikely();
+    e.open(W.@"if", W.void_t); // depth 0 = if, 1 = $simd_loop, 2 = $done
+    // Exact partial-chunk advance: `step = min(i32.ctz(bitmask), l_s_rem - l_s_p1)` (`0..15`)!
+    e.get(l_s_adv);
+    e.op(W.i32_wrap);
+    e.op(W.i32_ctz);
+    e.op(W.i64_ext_u);
+    e.tee(l_s_adv); // ctz (0..15)
+    e.get(l_s_rem);
+    e.get(l_s_p1);
+    e.op(W.i64_sub);
+    e.tee(l_s_safe1); // rem_left (dead on exit!)
+    e.get(l_s_adv);
+    e.get(l_s_safe1);
+    e.op(W.i64_lt_u);
+    e.op(W.select); // min(ctz, rem_left)
+    e.get(l_s_p1);
+    e.op(W.i64_add);
+    e.set(l_s_p1);
+    e.op(W.br);
+    e.uleb(2); // -> $done
+    e.close();
 
-    // No match in all 16 bytes -> advance `l_s_p1` by 16 and continue while `< end_p1`!
+    // No match in all 16 bytes -> advance `l_s_p1` by 16 if `< l_s_rem`, else clamp to `l_s_rem`!
     e.get(l_s_p1);
     e.k64(16);
     e.op(W.i64_add);
@@ -3796,17 +4266,34 @@ fn emitStrScanWith(
     e.op(W.i64_lt_u);
     e.op(W.br_if);
     e.uleb(0); // -> $simd_loop
+    // Final partial chunk (1..16 bytes) had 0 matches -> clamp `l_s_p1 = l_s_rem`!
+    e.get(l_s_rem);
+    e.set(l_s_p1);
     e.close(); // end $simd_loop
     e.close(); // end $done
 
     // 6. Compute `l_s_adv = l_s_p1 - start_p1` and commit if non-zero.
+    //    For bounded scans (`ctrl_opt != null`), leave 1 extra non-exiting scalar
+    //    iteration before a match so any non-flag-setting side exit (e.g. `strnlen`
+    //    `cbz w, exit` before `cmp/subs`) preserves exact NZCV from the prior iter!
     e.get(l_s_p1);
     e.get(l_s_p2);
     e.op(W.i64_sub);
-    e.tee(l_s_adv);
-    e.op(W.i64_eqz);
-    e.op(W.i32_eqz);
-    e.open(W.@"if", W.void_t);
+    if (ctrl_opt != null) {
+        e.tee(l_s_adv);
+        e.k64(1);
+        e.op(W.i64_gt_u);
+        e.open(W.@"if", W.void_t);
+        e.get(l_s_adv);
+        e.k64(1);
+        e.op(W.i64_sub);
+        e.set(l_s_adv);
+    } else {
+        e.tee(l_s_adv);
+        e.op(W.i64_eqz);
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.void_t);
+    }
     if (!no_budget) {
         e.get(l_jl);
         e.get(l_s_adv);
@@ -3880,14 +4367,14 @@ fn emitStrCmpWith(
         e.uleb(0);
     }
 
-    // 3. Budget & (optional) bound trip-count init -> `l_s_rem` (multiple of 16, >= 16).
+    // 3. Budget & (optional) bound trip-count init -> `l_s_rem` (exact count >= min_scan_bytes).
     emitScanBudgetInit(e, b.ninsn, ctrl_opt, pre_bound_post_update);
 
     // 4. Effective start addresses -> `l_s_p1`, `l_s_p2` and initial 4 KiB page checks.
     emitEffAddrAndPageInit(e, addr_mode, p1_reg, idx_reg, off1, l_s_p1, l_s_safe1);
     emitEffAddrAndPageInit(e, addr_mode, p2_reg, idx_reg, off2, l_s_p2, l_s_safe2);
 
-    // 5. `l_s_adv = 0`, then bottom-tested 16-byte `v128` SIMD dual-buffer compare loop!
+    // 5. `l_s_adv = 0`, then 16-byte `v128` SIMD dual-buffer compare loop with `i32.ctz` tail!
     //    `l_s_rem` is loop-invariant and `l_jl` is deducted ONCE after the loop.
     e.k64(0);
     e.set(l_s_adv);
@@ -3901,7 +4388,7 @@ fn emitStrCmpWith(
 
     // 16-byte SIMD compare on memory 1 (`env.guest_va`), strictly on operand stack!
     if (check_nul) {
-        // `strcmp`: stop on `(v1 == 0) | (v1 != v2)`!
+        // `strcmp`/`strncmp`: stop on `(v1 == 0) | (v1 != v2)`!
         e.get(l_s_p1);
         e.op(W.i32_wrap);
         emitV128Load1(e);
@@ -3928,11 +4415,47 @@ fn emitStrCmpWith(
         emitV128Load1(e);
         e.vop(S.i8x16_ne);
     }
+    // Pack `bitmask` into upper 32 bits of `l_s_adv` (`l_s_adv <= max_chunk_bytes < 2^32`, 0 new locals!):
+    // on the hot path (`bitmask == 0`), `l_s_adv` is unchanged and `i32.ctz` is skipped!
     e.vop(S.i8x16_bitmask);
-    e.op(W.br_if);
-    e.uleb(1); // diff or NUL found in these 16 bytes -> exit to normal scalar loop!
+    e.op(W.i64_ext_u);
+    e.k64(32);
+    e.op(W.i64_shl);
+    e.get(l_s_adv);
+    e.op(W.i64_or);
+    e.tee(l_s_adv);
+    e.k64(@as(u64, 1) << 32);
+    e.op(W.i64_ge_u);
+    e.hintUnlikely();
+    e.open(W.@"if", W.void_t); // depth 0 = if, 1 = $simd_loop, 2 = $done
+    // Match/diff found: `l_s_adv = base_adv + min(i32.ctz(bitmask), l_s_rem - base_adv)`!
+    e.get(l_s_adv);
+    e.k64(0xffff_ffff);
+    e.op(W.i64_and);
+    e.set(l_s_safe1); // base_adv (dead on exit!)
+    e.get(l_s_adv);
+    e.k64(32);
+    e.op(W.i64_shr_u);
+    e.op(W.i32_wrap);
+    e.op(W.i32_ctz);
+    e.op(W.i64_ext_u);
+    e.tee(l_s_safe2); // ctz (0..15, dead on exit!)
+    e.get(l_s_rem);
+    e.get(l_s_safe1);
+    e.op(W.i64_sub);
+    e.tee(l_s_p1); // rem_left (dead on exit!)
+    e.get(l_s_safe2);
+    e.get(l_s_p1);
+    e.op(W.i64_lt_u);
+    e.op(W.select); // min(ctz, rem_left)
+    e.get(l_s_safe1);
+    e.op(W.i64_add);
+    e.set(l_s_adv);
+    e.op(W.br);
+    e.uleb(2); // -> $done
+    e.close();
 
-    // All 16 bytes equal (and non-NUL for `strcmp`) -> advance pointers & `l_s_adv` by 16!
+    // All 16 bytes equal (and non-NUL for `strcmp`/`strncmp`) -> advance by 16 or clamp to `l_s_rem`!
     e.get(l_s_p1);
     e.k64(16);
     e.op(W.i64_add);
@@ -3951,14 +4474,28 @@ fn emitStrCmpWith(
     e.op(W.i64_lt_u);
     e.op(W.br_if);
     e.uleb(0); // -> $simd_loop
+    // Final partial chunk (1..16 bytes) had 0 diffs/NULs -> clamp `l_s_adv = l_s_rem`!
+    e.get(l_s_rem);
+    e.set(l_s_adv);
     e.close(); // end $simd_loop
     e.close(); // end $done
 
     // 6. Commit `l_s_adv` to guest registers and deduct budget ONCE if non-zero.
-    e.get(l_s_adv);
-    e.op(W.i64_eqz);
-    e.op(W.i32_eqz);
-    e.open(W.@"if", W.void_t);
+    if (has_entry_nul and ctrl_opt != null) {
+        e.get(l_s_adv);
+        e.k64(1);
+        e.op(W.i64_gt_u);
+        e.open(W.@"if", W.void_t);
+        e.get(l_s_adv);
+        e.k64(1);
+        e.op(W.i64_sub);
+        e.set(l_s_adv);
+    } else {
+        e.get(l_s_adv);
+        e.op(W.i64_eqz);
+        e.op(W.i32_eqz);
+        e.open(W.@"if", W.void_t);
+    }
     if (!no_budget) {
         e.get(l_jl);
         e.get(l_s_adv);
@@ -3999,6 +4536,165 @@ fn emitStrCmpWith(
     e.close(); // end $skip
 }
 
+/// Emit 128-bit Wasm SIMD NUL-scan + `memory.copy 1 1` preheader for `strcpy`/`stpcpy`/bounded `strncpy`.
+/// Leaves at least 1 final iteration (the NUL byte or bound/fault byte) to the normal scalar loop!
+pub fn emitStrcpy(e: anytype, b: anytype, pat: StrcpyPattern) void {
+    emitStrcpyWith(DefaultHooks, e, b, pat);
+}
+
+pub fn emitStrcpyWith(comptime Hooks: type, e: anytype, b: anytype, pat: StrcpyPattern) void {
+    if (!e.hw_mmu or !e.simd) return;
+    const ctrl_opt: ?LoopCtrl = if (pat.has_ctrl) pat.ctrl else null;
+
+    e.open(W.block, W.void_t); // $skip
+
+    // 1. Poll pending IRQ / SMP code epoch.
+    emitPoll(Hooks, e);
+    e.op(W.br_if);
+    e.uleb(0);
+
+    // 2. Budget & optional bound init -> `l_s_rem` (`>= min_scan_bytes`).
+    emitScanBudgetInit(e, b.ninsn, ctrl_opt, pat.pre_bound_post_update);
+
+    // 3. Effective `src` start -> `l_s_p1` and initial 4 KiB read-perm check -> `l_s_safe1`.
+    emitEffAddrAndPageInit(e, pat.addr_mode, pat.src_reg, pat.idx_reg, pat.src_off, l_s_p1, l_s_safe1);
+
+    // 4. Save `src_start` into `l_s_p2` (= `l_src`), set `l_s_rem = src_start + rem`,
+    //    and scan `src` with 16-byte SIMD for the first NUL byte (`0x00`)!
+    e.get(l_s_p1);
+    e.tee(l_s_p2);
+    e.get(l_s_rem);
+    e.op(W.i64_add);
+    e.set(l_s_rem);
+
+    e.open(W.block, W.void_t); // $done
+    e.open(W.loop, W.void_t); // $simd_loop
+
+    emitScanPageGuard(e, l_s_p1, l_s_safe1);
+
+    e.get(l_s_p1);
+    e.op(W.i32_wrap);
+    emitV128Load1(e);
+    e.k32(0);
+    e.vop(S.i8x16_splat);
+    e.vop(S.i8x16_eq);
+    e.vop(S.i8x16_bitmask);
+    e.op(W.i64_ext_u);
+    e.tee(l_s_adv);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.hintUnlikely();
+    e.open(W.@"if", W.void_t);
+    e.get(l_s_adv);
+    e.op(W.i32_wrap);
+    e.op(W.i32_ctz);
+    e.op(W.i64_ext_u);
+    e.tee(l_s_adv);
+    e.get(l_s_rem);
+    e.get(l_s_p1);
+    e.op(W.i64_sub);
+    e.tee(l_s_safe1);
+    e.get(l_s_adv);
+    e.get(l_s_safe1);
+    e.op(W.i64_lt_u);
+    e.op(W.select);
+    e.get(l_s_p1);
+    e.op(W.i64_add);
+    e.set(l_s_p1);
+    e.op(W.br);
+    e.uleb(2); // -> $done
+    e.close();
+
+    e.get(l_s_p1);
+    e.k64(16);
+    e.op(W.i64_add);
+    e.tee(l_s_p1);
+    e.get(l_s_rem);
+    e.op(W.i64_lt_u);
+    e.op(W.br_if);
+    e.uleb(0); // -> $simd_loop
+    e.get(l_s_rem);
+    e.set(l_s_p1);
+    e.close(); // end $simd_loop
+    e.close(); // end $done
+
+    // 5. `l_k` (= `l_s_rem`) = `l_s_p1 - src_start` (`l_src` = `l_s_p2` STILL holds `src_start`!).
+    //    For bounded `strncpy` (`pat.has_ctrl`), subtract 1 so the scalar loop executes
+    //    at least 1 non-NUL iteration (updating NZCV from `cmp`/`subs`) before `cbz` exit!
+    e.get(l_s_p1);
+    e.get(l_src);
+    e.op(W.i64_sub);
+    e.tee(l_k);
+    e.k64(if (pat.has_ctrl) min_bulk_iters_narrow + 1 else min_bulk_iters_narrow);
+    e.op(W.i64_lt_u);
+    e.op(W.br_if);
+    e.uleb(0); // -> $skip
+    if (pat.has_ctrl) {
+        e.get(l_k);
+        e.k64(1);
+        e.op(W.i64_sub);
+        e.set(l_k);
+    }
+
+    // 6. Destination 4 GiB aperture range check -> `l_dst` (= `l_s_p1`, now free!).
+    emitRangeCheck(e, pat.addr_mode, pat.dst_reg, pat.idx_reg, 0, pat.dst_off, 1, l_dst, l_k);
+
+    // 7. Forward overlap safety check: `(dst_start -% src_start) >= l_k`
+    //    (allows disjoint and `dst < src` left-shift; rejects `src <= dst < src + l_k`).
+    e.get(l_dst);
+    e.get(l_src);
+    e.op(W.i64_sub);
+    e.get(l_k);
+    e.op(W.i64_lt_u);
+    e.op(W.br_if);
+    e.uleb(0);
+
+    // 8. Destination 4 KiB write+dirty+!code (`0x02`) scan with cold prefix clamping on `l_k`.
+    emitPermScan(e, l_dst, l_k, true, false, 1);
+
+    // 9. Execute native bulk copy `memory.copy 1 1` (`dst`, `src`, `l_k`)!
+    e.get(l_dst);
+    e.op(W.i32_wrap);
+    e.get(l_src);
+    e.op(W.i32_wrap);
+    e.get(l_k);
+    e.op(W.i32_wrap);
+    emitMemoryCopy(e, guest_va_memidx, guest_va_memidx);
+
+    // 10. Deduct budget and advance guest pointers/index/ctrl/aux by `l_k`.
+    emitBudgetDeduct(e, b.ninsn);
+    switch (pat.addr_mode) {
+        .ptr_step => {
+            getReg(e, pat.dst_reg);
+            e.get(l_k);
+            e.op(W.i64_add);
+            setReg(e, pat.dst_reg);
+
+            getReg(e, pat.src_reg);
+            e.get(l_k);
+            e.op(W.i64_add);
+            setReg(e, pat.src_reg);
+
+            if (ctrl_opt) |ctrl| {
+                if (ctrl.reg != pat.dst_reg and ctrl.reg != pat.src_reg) emitUpdateCtrlRegFrom(e, ctrl, l_k);
+            }
+        },
+        .indexed => {
+            getReg(e, pat.idx_reg);
+            e.get(l_k);
+            e.op(W.i64_add);
+            setReg(e, pat.idx_reg);
+
+            if (ctrl_opt) |ctrl| {
+                if (ctrl.reg != pat.idx_reg) emitUpdateCtrlRegFrom(e, ctrl, l_k);
+            }
+        },
+    }
+    emitUpdateAuxFrom(e, pat.aux, l_k);
+
+    e.close(); // end $skip
+}
+
 pub fn emitStrlen(e: anytype, b: anytype, pat: StrlenPattern) void {
     emitStrlenWith(DefaultHooks, e, b, pat);
 }
@@ -4016,6 +4712,11 @@ pub fn emitStrlenWith(comptime Hooks: type, e: anytype, b: anytype, pat: StrlenP
         pat.invert,
         pat.has_needle2,
         pat.needle2,
+        pat.invert2,
+        pat.has_needle3,
+        pat.needle3,
+        pat.invert3,
+        pat.entry_guard,
         null,
         false,
         pat.aux,
@@ -4039,6 +4740,11 @@ pub fn emitMemchrWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemchrP
         pat.invert,
         pat.has_needle2,
         pat.needle2,
+        pat.invert2,
+        pat.has_needle3,
+        pat.needle3,
+        pat.invert3,
+        pat.entry_guard,
         pat.ctrl,
         pat.pre_bound_post_update,
         pat.aux,
@@ -4089,14 +4795,14 @@ pub fn emitStrcmpWith(comptime Hooks: type, e: anytype, b: anytype, pat: StrcmpP
         pat.has_entry_nul,
         pat.entry_nul_reg,
         pat.entry_nul_w32,
-        null,
-        false,
+        if (pat.has_ctrl) pat.ctrl else null,
+        pat.pre_bound_post_update,
         pat.aux,
     );
 }
 
 /// Top-level integration hook for `emit.zig:loopPreheader`:
-/// returns `true` if a `memset`/`memcpy`/`memmove` or `strlen`/`memchr`/`memcmp`/`strcmp`
+/// returns `true` if a `memset`/`memcpy`/`memmove` or `strlen`/`memchr`/`memcmp`/`strcmp`/`strncmp`/`strcpy`
 /// intrinsic preheader was emitted (caller skips `mem.loopPreheader`).
 pub fn tryEmitLoopPreheader(e: anytype, b: anytype, block_ops: anytype) bool {
     return tryEmitLoopPreheaderWith(DefaultHooks, e, b, block_ops);
@@ -4125,6 +4831,10 @@ pub fn tryEmitLoopPreheaderWith(comptime Hooks: type, e: anytype, b: anytype, bl
         .strcmp => |sc| {
             if (!e.simd) return false;
             emitStrcmpWith(Hooks, e, b, sc);
+        },
+        .strcpy => |cp| {
+            if (!e.simd) return false;
+            emitStrcpyWith(Hooks, e, b, cp);
         },
     }
     return true;
@@ -4887,6 +5597,10 @@ const VmTest = struct {
                         const b = stack[top].i32;
                         stack[top - 1] = .{ .i32 = a +% b };
                     },
+                    W.i32_ctz => {
+                        const a = stack[top - 1].i32;
+                        stack[top - 1] = .{ .i32 = @ctz(a) };
+                    },
                     W.i32_and => {
                         top -= 1;
                         const a = stack[top - 1].i32;
@@ -4934,6 +5648,12 @@ const VmTest = struct {
                         const a = stack[top - 1].i64;
                         const b = stack[top].i64;
                         stack[top - 1] = .{ .i64 = a & b };
+                    },
+                    W.i64_or => {
+                        top -= 1;
+                        const a = stack[top - 1].i64;
+                        const b = stack[top].i64;
+                        stack[top - 1] = .{ .i64 = a | b };
                     },
                     W.i64_shl => {
                         top -= 1;
@@ -5061,6 +5781,24 @@ const VmTest = struct {
                                 for (0..16) |i| out[i] = if (stack[top - 1].v128[i] != stack[top].v128[i]) 0xff else 0x00;
                                 stack[top - 1] = .{ .v128 = out };
                             },
+                            S.i8x16_gt_u => {
+                                top -= 1;
+                                var out: [16]u8 = undefined;
+                                for (0..16) |i| out[i] = if (stack[top - 1].v128[i] > stack[top].v128[i]) 0xff else 0x00;
+                                stack[top - 1] = .{ .v128 = out };
+                            },
+                            S.i8x16_le_u => {
+                                top -= 1;
+                                var out: [16]u8 = undefined;
+                                for (0..16) |i| out[i] = if (stack[top - 1].v128[i] <= stack[top].v128[i]) 0xff else 0x00;
+                                stack[top - 1] = .{ .v128 = out };
+                            },
+                            S.i8x16_sub => {
+                                top -= 1;
+                                var out: [16]u8 = undefined;
+                                for (0..16) |i| out[i] = stack[top - 1].v128[i] -% stack[top].v128[i];
+                                stack[top - 1] = .{ .v128 = out };
+                            },
                             S.v128_or => {
                                 top -= 1;
                                 var out: [16]u8 = undefined;
@@ -5137,6 +5875,9 @@ const VmTest = struct {
                 for (block_ops) |o| {
                     switch (o.h) {
                         .nop => {},
+                        .mov => {
+                            self.x[o.a] = self.x[o.b] & o.imm;
+                        },
                         .add_i => {
                             const res = self.x[o.b] +% o.imm;
                             self.x[o.a] = if (o.d == 32) (res & 0xffff_ffff) else res;
@@ -6958,7 +7699,7 @@ test "intrinsic VM equivalence: CAP_NO_BUDGET skips l_jl completely (even when l
         try vm.exec(e.bytes());
         try tt.expect(vm.simd_loads >= 15);
         try tt.expectEqual(@as(u64, 0), vm.locals_i64[l_jl]);
-        try tt.expectEqual(@as(u64, 240), vm.locals_i64[l_xbase + 8]);
+        try tt.expectEqual(@as(u64, 250), vm.locals_i64[l_xbase + 8]);
     }
 }
 
@@ -7003,4 +7744,369 @@ test "intrinsic VM equivalence: non-power-of-2 step (3-byte RGB memset & memcpy)
         try tt.expectEqual(@as(u32, 1), r.bulk_fills);
         try tt.expectEqual(@as(u64, 2729 * 3), r.bulk_bytes);
     }
+}
+
+// ---- Wave 16 Track 8 Tests: i32.ctz short strings, strncmp, strcpy, JSON range/3-needle, entry-cmp, AuxStep ----
+
+test "intrinsic VM equivalence: i32.ctz short strings (0..20B) & page-boundary guard safety" {
+    const pages = 4;
+    const mem_size = pages * 4096;
+    const buf = try tt.allocator.alloc(u8, mem_size);
+    defer tt.allocator.free(buf);
+    var perm: [pages]u8 = @splat(1);
+    perm[2] = 0; // unmapped guard page at 0x2000!
+
+    const ops_strlen = [_]Op{
+        opLdrR(.ldr8_r, 9, 0, 8, 0),
+        opAddI(8, 8, 1, false),
+        opCbnz(9, true, 0x10000),
+    };
+    const ops_strcmp = [_]Op{
+        opLdrW(.ldr8_w, 8, 0, 1, false),
+        opLdrW(.ldr8_w, 9, 1, 1, false),
+        opCmpR(8, 9, true),
+        opBcondX(1, 0x20000),
+        opCbnz(8, true, 0x10000),
+    };
+
+    // Short strings 0..20B in safe middle of page 1: len >= 4 must use v128.load + i32.ctz!
+    for (0..21) |len| {
+        @memset(buf, 'a');
+        buf[0x1100 + len] = 0;
+        var x: [32]u64 = @splat(0);
+        x[0] = 0x1100;
+        x[8] = 0;
+        const r = try VmTest.checkEquivalenceBuf(&ops_strlen, x, @splat(@splat(0)), 0, 10_000, 0, buf, &perm);
+        if (len >= 4) try tt.expect(r.simd_loads >= 1);
+
+        // Also strcmp with match and with mismatch at every position 0..len
+        @memset(buf, 'a');
+        buf[0x1100 + len] = 0;
+        buf[0x1400 + len] = 0;
+        var xs: [32]u64 = @splat(0);
+        xs[0] = 0x1100;
+        xs[1] = 0x1400;
+        const rs = try VmTest.checkEquivalenceBuf(&ops_strcmp, xs, @splat(@splat(0)), 0, 10_000, 0, buf, &perm);
+        if (len >= 4) try tt.expect(rs.simd_loads >= 1);
+        if (len > 0) {
+            buf[0x1400 + len - 1] = 'z';
+            _ = try VmTest.checkEquivalenceBuf(&ops_strcmp, xs, @splat(@splat(0)), 0, 10_000, 0, buf, &perm);
+        }
+    }
+
+    // Page-boundary safety: start right before unmapped guard page 0x2000!
+    // Must NEVER over-read past 0x2000 into unmapped page 2.
+    const dists = [_]usize{ 1, 2, 3, 4, 5, 15, 16, 17, 18, 20, 32, 33 };
+    for (dists) |dist| {
+        @memset(buf, 'k');
+        const start = 0x2000 - dist;
+        buf[0x1fff] = 0; // NUL at very last valid byte before guard page!
+        var x: [32]u64 = @splat(0);
+        x[0] = start;
+        x[8] = 0;
+        _ = try VmTest.checkEquivalenceBuf(&ops_strlen, x, @splat(@splat(0)), 0, 10_000, 0, buf, &perm);
+    }
+}
+
+test "intrinsic VM equivalence: strncmp (ptr_step & indexed) with NUL, bound, mismatch, guard page" {
+    const pages = 6;
+    const mem_size = pages * 4096;
+    const buf = try tt.allocator.alloc(u8, mem_size);
+    defer tt.allocator.free(buf);
+    var perm: [pages]u8 = @splat(1);
+    perm[4] = 0; // guard page at 0x4000
+
+    // Bounded strncmp (ptr_step): ldrb w8,[x0],#1; ldrb w9,[x1],#1; cmp w8,w9; b.ne exit; cbz w8,exit; subs x2,x2,#1; b.ne loop
+    const ops_strncmp = [_]Op{
+        opLdrW(.ldr8_w, 8, 0, 1, false),
+        opLdrW(.ldr8_w, 9, 1, 1, false),
+        opCmpR(8, 9, true),
+        opBcondX(1, 0x20000),
+        opCbzX(8, true, 0x20000),
+        opSubsI(2, 2, 1, false),
+        opBcond(1, 0x10000),
+    };
+    const p = matchStrcmp(&ops_strncmp) orelse return error.TestUnexpectedResult;
+    try tt.expect(p.has_ctrl);
+    try tt.expectEqual(TermKind.sub_ne, p.ctrl.kind);
+
+    // Zero div/rem check
+    {
+        var e: MockEmit = .{ .hw_mmu = true, .simd = true };
+        const blk: MockBlock = .{ .ninsn = ops_strncmp.len };
+        try tt.expect(tryEmitLoopPreheader(&e, &blk, &ops_strncmp));
+        try tt.expectEqual(@as(u32, 0), countDivRemOpcodes(e.bytes()).div_u);
+        try tt.expectEqual(@as(u32, 0), countDivRemOpcodes(e.bytes()).rem_u);
+    }
+
+    // 1. Equal strings, bound hits before NUL
+    {
+        @memset(buf, 'M');
+        buf[0x1000 + 200] = 0;
+        buf[0x2000 + 200] = 0;
+        var x: [32]u64 = @splat(0);
+        x[0] = 0x1000;
+        x[1] = 0x2000;
+        x[2] = 75;
+        const r = try VmTest.checkEquivalenceBuf(&ops_strncmp, x, @splat(@splat(0)), 0, 100_000, 0, buf, &perm);
+        try tt.expect(r.simd_loads >= 4);
+    }
+    // 2. NUL hits before bound
+    {
+        @memset(buf, 'M');
+        buf[0x1000 + 37] = 0;
+        buf[0x2000 + 37] = 0;
+        var x: [32]u64 = @splat(0);
+        x[0] = 0x1000;
+        x[1] = 0x2000;
+        x[2] = 200;
+        const r = try VmTest.checkEquivalenceBuf(&ops_strncmp, x, @splat(@splat(0)), 0, 100_000, 0, buf, &perm);
+        try tt.expect(r.simd_loads >= 2);
+    }
+    // 3. Mismatch at short offsets 0..20 & long offset 63
+    for ([_]usize{ 0, 1, 3, 4, 5, 15, 16, 17, 63 }) |pos| {
+        @memset(buf, 'M');
+        buf[0x2000 + pos] = 'N';
+        var x: [32]u64 = @splat(0);
+        x[0] = 0x1000;
+        x[1] = 0x2000;
+        x[2] = 100;
+        _ = try VmTest.checkEquivalenceBuf(&ops_strncmp, x, @splat(@splat(0)), 0, 100_000, 0, buf, &perm);
+    }
+    // 4. Guard page right after string
+    {
+        @memset(buf, 'Q');
+        buf[0x3fff] = 0;
+        buf[0x1fff] = 0;
+        var x: [32]u64 = @splat(0);
+        x[0] = 0x3fd0;
+        x[1] = 0x1fd0;
+        x[2] = 1000;
+        _ = try VmTest.checkEquivalenceBuf(&ops_strncmp, x, @splat(@splat(0)), 0, 100_000, 0, buf, &perm);
+    }
+}
+
+test "intrinsic VM equivalence: strcpy / stpcpy / bounded strncpy (normal, overlap, RO dst, guard src)" {
+    const pages = 8;
+    const mem_size = pages * 4096;
+    const buf = try tt.allocator.alloc(u8, mem_size);
+    defer tt.allocator.free(buf);
+    var perm: [pages]u8 = @splat(3);
+    perm[5] = 1; // RO page at 0x5000!
+    perm[6] = 0; // Unmapped guard page at 0x6000!
+
+    // Unbounded strcpy/stpcpy: ldrb w8,[x1],#1; strb w8,[x0],#1; cbnz w8,loop
+    const ops_strcpy = [_]Op{
+        opLdrW(.ldr8_w, 8, 1, 1, false),
+        opStrW(.str8_w, 8, 0, 1, false),
+        opCbnz(8, true, 0x10000),
+    };
+    // Bounded strncpy-like: ldrb w8,[x1,x2]; strb w8,[x0,x2]; cbz w8,exit; add x2,x2,#1; cmp x2,x3; b.lo loop
+    const ops_strncpy = [_]Op{
+        opLdrR(.ldr8_r, 8, 1, 2, 0),
+        opStrR(.str8_r, 8, 0, 2, 0),
+        opCbzX(8, true, 0x20000),
+        opAddI(2, 2, 1, false),
+        opCmpR(2, 3, false),
+        opBcond(3, 0x10000),
+    };
+    try tt.expect(matchStrcpy(&ops_strcpy) != null);
+    const p_n = matchStrcpy(&ops_strncpy) orelse return error.TestUnexpectedResult;
+    try tt.expect(p_n.has_ctrl);
+
+    // Zero div/rem check
+    for ([_][]const Op{ &ops_strcpy, &ops_strncpy }) |ops_c| {
+        var e: MockEmit = .{ .hw_mmu = true, .simd = true };
+        const blk: MockBlock = .{ .ninsn = @intCast(ops_c.len) };
+        try tt.expect(tryEmitLoopPreheader(&e, &blk, ops_c));
+        try tt.expectEqual(@as(u32, 0), countDivRemOpcodes(e.bytes()).div_u);
+        try tt.expectEqual(@as(u32, 0), countDivRemOpcodes(e.bytes()).rem_u);
+    }
+
+    // 1. Short & long non-overlapping strcpy (0..20, 64, 5000 across page boundary)
+    for ([_]usize{ 0, 1, 3, 4, 5, 15, 16, 17, 64, 5000 }) |len| {
+        for (0..mem_size) |i| buf[i] = @as(u8, @truncate((i % 251) + 1)); // all non-zero!
+        buf[0x1000 + len] = 0;
+        var x: [32]u64 = @splat(0);
+        x[1] = 0x1000;
+        x[0] = 0x2800;
+        const r = try VmTest.checkEquivalenceBuf(&ops_strcpy, x, @splat(@splat(0)), 0, 1_000_000, 0, buf, &perm);
+        if (len >= 4) {
+            try tt.expect(r.simd_loads >= 1);
+            try tt.expect(r.bulk_copies >= 1);
+        }
+    }
+
+    // 2. Overlapping dst > src (dst = src + 3): must fall back with 0 bulk copies and exact byte parity!
+    {
+        for (0..mem_size) |i| buf[i] = @as(u8, @truncate((i % 200) + 1));
+        buf[0x1000 + 120] = 0;
+        var x: [32]u64 = @splat(0);
+        x[1] = 0x1000;
+        x[0] = 0x1003;
+        const r = try VmTest.checkEquivalenceBuf(&ops_strcpy, x, @splat(@splat(0)), 0, 1000, 0, buf, &perm);
+        try tt.expectEqual(@as(u32, 0), r.bulk_copies);
+    }
+
+    // 3. RO destination page at 0x5000: must stop cleanly at page boundary before writing RO page!
+    {
+        for (0..mem_size) |i| buf[i] = @as(u8, @truncate((i % 200) + 1));
+        buf[0x1000 + 400] = 0;
+        var x: [32]u64 = @splat(0);
+        x[1] = 0x1000;
+        x[0] = 0x4fc0; // 64 bytes writable before RO page 0x5000
+        _ = try VmTest.checkEquivalenceBuf(&ops_strcpy, x, @splat(@splat(0)), 0, 100_000, 0, buf, &perm);
+    }
+
+    // 4. Bounded strncpy: both NUL-terminated and bound-terminated!
+    {
+        for (0..mem_size) |i| buf[i] = @as(u8, @truncate((i % 200) + 1));
+        buf[0x1000 + 120] = 0;
+        var x: [32]u64 = @splat(0);
+        x[1] = 0x1000;
+        x[0] = 0x3000;
+        x[2] = 0;
+        x[3] = 50; // hits bound before NUL
+        const r = try VmTest.checkEquivalenceBuf(&ops_strncpy, x, @splat(@splat(0)), 0, 100_000, 0, buf, &perm);
+        try tt.expect(r.bulk_copies >= 1);
+        x[3] = 200; // hits NUL before bound
+        _ = try VmTest.checkEquivalenceBuf(&ops_strncpy, x, @splat(@splat(0)), 0, 100_000, 0, buf, &perm);
+    }
+}
+
+test "intrinsic VM equivalence: byte-range scans (isdigit, JSON 3-needle) & printf_core entry-cmp strchr" {
+    const pages = 4;
+    const mem_size = pages * 4096;
+    const buf = try tt.allocator.alloc(u8, mem_size);
+    defer tt.allocator.free(buf);
+    var perm: [pages]u8 = @splat(1);
+    perm[3] = 0; // guard page at 0x3000
+
+    // 1. Bounded isdigit scan: ldrb w12,[x10,x11]; sub w12,w12,#0x30; cmp w12,#9; b.hi exit; add x11,x11,#1; cmp x11,x9; b.lo loop
+    const ops_isdigit = [_]Op{
+        opLdrR(.ldr8_r, 12, 10, 11, 0),
+        opAddI(12, 12, -0x30, true),
+        opCmpI(12, 9, true),
+        opBcondX(8, 0x20000), // b.hi exit
+        opAddI(11, 11, 1, false),
+        opCmpR(11, 9, false),
+        opBcond(3, 0x10000), // b.lo loop
+    };
+    try tt.expect(matchMemchr(&ops_isdigit) != null);
+    for ([_]u8{ 0x00, 0x2f, '0', '5', '9', 0x3a, 0x7f, 0x80, 0xff }) |stop_byte| {
+        @memset(buf, '7');
+        buf[0x1000 + 45] = stop_byte;
+        var x: [32]u64 = @splat(0);
+        x[10] = 0x1000;
+        x[11] = 0;
+        x[9] = 100;
+        const r = try VmTest.checkEquivalenceBuf(&ops_isdigit, x, @splat(@splat(0)), 0, 100_000, 0, buf, &perm);
+        try tt.expect(r.simd_loads >= 2);
+    }
+
+    // 2. JSON 3-needle string scan: stop on '"'(0x22), <= 0x1f, or '\\'(0x5c)
+    const ops_json_str = [_]Op{
+        opLdrW(.ldr8_w, 14, 9, 1, false),
+        opCmpI(14, 0x22, true),
+        opBcondX(0, 0x20000), // b.eq exit
+        opCmpI(14, 0x1f, true),
+        opBcondX(9, 0x20000), // b.ls exit
+        opCmpI(14, 0x5c, true),
+        opBcond(1, 0x10000), // b.ne loop
+    };
+    const pj = matchStrlen(&ops_json_str) orelse return error.TestUnexpectedResult;
+    try tt.expect(pj.has_needle2 and pj.has_needle3);
+    for ([_]u8{ 0x00, 0x0a, 0x1f, '"', '\\' }) |stop_b| {
+        @memset(buf, 'A');
+        buf[0x1000 + 30] = 0x20; // space is NOT a stop char!
+        buf[0x1000 + 31] = 0x80; // high UTF-8 byte is NOT a stop char!
+        buf[0x1000 + 32] = 0xff; // 0xff is NOT a stop char!
+        buf[0x1000 + 53] = stop_b;
+        var x: [32]u64 = @splat(0);
+        x[9] = 0x1000;
+        const r = try VmTest.checkEquivalenceBuf(&ops_json_str, x, @splat(@splat(0)), 0, 100_000, 0, buf, &perm);
+        try tt.expect(r.simd_loads >= 3);
+    }
+
+    // 3. printf_core entry-cmp strchr: cmp w8,#0x25; b.eq exit; ldrb w8,[x25,#1]!; cbnz w8,loop
+    const ops_printf = [_]Op{
+        opCmpI(8, 0x25, true),
+        opBcondX(0, 0x20000), // b.eq exit
+        opLdrW(.ldr8_w, 8, 25, 1, true),
+        opCbnz(8, true, 0x10000),
+    };
+    const pp = matchStrlen(&ops_printf) orelse return error.TestUnexpectedResult;
+    try tt.expect(pp.entry_guard.present);
+    try tt.expectEqual(@as(u8, 0x25), pp.entry_guard.imm);
+
+    // 3a. Initial w8 == '%' -> must skip SIMD (0 loads) and exit immediately!
+    {
+        @memset(buf, 'x');
+        buf[0x1000 + 80] = 0;
+        var x: [32]u64 = @splat(0);
+        x[25] = 0x1000;
+        x[8] = '%';
+        const r = try VmTest.checkEquivalenceBuf(&ops_printf, x, @splat(@splat(0)), 0, 100_000, 0, buf, &perm);
+        try tt.expectEqual(@as(u32, 0), r.simd_loads);
+    }
+    // 3b. Initial w8 == 'a', '%' at +67 -> SIMD scan accelerates!
+    {
+        @memset(buf, 'x');
+        buf[0x1000 + 67] = '%';
+        buf[0x1000 + 90] = 0;
+        var x: [32]u64 = @splat(0);
+        x[25] = 0x1000;
+        x[8] = 'a';
+        const r = try VmTest.checkEquivalenceBuf(&ops_printf, x, @splat(@splat(0)), 0, 100_000, 0, buf, &perm);
+        try tt.expect(r.simd_loads >= 4);
+    }
+    // 3c. Initial w8 == 'a', NUL at +23 before '%' -> exact stop on NUL!
+    {
+        @memset(buf, 'x');
+        buf[0x1000 + 23] = 0;
+        buf[0x1000 + 40] = '%';
+        var x: [32]u64 = @splat(0);
+        x[25] = 0x1000;
+        x[8] = 'a';
+        const r = try VmTest.checkEquivalenceBuf(&ops_printf, x, @splat(@splat(0)), 0, 100_000, 0, buf, &perm);
+        try tt.expect(r.simd_loads >= 1);
+    }
+
+    // Zero div/rem check across all 3 new scan patterns
+    for ([_][]const Op{ &ops_isdigit, &ops_json_str, &ops_printf }) |ops_c| {
+        var e: MockEmit = .{ .hw_mmu = true, .simd = true };
+        const blk: MockBlock = .{ .ninsn = @intCast(ops_c.len) };
+        try tt.expect(tryEmitLoopPreheader(&e, &blk, ops_c));
+        try tt.expectEqual(@as(u32, 0), countDivRemOpcodes(e.bytes()).div_u);
+        try tt.expectEqual(@as(u32, 0), countDivRemOpcodes(e.bytes()).rem_u);
+    }
+}
+
+test "intrinsic VM equivalence: broadened memcpy/memset (.mov, non-in-place add_i, companion AuxStep)" {
+    const pages = 6;
+    const perm: [pages]u8 = @splat(3);
+
+    // Non-in-place add + mov + companion AuxStep counter!
+    const ops_mc_aux = [_]Op{
+        opLdrI(.ldr8_i, 12, 10, 0),
+        opAddI(14, 10, 1, false),
+        .{ .h = .mov, .a = 10, .b = 14, .imm = std.math.maxInt(u64) },
+        opStrW(.str8_w, 12, 9, 1, false),
+        opAddI(15, 15, 1, false), // companion AuxStep!
+        opSubsI(8, 8, 1, false),
+        opBcond(1, 0x10000),
+    };
+    const p = matchMemcpy(&ops_mc_aux) orelse return error.TestUnexpectedResult;
+    try tt.expect(p.aux.present);
+    try tt.expectEqual(@as(u8, 15), p.aux.reg);
+    try tt.expectEqual(@as(i64, 1), p.aux.step);
+
+    var x: [32]u64 = @splat(0);
+    x[10] = 0x1000;
+    x[9] = 0x3000;
+    x[8] = 250;
+    x[15] = 1000;
+    const r = try VmTest.checkEquivalence(&ops_mc_aux, x, @splat(@splat(0)), 0, 100_000, 0, pages, &perm, 980);
+    try tt.expectEqual(@as(u32, 1), r.bulk_copies);
+    try tt.expectEqual(@as(u64, 249), r.bulk_bytes);
 }

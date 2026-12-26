@@ -215,12 +215,51 @@ pub const ElfImage = struct {
     counts: DiscoveryCounts,
     /// Sorted strictly ascending by `addr`.
     functions: []FuncSymbol,
+    /// Closed-world sorted ascending list of address-taken function VAs (for compact BLR tables).
+    address_taken: []u64,
 
     pub fn deinit(self: *ElfImage) void {
         self.allocator.free(self.segments);
         self.allocator.free(self.note_segments);
         self.allocator.free(self.sections);
         self.allocator.free(self.functions);
+        self.allocator.free(self.address_taken);
+    }
+
+    pub fn isAddressTaken(self: *const ElfImage, addr: u64) bool {
+        var lo: usize = 0;
+        var hi: usize = self.address_taken.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const v = self.address_taken[mid];
+            if (addr < v) {
+                hi = mid;
+            } else if (addr > v) {
+                lo = mid + 1;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn isStrictRoData(self: *const ElfImage, va: u64, len: usize) bool {
+        if (self.is_pie or len == 0) return false;
+        const end = std.math.add(u64, va, len) catch return false;
+        var in_ro = false;
+        for (self.segments) |seg| {
+            if (seg.memsz == 0) continue;
+            const seg_end = seg.vaddr +| seg.memsz;
+            if ((seg.flags & PF_W) != 0) {
+                if (va < seg_end and seg.vaddr < end) return false;
+            } else if ((seg.flags & PF_R) != 0 and va >= seg.vaddr and seg.filesz > 0) {
+                const rel = va - seg.vaddr;
+                if (rel <= seg.filesz and len <= seg.filesz - rel) {
+                    in_ro = true;
+                }
+            }
+        }
+        return in_ro;
     }
 
     pub fn elfTypeName(self: *const ElfImage) []const u8 {
@@ -699,6 +738,23 @@ pub const ElfImage = struct {
                 }
             }
 
+            // Scan non-exec PT_LOAD segments for 8-byte function pointers landing in uncovered .text gaps
+            for (segments_list.items) |seg| {
+                if ((seg.flags & PF_X) != 0 or seg.filesz < 8) continue;
+                const end_u64 = std.math.add(u64, seg.offset, seg.filesz) catch continue;
+                if (end_u64 > bytes.len) continue;
+                const seg_slice = bytes[@intCast(seg.offset) .. @intCast(end_u64)];
+                var soff: usize = 0;
+                while (soff + 8 <= seg_slice.len) : (soff += 8) {
+                    const ptr = std.mem.readInt(u64, seg_slice[soff..][0..8], .little);
+                    if (ptr >= text_start and ptr < text_end and (ptr & 3) == 0 and !func_map.contains(ptr) and findOwnerInSorted(known_sorted.items, ptr) == null) {
+                        if (ptr == text_start or isTerminatorWord(std.mem.readInt(u32, reg_slice[@intCast(ptr - text_start - 4)..][0..4], .little))) {
+                            try extra_targets.put(allocator, ptr, {});
+                        }
+                    }
+                }
+            }
+
             if (extra_targets.count() > 0) {
                 all_starts.clearRetainingCapacity();
                 extra_sorted.clearRetainingCapacity();
@@ -764,6 +820,7 @@ pub const ElfImage = struct {
             .has_dynsym = has_dynsym,
             .counts = .{},
             .functions = &.{},
+            .address_taken = &.{},
         };
 
         var counts = DiscoveryCounts{ .fde_total = fde_total };
@@ -784,6 +841,102 @@ pub const ElfImage = struct {
         }
         std.mem.sort(FuncSymbol, final_funcs.items, {}, funcSymbolLessThan);
 
+        // Pass 5: Closed-world static scan for address-taken functions (for compact BLR table 0)
+        var addr_taken_map: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer addr_taken_map.deinit(allocator);
+        if (findFuncInSorted(final_funcs.items, entry_vaddr)) {
+            try addr_taken_map.put(allocator, entry_vaddr, {});
+        }
+        // (a) .rela.dyn / .rela.plt R_AARCH64_RELATIVE (1027) addends
+        for (sections_list.items) |sec| {
+            if (sec.sh_type != SHT_RELA or sec.entsize < 24 or sec.size == 0) continue;
+            const rcount: usize = @intCast(sec.size / sec.entsize);
+            for (0..rcount) |ri| {
+                const ro_u64 = sec.offset + @as(u64, ri) * sec.entsize;
+                if (ro_u64 + 24 > bytes.len) break;
+                const ro: usize = @intCast(ro_u64);
+                const r_type = readLeU64(bytes, ro + 8) & 0xffff_ffff;
+                if (r_type == 1027) {
+                    const addend = readLeU64(bytes, ro + 16);
+                    if (findFuncInSorted(final_funcs.items, addend)) {
+                        try addr_taken_map.put(allocator, addend, {});
+                    }
+                }
+            }
+        }
+        // (b) Non-exec PT_LOAD segments (vtables, function pointer tables, .init_array, .got, .rodata, .data)
+        for (segments_list.items) |seg| {
+            if ((seg.flags & PF_X) != 0 or seg.filesz < 8) continue;
+            const end_u64 = std.math.add(u64, seg.offset, seg.filesz) catch continue;
+            if (end_u64 > bytes.len) continue;
+            const seg_slice = bytes[@intCast(seg.offset) .. @intCast(end_u64)];
+            var soff: usize = 0;
+            while (soff + 8 <= seg_slice.len) : (soff += 8) {
+                const val = std.mem.readInt(u64, seg_slice[soff..][0..8], .little);
+                if (findFuncInSorted(final_funcs.items, val)) {
+                    try addr_taken_map.put(allocator, val, {});
+                }
+            }
+        }
+        // (c) Exec regions: ADR, ADRP+ADD, and 64-bit LDR literal pool references
+        for (exec_regions.items) |reg| {
+            const reg_slice = bytes[@intCast(reg.offset) .. @intCast(reg.offset + reg.size)];
+            var page_valid = [_]bool{false} ** 31;
+            var page_val = [_]u64{0} ** 31;
+            var roff: usize = 0;
+            while (roff + 4 <= reg_slice.len) : (roff += 4) {
+                const w = std.mem.readInt(u32, reg_slice[roff..][0..4], .little);
+                const pc = reg.addr + roff;
+                if (decodeAdr(w, pc)) |a| {
+                    if (findFuncInSorted(final_funcs.items, a.addr)) {
+                        try addr_taken_map.put(allocator, a.addr, {});
+                    }
+                    if (a.rd < 31) page_valid[a.rd] = false;
+                } else if (decodeAdrp(w, pc)) |a| {
+                    if (findFuncInSorted(final_funcs.items, a.page)) {
+                        try addr_taken_map.put(allocator, a.page, {});
+                    }
+                    if (a.rd < 31) {
+                        page_valid[a.rd] = true;
+                        page_val[a.rd] = a.page;
+                    }
+                } else if (decodeAddImm64(w)) |a| {
+                    if (a.rn < 31 and page_valid[a.rn]) {
+                        const va = page_val[a.rn] +% a.imm;
+                        if (findFuncInSorted(final_funcs.items, va)) {
+                            try addr_taken_map.put(allocator, va, {});
+                        }
+                    }
+                    if (a.rd < 31) page_valid[a.rd] = false;
+                } else if ((w >> 24) == 0x58) {
+                    const lit_va = pc +% sext19Scaled(w);
+                    if (tmp_img.readU64(lit_va)) |val| {
+                        if (findFuncInSorted(final_funcs.items, val)) {
+                            try addr_taken_map.put(allocator, val, {});
+                        }
+                    }
+                    const rd: u5 = @intCast(w & 31);
+                    if (rd < 31) page_valid[rd] = false;
+                } else {
+                    const top6 = w >> 26;
+                    if (top6 == 0b000101 or top6 == 0b100101 or (w & 0xfc00_0000) == 0xd400_0000 or (w & 0xfe00_0000) == 0xd600_0000) {
+                        @memset(&page_valid, false);
+                    } else {
+                        const rd: u5 = @intCast(w & 31);
+                        if (rd < 31 and insnWritesGpr(w, rd)) page_valid[rd] = false;
+                    }
+                }
+            }
+        }
+        var addr_taken_list: std.ArrayList(u64) = .empty;
+        errdefer addr_taken_list.deinit(allocator);
+        try addr_taken_list.ensureTotalCapacity(allocator, addr_taken_map.count());
+        {
+            var ait = addr_taken_map.keyIterator();
+            while (ait.next()) |kp| addr_taken_list.appendAssumeCapacity(kp.*);
+        }
+        std.mem.sort(u64, addr_taken_list.items, {}, std.sort.asc(u64));
+
         return ElfImage{
             .allocator = allocator,
             .bytes = bytes,
@@ -803,6 +956,7 @@ pub const ElfImage = struct {
             .has_dynsym = has_dynsym,
             .counts = counts,
             .functions = try final_funcs.toOwnedSlice(allocator),
+            .address_taken = try addr_taken_list.toOwnedSlice(allocator),
         };
     }
 };
@@ -1280,6 +1434,7 @@ pub const EntryEncoding = enum {
 
 pub const JumpTable = struct {
     br_pc: u64,
+    ldr_pc: u64 = 0,
     table_va: u64,
     jump_base: u64,
     kind: JumpTableKind,
@@ -2107,6 +2262,7 @@ fn recoverJumpTableAtBr(
 
     return JumpTable{
         .br_pc = br_pc,
+        .ldr_pc = fn_start + @as(u64, ldr_idx) * 4,
         .table_va = table_va,
         .jump_base = jump_base,
         .kind = kind,
@@ -2714,6 +2870,32 @@ fn sext21(val21: u32) u64 {
 
 fn funcSymbolLessThan(_: void, a: FuncSymbol, b: FuncSymbol) bool {
     return a.addr < b.addr;
+}
+
+fn findFuncInSorted(sorted: []const FuncSymbol, addr: u64) bool {
+    var lo: usize = 0;
+    var hi: usize = sorted.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const fa = sorted[mid].addr;
+        if (addr < fa) {
+            hi = mid;
+        } else if (addr > fa) {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn isTerminatorWord(word: u32) bool {
+    // RET, BR, B, BRK, or NOP padding after terminator
+    if (word == 0xd65f_03c0 or word == 0xd503_201f) return true;
+    if ((word >> 26) == 0b000101) return true; // B
+    if ((word & 0xfe1f_fc1f) == 0xd61f_0000) return true; // BR/RET
+    if ((word & 0xffe0_001f) == 0xd420_0000) return true; // BRK
+    return false;
 }
 
 fn findOwnerInSorted(sorted: []const FuncSymbol, pc: u64) ?FuncSymbol {

@@ -53,6 +53,7 @@
 //! ADCS/SBCS (a variable carry in) compute NZCV exactly into l_nzcv.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ops = @import("../ops.zig");
 const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
@@ -67,8 +68,15 @@ const Emit = jit.Emit;
 const At = jit.At;
 const W = jc.W;
 
+/// Test builds: counts of folded immutable `.rodata` scalar/vector loads.
+pub var ro_folded_int: usize = 0;
+pub var ro_folded_vec: usize = 0;
+
 // Wasm opcodes not in jc.W (sign-extension and wide-arithmetic proposals).
 const i32_lt_s: u8 = 0x48;
+const i32_gt_s: u8 = 0x4a;
+const i32_le_s: u8 = 0x4c;
+const i32_le_u: u8 = 0x4d;
 const i64_ext8_s: u8 = 0xc2;
 const i64_ext16_s: u8 = 0xc3;
 const i64_ext32_s: u8 = 0xc4;
@@ -127,6 +135,16 @@ pub const Ext = struct {
     /// Bit k: only C (not N, Z, or V) of op k's flags is live before the next
     /// unconditional flag overwrite (and no exit, fault or hand-back intervenes).
     carry_only: u64 = 0,
+    /// Bit k: op k is a `CMP` (`sub` with `dst == XZR`) whose `l_fr` result is
+    /// never read before the next flag overwrite (consumers only compare `A`/`B`).
+    no_fr: u64 = 0,
+    /// Bit k: op k is a flag-only `CMP`/`TST` whose flags are consumed ONLY by
+    /// op k+1 (`.csel`) and dead afterwards — op k emits nothing and op k+1
+    /// fuses the compare directly on the Wasm stack (zero lazy-flag locals!).
+    fuse_cmp_csel: u64 = 0,
+    /// Bit k: op k is a `.movi`/`.movk` whose result is immediately folded into
+    /// op k+1 (`.movk` or `.add_i` on the same register) — op k emits nothing.
+    const_skip: u64 = 0,
     /// Bit k: no op after op k writes flags (op k's flags reach the
     /// member's end: an exit or a hand-back).
     last: u64 = 0,
@@ -339,25 +357,48 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region) void {
     e.x.alu_rg.single_dead = mask;
 }
 
+fn canFuseCmpCsel(cmp_op: Op, csel_op: Op) bool {
+    const mask: u16 = @truncate(csel_op.imm);
+    const c = condOf(mask) orelse return false;
+    return switch (cmp_op.h) {
+        .adds_i => cmp_op.f == 0 and cmp_op.e != 0 and (c >> 1 != 3) and (c >> 1 != 2 or (~cmp_op.imm) == 0),
+        .adds_rr, .addsubs_r => (cmp_op.g & 2 == 0) and (cmp_op.g & 1 != 0) and (c >> 1 != 3) and (c >> 1 != 2 or cmp_op.c == ops.zr),
+        .ands_i => cmp_op.f == 0,
+        .ands_r => cmp_op.g & 2 == 0,
+        else => false,
+    };
+}
+
 pub fn beginMember(e: *Emit, o: []const Op) void {
     var x: Ext = .{};
-    // Backward: are N/Z/V and/or C live after op k?
+    // Backward: are N/Z/V, C, and/or l_fr live after op k?
     // The member ends in an exit or a hand-back where all 4 flags are live.
     var live_nzv = true;
     var live_c = true;
+    var live_fr = true;
     var written = false;
     var last_k: ?usize = null;
+    // If op k+1 is a fusable `.csel` whose flags are completely dead after it,
+    // record its index so an immediately preceding `CMP`/`TST` at op k fuses.
+    var fuse_csel_k: usize = std.math.maxInt(usize);
     var k = o.len;
     while (k > 0) {
         k -= 1;
         const fx = effect(e, o[k]);
-        if (fx == .none) continue;
+        if (fx == .none) {
+            fuse_csel_k = std.math.maxInt(usize);
+            continue;
+        }
         if (k >= 64) {
             live_nzv = true;
             live_c = true;
+            live_fr = true;
+            fuse_csel_k = std.math.maxInt(usize);
             continue;
         }
         if (fx == .use) {
+            const dead_after = !live_nzv and !live_c;
+            fuse_csel_k = std.math.maxInt(usize);
             // Pure non-exiting ALU flag consumers that read only C (or no flags)
             // do not force N/Z/V live for preceding carry-chain producers.
             if (o[k].h == .adc) {
@@ -368,23 +409,45 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
                 const mask: u16 = @truncate(o[k].imm);
                 const inc = o[k].imm & (1 << 16) != 0;
                 const inv = o[k].imm & (1 << 17) != 0;
-                if (mask == 0 or mask == 0xffff or (!inc and !inv and o[k].b == o[k].c)) continue;
+                if (o[k].a == ops.zr or mask == 0 or mask == 0xffff or (!inc and !inv and o[k].b == o[k].c)) continue;
+                if (dead_after and condOf(mask) != null) {
+                    fuse_csel_k = k;
+                }
                 if (mask == cond_masks[2] or mask == cond_masks[3]) {
                     live_c = true;
                     continue;
                 }
+                if (condOf(mask)) |cc| {
+                    if (cc >> 1 == 2 or cc >> 1 == 3) live_fr = true;
+                } else {
+                    live_fr = true;
+                }
+                live_nzv = true;
+                live_c = true;
+                continue;
             }
             live_nzv = true;
             live_c = true;
+            live_fr = true;
             continue;
         }
         const live = live_nzv or live_c;
         const bit = @as(u64, 1) << @intCast(k);
         if (!live) {
             x.dead |= bit;
+        } else if (fx == .write and fuse_csel_k == k + 1 and canFuseCmpCsel(o[k], o[k + 1])) {
+            x.fuse_cmp_csel |= bit;
         } else if (!live_nzv) {
             x.carry_only |= bit;
+        } else if (fx == .write and !live_fr) {
+            const is_cmp = switch (o[k].h) {
+                .adds_i => o[k].f == 0 and o[k].e != 0,
+                .adds_rr, .addsubs_r => (o[k].g & 2 == 0) and (o[k].g & 1 != 0),
+                else => false,
+            };
+            if (is_cmp) x.no_fr |= bit;
         }
+        fuse_csel_k = std.math.maxInt(usize);
         if (!written) {
             x.last |= bit;
             last_k = k;
@@ -394,6 +457,7 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
             .write => {
                 live_nzv = false;
                 live_c = false;
+                live_fr = false;
             },
             .ccmp => {
                 // Dead ccmp emits nothing and reads nothing; live ccmp overwrites all 4 flags.
@@ -402,12 +466,15 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
                     if (mask == 0 or mask == 0xffff) {
                         live_nzv = false;
                         live_c = false;
+                        live_fr = false;
                     } else if (mask == cond_masks[2] or mask == cond_masks[3]) {
                         live_nzv = false;
                         live_c = true;
+                        live_fr = false;
                     } else {
                         live_nzv = true;
                         live_c = true;
+                        live_fr = true;
                     }
                 }
             },
@@ -415,6 +482,7 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
                 // ADCS/SBCS reads only C whenever it emits anything, and overwrites all 4 flags.
                 live_nzv = false;
                 live_c = live or o[k].g & 4 != 0;
+                live_fr = false;
             },
             else => unreachable,
         }
@@ -531,7 +599,32 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
             }
         }
     }
+    // Fold adjacent `MOVZ/ADRP + MOVK (+ MOVK...)` and `ADRP/MOVZ + ADD #imm`
+    // chains on the direct `alu.emit` path (neither op can fault or exit).
+    const max_c = @min(o.len, 64);
+    if (max_c >= 2) {
+        var idx: usize = 0;
+        while (idx + 1 < max_c) : (idx += 1) {
+            const cur = o[idx];
+            const nxt = o[idx + 1];
+            const is_head = cur.h == .movi or (cur.h == .movk and idx > 0 and (x.const_skip & (@as(u64, 1) << @intCast(idx - 1))) != 0);
+            if (!is_head or cur.a >= 31) continue;
+            if (nxt.h == .movk and nxt.a == cur.a) {
+                x.const_skip |= @as(u64, 1) << @intCast(idx);
+            } else if (cur.h == .movi and nxt.h == .add_i and nxt.a == cur.a and nxt.b == cur.a and (nxt.d == 0 or nxt.d == 32)) {
+                x.const_skip |= @as(u64, 1) << @intCast(idx);
+            }
+        }
+    }
     e.x.alu = x;
+}
+
+fn isConstSkipK(e: *const Emit, k: usize) bool {
+    return k < 64 and e.x.alu.const_skip & (@as(u64, 1) << @intCast(k)) != 0;
+}
+
+fn isConstSkip(e: *const Emit, at: At) bool {
+    return isConstSkipK(e, at.k);
 }
 
 fn isDead(e: *Emit, at: At) bool {
@@ -540,6 +633,18 @@ fn isDead(e: *Emit, at: At) bool {
 
 fn isCarryOnly(e: *Emit, at: At) bool {
     return at.k < 64 and e.x.alu.carry_only & (@as(u64, 1) << @intCast(at.k)) != 0;
+}
+
+fn isNoFr(e: *Emit, at: At) bool {
+    return at.k < 64 and e.x.alu.no_fr & (@as(u64, 1) << @intCast(at.k)) != 0;
+}
+
+fn isFuseCmpCselK(e: *const Emit, k: usize) bool {
+    return k < 64 and e.x.alu.fuse_cmp_csel & (@as(u64, 1) << @intCast(k)) != 0;
+}
+
+fn isFuseCmpCsel(e: *const Emit, at: At) bool {
+    return isFuseCmpCselK(e, at.k);
 }
 
 /// A live producer set the lazy state: materialise NZCV at once when its
@@ -1094,6 +1199,14 @@ fn logicOp(m: u8) u8 {
 /// lazy locals; `dst` (unless XZR) = R >> cw. `ccmp`: CCMP/CCMN with
 /// default `def` (l_fc already set).
 fn addsFlags(e: *Emit, at: At, sub: bool, bk: ?u64, cw: u6, dst: u8, ccmp: bool, def: u4) void {
+    // Pure CMP whose consumers only compare A vs B (never MI/PL/VS/VC or sync):
+    // skip computing `l_fa - l_fb` and writing `l_fr`!
+    if (sub and !ccmp and dst == ops.zr and isNoFr(e, at)) {
+        if (bk == null) e.set(l_fb);
+        e.set(l_fa);
+        produced(e, at, .sub, bk, false, 0);
+        return;
+    }
     if (bk) |k| {
         e.tee(l_fa);
         if (k != 0) {
@@ -1112,6 +1225,199 @@ fn addsFlags(e: *Emit, at: At, sub: bool, bk: ?u64, cw: u6, dst: u8, ccmp: bool,
         cm.set(e, dst);
     } else e.set(l_fr);
     produced(e, at, if (sub) .sub else .add, bk, ccmp, def);
+}
+
+fn lo32(e: *Emit, slot: u8) void {
+    if (slot == ops.zr) return e.k32(0);
+    cm.get(e, slot);
+    e.op(W.i32_wrap);
+}
+
+fn cmp32Op(c: u4) u8 {
+    return switch (c) {
+        0 => W.i32_eq,
+        1 => W.i32_ne,
+        2 => W.i32_ge_u,
+        3 => W.i32_lt_u,
+        8 => W.i32_gt_u,
+        9 => i32_le_u,
+        10 => W.i32_ge_s,
+        11 => i32_lt_s,
+        12 => i32_gt_s,
+        13 => i32_le_s,
+        else => unreachable,
+    };
+}
+
+fn cmp64Op(c: u4) u8 {
+    return switch (c) {
+        0 => W.i64_eq,
+        1 => W.i64_ne,
+        2 => W.i64_ge_u,
+        3 => W.i64_lt_u,
+        8 => W.i64_gt_u,
+        9 => W.i64_le_u,
+        10 => W.i64_ge_s,
+        11 => W.i64_lt_s,
+        12 => W.i64_gt_s,
+        13 => W.i64_le_s,
+        else => unreachable,
+    };
+}
+
+/// If the condition `mask` is statically known true/false from either a fused
+/// preceding `CMP`/`TST` or the current lazy-flag state, return it so `.csel`
+/// can drop the dead arm and `select`.
+fn constCondAt(e: *const Emit, at: At, mask: u16) ?bool {
+    if (mask == 0xffff) return true;
+    if (mask == 0) return false;
+    const c = condOf(mask) orelse return null;
+    const pos = c & 1 == 0;
+    if (at.k > 0 and isFuseCmpCselK(e, at.k - 1) and at.k <= e.x.member.len) {
+        const p = e.x.member[at.k - 1];
+        switch (p.h) {
+            .ands_i, .ands_r => {
+                if (c >> 1 == 1 or c >> 1 == 3 or c >> 1 == 4) return !pos;
+            },
+            .adds_i => {
+                if (~p.imm == 0 and c >> 1 == 1) return pos;
+            },
+            .adds_rr, .addsubs_r => {
+                if (p.c == ops.zr and c >> 1 == 1) return pos;
+            },
+            else => {},
+        }
+        return null;
+    }
+    const x = &e.x.alu;
+    if (x.ccmp) return null;
+    const bk_zero = x.bk != null and x.bk.? == 0;
+    return switch (x.kind) {
+        .logic => if (c >> 1 == 1 or c >> 1 == 3 or c >> 1 == 4) !pos else null,
+        .sub => if (bk_zero and c >> 1 == 1) pos else if (bk_zero and c >> 1 == 3) !pos else null,
+        .add => if (bk_zero and (c >> 1 == 1 or c >> 1 == 3 or c >> 1 == 4))
+            !pos
+        else if (x.bk != null and x.bk.? == (@as(u64, 1) << 63) and (c >> 1 == 5 or c >> 1 == 6))
+            !pos
+        else
+            null,
+        else => null,
+    };
+}
+
+/// Push an i32 (0/1) condition for `.csel` at `at`, fusing an immediately
+/// preceding flag-only `CMP`/`TST` directly onto the stack (including native
+/// 32-bit `i32` comparisons for `W` forms and shifted-register operands!).
+fn emitCselCond(e: *Emit, at: At, mask: u16) void {
+    if (at.k > 0 and isFuseCmpCselK(e, at.k - 1) and at.k <= e.x.member.len) {
+        const p = e.x.member[at.k - 1];
+        const c = condOf(mask).?;
+        const pos = c & 1 == 0;
+        switch (p.h) {
+            .adds_i, .adds_rr, .addsubs_r => {
+                const w32 = if (p.h == .adds_i) p.d == 32 else p.g & 8 != 0;
+                const bk: ?u64 = if (p.h == .adds_i) ~p.imm else if (p.c == ops.zr) 0 else null;
+                if (w32) {
+                    const bk32: ?u32 = if (bk) |kv| @truncate(if (p.h == .adds_i) kv >> 32 else kv) else null;
+                    if (bk32 != null and bk32.? == 0) {
+                        if (c >> 1 == 1) return e.k32(@intFromBool(pos));
+                        if (c == 0 or c == 9) {
+                            lo32(e, p.b);
+                            return e.op(W.i32_eqz);
+                        }
+                        lo32(e, p.b);
+                        e.k32(0);
+                        return e.op(switch (c) {
+                            4 => i32_lt_s, // MI: N == 1 (w <s 0)
+                            5 => W.i32_ge_s, // PL: N == 0 (w >=s 0)
+                            else => cmp32Op(c),
+                        });
+                    }
+                    lo32(e, p.b);
+                    if (bk32) |kv| {
+                        e.k32(@bitCast(kv));
+                    } else if (p.h == .adds_rr) {
+                        lo32(e, p.c);
+                    } else {
+                        op2(e, p.c, p.d, p.e, p.imm);
+                        e.op(W.i32_wrap);
+                    }
+                    return e.op(cmp32Op(c));
+                }
+                if (bk != null and bk.? == 0) {
+                    if (c >> 1 == 1) return e.k32(@intFromBool(pos));
+                    if (c == 0 or c == 9) {
+                        cm.get(e, p.b);
+                        return e.op(W.i64_eqz);
+                    }
+                    cm.get(e, p.b);
+                    e.k64(0);
+                    return e.op(switch (c) {
+                        4 => W.i64_lt_s, // MI: N == 1 (x <s 0)
+                        5 => W.i64_ge_s, // PL: N == 0 (x >=s 0)
+                        else => cmp64Op(c),
+                    });
+                }
+                cm.get(e, p.b);
+                if (bk) |kv| {
+                    e.k64(kv);
+                } else if (p.h == .adds_rr) {
+                    cm.get(e, p.c);
+                } else {
+                    op2(e, p.c, p.d, p.e, p.imm);
+                }
+                return e.op(cmp64Op(c));
+            },
+            .ands_i, .ands_r => {
+                if (c >> 1 == 1 or c >> 1 == 3 or c >> 1 == 4) return e.k32(@intFromBool(!pos));
+                const w32 = if (p.h == .ands_i) p.d == 32 else p.g & 8 != 0;
+                if (w32) {
+                    lo32(e, p.b);
+                    if (p.h == .ands_i) {
+                        e.k32(@bitCast(@as(u32, @truncate(p.imm))));
+                    } else {
+                        op2(e, p.c, p.d, p.e, p.imm);
+                        e.op(W.i32_wrap);
+                        if (p.g & 4 != 0) {
+                            e.k32(-1);
+                            e.op(W.i32_xor);
+                        }
+                    }
+                    e.op(W.i32_and);
+                    if (c == 0) return e.op(W.i32_eqz);
+                    e.k32(0);
+                    return e.op(switch (c) {
+                        1 => W.i32_ne,
+                        4, 11 => i32_lt_s,
+                        5, 10 => W.i32_ge_s,
+                        12 => i32_gt_s,
+                        13 => i32_le_s,
+                        else => unreachable,
+                    });
+                }
+                cm.get(e, p.b);
+                if (p.h == .ands_i) {
+                    e.k64(p.imm);
+                } else {
+                    op2(e, p.c, p.d, p.e, p.imm);
+                    if (p.g & 4 != 0) not(e);
+                }
+                e.op(W.i64_and);
+                if (c == 0) return e.op(W.i64_eqz);
+                e.k64(0);
+                return e.op(switch (c) {
+                    1 => W.i64_ne,
+                    4, 11 => W.i64_lt_s,
+                    5, 10 => W.i64_ge_s,
+                    12 => W.i64_gt_s,
+                    13 => W.i64_le_s,
+                    else => unreachable,
+                });
+            },
+            else => unreachable,
+        }
+    }
+    cond(e, mask);
 }
 
 /// The unshifted result v of a logical op is on the stack: R = v << cw in
@@ -1148,10 +1454,27 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     switch (o.h) {
         .nop => {},
         .movi => {
+            if (isConstSkip(e, at)) return;
             e.k64(o.imm);
             cm.set(e, o.a);
         },
         .movk => {
+            if (isConstSkip(e, at)) return;
+            if (at.k > 0 and isConstSkipK(e, at.k - 1) and at.k < e.x.member.len) {
+                var head = at.k - 1;
+                while (head > 0 and e.x.member[head].h != .movi and isConstSkipK(e, head - 1)) head -= 1;
+                if (e.x.member[head].h == .movi and e.x.member[head].a == o.a) {
+                    var val = e.x.member[head].imm;
+                    for (head + 1 .. at.k + 1) |idx| {
+                        const mk = e.x.member[idx];
+                        const pc_val = (@as(u64, mk.e) | (@as(u64, mk.f) << 8)) << @intCast(mk.d);
+                        val = (val & mk.imm) | pc_val;
+                    }
+                    e.k64(val);
+                    cm.set(e, o.a);
+                    return;
+                }
+            }
             cm.get(e, o.a);
             e.k64(o.imm);
             e.op(W.i64_and);
@@ -1170,6 +1493,16 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             cm.set(e, o.a);
         },
         .add_i => {
+            if (at.k > 0 and isConstSkipK(e, at.k - 1) and at.k < e.x.member.len) {
+                const prev = e.x.member[at.k - 1];
+                if (prev.h == .movi and prev.a == o.b) {
+                    var val = prev.imm +% o.imm;
+                    if (o.d == 32) val &= 0xffff_ffff else if (o.d != 0) val &= ones >> @intCast(o.d);
+                    e.k64(val);
+                    cm.set(e, o.a);
+                    return;
+                }
+            }
             if (o.imm == 0 and o.d == 0 and o.a == o.b) return;
             cm.get(e, o.b);
             if (o.imm != 0) {
@@ -1186,6 +1519,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .adds_i => {
             // flags of (b << d) + imm + e; a = result >> d (f: Rd is not XZR)
+            if (isFuseCmpCsel(e, at)) return;
             const cw: u6 = @intCast(o.d);
             if (isDead(e, at)) {
                 if (o.f == 0) return;
@@ -1259,6 +1593,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .ands_i => {
             // N, Z of b & imm (at d = 0 or 32); a = b & imm (f)
+            if (isFuseCmpCsel(e, at)) return;
             const dst: u8 = if (o.f != 0) o.a else ops.zr;
             const dead = isDead(e, at);
             if (dead and dst == ops.zr) return;
@@ -1283,6 +1618,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .addsubs_r, .adds_rr => {
             // g: bit 0 SUB, bit 1 write a, bit 3 W
+            if (isFuseCmpCsel(e, at)) return;
             const g = o.g;
             const cw: u6 = if (g & 8 != 0) 32 else 0;
             const sub = g & 1 != 0;
@@ -1290,8 +1626,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             if (isDead(e, at)) {
                 if (dst == ops.zr) return;
                 cm.get(e, o.b);
-                if (o.h == .adds_rr) cm.get(e, o.c) else op2(e, o.c, o.d, o.e, o.imm);
-                e.op(if (sub) W.i64_sub else W.i64_add);
+                if (o.c != ops.zr) {
+                    if (o.h == .adds_rr) cm.get(e, o.c) else op2(e, o.c, o.d, o.e, o.imm);
+                    e.op(if (sub) W.i64_sub else W.i64_add);
+                }
                 low32(e, cw != 0);
                 cm.set(e, dst);
                 return;
@@ -1329,6 +1667,18 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             // g: bits 0..1 the operation, bit 2 invert operand 2, bit 3 W
             const g = o.g;
             const w = g & 8 != 0;
+            const lop = g & 3;
+            if (o.b == ops.zr) {
+                if (lop == 1) {
+                    e.k64(0);
+                    return cm.set(e, o.a);
+                }
+                // MVN / MOV shifted-register alias (`ORN`/`ORR`/`EOR` with XZR): skip `0 op`.
+                if (o.h == .logic_r) op2(e, o.c, o.d, o.e, o.imm) else ror(e, o.c, o.d, w);
+                if (g & 4 != 0) not(e);
+                low32(e, w);
+                return cm.set(e, o.a);
+            }
             cm.get(e, o.b);
             if (o.h == .logic_r) op2(e, o.c, o.d, o.e, o.imm) else ror(e, o.c, o.d, w);
             if (g & 4 != 0) not(e);
@@ -1338,6 +1688,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .ands_r => {
             // g: bit 1 write a, bit 2 invert operand 2, bit 3 W
+            if (isFuseCmpCsel(e, at)) return;
             const g = o.g;
             const w = g & 8 != 0;
             const dst: u8 = if (g & 2 != 0) o.a else ops.zr;
@@ -1355,20 +1706,39 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .csel => {
             // a = cond ? b : (c ^ inv) + inc; imm: 0..15 mask, 16 inc, 17 inv, 18 W
+            if (o.a == ops.zr) return;
             const mask: u16 = @truncate(o.imm);
             const inc = o.imm & (1 << 16) != 0;
             const inv = o.imm & (1 << 17) != 0;
             const w = o.imm & (1 << 18) != 0;
-            // Constant-condition or identical-arm fast paths.
-            if (mask == 0xffff or (!inc and !inv and o.b == o.c)) {
+            // Constant-condition (including statically-known lazy flags) or identical-arm fast paths.
+            const kc = constCondAt(e, at, mask);
+            if (kc == true or (!inc and !inv and o.b == o.c)) {
                 cm.get(e, o.b);
                 low32(e, w);
                 return cm.set(e, o.a);
             }
-            if (mask == 0) {
+            if (kc == false) {
                 if (o.c == ops.zr) {
                     const fv: u64 = (if (inv) ones else @as(u64, 0)) +% @intFromBool(inc);
                     e.k64(if (w) fv & 0xffff_ffff else fv);
+                } else if (w) {
+                    if (inv and inc) {
+                        e.k32(0);
+                        lo32(e, o.c);
+                        e.op(W.i32_sub);
+                    } else {
+                        lo32(e, o.c);
+                        if (inv) {
+                            e.k32(-1);
+                            e.op(W.i32_xor);
+                        }
+                        if (inc) {
+                            e.k32(1);
+                            e.op(W.i32_add);
+                        }
+                    }
+                    e.op(W.i64_ext_u);
                 } else {
                     if (inv and inc) {
                         e.k64(0);
@@ -1382,7 +1752,6 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                             e.op(W.i64_add);
                         }
                     }
-                    low32(e, w);
                 }
                 return cm.set(e, o.a);
             }
@@ -1391,36 +1760,82 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             if (inc and !inv and o.b == o.c) {
                 const inv_mask: u16 = ~mask;
                 if (o.b == ops.zr) {
-                    cond(e, inv_mask);
+                    emitCselCond(e, at, inv_mask);
                     e.op(W.i64_ext_u);
                     return cm.set(e, o.a);
                 }
-                cm.get(e, o.b);
-                cond(e, inv_mask);
-                e.op(W.i64_ext_u);
-                e.op(W.i64_add);
-                low32(e, w);
+                if (w) {
+                    lo32(e, o.b);
+                    emitCselCond(e, at, inv_mask);
+                    e.op(W.i32_add);
+                    e.op(W.i64_ext_u);
+                } else {
+                    cm.get(e, o.b);
+                    emitCselCond(e, at, inv_mask);
+                    e.op(W.i64_ext_u);
+                    e.op(W.i64_add);
+                }
                 return cm.set(e, o.a);
             }
-            if (o.c == ops.zr) {
-                const fv_raw: u64 = (if (inv) ones else @as(u64, 0)) +% @intFromBool(inc);
-                const fv: u64 = if (w) fv_raw & 0xffff_ffff else fv_raw;
-                if (o.b == ops.zr) {
-                    if (fv == 0) {
+            // CSETM (`CSINV Rd, RZR, RZR, !cond`): `0 - cond(~mask)` (no select, no -1 constant!).
+            if (inv and !inc and o.b == ops.zr and o.c == ops.zr) {
+                const inv_mask: u16 = ~mask;
+                if (w) {
+                    e.k32(0);
+                    emitCselCond(e, at, inv_mask);
+                    e.op(W.i32_sub);
+                    e.op(W.i64_ext_u);
+                } else {
+                    e.k64(0);
+                    emitCselCond(e, at, inv_mask);
+                    e.op(W.i64_ext_u);
+                    e.op(W.i64_sub);
+                }
+                return cm.set(e, o.a);
+            }
+            // Native 32-bit `CSEL`/`CSINC`/`CSINV`/`CSNEG` W-mode!
+            if (w) {
+                const fv32: u32 = @truncate((if (inv) ones else @as(u64, 0)) +% @intFromBool(inc));
+                if (o.c == ops.zr) {
+                    if (o.b == ops.zr and fv32 == 0) {
                         e.k64(0);
                         return cm.set(e, o.a);
                     }
+                    lo32(e, o.b);
+                    e.k32(@bitCast(fv32));
+                } else {
+                    lo32(e, o.b);
+                    if (inv and inc) {
+                        e.k32(0);
+                        lo32(e, o.c);
+                        e.op(W.i32_sub);
+                    } else {
+                        lo32(e, o.c);
+                        if (inv) {
+                            e.k32(-1);
+                            e.op(W.i32_xor);
+                        }
+                        if (inc) {
+                            e.k32(1);
+                            e.op(W.i32_add);
+                        }
+                    }
+                }
+                emitCselCond(e, at, mask);
+                e.op(W.select);
+                e.op(W.i64_ext_u);
+                return cm.set(e, o.a);
+            }
+            if (o.c == ops.zr) {
+                const fv: u64 = (if (inv) ones else @as(u64, 0)) +% @intFromBool(inc);
+                if (o.b == ops.zr and fv == 0) {
                     e.k64(0);
-                    e.k64(fv);
-                    cond(e, mask);
-                    e.op(W.select);
                     return cm.set(e, o.a);
                 }
                 cm.get(e, o.b);
                 e.k64(fv);
-                cond(e, mask);
+                emitCselCond(e, at, mask);
                 e.op(W.select);
-                low32(e, w);
                 return cm.set(e, o.a);
             }
             cm.get(e, o.b);
@@ -1437,9 +1852,8 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     e.op(W.i64_add);
                 }
             }
-            cond(e, mask);
+            emitCselCond(e, at, mask);
             e.op(W.select);
-            low32(e, w);
             cm.set(e, o.a);
         },
         .ccmp => {
@@ -1724,10 +2138,8 @@ fn adc(e: *Emit, o: Op, at: At) void {
             if (write) e.tee(t_r);
             e.k64(32);
             e.op(W.i64_shr_u);
-            e.k64(29);
-            e.op(W.i64_shl);
-            e.set(cm.l_nzcv);
-            produced(e, at, .exact, null, false, 0);
+            e.set(l_fc);
+            produced(e, at, .carry, null, false, 0);
             if (write) {
                 e.get(t_r);
                 low32(e, true);
@@ -1795,10 +2207,8 @@ fn adc(e: *Emit, o: Op, at: At) void {
             }
             e.k64(63);
             e.op(W.i64_shr_u);
-            e.k64(29);
-            e.op(W.i64_shl);
-            e.set(cm.l_nzcv);
-            produced(e, at, .exact, null, false, 0);
+            e.set(l_fc);
+            produced(e, at, .carry, null, false, 0);
             return;
         }
         const t_r = cm.l_t;
@@ -1890,11 +2300,9 @@ fn adc(e: *Emit, o: Op, at: At) void {
         }
         // Stack: [r: i64, cout: i64 (0 or 1)]
         if (carry_only) {
-            e.k64(29);
-            e.op(W.i64_shl);
-            e.set(cm.l_nzcv);
+            e.set(l_fc);
             if (write) cm.set(e, o.a) else e.op(W.drop);
-            produced(e, at, .exact, null, false, 0);
+            produced(e, at, .carry, null, false, 0);
             return;
         }
         const t_c = cm.l_t;
@@ -1955,10 +2363,8 @@ fn adc(e: *Emit, o: Op, at: At) void {
         e.op(W.i64_lt_u);
         e.op(W.i32_or);
         e.op(W.i64_ext_u);
-        e.k64(29);
-        e.op(W.i64_shl);
-        e.set(cm.l_nzcv);
-        produced(e, at, .exact, null, false, 0);
+        e.set(l_fc);
+        produced(e, at, .carry, null, false, 0);
         if (write) {
             e.get(t_r);
             cm.set(e, o.a);
@@ -1998,6 +2404,491 @@ fn adc(e: *Emit, o: Op, at: At) void {
         e.get(t_r);
         cm.set(e, o.a);
     }
+}
+
+// ---- `.rodata` compile-time constant folding --------------------------------------
+//
+// Tracks compile-time constant GPR values (`ADRP`, `ADR`, `MOVZ/MOVN/MOVK`,
+// `ADD #imm`, `MOV`, and previously-folded `.rodata` loads!) within a member
+// compiled under `e.ro_sealed` (`CAP_RO_ZERO_SMC`):
+//  - Any scalar integer load (`ldr8_i`, `ldr16_i`, `ldr32_i`, `ldr64_i`,
+//    including `LDR literal` where `b == XZR`) or scalar/vector FP/SIMD load
+//    (`ldr_v` S/D, `ldr_q_i`) reading from a provably immutable RO page
+//    (`pte_v|pte_r|pte_u|pte_a`, `pte_w == 0`, `!physEverWritable(host_page)`)
+//    folds straight into `i64.const` / `f32.const` / `f64.const` / `v128.const`
+//    (0 `memory 1` load, 0 `hw_perm` check!).
+//  - If the target physical page is one of this module's OWN RO-sealed code
+//    pages (`same_page`), ZERO runtime guard is needed: existing
+//    `CAP_RO_ZERO_SMC` `upgradeRoToSmcRange` / `upgradeRoToSmcPfn` / `flushAll`
+//    hooks already evict this module on any `mprotect`/`munmap`/alias write.
+//  - If the target page is a separate RO page (e.g. ELF `.rodata`, `r--`), a
+//    compact once-per-page member-entry guard (hoisted into `loopPreheader` on
+//    self-loops!) checks `tlb_r[dtlbIdx(vpn)] == {vpn, expected_add}` (1
+//    `v128.load` with SIMD) AND `phys_ever_writable[pfn] == 0` (1 `i32.load8_u`)
+//    and hands back op 0 on any `mprotect(RW|PROT_NONE)` / `munmap` / remap /
+//    dual-alias write — 100% RO-page SMC-exact without modifying `kwemu.zig`.
+
+const ro_pte_v: u64 = 1 << 0;
+const ro_pte_r: u64 = 1 << 1;
+const ro_pte_w: u64 = 1 << 2;
+const ro_pte_x: u64 = 1 << 3;
+const ro_pte_u: u64 = 1 << 4;
+const ro_pte_a: u64 = 1 << 6;
+const ro_ppn_mask: u64 = (1 << 44) - 1;
+
+const CpuPriv = @FieldType(kwemu.Cpu, "priv");
+const phys_ew_off: u64 = if (jc.enabled) jc.priv_off + @offsetOf(CpuPriv, "phys_ever_writable") else 0;
+
+pub const RoGuard = struct {
+    vpn: u64 = 0,
+    expected_add: u64 = 0,
+    dtlb_idx: u16 = 0,
+    pfn_byte: u32 = 0,
+    pfn_bit: u3 = 0,
+};
+
+pub const RoIFold = struct {
+    k: u8 = 0,
+    dst: u8 = 0,
+    val: u64 = 0,
+};
+
+pub const RoVKind = enum(u8) { s32, d64, q128 };
+
+pub const RoVFold = struct {
+    k: u8 = 0,
+    kind: RoVKind = .d64,
+    lo: u64 = 0,
+    hi: u64 = 0,
+};
+
+pub const RoPlan = struct {
+    n_guards: u8 = 0,
+    n_ifolds: u8 = 0,
+    n_vfolds: u8 = 0,
+    guards_emitted: bool = false,
+    ifold_mask: u64 = 0,
+    vfold_mask: u64 = 0,
+    guards: [4]RoGuard = @splat(.{}),
+    ifolds: [8]RoIFold = @splat(.{}),
+    vfolds: [8]RoVFold = @splat(.{}),
+};
+
+/// Pure read-only page-table walk: returns `host_page` iff `va` maps to a
+/// user-readable, accessed, non-writable page whose physical frame has never
+/// had a writable mapping (`phys_ever_writable == 0`). Zero side effects.
+fn probeImmutableRoPage(cpu: *const kwemu.Cpu, va: u64) ?u64 {
+    if (!jc.enabled) return null;
+    if (va >> 48 != 0) return null;
+    var table = cpu.pgd;
+    var level: u6 = 3;
+    const pte: u64 = while (true) : (level -= 1) {
+        const idx = (va >> (12 + 9 * level)) & 511;
+        const entry = kwemu.Cpu.hostRead(u64, cpu.phys_base +% table +% idx * 8);
+        if (entry & ro_pte_v == 0) return null;
+        if (entry & (ro_pte_r | ro_pte_w | ro_pte_x) != 0) {
+            if (level != 0) return null;
+            break entry;
+        }
+        if (level == 0) return null;
+        table = ((entry >> 10) & ro_ppn_mask) << 12;
+    };
+    const need = ro_pte_v | ro_pte_u | ro_pte_r | ro_pte_a;
+    if (pte & need != need) return null;
+    if (pte & ro_pte_w != 0) return null;
+    const host_page = cpu.phys_base +% (((pte >> 10) & ro_ppn_mask) << 12);
+    const pfn = host_page >> 12;
+    const max_pages: u64 = @as(u64, cpu.priv.phys_ever_writable.len) * 64;
+    if (pfn >= max_pages) return null;
+    if ((cpu.priv.phys_ever_writable[@intCast(pfn >> 6)] & (@as(u64, 1) << @intCast(pfn & 63))) != 0) return null;
+    return host_page;
+}
+
+fn isModuleSealedPage(e: *const Emit, b: *const kwemu.Block, host_page: u64) bool {
+    if ((b.host & ~@as(u64, 4095)) == host_page) return true;
+    if (e.rg) |rg| {
+        for (0..rg.n) |m| {
+            if ((rg.block(m).host & ~@as(u64, 4095)) == host_page) return true;
+        }
+    }
+    return false;
+}
+
+fn evalIntLoad(o: Op, host_addr: u64) u64 {
+    const raw: u64 = switch (o.h) {
+        .ldr8_i => kwemu.Cpu.hostRead(u8, host_addr),
+        .ldr16_i => kwemu.Cpu.hostRead(u16, host_addr),
+        .ldr32_i => kwemu.Cpu.hostRead(u32, host_addr),
+        .ldr64_i => kwemu.Cpu.hostRead(u64, host_addr),
+        else => unreachable,
+    };
+    var v: u64 = raw;
+    if (o.d != 0) {
+        const sh: u6 = @intCast(o.d);
+        v = @bitCast(@as(i64, @bitCast(v << sh)) >> sh);
+    }
+    if (o.g != 0) {
+        v &= ones >> @intCast(o.g * 32);
+    }
+    return v;
+}
+
+/// Analyze `member_ops` of RO-sealed block `b` for foldable immutable `.rodata`
+/// loads (`ADRP + [ADD] + LDR` and `LDR literal` for integer, scalar FP, and Q).
+pub fn planRoFolds(e: *Emit, b: *const kwemu.Block, member_ops: []const Op, out: *RoPlan) void {
+    out.* = .{};
+    if (!jc.enabled or !e.ro_sealed or member_ops.len == 0 or member_ops.len > 64) return;
+    const cpu = e.cpu();
+
+    const Cand = struct {
+        k: u8,
+        is_vec: bool,
+        dst: u8,
+        vkind: RoVKind,
+        lo: u64,
+        hi: u64,
+        same_page: bool,
+        vpn: u64,
+        expected_add: u64,
+        dtlb_idx: u16,
+        pfn_byte: u32,
+        pfn_bit: u3,
+    };
+    var cands: [16]Cand = undefined;
+    var n_cands: usize = 0;
+
+    var cval: [32]u64 = @splat(0);
+    var cknown: u32 = 0;
+
+    for (member_ops, 0..) |o, k| {
+        const fam = jit.family(o.h);
+        if (fam == .branch) {
+            if (o.h == .bl_f) cknown &= ~(@as(u32, 1) << 30);
+            continue;
+        }
+        if (fam == .none) {
+            if (jit.mem.isGenericCall(e, o)) {
+                cknown = 0;
+            } else {
+                cknown &= ~jit.usage(o).write;
+            }
+            continue;
+        }
+        switch (o.h) {
+            .nop => {},
+            .movi => if (o.a < 32) {
+                cval[o.a] = o.imm;
+                cknown |= @as(u32, 1) << @intCast(o.a);
+            },
+            .movk => if (o.a < 32) {
+                const bit = @as(u32, 1) << @intCast(o.a);
+                if (cknown & bit != 0) {
+                    const piece = (@as(u64, o.e) | (@as(u64, o.f) << 8)) << @intCast(o.d);
+                    cval[o.a] = (cval[o.a] & o.imm) | piece;
+                }
+            },
+            .mov => if (o.a < 32) {
+                const dbit = @as(u32, 1) << @intCast(o.a);
+                if (o.b == ops.zr) {
+                    cval[o.a] = 0;
+                    cknown |= dbit;
+                } else if (o.b < 32 and (cknown & (@as(u32, 1) << @intCast(o.b))) != 0) {
+                    cval[o.a] = cval[o.b] & o.imm;
+                    cknown |= dbit;
+                } else {
+                    cknown &= ~dbit;
+                }
+            },
+            .add_i => if (o.a < 32) {
+                const dbit = @as(u32, 1) << @intCast(o.a);
+                if (o.b == ops.zr) {
+                    cval[o.a] = o.imm & (ones >> @intCast(o.d));
+                    cknown |= dbit;
+                } else if (o.b < 32 and (cknown & (@as(u32, 1) << @intCast(o.b))) != 0) {
+                    cval[o.a] = (cval[o.b] +% o.imm) & (ones >> @intCast(o.d));
+                    cknown |= dbit;
+                } else {
+                    cknown &= ~dbit;
+                }
+            },
+            .logic_i => if (o.a < 32) {
+                const dbit = @as(u32, 1) << @intCast(o.a);
+                if (o.b < 32 and (cknown & (@as(u32, 1) << @intCast(o.b))) != 0) {
+                    const bv = cval[o.b];
+                    const r: u64 = switch (o.e & 3) {
+                        1 => bv & o.imm,
+                        2 => bv ^ o.imm,
+                        3 => bv | o.imm,
+                        else => 0,
+                    };
+                    cval[o.a] = r & (ones >> @intCast(o.d));
+                    cknown |= dbit;
+                } else {
+                    cknown &= ~dbit;
+                }
+            },
+            .ldr8_i, .ldr16_i, .ldr32_i, .ldr64_i, .ldr_v, .ldr_q_i => {
+                const is_vec = o.h == .ldr_v or o.h == .ldr_q_i;
+                const ok_form = !is_vec or o.h == .ldr_q_i or (o.h == .ldr_v and o.e == 0 and (o.d == 2 or o.d == 3));
+                var folded_ok = false;
+                if (ok_form and n_cands < cands.len) blk_fold: {
+                    const va: u64 = if (o.b == ops.zr)
+                        o.imm
+                    else if (o.b < 32 and (cknown & (@as(u32, 1) << @intCast(o.b))) != 0)
+                        cval[o.b] +% o.imm
+                    else
+                        break :blk_fold;
+                    const bytes: u64 = switch (o.h) {
+                        .ldr8_i => 1,
+                        .ldr16_i => 2,
+                        .ldr32_i => 4,
+                        .ldr64_i => 8,
+                        .ldr_v => @as(u64, 1) << @intCast(o.d),
+                        .ldr_q_i => 16,
+                        else => unreachable,
+                    };
+                    if ((va & 4095) + bytes > 4096) break :blk_fold; // never straddle page
+                    const host_page = probeImmutableRoPage(cpu, va) orelse break :blk_fold;
+                    const same_page = isModuleSealedPage(e, b, host_page);
+                    const vpn = va >> 12;
+                    const d: u16 = @intCast(kwemu.dtlbIdx(vpn));
+                    const expected_add = host_page -% (vpn << 12);
+                    if (!same_page) {
+                        if (e.relocatable) break :blk_fold;
+                        if (cpu.priv.tlb_r[d].tag != vpn or cpu.priv.tlb_r[d].add != expected_add) break :blk_fold;
+                    }
+                    const host_addr = host_page +% (va & 4095);
+                    const pfn = host_page >> 12;
+                    if (!is_vec) {
+                        const val = evalIntLoad(o, host_addr);
+                        cands[n_cands] = .{
+                            .k = @intCast(k),
+                            .is_vec = false,
+                            .dst = o.a,
+                            .vkind = .d64,
+                            .lo = val,
+                            .hi = 0,
+                            .same_page = same_page,
+                            .vpn = vpn,
+                            .expected_add = expected_add,
+                            .dtlb_idx = d,
+                            .pfn_byte = @intCast(pfn >> 3),
+                            .pfn_bit = @intCast(pfn & 7),
+                        };
+                        n_cands += 1;
+                        if (o.a < 32) {
+                            cval[o.a] = val;
+                            cknown |= @as(u32, 1) << @intCast(o.a);
+                        }
+                        folded_ok = true;
+                    } else {
+                        const vkind: RoVKind = if (o.h == .ldr_q_i) .q128 else if (o.d == 3) .d64 else .s32;
+                        const lo: u64 = switch (vkind) {
+                            .s32 => kwemu.Cpu.hostRead(u32, host_addr),
+                            .d64, .q128 => kwemu.Cpu.hostRead(u64, host_addr),
+                        };
+                        const hi: u64 = if (vkind == .q128) kwemu.Cpu.hostRead(u64, host_addr +% 8) else 0;
+                        cands[n_cands] = .{
+                            .k = @intCast(k),
+                            .is_vec = true,
+                            .dst = o.a,
+                            .vkind = vkind,
+                            .lo = lo,
+                            .hi = hi,
+                            .same_page = same_page,
+                            .vpn = vpn,
+                            .expected_add = expected_add,
+                            .dtlb_idx = d,
+                            .pfn_byte = @intCast(pfn >> 3),
+                            .pfn_bit = @intCast(pfn & 7),
+                        };
+                        n_cands += 1;
+                        folded_ok = true;
+                    }
+                }
+                if (!folded_ok and !is_vec) {
+                    cknown &= ~jit.usage(o).write;
+                }
+            },
+            else => {
+                cknown &= ~jit.usage(o).write;
+            },
+        }
+    }
+
+    if (n_cands == 0) return;
+
+    // Commit profitable candidates (same_page always; cross-page when self-loop,
+    // !hw_mmu, SIMD, or >= 2 loads share one page guard, up to 4 guarded pages).
+    const is_loop = member_ops.len > 0 and jit.branch.selfLoop(member_ops[member_ops.len - 1], b);
+    for (cands[0..n_cands]) |cand| {
+        if (!cand.same_page) {
+            var pg_cnt: usize = 0;
+            for (cands[0..n_cands]) |oc| {
+                if (!oc.same_page and oc.vpn == cand.vpn) pg_cnt += 1;
+            }
+            const profitable = is_loop or !e.hw_mmu or pg_cnt >= 2 or e.simd;
+            if (!profitable) continue;
+
+            // Ensure this page has a guard slot.
+            var found_g = false;
+            for (out.guards[0..out.n_guards]) |g| {
+                if (g.vpn == cand.vpn) {
+                    found_g = true;
+                    break;
+                }
+            }
+            if (!found_g) {
+                if (out.n_guards >= out.guards.len) continue;
+                out.guards[out.n_guards] = .{
+                    .vpn = cand.vpn,
+                    .expected_add = cand.expected_add,
+                    .dtlb_idx = cand.dtlb_idx,
+                    .pfn_byte = cand.pfn_byte,
+                    .pfn_bit = cand.pfn_bit,
+                };
+                out.n_guards += 1;
+            }
+        }
+        if (!cand.is_vec) {
+            if (out.n_ifolds >= out.ifolds.len) continue;
+            out.ifolds[out.n_ifolds] = .{ .k = cand.k, .dst = cand.dst, .val = cand.lo };
+            out.n_ifolds += 1;
+            out.ifold_mask |= @as(u64, 1) << @intCast(cand.k);
+        } else {
+            if (out.n_vfolds >= out.vfolds.len) continue;
+            out.vfolds[out.n_vfolds] = .{ .k = cand.k, .kind = cand.vkind, .lo = cand.lo, .hi = cand.hi };
+            out.n_vfolds += 1;
+            out.vfold_mask |= @as(u64, 1) << @intCast(cand.k);
+        }
+    }
+    // Prune any guards whose loads didn't fit in ifolds/vfolds.
+    if (out.ifold_mask == 0 and out.vfold_mask == 0) out.n_guards = 0;
+}
+
+/// Apply folded integer loads (replacing `ldr*_i` with `movi` or `nop`) and
+/// optionally folded vector loads (replacing `ldr_v`/`ldr_q_i` with `nop` for
+/// `mem.beginMember` / `scanMemberDemand`) into `dst[0..src_ops.len]`.
+pub fn applyRoFolds(plan: *const RoPlan, src_ops: []const Op, dst: *[64]Op, hide_vec: bool) []const Op {
+    if (plan.ifold_mask == 0 and (!hide_vec or plan.vfold_mask == 0)) return src_ops;
+    const n = src_ops.len;
+    @memcpy(dst[0..n], src_ops);
+    for (plan.ifolds[0..plan.n_ifolds]) |f| {
+        dst[f.k] = if (f.dst == ops.zr) .{ .h = .nop } else .{ .h = .movi, .a = f.dst, .imm = f.val };
+    }
+    if (hide_vec) {
+        for (plan.vfolds[0..plan.n_vfolds]) |f| {
+            dst[f.k] = .{ .h = .nop };
+        }
+    }
+    return dst[0..n];
+}
+
+fn emitV128Const(e: *Emit, lo: u64, hi: u64) void {
+    e.vop(cm.S.v128_const);
+    for (0..8) |i| e.op(@truncate(lo >> @intCast(8 * i)));
+    for (0..8) |i| e.op(@truncate(hi >> @intCast(8 * i)));
+}
+
+/// Emit once-per-page `.rodata` immutability guards at member entry (or hoisted
+/// into `loopPreheader` on self-loops), handing back op 0 on any page mutation.
+pub fn emitRoGuards(e: *Emit, b: *const kwemu.Block) void {
+    const plan = &e.x.ro;
+    if (plan.guards_emitted) return;
+    plan.guards_emitted = true;
+    if (builtin.is_test) {
+        ro_folded_int += plan.n_ifolds;
+        ro_folded_vec += plan.n_vfolds;
+    }
+    if (plan.n_guards == 0) return;
+    for (plan.guards[0..plan.n_guards]) |g| {
+        if (e.simd) {
+            // 1 v128.load checks both `tlb_r[d].tag == vpn` and `tlb_r[d].add == expected_add`!
+            e.ptrCpu();
+            e.vop(cm.S.v128_load);
+            e.uleb(3);
+            e.uleb(jc.tlb_r_off + @as(u64, g.dtlb_idx) * 16);
+            emitV128Const(e, g.vpn, g.expected_add);
+            e.vop(cm.S.i64x2_ne);
+            e.vop(cm.S.v128_any_true);
+        } else {
+            e.ptrCpu();
+            e.mem(W.i64_load, 3, jc.tlb_r_off + @as(u64, g.dtlb_idx) * 16);
+            e.k64(g.vpn);
+            e.op(W.i64_ne);
+            e.ptrCpu();
+            e.mem(W.i64_load, 3, jc.tlb_r_off + @as(u64, g.dtlb_idx) * 16 + 8);
+            e.k64(g.expected_add);
+            e.op(W.i64_ne);
+            e.op(W.i32_or);
+        }
+        // Check `phys_ever_writable` byte bit == 0 (catches mprotect RW->write->R & dual aliases!)
+        e.ptrCpu();
+        e.mem(W.i32_load8_u, 0, phys_ew_off + g.pfn_byte);
+        e.k32(@as(i32, 1) << g.pfn_bit);
+        e.op(W.i32_and);
+        e.op(W.i32_or);
+        e.hintUnlikely();
+        e.open(W.@"if", W.void_t);
+        e.handBack(0, b.pc);
+        e.close();
+    }
+}
+
+/// Emit a folded scalar FP (`LDR S`/`LDR D`) or AdvSIMD (`LDR Q`) `.rodata`
+/// constant straight into its destination V local (0 `memory 1` load, 0 `hw_perm`!).
+pub fn emitRoVFold(e: *Emit, o: Op, k: usize) bool {
+    if (k >= 64 or (e.x.ro.vfold_mask & (@as(u64, 1) << @intCast(k))) == 0) return false;
+    const plan = &e.x.ro;
+    for (plan.vfolds[0..plan.n_vfolds]) |f| {
+        if (f.k != k) continue;
+        const vn: u8 = (o.a - ops.v0_slot) >> 1;
+        switch (f.kind) {
+            .s32 => {
+                if (cm.isSOnly(e, vn)) {
+                    e.op(0x43); // f32.const
+                    const bits: u32 = @truncate(f.lo);
+                    for (0..4) |i| e.op(@truncate(bits >> @intCast(8 * i)));
+                    e.set(cm.vloc(vn));
+                } else if (e.simd) {
+                    emitV128Const(e, f.lo & 0xffff_ffff, 0);
+                    cm.setV(e, vn);
+                } else {
+                    e.k64(f.lo & 0xffff_ffff);
+                    e.set(cm.local(o.a));
+                    e.k64(0);
+                    e.set(cm.local(o.a + 1));
+                }
+            },
+            .d64 => {
+                if (cm.isDOnly(e, vn)) {
+                    e.kf(@bitCast(f.lo));
+                    e.set(cm.vloc(vn));
+                } else if (e.simd) {
+                    emitV128Const(e, f.lo, 0);
+                    cm.setV(e, vn);
+                } else {
+                    e.k64(f.lo);
+                    e.set(cm.local(o.a));
+                    e.k64(0);
+                    e.set(cm.local(o.a + 1));
+                }
+            },
+            .q128 => {
+                if (e.simd) {
+                    emitV128Const(e, f.lo, f.hi);
+                    cm.setV(e, vn);
+                } else {
+                    e.k64(f.lo);
+                    e.set(cm.local(o.a));
+                    e.k64(f.hi);
+                    e.set(cm.local(o.a + 1));
+                }
+            },
+        }
+        return true;
+    }
+    return false;
 }
 
 // ---- tests (kindtest.zig) -----------------------------------------------------------
@@ -2423,11 +3314,12 @@ test "a64 jit alu: emit wide add128/sub128 for ADCS/SBCS and carry-only chains" 
         try t.expectEqual(Kind.carry, e.x.alu.kind);
         try t.expect(hasWideOp(buf[0..e.pos], i64_add128));
         const p1 = e.pos;
-        // k=1: ADCS carry_only -> consumes l_fc directly into 2x i64.add128!
+        // k=1: ADCS carry_only -> consumes l_fc directly into 2x i64.add128 and keeps Kind.carry!
         jit.emitOp(&e, carry_chain_add[1], 1, 4, &block, false);
+        try t.expectEqual(Kind.carry, e.x.alu.kind);
         try t.expect(hasWideOp(buf[p1..e.pos], i64_add128));
-        try t.expect(e.pos - p1 <= 26); // ultra-compact carry-only ADCS
-        // k=2: final ADCS -> full NZCV via i64.add128
+        try t.expect(e.pos - p1 <= 22); // ultra-compact carry-only ADCS (no <<29 or l_nzcv!)
+        // k=2: final ADCS -> full NZCV via i64.add128 consuming l_fc directly!
         const p2 = e.pos;
         jit.emitOp(&e, carry_chain_add[2], 2, 8, &block, false);
         try t.expect(hasWideOp(buf[p2..e.pos], i64_add128));
@@ -2449,8 +3341,40 @@ test "a64 jit alu: emit wide add128/sub128 for ADCS/SBCS and carry-only chains" 
         try t.expect(hasWideOp(buf[0..e.pos], i64_sub128));
         const p1 = e.pos;
         jit.emitOp(&e, carry_chain_sub[1], 1, 4, &block, false);
+        try t.expectEqual(Kind.carry, e.x.alu.kind);
         try t.expect(hasWideOp(buf[p1..e.pos], i64_sub128));
-        try t.expect(e.pos - p1 <= 30);
+        try t.expect(e.pos - p1 <= 26);
+    }
+
+    // 4. Direct CMP/TST + CSEL/CSETM fusion (32-bit W & shifted-register): 0 lazy locals written!
+    {
+        const seq = [_]Op{
+            // k=0: CMP W0, W1, LSL #2 (addsubs_r: SUB, no write, W)
+            .{ .h = .addsubs_r, .a = 31, .b = 0, .c = 1, .d = 2, .e = 0, .g = 1 | 8, .imm = ones },
+            // k=1: CSEL W2, W3, W4, LT (cond 11)
+            .{ .h = .csel, .a = 2, .b = 3, .c = 4, .imm = @as(u64, cond_masks[11]) | (1 << 18) },
+            // k=2: TST X5, #0xff
+            .{ .h = .ands_i, .a = 31, .b = 5, .d = 0, .f = 0, .imm = 0xff },
+            // k=3: CSETM X6, NE (CSINV X6, XZR, XZR, EQ)
+            .{ .h = .csel, .a = 6, .b = ops.zr, .c = ops.zr, .imm = @as(u64, cond_masks[0]) | (1 << 17) },
+            // k=4: SUBS X7, X7, #1 (kills flags after k=3!)
+            .{ .h = .adds_i, .a = 7, .b = 7, .d = 0, .e = 1, .f = 1, .imm = ~@as(u64, 1) },
+        };
+        var e: Emit = .{ .buf = buf, .mem32 = false };
+        e.x.member = &seq;
+        beginMember(&e, &seq);
+        try t.expect((e.x.alu.fuse_cmp_csel & 0b00101) == 0b00101);
+        jit.emitOp(&e, seq[0], 0, 0, &block, false);
+        try t.expectEqual(@as(usize, 0), e.pos); // CMP emitted 0 bytes!
+        jit.emitOp(&e, seq[1], 1, 4, &block, false);
+        const p1 = e.pos;
+        try t.expect(std.mem.indexOf(u8, buf[0..p1], &.{i32_lt_s}) != null);
+        try t.expect(std.mem.indexOf(u8, buf[0..p1], &.{ W.local_set, @intCast(l_fa) }) == null);
+        jit.emitOp(&e, seq[2], 2, 8, &block, false);
+        try t.expectEqual(p1, e.pos); // TST emitted 0 bytes!
+        jit.emitOp(&e, seq[3], 3, 12, &block, false);
+        try t.expect(std.mem.indexOf(u8, buf[p1..e.pos], &.{W.select}) == null); // CSETM uses 0 - cond!
+        try t.expect(std.mem.indexOf(u8, buf[p1..e.pos], &.{ W.local_set, @intCast(l_fr) }) == null);
     }
 }
 
@@ -2626,4 +3550,140 @@ fn carryChainGen(r: std.Random, out: []u32, pc: u64) usize {
 
 test "a64 jit alu: carry-chain fuzz (ADDS/ADCS/SUBS/SBCS/CSET/B.cond)" {
     try kt.kind(.adc, carryChainGen, .{ .rounds = 300, .words = 20 });
+}
+
+test "a64 jit alu: MOVZ+MOVK, ADRP+ADD, CMP #0 + CSEL MI/PL direct fusion" {
+    const mach = @import("../machine.zig");
+    const t = std.testing;
+    const svc0 = mach.svc0;
+    const words = [_]u32{
+        // MOVZ + MOVK + MOVK + MOVK into x0
+        0xd28a_bc00, // movz x0, #0x55e0
+        0xf2a1_2340, // movk x0, #0x091a, lsl #16
+        0xf2c9_8760, // movk x0, #0x4c3b, lsl #32
+        0xf2ef_edc0, // movk x0, #0x7f6e, lsl #48
+        // ADRP + ADD into x1
+        0x9000_0021, // adrp x1, +0x1000
+        0x9105_4021, // add  x1, x1, #0x150
+        // CMP x2, #0; CSEL x3, x0, x1, MI
+        0xf100_005f, // cmp  x2, #0
+        0x9a81_4003, // csel x3, x0, x1, mi
+        // CMP w2, #0; CSEL w4, w0, w1, PL
+        0x7100_005f, // cmp  w2, #0
+        0x1a81_5004, // csel w4, w0, w1, pl
+        svc0,
+    };
+    const m_jit = try t.allocator.create(mach.Machine);
+    defer t.allocator.destroy(m_jit);
+    m_jit.* = try mach.Machine.init(t.allocator);
+    defer m_jit.deinit();
+    const m_ref = try t.allocator.create(mach.Machine);
+    defer t.allocator.destroy(m_ref);
+    m_ref.* = try mach.Machine.init(t.allocator);
+    defer m_ref.deinit();
+    for ([_]*mach.Machine{ m_jit, m_ref }) |m| {
+        const pa = m.frame();
+        @memcpy(m.bytes(pa)[0 .. words.len * 4], std.mem.sliceAsBytes(&words));
+        m.map(0x10000, pa, 2 | 8); // R | X
+    }
+    const vals = [_]u64{ 0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff };
+    for (vals) |v| {
+        var r = std.mem.zeroes(mach.Regs);
+        r.pc = 0x10000;
+        r.x[2] = v;
+        m_jit.regs = r;
+        m_ref.regs = r;
+        try t.expectEqual(m_ref.runRef(100), m_jit.run(100));
+        for (0..6) |i| try t.expectEqual(m_ref.regs.x[i], m_jit.regs.x[i]);
+        try t.expectEqual(m_ref.regs.nzcv, m_jit.regs.nzcv);
+    }
+}
+
+test "a64 jit alu: rodata constant folding & mprotect/RW invalidation safety" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const mach = @import("../machine.zig");
+    const t = std.testing;
+    const svc0 = mach.svc0;
+    const pte_r: u64 = 1 << 1;
+    const pte_w: u64 = 1 << 2;
+    const pte_x: u64 = 1 << 3;
+    const ppn_mask: u64 = (1 << 44) - 1;
+
+    const m = try t.allocator.create(mach.Machine);
+    defer t.allocator.destroy(m);
+    m.* = try mach.Machine.init(t.allocator);
+    defer m.deinit();
+    jc.applyCaps(m.cpu, m.cpu.priv.jit.caps | jc.cap_ro_zero_smc);
+
+    // Code page @ 0x10000 (R|X, RO-sealed), separate .rodata page @ 0x12000 (R only!).
+    const code_va: u64 = 0x10000;
+    const ro_va: u64 = 0x12000;
+    const code_pa = m.frame();
+    const ro_pa = m.frame();
+    const prog = [_]u32{
+        // ADRP x8, 0x12000 (+2 pages from 0x10000: immlo=2, immhi=0)
+        0xd000_0008, // adrp x8, 0x12000
+        0x9100_4108, // add  x8, x8, #0x10
+        0xf940_0100, // ldr  x0, [x8]           ; 0x12010
+        0xb940_0901, // ldr  w1, [x8, #8]       ; 0x12018
+        0xfd40_0900, // ldr  d0, [x8, #0x10]    ; 0x12020
+        0x3dc0_0d01, // ldr  q1, [x8, #0x30]    ; 0x12040
+        // Also test same-page literal load from 0x10040 (offset +0x28 from 0x10018 = +10 words)
+        0x5800_0142, // ldr  x2, 0x10040
+        svc0,
+    };
+    @memcpy(m.bytes(code_pa)[0 .. prog.len * 4], std.mem.sliceAsBytes(&prog));
+    std.mem.writeInt(u64, m.bytes(code_pa)[0x40..0x48], 0xfeed_face_cafe_babe, .little);
+    std.mem.writeInt(u64, m.bytes(ro_pa)[0x10..0x18], 0x1122_3344_5566_7788, .little);
+    std.mem.writeInt(u32, m.bytes(ro_pa)[0x18..0x1c], 0xaabb_ccdd, .little);
+    std.mem.writeInt(u64, m.bytes(ro_pa)[0x20..0x28], 0x4009_21fb_5444_2d18, .little); // pi
+    std.mem.writeInt(u64, m.bytes(ro_pa)[0x40..0x48], 0x0102_0304_0506_0708, .little);
+    std.mem.writeInt(u64, m.bytes(ro_pa)[0x48..0x50], 0x090a_0b0c_0d0e_0f10, .little);
+    m.map(code_va, code_pa, pte_r | pte_x);
+    m.map(ro_va, ro_pa, pte_r);
+
+    // Warm tlb_r for ro_va (as interpreter warmup does before JIT compilation).
+    _ = try m.cpu.load(u64, ro_va + 0x10);
+
+    const before_i = ro_folded_int;
+    const before_v = ro_folded_vec;
+    m.regs = std.mem.zeroes(mach.Regs);
+    m.regs.pc = code_va;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 0x1122_3344_5566_7788), m.regs.x[0]);
+    try t.expectEqual(@as(u64, 0xaabb_ccdd), m.regs.x[1]);
+    try t.expectEqual(@as(u64, 0xfeed_face_cafe_babe), m.regs.x[2]);
+    try t.expectEqual(@as(u64, 0x4009_21fb_5444_2d18), @as(u64, @truncate(m.regs.v[0])));
+    try t.expectEqual(@as(u64, 0), @as(u64, @truncate(m.regs.v[0] >> 64)));
+    try t.expectEqual(@as(u64, 0x0102_0304_0506_0708), @as(u64, @truncate(m.regs.v[1])));
+    try t.expectEqual(@as(u64, 0x090a_0b0c_0d0e_0f10), @as(u64, @truncate(m.regs.v[1] >> 64)));
+    try t.expect(ro_folded_int > before_i);
+    try t.expect(ro_folded_vec > before_v);
+
+    // Now simulate `mprotect(ro_va, 4096, PROT_READ|PROT_WRITE)` + `flushRange` + guest write
+    // + `mprotect(ro_va, 4096, PROT_READ)` + `flushRange` (the hardest R -> RW -> write -> R cycle!).
+    const ro_pte_ptr: *u64 = @ptrFromInt(m.cpu.phys_base +% blk_p: {
+        var tb = m.root;
+        var lv: u6 = 3;
+        while (lv > 0) : (lv -= 1) {
+            const ent = kwemu.Cpu.hostRead(u64, m.cpu.phys_base +% tb +% ((ro_va >> (12 + 9 * lv)) & 511) * 8);
+            tb = ((ent >> 10) & ppn_mask) << 12;
+        }
+        break :blk_p tb +% ((ro_va >> 12) & 511) * 8;
+    });
+    ro_pte_ptr.* |= pte_w;
+    m.cpu.flushRange(ro_va, ro_va + 4096);
+    try m.cpu.store(u64, ro_va + 0x10, 0xdead_beef_1234_5678);
+    try m.cpu.store(u32, ro_va + 0x18, 0x5566_7788);
+    // Downgrade back to RO! Guard MUST STILL catch it via `phys_ever_writable`!
+    ro_pte_ptr.* &= ~pte_w;
+    m.cpu.flushRange(ro_va, ro_va + 4096);
+    _ = try m.cpu.load(u64, ro_va + 0x10);
+
+    m.regs = std.mem.zeroes(mach.Regs);
+    m.regs.pc = code_va;
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 0xdead_beef_1234_5678), m.regs.x[0]);
+    try t.expectEqual(@as(u64, 0x5566_7788), m.regs.x[1]);
+    try t.expectEqual(@as(u64, 0xfeed_face_cafe_babe), m.regs.x[2]);
 }
