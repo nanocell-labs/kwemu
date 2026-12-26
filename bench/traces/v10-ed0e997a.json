@@ -1,0 +1,1212 @@
+{
+  "schema_version": 1,
+  "tag": "v10-ed0e997a",
+  "timestamp": "2026-12-26T12:33:39.890Z",
+  "commit": "ed0e997abe1a-dirty",
+  "flags": {
+    "super_aot": false,
+    "fast_fp": false
+  },
+  "benchmarks": [
+    {
+      "name": "e2e_sqlite",
+      "exit_code": 0,
+      "sha": "9d247b405d585ab3",
+      "runtime": {
+        "instret": 60011097,
+        "time_ms": 297,
+        "mips": 201.5,
+        "syscalls": 1009,
+        "demand_faults": 468,
+        "ad_faults": 912
+      },
+      "wasm": {
+        "modules": 67,
+        "kwfn_modules": 66,
+        "funcs": 235,
+        "wasm_bytes": 715696,
+        "total_ops": 311577,
+        "locals_declared": 8170,
+        "avg_locals_per_func": 34.8,
+        "max_locals_per_func": 100,
+        "mem0": 13063,
+        "mem1": 5738,
+        "mem0_to_mem1_ratio": 2.277,
+        "hw_perm_load8_u": 2244,
+        "i32_xor": 868,
+        "i32_wrap_i64": 9038,
+        "i64_div_u": 0,
+        "local_total": 114896,
+        "local_pct": 36.88,
+        "local_get": 71283,
+        "local_set": 35358,
+        "local_tee": 8255,
+        "set_get_pairs": 2197,
+        "const_total": 64045,
+        "const_pct": 20.56,
+        "i64_const": 35431,
+        "i32_const": 28536,
+        "br_table": 230,
+        "call_indirect": 197,
+        "atomic_ops": 0,
+        "atomic_fences": 0,
+        "wide_arith_ops": 2,
+        "simd_ops": 752,
+        "relaxed_simd_ops": 0,
+        "top15_ops": [
+          [
+            "local.get",
+            71283
+          ],
+          [
+            "i64.const",
+            35431
+          ],
+          [
+            "local.set",
+            35358
+          ],
+          [
+            "i32.const",
+            28536
+          ],
+          [
+            "i32.or",
+            11181
+          ],
+          [
+            "if",
+            10515
+          ],
+          [
+            "i32.wrap_i64",
+            9038
+          ],
+          [
+            "i32.and",
+            8780
+          ],
+          [
+            "br",
+            8511
+          ],
+          [
+            "local.tee",
+            8255
+          ],
+          [
+            "i32.shl",
+            5888
+          ],
+          [
+            "i64.load",
+            5434
+          ],
+          [
+            "i64.add",
+            5274
+          ],
+          [
+            "i32.add",
+            4979
+          ],
+          [
+            "i32.shr_u",
+            4707
+          ]
+        ]
+      },
+      "native_code": {
+        "cwasm_files": 67,
+        "cwasm_bytes": 4606456,
+        "arm64_insns": 363375,
+        "stack_spills": 75126,
+        "stack_spill_pct": 20.67,
+        "branches": 35919,
+        "hw_atomics": 16,
+        "hw_fences": 0
+      },
+      "arm64_per_wasm_op": 1.17
+    },
+    {
+      "name": "e2e_quickjs",
+      "exit_code": 0,
+      "sha": "52d9d4e0048cb8ee",
+      "runtime": {
+        "instret": 102549889,
+        "time_ms": 347,
+        "mips": 294.9,
+        "syscalls": 316,
+        "demand_faults": 233,
+        "ad_faults": 435
+      },
+      "wasm": {
+        "modules": 79,
+        "kwfn_modules": 79,
+        "funcs": 234,
+        "wasm_bytes": 762465,
+        "total_ops": 329952,
+        "locals_declared": 8709,
+        "avg_locals_per_func": 37.2,
+        "max_locals_per_func": 125,
+        "mem0": 13954,
+        "mem1": 6348,
+        "mem0_to_mem1_ratio": 2.198,
+        "hw_perm_load8_u": 2390,
+        "i32_xor": 552,
+        "i32_wrap_i64": 9307,
+        "i64_div_u": 0,
+        "local_total": 122539,
+        "local_pct": 37.14,
+        "local_get": 76403,
+        "local_set": 37359,
+        "local_tee": 8777,
+        "set_get_pairs": 2564,
+        "const_total": 67585,
+        "const_pct": 20.48,
+        "i64_const": 36348,
+        "i32_const": 30702,
+        "br_table": 224,
+        "call_indirect": 203,
+        "atomic_ops": 0,
+        "atomic_fences": 0,
+        "wide_arith_ops": 21,
+        "simd_ops": 1365,
+        "relaxed_simd_ops": 0,
+        "top15_ops": [
+          [
+            "local.get",
+            76403
+          ],
+          [
+            "local.set",
+            37359
+          ],
+          [
+            "i64.const",
+            36348
+          ],
+          [
+            "i32.const",
+            30702
+          ],
+          [
+            "i32.or",
+            13072
+          ],
+          [
+            "if",
+            10118
+          ],
+          [
+            "i32.wrap_i64",
+            9307
+          ],
+          [
+            "local.tee",
+            8777
+          ],
+          [
+            "i32.and",
+            8587
+          ],
+          [
+            "br",
+            8197
+          ],
+          [
+            "i32.shl",
+            7217
+          ],
+          [
+            "i64.load",
+            6495
+          ],
+          [
+            "i64.add",
+            5662
+          ],
+          [
+            "i32.add",
+            5341
+          ],
+          [
+            "i64.shr_u",
+            4779
+          ]
+        ]
+      },
+      "native_code": {
+        "cwasm_files": 79,
+        "cwasm_bytes": 5146840,
+        "arm64_insns": 382109,
+        "stack_spills": 91710,
+        "stack_spill_pct": 24,
+        "branches": 40442,
+        "hw_atomics": 0,
+        "hw_fences": 0
+      },
+      "arm64_per_wasm_op": 1.16
+    },
+    {
+      "name": "e2e_zstd",
+      "exit_code": 0,
+      "sha": "3a5fda167f5f3305",
+      "runtime": {
+        "instret": 74199046,
+        "time_ms": 216,
+        "mips": 343.5,
+        "syscalls": 38,
+        "demand_faults": 245,
+        "ad_faults": 831
+      },
+      "wasm": {
+        "modules": 48,
+        "kwfn_modules": 48,
+        "funcs": 83,
+        "wasm_bytes": 447455,
+        "total_ops": 213384,
+        "locals_declared": 3854,
+        "avg_locals_per_func": 46.4,
+        "max_locals_per_func": 106,
+        "mem0": 6880,
+        "mem1": 2860,
+        "mem0_to_mem1_ratio": 2.406,
+        "hw_perm_load8_u": 1401,
+        "i32_xor": 339,
+        "i32_wrap_i64": 5606,
+        "i64_div_u": 0,
+        "local_total": 79146,
+        "local_pct": 37.09,
+        "local_get": 50977,
+        "local_set": 22165,
+        "local_tee": 6004,
+        "set_get_pairs": 1290,
+        "const_total": 42438,
+        "const_pct": 19.89,
+        "i64_const": 22209,
+        "i32_const": 20202,
+        "br_table": 50,
+        "call_indirect": 100,
+        "atomic_ops": 0,
+        "atomic_fences": 0,
+        "wide_arith_ops": 5,
+        "simd_ops": 835,
+        "relaxed_simd_ops": 0,
+        "top15_ops": [
+          [
+            "local.get",
+            50977
+          ],
+          [
+            "i64.const",
+            22209
+          ],
+          [
+            "local.set",
+            22165
+          ],
+          [
+            "i32.const",
+            20202
+          ],
+          [
+            "i32.or",
+            10168
+          ],
+          [
+            "i32.shl",
+            8462
+          ],
+          [
+            "local.tee",
+            6004
+          ],
+          [
+            "i32.wrap_i64",
+            5606
+          ],
+          [
+            "i32.and",
+            4953
+          ],
+          [
+            "if",
+            4703
+          ],
+          [
+            "i64.add",
+            4532
+          ],
+          [
+            "br",
+            3813
+          ],
+          [
+            "i64.lt_s",
+            3634
+          ],
+          [
+            "i64.extend_i32_u",
+            3400
+          ],
+          [
+            "i32.add",
+            3312
+          ]
+        ]
+      },
+      "native_code": {
+        "cwasm_files": 44,
+        "cwasm_bytes": 2930232,
+        "arm64_insns": 208564,
+        "stack_spills": 50584,
+        "stack_spill_pct": 24.25,
+        "branches": 15325,
+        "hw_atomics": 6,
+        "hw_fences": 0
+      },
+      "arm64_per_wasm_op": 0.98
+    },
+    {
+      "name": "e2e_chess",
+      "exit_code": 0,
+      "sha": "dfcfa23ccf2b47eb",
+      "runtime": {
+        "instret": 62500189,
+        "time_ms": 84,
+        "mips": 739.6,
+        "syscalls": 4,
+        "demand_faults": 73,
+        "ad_faults": 279
+      },
+      "wasm": {
+        "modules": 28,
+        "kwfn_modules": 28,
+        "funcs": 63,
+        "wasm_bytes": 177925,
+        "total_ops": 80589,
+        "locals_declared": 2895,
+        "avg_locals_per_func": 46,
+        "max_locals_per_func": 103,
+        "mem0": 3023,
+        "mem1": 1035,
+        "mem0_to_mem1_ratio": 2.921,
+        "hw_perm_load8_u": 421,
+        "i32_xor": 294,
+        "i32_wrap_i64": 2020,
+        "i64_div_u": 0,
+        "local_total": 30455,
+        "local_pct": 37.79,
+        "local_get": 18936,
+        "local_set": 9227,
+        "local_tee": 2292,
+        "set_get_pairs": 471,
+        "const_total": 16143,
+        "const_pct": 20.03,
+        "i64_const": 8900,
+        "i32_const": 7155,
+        "br_table": 44,
+        "call_indirect": 53,
+        "atomic_ops": 0,
+        "atomic_fences": 0,
+        "wide_arith_ops": 0,
+        "simd_ops": 579,
+        "relaxed_simd_ops": 0,
+        "top15_ops": [
+          [
+            "local.get",
+            18936
+          ],
+          [
+            "local.set",
+            9227
+          ],
+          [
+            "i64.const",
+            8900
+          ],
+          [
+            "i32.const",
+            7155
+          ],
+          [
+            "i32.or",
+            3401
+          ],
+          [
+            "i32.shl",
+            2776
+          ],
+          [
+            "local.tee",
+            2292
+          ],
+          [
+            "i32.wrap_i64",
+            2020
+          ],
+          [
+            "i32.and",
+            1847
+          ],
+          [
+            "if",
+            1782
+          ],
+          [
+            "i64.add",
+            1710
+          ],
+          [
+            "i64.extend_i32_u",
+            1701
+          ],
+          [
+            "br",
+            1561
+          ],
+          [
+            "i64.load",
+            1380
+          ],
+          [
+            "i64.store",
+            1013
+          ]
+        ]
+      },
+      "native_code": {
+        "cwasm_files": 28,
+        "cwasm_bytes": 1613448,
+        "arm64_insns": 77657,
+        "stack_spills": 13072,
+        "stack_spill_pct": 16.83,
+        "branches": 5630,
+        "hw_atomics": 0,
+        "hw_fences": 0
+      },
+      "arm64_per_wasm_op": 0.96
+    },
+    {
+      "name": "json_parse",
+      "exit_code": 0,
+      "sha": "ae36113a00a3f981",
+      "runtime": {
+        "instret": 10042312,
+        "time_ms": 78,
+        "mips": 127.7,
+        "syscalls": 10,
+        "demand_faults": 14,
+        "ad_faults": 35
+      },
+      "wasm": {
+        "modules": 18,
+        "kwfn_modules": 18,
+        "funcs": 79,
+        "wasm_bytes": 256233,
+        "total_ops": 116442,
+        "locals_declared": 3284,
+        "avg_locals_per_func": 41.6,
+        "max_locals_per_func": 107,
+        "mem0": 4351,
+        "mem1": 1683,
+        "mem0_to_mem1_ratio": 2.585,
+        "hw_perm_load8_u": 578,
+        "i32_xor": 262,
+        "i32_wrap_i64": 2830,
+        "i64_div_u": 0,
+        "local_total": 44242,
+        "local_pct": 37.99,
+        "local_get": 27715,
+        "local_set": 13416,
+        "local_tee": 3111,
+        "set_get_pairs": 596,
+        "const_total": 23485,
+        "const_pct": 20.17,
+        "i64_const": 12668,
+        "i32_const": 10750,
+        "br_table": 74,
+        "call_indirect": 69,
+        "atomic_ops": 0,
+        "atomic_fences": 0,
+        "wide_arith_ops": 64,
+        "simd_ops": 456,
+        "relaxed_simd_ops": 0,
+        "top15_ops": [
+          [
+            "local.get",
+            27715
+          ],
+          [
+            "local.set",
+            13416
+          ],
+          [
+            "i64.const",
+            12668
+          ],
+          [
+            "i32.const",
+            10750
+          ],
+          [
+            "i32.or",
+            4447
+          ],
+          [
+            "if",
+            3329
+          ],
+          [
+            "i32.shl",
+            3277
+          ],
+          [
+            "local.tee",
+            3111
+          ],
+          [
+            "i32.wrap_i64",
+            2830
+          ],
+          [
+            "br",
+            2770
+          ],
+          [
+            "i32.and",
+            2505
+          ],
+          [
+            "i64.add",
+            2040
+          ],
+          [
+            "i64.extend_i32_u",
+            1957
+          ],
+          [
+            "i64.load",
+            1923
+          ],
+          [
+            "i32.add",
+            1492
+          ]
+        ]
+      },
+      "native_code": {
+        "cwasm_files": 18,
+        "cwasm_bytes": 1322496,
+        "arm64_insns": 105934,
+        "stack_spills": 12843,
+        "stack_spill_pct": 12.12,
+        "branches": 7913,
+        "hw_atomics": 0,
+        "hw_fences": 0
+      },
+      "arm64_per_wasm_op": 0.91
+    },
+    {
+      "name": "gemm_lu",
+      "exit_code": 0,
+      "sha": "89ef24e8dcb839f3",
+      "runtime": {
+        "instret": 2279922,
+        "time_ms": 34,
+        "mips": 66.6,
+        "syscalls": 21,
+        "demand_faults": 28,
+        "ad_faults": 69
+      },
+      "wasm": {
+        "modules": 13,
+        "kwfn_modules": 12,
+        "funcs": 18,
+        "wasm_bytes": 67553,
+        "total_ops": 27490,
+        "locals_declared": 1715,
+        "avg_locals_per_func": 95.3,
+        "max_locals_per_func": 143,
+        "mem0": 1295,
+        "mem1": 280,
+        "mem0_to_mem1_ratio": 4.625,
+        "hw_perm_load8_u": 161,
+        "i32_xor": 19,
+        "i32_wrap_i64": 707,
+        "i64_div_u": 0,
+        "local_total": 10465,
+        "local_pct": 38.07,
+        "local_get": 7069,
+        "local_set": 2895,
+        "local_tee": 501,
+        "set_get_pairs": 341,
+        "const_total": 5327,
+        "const_pct": 19.38,
+        "i64_const": 2865,
+        "i32_const": 2126,
+        "br_table": 3,
+        "call_indirect": 53,
+        "atomic_ops": 0,
+        "atomic_fences": 0,
+        "wide_arith_ops": 0,
+        "simd_ops": 2318,
+        "relaxed_simd_ops": 81,
+        "top15_ops": [
+          [
+            "local.get",
+            7069
+          ],
+          [
+            "local.set",
+            2895
+          ],
+          [
+            "i64.const",
+            2865
+          ],
+          [
+            "i32.const",
+            2126
+          ],
+          [
+            "i32.or",
+            935
+          ],
+          [
+            "i32.wrap_i64",
+            707
+          ],
+          [
+            "if",
+            647
+          ],
+          [
+            "i32.and",
+            627
+          ],
+          [
+            "i32.shl",
+            576
+          ],
+          [
+            "local.tee",
+            501
+          ],
+          [
+            "i64.add",
+            458
+          ],
+          [
+            "i64.shr_u",
+            401
+          ],
+          [
+            "br",
+            364
+          ],
+          [
+            "i32.add",
+            327
+          ],
+          [
+            "i32.shr_u",
+            323
+          ]
+        ]
+      },
+      "native_code": {
+        "cwasm_files": 13,
+        "cwasm_bytes": 723088,
+        "arm64_insns": 27232,
+        "stack_spills": 6407,
+        "stack_spill_pct": 23.53,
+        "branches": 1649,
+        "hw_atomics": 0,
+        "hw_fences": 0
+      },
+      "arm64_per_wasm_op": 0.99
+    },
+    {
+      "name": "mem_scan_simd",
+      "exit_code": 0,
+      "sha": "0c74ba76c383115f",
+      "runtime": {
+        "instret": 7905565,
+        "time_ms": 12,
+        "mips": 615.1,
+        "syscalls": 16,
+        "demand_faults": 22,
+        "ad_faults": 56
+      },
+      "wasm": {
+        "modules": 14,
+        "kwfn_modules": 14,
+        "funcs": 16,
+        "wasm_bytes": 21483,
+        "total_ops": 8461,
+        "locals_declared": 1174,
+        "avg_locals_per_func": 73.4,
+        "max_locals_per_func": 106,
+        "mem0": 536,
+        "mem1": 51,
+        "mem0_to_mem1_ratio": 10.51,
+        "hw_perm_load8_u": 40,
+        "i32_xor": 15,
+        "i32_wrap_i64": 293,
+        "i64_div_u": 0,
+        "local_total": 3356,
+        "local_pct": 39.66,
+        "local_get": 2287,
+        "local_set": 899,
+        "local_tee": 170,
+        "set_get_pairs": 75,
+        "const_total": 1507,
+        "const_pct": 17.81,
+        "i64_const": 924,
+        "i32_const": 577,
+        "br_table": 1,
+        "call_indirect": 25,
+        "atomic_ops": 0,
+        "atomic_fences": 0,
+        "wide_arith_ops": 0,
+        "simd_ops": 282,
+        "relaxed_simd_ops": 0,
+        "top15_ops": [
+          [
+            "local.get",
+            2287
+          ],
+          [
+            "i64.const",
+            924
+          ],
+          [
+            "local.set",
+            899
+          ],
+          [
+            "i32.const",
+            577
+          ],
+          [
+            "i32.wrap_i64",
+            293
+          ],
+          [
+            "i32.or",
+            270
+          ],
+          [
+            "if",
+            213
+          ],
+          [
+            "i32.shl",
+            191
+          ],
+          [
+            "local.tee",
+            170
+          ],
+          [
+            "i32.and",
+            163
+          ],
+          [
+            "i64.shr_u",
+            157
+          ],
+          [
+            "i64.sub",
+            136
+          ],
+          [
+            "i64.add",
+            133
+          ],
+          [
+            "i64.load",
+            129
+          ],
+          [
+            "i32.add",
+            115
+          ]
+        ]
+      },
+      "native_code": {
+        "cwasm_files": 14,
+        "cwasm_bytes": 707864,
+        "arm64_insns": 8548,
+        "stack_spills": 1059,
+        "stack_spill_pct": 12.39,
+        "branches": 692,
+        "hw_atomics": 3,
+        "hw_fences": 0
+      },
+      "arm64_per_wasm_op": 1.01
+    },
+    {
+      "name": "rbtree_hash",
+      "exit_code": 0,
+      "sha": "f949c9e3cde2c088",
+      "runtime": {
+        "instret": 14564464,
+        "time_ms": 55,
+        "mips": 262.8,
+        "syscalls": 8,
+        "demand_faults": 76,
+        "ad_faults": 283
+      },
+      "wasm": {
+        "modules": 14,
+        "kwfn_modules": 14,
+        "funcs": 25,
+        "wasm_bytes": 134721,
+        "total_ops": 66130,
+        "locals_declared": 921,
+        "avg_locals_per_func": 36.8,
+        "max_locals_per_func": 65,
+        "mem0": 1978,
+        "mem1": 748,
+        "mem0_to_mem1_ratio": 2.644,
+        "hw_perm_load8_u": 390,
+        "i32_xor": 107,
+        "i32_wrap_i64": 1654,
+        "i64_div_u": 0,
+        "local_total": 23422,
+        "local_pct": 35.42,
+        "local_get": 14916,
+        "local_set": 6073,
+        "local_tee": 2433,
+        "set_get_pairs": 321,
+        "const_total": 13879,
+        "const_pct": 20.99,
+        "i64_const": 7034,
+        "i32_const": 6845,
+        "br_table": 10,
+        "call_indirect": 21,
+        "atomic_ops": 0,
+        "atomic_fences": 0,
+        "wide_arith_ops": 13,
+        "simd_ops": 0,
+        "relaxed_simd_ops": 0,
+        "top15_ops": [
+          [
+            "local.get",
+            14916
+          ],
+          [
+            "i64.const",
+            7034
+          ],
+          [
+            "i32.const",
+            6845
+          ],
+          [
+            "local.set",
+            6073
+          ],
+          [
+            "i32.or",
+            3390
+          ],
+          [
+            "i32.shl",
+            3164
+          ],
+          [
+            "local.tee",
+            2433
+          ],
+          [
+            "i32.wrap_i64",
+            1654
+          ],
+          [
+            "i32.and",
+            1478
+          ],
+          [
+            "i64.add",
+            1396
+          ],
+          [
+            "i64.lt_s",
+            1312
+          ],
+          [
+            "if",
+            1298
+          ],
+          [
+            "br",
+            1112
+          ],
+          [
+            "i64.extend_i32_u",
+            1104
+          ],
+          [
+            "i64.xor",
+            1096
+          ]
+        ]
+      },
+      "native_code": {
+        "cwasm_files": 14,
+        "cwasm_bytes": 888456,
+        "arm64_insns": 49720,
+        "stack_spills": 5410,
+        "stack_spill_pct": 10.88,
+        "branches": 3031,
+        "hw_atomics": 0,
+        "hw_fences": 0
+      },
+      "arm64_per_wasm_op": 0.75
+    },
+    {
+      "name": "bytecode_vm",
+      "exit_code": 0,
+      "sha": "2622921d75d78ce9",
+      "runtime": {
+        "instret": 6445047,
+        "time_ms": 19,
+        "mips": 324,
+        "syscalls": 4,
+        "demand_faults": 8,
+        "ad_faults": 15
+      },
+      "wasm": {
+        "modules": 4,
+        "kwfn_modules": 4,
+        "funcs": 9,
+        "wasm_bytes": 36230,
+        "total_ops": 15874,
+        "locals_declared": 317,
+        "avg_locals_per_func": 35.2,
+        "max_locals_per_func": 87,
+        "mem0": 636,
+        "mem1": 334,
+        "mem0_to_mem1_ratio": 1.904,
+        "hw_perm_load8_u": 255,
+        "i32_xor": 7,
+        "i32_wrap_i64": 679,
+        "i64_div_u": 0,
+        "local_total": 5475,
+        "local_pct": 34.49,
+        "local_get": 3210,
+        "local_set": 1768,
+        "local_tee": 497,
+        "set_get_pairs": 255,
+        "const_total": 3317,
+        "const_pct": 20.9,
+        "i64_const": 1903,
+        "i32_const": 1410,
+        "br_table": 9,
+        "call_indirect": 7,
+        "atomic_ops": 0,
+        "atomic_fences": 0,
+        "wide_arith_ops": 2,
+        "simd_ops": 28,
+        "relaxed_simd_ops": 0,
+        "top15_ops": [
+          [
+            "local.get",
+            3210
+          ],
+          [
+            "i64.const",
+            1903
+          ],
+          [
+            "local.set",
+            1768
+          ],
+          [
+            "i32.const",
+            1410
+          ],
+          [
+            "i32.wrap_i64",
+            679
+          ],
+          [
+            "i32.or",
+            620
+          ],
+          [
+            "i32.and",
+            600
+          ],
+          [
+            "local.tee",
+            497
+          ],
+          [
+            "br",
+            447
+          ],
+          [
+            "if",
+            424
+          ],
+          [
+            "i32.add",
+            421
+          ],
+          [
+            "i64.add",
+            359
+          ],
+          [
+            "i32.shr_u",
+            356
+          ],
+          [
+            "i64.shr_u",
+            344
+          ],
+          [
+            "i32.eqz",
+            265
+          ]
+        ]
+      },
+      "native_code": {
+        "cwasm_files": 4,
+        "cwasm_bytes": 235120,
+        "arm64_insns": 13047,
+        "stack_spills": 541,
+        "stack_spill_pct": 4.15,
+        "branches": 1060,
+        "hw_atomics": 0,
+        "hw_fences": 0
+      },
+      "arm64_per_wasm_op": 0.82
+    },
+    {
+      "name": "bignum_rsa",
+      "exit_code": 0,
+      "sha": "fd1a54132b7dbe4e",
+      "runtime": {
+        "instret": 8168638,
+        "time_ms": 12,
+        "mips": 677.1,
+        "syscalls": 4,
+        "demand_faults": 6,
+        "ad_faults": 11
+      },
+      "wasm": {
+        "modules": 3,
+        "kwfn_modules": 3,
+        "funcs": 5,
+        "wasm_bytes": 21440,
+        "total_ops": 10177,
+        "locals_declared": 276,
+        "avg_locals_per_func": 55.2,
+        "max_locals_per_func": 75,
+        "mem0": 403,
+        "mem1": 374,
+        "mem0_to_mem1_ratio": 1.078,
+        "hw_perm_load8_u": 35,
+        "i32_xor": 4,
+        "i32_wrap_i64": 142,
+        "i64_div_u": 0,
+        "local_total": 4593,
+        "local_pct": 45.13,
+        "local_get": 3151,
+        "local_set": 1213,
+        "local_tee": 229,
+        "set_get_pairs": 38,
+        "const_total": 1442,
+        "const_pct": 14.17,
+        "i64_const": 822,
+        "i32_const": 620,
+        "br_table": 4,
+        "call_indirect": 4,
+        "atomic_ops": 0,
+        "atomic_fences": 0,
+        "wide_arith_ops": 134,
+        "simd_ops": 14,
+        "relaxed_simd_ops": 0,
+        "top15_ops": [
+          [
+            "local.get",
+            3151
+          ],
+          [
+            "local.set",
+            1213
+          ],
+          [
+            "i64.const",
+            822
+          ],
+          [
+            "i32.const",
+            620
+          ],
+          [
+            "i64.add",
+            457
+          ],
+          [
+            "i64.load",
+            348
+          ],
+          [
+            "i32.or",
+            314
+          ],
+          [
+            "i32.shl",
+            269
+          ],
+          [
+            "i64.store",
+            269
+          ],
+          [
+            "i64.extend_i32_u",
+            236
+          ],
+          [
+            "local.tee",
+            229
+          ],
+          [
+            "i64.lt_u",
+            168
+          ],
+          [
+            "i32.and",
+            147
+          ],
+          [
+            "i32.wrap_i64",
+            142
+          ],
+          [
+            "if",
+            123
+          ]
+        ]
+      },
+      "native_code": {
+        "cwasm_files": 3,
+        "cwasm_bytes": 168088,
+        "arm64_insns": 8633,
+        "stack_spills": 2094,
+        "stack_spill_pct": 24.26,
+        "branches": 360,
+        "hw_atomics": 0,
+        "hw_fences": 0
+      },
+      "arm64_per_wasm_op": 0.85
+    }
+  ]
+}
