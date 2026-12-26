@@ -3663,7 +3663,7 @@ fn safeToSinkMemLoad(buf: *const IrBuf, def: usize, use: usize) bool {
         // (never across `mem_store`, faulting `mem_load`, `legacy_op`, pair ops, or CF).
         if ((di.aux16 & (ir_mod.mem_pair_lo | ir_mod.mem_pair_hi)) != 0) return false;
         switch (consumer.op) {
-            .legacy_op, .term_goto => return false,
+            .mem_load, .mem_store, .legacy_op, .term_goto => return false,
             .set_x => if (consumer.fl.sub) return false,
             else => {},
         }

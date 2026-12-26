@@ -68,6 +68,53 @@ pub const IrDemand = struct {
     fallback: bool = false,
 };
 
+/// Result of `matchDiamond`: `ops[k]` (`bcond_x`/`cbz_x`/`tbz_x`) jumps forward
+/// to `ops[join_k]`, skipping 1–3 pure ALU/BITS ops modifying `mod_mask`.
+pub const Diamond = struct {
+    join_k: usize,
+    mod_mask: u32,
+};
+
+/// Shared matcher used by `tryLiftDiamond` and linear symbolic planners
+/// (`mem.zig`, `alu.zig`) so registers conditionally modified inside an
+/// if-converted short diamond are never treated as unconditionally assigned.
+pub fn matchDiamond(ops: []const Op, k: usize, pc_k: u64) ?Diamond {
+    const o = ops[k];
+    if (o.h != .bcond_x and o.h != .cbz_x and o.h != .tbz_x) return null;
+    const max_j = @min(ops.len, k + 5);
+    var join_k: usize = 0;
+    var cur_pc = O.nextPc(o, pc_k);
+    var j = k + 1;
+    while (j < max_j) : (j += 1) {
+        if (j >= k + 2 and cur_pc == o.imm) {
+            join_k = j;
+            break;
+        }
+        if (j + 1 >= max_j) break;
+        const next_pc = O.nextPc(ops[j], cur_pc);
+        if (next_pc != cur_pc +% 4) return null;
+        cur_pc = next_pc;
+    }
+    if (join_k == 0 or join_k >= 66) return null;
+
+    var mod_mask: u32 = 0;
+    for (ops[k + 1 .. join_k]) |op_i| {
+        const fam = jit.family(op_i.h);
+        if (fam == .alu) {
+            if (op_i.h == .adc and (op_i.g & 2) != 0) return null;
+        } else if (fam == .bits) {
+            if (op_i.h == .udiv or op_i.h == .sdiv or op_i.h == .umulh or op_i.h == .smulh) return null;
+        } else {
+            return null;
+        }
+        const u = jit.usage(op_i);
+        if (u.flags_write or u.tpidr_write or u.vwrite != 0) return null;
+        mod_mask |= u.write;
+    }
+    if (@popCount(mod_mask) > 2) return null;
+    return .{ .join_k = join_k, .mod_mask = mod_mask };
+}
+
 noinline fn buildIr(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool, plan_known: bool, first_write_ir: *u16) bool {
     const ir = &e.x.ir;
     ir.reset();
@@ -857,7 +904,7 @@ const LiftState = struct {
                     var conflict = false;
                     for (slots[p + 1 .. cnt]) |later_s| {
                         if ((self.read_x_mask & (@as(u64, 1) << @intCast(later_s))) != 0 and
-                            exprUsesGetX(self.ir, pv, later_s, 4))
+                            exprUsesGetX(self.ir, pv, later_s, 16))
                         {
                             conflict = true;
                             break;
@@ -998,19 +1045,6 @@ const LiftState = struct {
         };
     }
 
-    fn flushDepsOfSlot(self: *LiftState, target_slot: u8) void {
-        if (target_slot >= 32 or (self.read_x_mask & (@as(u64, 1) << @intCast(target_slot))) == 0) return;
-        var dep_mask: u64 = 0;
-        var rem = self.dirty_x & ~(@as(u64, 1) << @intCast(target_slot));
-        while (rem != 0) : (rem &= rem - 1) {
-            const q: u8 = @intCast(@ctz(rem));
-            if (exprUsesGetX(self.ir, self.reg_val[q], target_slot, 4)) {
-                dep_mask |= @as(u64, 1) << @intCast(q);
-            }
-        }
-        if (dep_mask != 0) self.flushRegsMask(dep_mask);
-    }
-
     /// Detect pure 1–3 insn conditional short diamonds inside a superblock:
     ///   `bcond_x / cbz_x / tbz_x` at `k` jumping forward to `pcs[join_k]`
     ///   with `join_k in k+2 .. k+4`, where `ops[k+1..join_k]` are pure
@@ -1019,36 +1053,11 @@ const LiftState = struct {
     /// plus exact `refund_jl` accounting, eliminating branch mispredictions!
     fn tryLiftDiamond(self: *LiftState, k: usize, pcs: *const [66]u64, fw: *u16) ?usize {
         if (self.has_fp_seg) return null;
+        const d = matchDiamond(self.ops, k, pcs[k]) orelse return null;
+        const join_k = d.join_k;
+        if (join_k >= pcs.len) return null;
         const o = self.ops[k];
-        if (o.h != .bcond_x and o.h != .cbz_x and o.h != .tbz_x) return null;
-        const max_j = @min(self.ops.len, k + 5);
-        var join_k: usize = 0;
-        var j = k + 2;
-        while (j < max_j) : (j += 1) {
-            if (j < pcs.len and pcs[j] == o.imm) {
-                join_k = j;
-                break;
-            }
-        }
-        if (join_k == 0) return null;
-
-        var mod_mask: u32 = 0;
-        for (self.ops[k + 1 .. join_k], k + 1 .. join_k) |op_i, idx| {
-            // Require regular 4-byte sequential instructions (no b_f/bl_f/goto).
-            if (O.nextPc(op_i, pcs[idx]) != pcs[idx] +% 4) return null;
-            const fam = jit.family(op_i.h);
-            if (fam == .alu) {
-                if (op_i.h == .adc and (op_i.g & 2) != 0) return null;
-            } else if (fam == .bits) {
-                if (op_i.h == .udiv or op_i.h == .sdiv or op_i.h == .umulh or op_i.h == .smulh) return null;
-            } else {
-                return null;
-            }
-            const u = jit.usage(op_i);
-            if (u.flags_write or u.tpidr_write or u.vwrite != 0) return null;
-            mod_mask |= u.write;
-        }
-        if (@popCount(mod_mask) > 2) return null;
+        const mod_mask = d.mod_mask;
 
         if (self.e.x.alu.loop_lazy and fw.* == ir_mod.no_val and k <= self.e.x.alu.loop_lazy_first and self.e.x.alu.loop_lazy_first < join_k) {
             fw.* = self.ir.len;
@@ -1125,14 +1134,9 @@ const LiftState = struct {
                     self.ir.bin(.add64, .i64, self.getX(o.b), self.ir.k64(o.imm));
 
                 const no_fault = self.isMemNoFault(k);
-                var lazy_f: Val = no_val;
-                if (!no_fault) {
-                    const pref = if (va != no_val and o.b < n_xslots) o.b else O.zr;
-                    self.flushRegsPreferLast(self.dirty_x, pref);
-                    if (self.flags_dirty) lazy_f = self.cur_flags;
-                } else {
-                    self.flushDepsOfSlot(o.a);
-                }
+                const pref = if (va != no_val and o.b < n_xslots) o.b else O.zr;
+                self.flushRegsPreferLast(self.dirty_x, pref);
+                const lazy_f: Val = if (!no_fault and self.flags_dirty) self.cur_flags else no_val;
                 const meta: u16 = sz_log2 |
                     (if (o.d != 0) ir_mod.mem_signed else 0) |
                     (if (o.d != 0 and o.g & 1 != 0) ir_mod.mem_w32_mask else 0);
@@ -1171,15 +1175,9 @@ const LiftState = struct {
                     self.ir.bin(.add64, .i64, self.getX(o.b), self.ir.k64(o.imm));
 
                 const no_fault = self.isMemNoFault(k);
-                var lazy_f: Val = no_val;
-                if (!no_fault) {
-                    const pref = if (va != no_val and o.b < n_xslots) o.b else O.zr;
-                    self.flushRegsPreferLast(self.dirty_x, pref);
-                    if (self.flags_dirty) lazy_f = self.cur_flags;
-                } else {
-                    self.flushDepsOfSlot(o.a);
-                    self.flushDepsOfSlot(o.c);
-                }
+                const pref = if (va != no_val and o.b < n_xslots) o.b else O.zr;
+                self.flushRegsPreferLast(self.dirty_x, pref);
+                const lazy_f: Val = if (!no_fault and self.flags_dirty) self.cur_flags else no_val;
                 const meta_base: u16 = sz_log2 | (if (o.d != 0) ir_mod.mem_signed else 0);
                 const v_lo = self.ir.append(.{
                     .op = .mem_load,
@@ -1234,12 +1232,9 @@ const LiftState = struct {
                     self.ir.bin(.add64, .i64, self.getX(o.b), self.ir.k64(o.imm));
 
                 const no_fault = self.isMemNoFault(k);
-                var lazy_f: Val = no_val;
-                if (!no_fault) {
-                    const pref = if (va != no_val and o.b < n_xslots) o.b else O.zr;
-                    self.flushRegsPreferLast(self.dirty_x, pref);
-                    if (self.flags_dirty) lazy_f = self.cur_flags;
-                }
+                const pref = if (va != no_val and o.b < n_xslots) o.b else O.zr;
+                self.flushRegsPreferLast(self.dirty_x, pref);
+                const lazy_f: Val = if (!no_fault and self.flags_dirty) self.cur_flags else no_val;
                 _ = self.ir.append(.{
                     .op = .mem_store,
                     .ty = .void,
@@ -1301,12 +1296,9 @@ const LiftState = struct {
                     self.ir.bin(.add64, .i64, self.getX(o.b), self.ir.k64(o.imm));
 
                 const no_fault = self.isMemNoFault(k);
-                var lazy_f: Val = no_val;
-                if (!no_fault) {
-                    const pref = if (va != no_val and o.b < n_xslots) o.b else O.zr;
-                    self.flushRegsPreferLast(self.dirty_x, pref);
-                    if (self.flags_dirty) lazy_f = self.cur_flags;
-                }
+                const pref = if (va != no_val and o.b < n_xslots) o.b else O.zr;
+                self.flushRegsPreferLast(self.dirty_x, pref);
+                const lazy_f: Val = if (!no_fault and self.flags_dirty) self.cur_flags else no_val;
                 _ = self.ir.append(.{
                     .op = .mem_store,
                     .ty = .void,

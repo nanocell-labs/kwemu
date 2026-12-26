@@ -62,6 +62,7 @@ const cm = @import("common.zig");
 const gen = @import("generic.zig");
 const vec = @import("vec.zig");
 const crc = @import("crc.zig");
+const lower = @import("lower.zig");
 const Op = ops.Op;
 const Use = jit.Use;
 const Emit = jit.Emit;
@@ -2559,8 +2560,17 @@ pub fn planRoFolds(e: *Emit, b: *const kwemu.Block, member_ops: []const Op, out:
 
     var cval: [32]u64 = @splat(0);
     var cknown: u32 = 0;
+    var pc = b.pc;
+    var diam_end: usize = 0;
 
     for (member_ops, 0..) |o, k| {
+        defer pc = ops.nextPc(o, pc);
+        if (k < diam_end) continue;
+        if (lower.matchDiamond(member_ops, k, pc)) |d| {
+            cknown &= ~d.mod_mask;
+            diam_end = d.join_k;
+            continue;
+        }
         const fam = jit.family(o.h);
         if (fam == .branch) {
             if (o.h == .bl_f) cknown &= ~(@as(u32, 1) << 30);

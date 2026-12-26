@@ -34,6 +34,7 @@ const gen_ops = @import("generic.zig");
 const atomic = @import("atomic.zig");
 const vec = @import("vec.zig");
 const crc = @import("crc.zig");
+const lower = @import("lower.zig");
 const Op = ops.Op;
 const H = ops.H;
 const Use = jit.Use;
@@ -861,6 +862,15 @@ fn evalOp2Const(val: u64, s1: u8, s2: u8, mask: u64) u64 {
     return shifted & mask;
 }
 
+fn invalidateSymMask(syms: *[32]SymVal, mask: u32, next_id: *u16) void {
+    var m = mask;
+    while (m != 0) : (m &= m - 1) {
+        const r: usize = @ctz(m);
+        syms[r] = .{ .kind = .reg_off, .root = next_id.*, .off = 0 };
+        next_id.* += 1;
+    }
+}
+
 fn stepSymAddConst(syms: *[32]SymVal, dst: u8, sb: SymVal, delta_u: u64, next_id: *u16) void {
     const delta: i64 = @bitCast(delta_u);
     if (sb.kind == .constant) {
@@ -1521,7 +1531,16 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
         const syms = &e.x.mem.tmp.region.syms;
         for (0..32) |r| syms[r] = .{ .kind = .reg_off, .root = @intCast(r), .off = 0 };
         var next_id: u16 = 32;
+        var pc = blk.pc;
+        var diam_end: usize = 0;
         for (all[0..lim], 0..) |op, k| {
+            defer pc = ops.nextPc(op, pc);
+            if (k < diam_end) continue;
+            if (lower.matchDiamond(all[0..lim], k, pc)) |d| {
+                invalidateSymMask(syms, d.mod_mask, &next_id);
+                diam_end = d.join_k;
+                continue;
+            }
             if (memDesc(op)) |mi| {
                 if (!mi.is_reg and (mi.base == ops.zr or (mi.base < 32 and syms[mi.base].kind == .constant))) {
                     const addr: u64 = if (mi.base == ops.zr) @bitCast(mi.off) else syms[mi.base].val +% @as(u64, @bitCast(mi.off));
@@ -1789,7 +1808,17 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     const op_const_off = &t.op_const_off;
     op_const_off.* = @splat(0);
 
+    var pc = b.pc;
+    var diam_end: usize = 0;
     for (o[0..n], 0..) |op, k| {
+        defer pc = ops.nextPc(op, pc);
+        if (k < diam_end) continue;
+        if (lower.matchDiamond(o[0..n], k, pc)) |d| {
+            invalidateSymMask(syms, d.mod_mask, &next_id);
+            diam_end = d.join_k;
+            seg +|= 1;
+            continue;
+        }
         const already_rg = e.x.mem.plan[k].mode == .rg_hoist_head or e.x.mem.plan[k].mode == .rg_hoist_use;
         if (!already_rg) if (memDesc(op)) |mi| {
             if (!mi.is_reg) {
@@ -2060,7 +2089,23 @@ fn ivPlan(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     var written: u32 = 0;
     for (o[0..n]) |op| written |= jit.usage(op).write;
     // Pass 1: each register's change per pass.
-    for (o[0..n]) |op| ivStep(vals, op);
+    // Registers conditionally modified inside an if-converted short diamond do NOT
+    // have a constant stride per pass — invalidate them instead of stepping `ivStep`.
+    var pc1 = b.pc;
+    var diam_end1: usize = 0;
+    for (o[0..n], 0..) |op, k| {
+        defer pc1 = ops.nextPc(op, pc1);
+        if (k < diam_end1) continue;
+        if (lower.matchDiamond(o[0..n], k, pc1)) |d| {
+            var dm = d.mod_mask;
+            while (dm != 0) : (dm &= dm - 1) {
+                vals[@ctz(dm)] = .{};
+            }
+            diam_end1 = d.join_k;
+            continue;
+        }
+        ivStep(vals, op);
+    }
     var delta: [32]i64 = @splat(0);
     var delta_known: u32 = 0;
     for (0..32) |r| {
@@ -2441,8 +2486,26 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
     const nodes = &t.nodes;
     nodes.* = @splat(.{});
     var mem_count: usize = 0;
+    const cur_b: ?*const kwemu.Block = if (e.rg) |rg|
+        (if (rg.cur < rg.n) rg.block(rg.cur) else null)
+    else
+        e.x.cur_block;
+    var pc_opt: ?u64 = if (cur_b) |cb| cb.pc else null;
+    var diam_end: usize = 0;
 
     for (o[0..n], 0..) |op, k| {
+        defer if (pc_opt) |p| {
+            pc_opt = ops.nextPc(op, p);
+        };
+        if (k < diam_end) continue;
+        if (pc_opt) |p| {
+            if (lower.matchDiamond(o[0..n], k, p)) |d| {
+                invalidateSymMask(syms, d.mod_mask, &next_id);
+                diam_end = d.join_k;
+                seg +|= 1;
+                continue;
+            }
+        }
         if (isGenericCall(e, op)) {
             epoch +|= 1;
             n_loads = 0;
