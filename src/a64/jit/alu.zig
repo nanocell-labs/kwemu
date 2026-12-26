@@ -67,6 +67,24 @@ const Emit = jit.Emit;
 const At = jit.At;
 const W = jc.W;
 
+// Wasm opcodes not in jc.W (sign-extension and wide-arithmetic proposals).
+const i32_lt_s: u8 = 0x48;
+const i64_ext8_s: u8 = 0xc2;
+const i64_ext16_s: u8 = 0xc3;
+const i64_ext32_s: u8 = 0xc4;
+const i64_add128: u8 = 0x13; // 0xfc 0x13 (wasm_wide_arithmetic)
+const i64_sub128: u8 = 0x14; // 0xfc 0x14 (wasm_wide_arithmetic)
+
+fn emitAdd128(e: *Emit) void {
+    e.op(0xfc);
+    e.uleb(i64_add128);
+}
+
+fn emitSub128(e: *Emit) void {
+    e.op(0xfc);
+    e.uleb(i64_sub128);
+}
+
 pub const kinds = [_]ops.H{
     .nop,       .movi,   .movk,    .mov,     .add_i,     .adds_i, .logic_i, .ands_i, .addsub_r,
     .addsubs_r, .add_rr, .adds_rr, .logic_r, .logic_ror, .ands_r, .csel,    .ccmp,   .adc,
@@ -88,6 +106,8 @@ pub const Kind = enum(u8) {
     sub,
     /// N and Z of R, C = V = 0 (ANDS, BICS, TST).
     logic,
+    /// l_fc holds C in {0, 1} as an i64; N, Z, V are dead (carry-only chain).
+    carry,
 };
 
 /// This family's part of the module's emission state (`e.x.alu`).
@@ -104,6 +124,9 @@ pub const Ext = struct {
     /// Bit k: the flags op k of the member writes are dead (overwritten
     /// before anything reads them or the code can leave).
     dead: u64 = 0,
+    /// Bit k: only C (not N, Z, or V) of op k's flags is live before the next
+    /// unconditional flag overwrite (and no exit, fault or hand-back intervenes).
+    carry_only: u64 = 0,
     /// Bit k: no op after op k writes flags (op k's flags reach the
     /// member's end: an exit or a hand-back).
     last: u64 = 0,
@@ -199,9 +222,11 @@ fn effect(e: *Emit, o: Op) Fx {
 
 /// Snapshot of the emit-time lazy flag state transferred across a single-site
 /// forward edge into a `head_dead` member's `checkedEntry` stop paths.
+/// Packed to 16 bytes (saving 8 B/member inside `Emit`'s fixed 24 KiB `emit_size`).
 pub const LazyState = struct {
+    bk_val: u64 = 0,
     kind: Kind = .exact,
-    bk: ?u64 = null,
+    has_bk: bool = false,
     ccmp: bool = false,
     def: u4 = 0,
     synced: bool = true,
@@ -213,15 +238,16 @@ pub const RgExt = struct {
     /// Bit t = 1 iff member t is `head_dead` and has exactly one incoming
     /// branch site in the region, from a strictly earlier member `src < t`
     /// (with no indirect jumps or generic calls in the region).
-    single_dead: u16 = 0,
+    single_dead: u32 = 0,
     saved: [jc.max_members]LazyState = @splat(.{}),
 };
 
 pub fn saveState(e: *const Emit) LazyState {
     const x = &e.x.alu;
     return .{
+        .bk_val = x.bk orelse 0,
         .kind = x.kind,
-        .bk = x.bk,
+        .has_bk = x.bk != null,
         .ccmp = x.ccmp,
         .def = x.def,
         .synced = x.synced,
@@ -230,7 +256,7 @@ pub fn saveState(e: *const Emit) LazyState {
 
 pub fn restoreState(e: *Emit, s: LazyState) void {
     e.x.alu.kind = s.kind;
-    e.x.alu.bk = s.bk;
+    e.x.alu.bk = if (s.has_bk) s.bk_val else null;
     e.x.alu.ccmp = s.ccmp;
     e.x.alu.def = s.def;
     e.x.alu.synced = s.synced;
@@ -304,10 +330,10 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region) void {
         }
     }
 
-    var mask: u16 = 0;
+    var mask: u32 = 0;
     for (1..n) |t| {
         if (head_dead[t] and sites[t] == 1 and src_of[t] < t) {
-            mask |= @as(u16, 1) << @intCast(t);
+            mask |= @as(u32, 1) << @intCast(t);
         }
     }
     e.x.alu_rg.single_dead = mask;
@@ -315,8 +341,10 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region) void {
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
     var x: Ext = .{};
-    // Backward: is NZCV live after op k?
-    var live = true; // the member ends in an exit or a hand-back
+    // Backward: are N/Z/V and/or C live after op k?
+    // The member ends in an exit or a hand-back where all 4 flags are live.
+    var live_nzv = true;
+    var live_c = true;
     var written = false;
     var last_k: ?usize = null;
     var k = o.len;
@@ -324,23 +352,72 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
         k -= 1;
         const fx = effect(e, o[k]);
         if (fx == .none) continue;
-        if (fx == .use or k >= 64) {
-            live = true;
+        if (k >= 64) {
+            live_nzv = true;
+            live_c = true;
             continue;
         }
+        if (fx == .use) {
+            // Pure non-exiting ALU flag consumers that read only C (or no flags)
+            // do not force N/Z/V live for preceding carry-chain producers.
+            if (o[k].h == .adc) {
+                if (o[k].g & 4 != 0) live_c = true;
+                continue;
+            }
+            if (o[k].h == .csel) {
+                const mask: u16 = @truncate(o[k].imm);
+                const inc = o[k].imm & (1 << 16) != 0;
+                const inv = o[k].imm & (1 << 17) != 0;
+                if (mask == 0 or mask == 0xffff or (!inc and !inv and o[k].b == o[k].c)) continue;
+                if (mask == cond_masks[2] or mask == cond_masks[3]) {
+                    live_c = true;
+                    continue;
+                }
+            }
+            live_nzv = true;
+            live_c = true;
+            continue;
+        }
+        const live = live_nzv or live_c;
         const bit = @as(u64, 1) << @intCast(k);
-        if (!live) x.dead |= bit;
+        if (!live) {
+            x.dead |= bit;
+        } else if (!live_nzv) {
+            x.carry_only |= bit;
+        }
         if (!written) {
             x.last |= bit;
             last_k = k;
         }
         written = true;
-        live = switch (fx) {
-            .write => false,
-            .ccmp => live, // dead: it emits nothing and reads nothing
-            .adcs => live or o[k].g & 4 != 0, // it reads C whenever it runs
+        switch (fx) {
+            .write => {
+                live_nzv = false;
+                live_c = false;
+            },
+            .ccmp => {
+                // Dead ccmp emits nothing and reads nothing; live ccmp overwrites all 4 flags.
+                if (live) {
+                    const mask: u16 = @truncate(o[k].imm);
+                    if (mask == 0 or mask == 0xffff) {
+                        live_nzv = false;
+                        live_c = false;
+                    } else if (mask == cond_masks[2] or mask == cond_masks[3]) {
+                        live_nzv = false;
+                        live_c = true;
+                    } else {
+                        live_nzv = true;
+                        live_c = true;
+                    }
+                }
+            },
+            .adcs => {
+                // ADCS/SBCS reads only C whenever it emits anything, and overwrites all 4 flags.
+                live_nzv = false;
+                live_c = live or o[k].g & 4 != 0;
+            },
             else => unreachable,
-        };
+        }
     }
     // Forward: the first op that touches NZCV (or may leave) writes it.
     for (o) |op| switch (effect(e, op)) {
@@ -418,7 +495,7 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
                                     ok = false;
                                     break;
                                 };
-                                if (sd & (@as(u16, 1) << @intCast(t)) == 0) {
+                                if (sd & (@as(u32, 1) << @intCast(t)) == 0) {
                                     ok = false;
                                     break;
                                 }
@@ -439,12 +516,12 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
                     const has_dead_target = switch (term.h) {
                         .b, .bl, .goto => term.imm != blk.pc and blk_t: {
                             const t = rg.memberAt(term.imm) orelse break :blk_t false;
-                            break :blk_t (sd & (@as(u16, 1) << @intCast(t))) != 0;
+                            break :blk_t (sd & (@as(u32, 1) << @intCast(t))) != 0;
                         },
                         .bcond, .cbz, .tbz => term.imm != blk.pc and blk_t: {
                             var any = false;
-                            if (rg.memberAt(term.imm)) |t| any = any or (sd & (@as(u16, 1) << @intCast(t)) != 0);
-                            if (rg.memberAt(blk.end_pc)) |t| any = any or (sd & (@as(u16, 1) << @intCast(t)) != 0);
+                            if (rg.memberAt(term.imm)) |t| any = any or (sd & (@as(u32, 1) << @intCast(t)) != 0);
+                            if (rg.memberAt(blk.end_pc)) |t| any = any or (sd & (@as(u32, 1) << @intCast(t)) != 0);
                             break :blk_t any;
                         },
                         else => false,
@@ -459,6 +536,10 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
 
 fn isDead(e: *Emit, at: At) bool {
     return at.k < 64 and e.x.alu.dead & (@as(u64, 1) << @intCast(at.k)) != 0;
+}
+
+fn isCarryOnly(e: *Emit, at: At) bool {
+    return at.k < 64 and e.x.alu.carry_only & (@as(u64, 1) << @intCast(at.k)) != 0;
 }
 
 /// A live producer set the lazy state: materialise NZCV at once when its
@@ -685,7 +766,11 @@ fn inner(e: *Emit, c: u4) void {
                 overflow(e);
                 sign(e, pos);
             },
-            4 => if (bk_zero) e.k32(@intFromBool(!pos)) else { // HI: C & !Z; LS: !C | Z
+            4 => if (bk_zero) e.k32(@intFromBool(!pos)) else if (e.x.alu.bk) |kv| { // HI: a >u -k; LS: a <=u -k
+                e.get(l_fa);
+                e.k64(0 -% kv);
+                e.op(if (pos) W.i64_gt_u else W.i64_le_u);
+            } else { // HI: C & !Z; LS: !C | Z
                 carryAdd(e, pos);
                 zero(e, pos);
                 e.op(if (pos) W.i32_and else W.i32_or);
@@ -698,6 +783,21 @@ fn inner(e: *Emit, c: u4) void {
                     } else {
                         e.k64(0);
                         e.op(if (pos) W.i64_gt_s else W.i64_le_s);
+                    }
+                } else if (e.x.alu.bk) |kv| {
+                    // For a + k (k != 0): N == V iff a >=s (-k) (for k == MIN_INT64, GE/GT are always 0, LT/LE always 1).
+                    if (kv == (@as(u64, 1) << 63)) {
+                        e.k32(@intFromBool(!pos));
+                    } else {
+                        e.get(l_fa);
+                        e.k64(0 -% kv);
+                        e.op(switch (c) {
+                            10 => W.i64_ge_s,
+                            11 => W.i64_lt_s,
+                            12 => W.i64_gt_s,
+                            13 => W.i64_le_s,
+                            else => unreachable,
+                        });
                     }
                 } else {
                     e.get(l_fr);
@@ -726,6 +826,64 @@ fn inner(e: *Emit, c: u4) void {
             },
             else => unreachable,
         },
+        .carry => switch (c >> 1) {
+            1 => { // CS / CC: l_fc holds C in {0, 1}
+                e.get(l_fc);
+                e.op(if (pos) W.i32_wrap else W.i64_eqz);
+            },
+            else => unreachable,
+        },
+    }
+}
+
+/// Push an i32 (0 or 1) for a single-flag exact condition c in 0..7 directly
+/// from l_nzcv (bits 31..28 = N, Z, C, V), avoiding the 16-bit mask shift.
+fn exactFlagCond(e: *Emit, c: u4) void {
+    e.get(cm.l_nzcv);
+    e.op(W.i32_wrap);
+    switch (c) {
+        0 => { // EQ: Z == 1 (bit 30)
+            e.k32(30);
+            e.op(W.i32_shr_u);
+            e.k32(1);
+            e.op(W.i32_and);
+        },
+        1 => { // NE: Z == 0 (bit 30)
+            e.k32(1 << 30);
+            e.op(W.i32_and);
+            e.op(W.i32_eqz);
+        },
+        2 => { // CS: C == 1 (bit 29)
+            e.k32(29);
+            e.op(W.i32_shr_u);
+            e.k32(1);
+            e.op(W.i32_and);
+        },
+        3 => { // CC: C == 0 (bit 29)
+            e.k32(1 << 29);
+            e.op(W.i32_and);
+            e.op(W.i32_eqz);
+        },
+        4 => { // MI: N == 1 (bit 31)
+            e.k32(31);
+            e.op(W.i32_shr_u);
+        },
+        5 => { // PL: N == 0 (bit 31)
+            e.k32(0);
+            e.op(W.i32_ge_s);
+        },
+        6 => { // VS: V == 1 (bit 28)
+            e.k32(28);
+            e.op(W.i32_shr_u);
+            e.k32(1);
+            e.op(W.i32_and);
+        },
+        7 => { // VC: V == 0 (bit 28)
+            e.k32(1 << 28);
+            e.op(W.i32_and);
+            e.op(W.i32_eqz);
+        },
+        else => unreachable,
     }
 }
 
@@ -747,11 +905,15 @@ fn testMask(e: *Emit, mask: u16, exact: bool) void {
 pub fn cond(e: *Emit, mask: u16) void {
     const x = &e.x.alu;
     if (mask == 0xffff) return e.k32(1);
+    if (mask == 0) return e.k32(0);
     const c = condOf(mask) orelse {
         // Not a condition code's mask: test it against the whole word.
         return testMask(e, mask, false);
     };
-    if (x.kind == .exact) return testMask(e, mask, true);
+    if (x.kind == .exact) {
+        if (c < 8) return exactFlagCond(e, c);
+        return testMask(e, mask, true);
+    }
     inner(e, c);
     if (x.ccmp) {
         e.k32(@intCast((mask >> x.def) & 1));
@@ -772,6 +934,13 @@ pub fn nzcv(e: *Emit) void {
 fn materialise(e: *Emit) void {
     const x = &e.x.alu;
     if (x.kind == .exact) return e.get(cm.l_nzcv);
+    if (x.kind == .carry) {
+        e.site = 0;
+        e.get(l_fc);
+        e.k64(29);
+        e.op(W.i64_shl);
+        return;
+    }
     e.statInc(jc.Jx.sync_site + e.site);
     e.site = 0; // a sync no caller named is an exit
     // N (bit 31) in native i32
@@ -830,8 +999,50 @@ const ones: u64 = std.math.maxInt(u64);
 
 /// Push ((slot << s1) >>a s2) & mask (ops.zig's operand-2 transform).
 fn op2(e: *Emit, slot: u8, s1: u8, s2: u8, mask: u64) void {
-    if (slot == ops.zr) return e.k64(0);
+    if (slot == ops.zr or mask == 0) return e.k64(0);
     cm.get(e, slot);
+    // 64-bit LSR: ((x << 0) >>a n) & (~0 >> n) == x >>u n
+    if (s1 == 0 and s2 > 0 and s2 < 64 and mask == (ones >> @intCast(s2))) {
+        e.k64(s2);
+        e.op(W.i64_shr_u);
+        return;
+    }
+    // 32-bit LSR: ((x << 32) >>a (32 + n)) & (0xffffffff >> n) == zext32(w >>u n)
+    if (s1 == 32 and s2 >= 32 and s2 < 64 and mask == (@as(u64, 0xffff_ffff) >> @intCast(s2 - 32))) {
+        e.op(W.i32_wrap);
+        if (s2 > 32) {
+            e.k32(@intCast(s2 - 32));
+            e.op(W.i32_shr_u);
+        }
+        e.op(W.i64_ext_u);
+        return;
+    }
+    // UXTB / UXTH / UXTW (+ optional left shift): ((x << s1) >>a s2) & ((~0 >> s1) << (s1 - s2))
+    if (s1 > 0 and s1 < 64 and s1 >= s2 and mask == ((ones >> @intCast(s1)) << @intCast(s1 - s2))) {
+        if (s1 == 32) {
+            e.op(W.i32_wrap);
+            e.op(W.i64_ext_u);
+        } else {
+            e.k64(ones >> @intCast(s1));
+            e.op(W.i64_and);
+        }
+        shl(e, s1 - s2);
+        return;
+    }
+    // SXTB / SXTH / SXTW (+ optional left shift): ((x << s1) >>a s2) == sext(x) << (s1 - s2)
+    if ((s1 == 56 or s1 == 48 or s1 == 32) and s2 <= s1) {
+        e.op(switch (s1) {
+            56 => i64_ext8_s,
+            48 => i64_ext16_s,
+            else => i64_ext32_s,
+        });
+        shl(e, s1 - s2);
+        if (mask != ones) {
+            e.k64(mask);
+            e.op(W.i64_and);
+        }
+        return;
+    }
     if (s1 != 0) {
         e.k64(s1);
         e.op(W.i64_shl);
@@ -856,11 +1067,11 @@ fn shrU(e: *Emit, n: u64) void {
     e.k64(n);
     e.op(W.i64_shr_u);
 }
-/// & 0xffffffff for a W form.
+/// & 0xffffffff for a W form (2 bytes: i32.wrap + i64.extend_i32_u).
 fn low32(e: *Emit, w: bool) void {
     if (!w) return;
-    e.k64(0xffff_ffff);
-    e.op(W.i64_and);
+    e.op(W.i32_wrap);
+    e.op(W.i64_ext_u);
 }
 fn not(e: *Emit) void {
     e.k64(ones);
@@ -885,8 +1096,10 @@ fn logicOp(m: u8) u8 {
 fn addsFlags(e: *Emit, at: At, sub: bool, bk: ?u64, cw: u6, dst: u8, ccmp: bool, def: u4) void {
     if (bk) |k| {
         e.tee(l_fa);
-        e.k64(if (sub) 0 -% k else k);
-        e.op(W.i64_add);
+        if (k != 0) {
+            e.k64(if (sub) 0 -% k else k);
+            e.op(W.i64_add);
+        }
     } else {
         e.set(l_fb);
         e.tee(l_fa);
@@ -948,17 +1161,24 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .mov => {
             cm.get(e, o.b);
-            if (o.imm != ones) {
+            if (o.imm == 0xffff_ffff) {
+                low32(e, true);
+            } else if (o.imm != ones) {
                 e.k64(o.imm);
                 e.op(W.i64_and);
             }
             cm.set(e, o.a);
         },
         .add_i => {
+            if (o.imm == 0 and o.d == 0 and o.a == o.b) return;
             cm.get(e, o.b);
-            e.k64(o.imm);
-            e.op(W.i64_add);
-            if (o.d != 0) {
+            if (o.imm != 0) {
+                e.k64(o.imm);
+                e.op(W.i64_add);
+            }
+            if (o.d == 32) {
+                low32(e, true);
+            } else if (o.d != 0) {
                 e.k64(ones >> @intCast(o.d));
                 e.op(W.i64_and);
             }
@@ -978,16 +1198,61 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 return;
             }
             const sub = o.e != 0;
+            const bk: u64 = if (sub) ~o.imm else o.imm;
+            const dst: u8 = if (o.f != 0) o.a else ops.zr;
+            // 64-bit carry-only ADDS/SUBS #imm with wide_mul: emit single add128/sub128
+            // and feed C directly into l_fc (Kind.carry) for the next ADC(S)/SBC(S)!
+            if (e.wide_mul and cw == 0 and isCarryOnly(e, at)) {
+                if (bk == 0) {
+                    if (dst != ops.zr) {
+                        cm.get(e, o.b);
+                        cm.set(e, dst);
+                    }
+                    e.k64(if (sub) 1 else 0);
+                    e.set(l_fc);
+                } else {
+                    cm.get(e, o.b);
+                    e.k64(if (sub) 1 else 0);
+                    e.k64(bk);
+                    e.k64(0);
+                    if (sub) emitSub128(e) else emitAdd128(e);
+                    e.set(l_fc);
+                    if (dst != ops.zr) cm.set(e, dst) else e.op(W.drop);
+                }
+                produced(e, at, .carry, null, false, 0);
+                return;
+            }
             cm.get(e, o.b);
             shl(e, cw);
-            addsFlags(e, at, sub, if (sub) ~o.imm else o.imm, cw, if (o.f != 0) o.a else ops.zr, false, 0);
+            addsFlags(e, at, sub, bk, cw, dst, false, 0);
         },
         .logic_i => {
+            const wmask = if (o.d != 0) ones >> @intCast(o.d) else ones;
+            const op_kind = o.e & 3;
+            if (op_kind == 1) {
+                const eff = o.imm & wmask;
+                if (eff == 0) {
+                    e.k64(0);
+                    return cm.set(e, o.a);
+                }
+                cm.get(e, o.b);
+                if (eff != ones) {
+                    e.k64(eff);
+                    e.op(W.i64_and);
+                }
+                return cm.set(e, o.a);
+            }
+            if (op_kind == 3 and (o.imm & wmask) == wmask) {
+                e.k64(wmask);
+                return cm.set(e, o.a);
+            }
             cm.get(e, o.b);
-            e.k64(o.imm);
-            e.op(logicOp(o.e));
+            if (o.imm != 0) {
+                e.k64(o.imm);
+                e.op(logicOp(o.e));
+            }
             if (o.d != 0) {
-                e.k64(ones >> @intCast(o.d));
+                e.k64(wmask);
                 e.op(W.i64_and);
             }
             cm.set(e, o.a);
@@ -1005,9 +1270,14 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .addsub_r, .add_rr => {
             // g: bit 0 SUB, bit 3 W
-            cm.get(e, o.b);
-            if (o.h == .add_rr) cm.get(e, o.c) else op2(e, o.c, o.d, o.e, o.imm);
-            e.op(if (o.g & 1 != 0) W.i64_sub else W.i64_add);
+            const sub = o.g & 1 != 0;
+            if (!sub and o.b == ops.zr) {
+                if (o.h == .add_rr) cm.get(e, o.c) else op2(e, o.c, o.d, o.e, o.imm);
+            } else {
+                cm.get(e, o.b);
+                if (o.h == .add_rr) cm.get(e, o.c) else op2(e, o.c, o.d, o.e, o.imm);
+                e.op(if (sub) W.i64_sub else W.i64_add);
+            }
             low32(e, o.g & 8 != 0);
             cm.set(e, o.a);
         },
@@ -1024,6 +1294,28 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 e.op(if (sub) W.i64_sub else W.i64_add);
                 low32(e, cw != 0);
                 cm.set(e, dst);
+                return;
+            }
+            // 64-bit carry-only ADDS/SUBS with wide_mul: emit single add128/sub128
+            // feeding C directly into l_fc (Kind.carry) for the next ADC(S)/SBC(S)!
+            if (e.wide_mul and cw == 0 and isCarryOnly(e, at)) {
+                if (o.c == ops.zr) {
+                    if (dst != ops.zr) {
+                        cm.get(e, o.b);
+                        cm.set(e, dst);
+                    }
+                    e.k64(if (sub) 1 else 0);
+                    e.set(l_fc);
+                } else {
+                    cm.get(e, o.b);
+                    e.k64(if (sub) 1 else 0);
+                    if (o.h == .adds_rr) cm.get(e, o.c) else op2(e, o.c, o.d, o.e, o.imm);
+                    e.k64(0);
+                    if (sub) emitSub128(e) else emitAdd128(e);
+                    e.set(l_fc);
+                    if (dst != ops.zr) cm.set(e, dst) else e.op(W.drop);
+                }
+                produced(e, at, .carry, null, false, 0);
                 return;
             }
             cm.get(e, o.b);
@@ -1063,16 +1355,91 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .csel => {
             // a = cond ? b : (c ^ inv) + inc; imm: 0..15 mask, 16 inc, 17 inv, 18 W
-            cm.get(e, o.b);
-            cm.get(e, o.c);
-            if (o.imm & (1 << 17) != 0) not(e);
-            if (o.imm & (1 << 16) != 0) {
-                e.k64(1);
-                e.op(W.i64_add);
+            const mask: u16 = @truncate(o.imm);
+            const inc = o.imm & (1 << 16) != 0;
+            const inv = o.imm & (1 << 17) != 0;
+            const w = o.imm & (1 << 18) != 0;
+            // Constant-condition or identical-arm fast paths.
+            if (mask == 0xffff or (!inc and !inv and o.b == o.c)) {
+                cm.get(e, o.b);
+                low32(e, w);
+                return cm.set(e, o.a);
             }
-            cond(e, @truncate(o.imm));
+            if (mask == 0) {
+                if (o.c == ops.zr) {
+                    const fv: u64 = (if (inv) ones else @as(u64, 0)) +% @intFromBool(inc);
+                    e.k64(if (w) fv & 0xffff_ffff else fv);
+                } else {
+                    if (inv and inc) {
+                        e.k64(0);
+                        cm.get(e, o.c);
+                        e.op(W.i64_sub);
+                    } else {
+                        cm.get(e, o.c);
+                        if (inv) not(e);
+                        if (inc) {
+                            e.k64(1);
+                            e.op(W.i64_add);
+                        }
+                    }
+                    low32(e, w);
+                }
+                return cm.set(e, o.a);
+            }
+            // CSET (`CSINC Rd, RZR, RZR, !cond`) and CINC (`CSINC Rd, Rn, Rn, !cond`):
+            // emit direct compare/flag condition + extend without `select`!
+            if (inc and !inv and o.b == o.c) {
+                const inv_mask: u16 = ~mask;
+                if (o.b == ops.zr) {
+                    cond(e, inv_mask);
+                    e.op(W.i64_ext_u);
+                    return cm.set(e, o.a);
+                }
+                cm.get(e, o.b);
+                cond(e, inv_mask);
+                e.op(W.i64_ext_u);
+                e.op(W.i64_add);
+                low32(e, w);
+                return cm.set(e, o.a);
+            }
+            if (o.c == ops.zr) {
+                const fv_raw: u64 = (if (inv) ones else @as(u64, 0)) +% @intFromBool(inc);
+                const fv: u64 = if (w) fv_raw & 0xffff_ffff else fv_raw;
+                if (o.b == ops.zr) {
+                    if (fv == 0) {
+                        e.k64(0);
+                        return cm.set(e, o.a);
+                    }
+                    e.k64(0);
+                    e.k64(fv);
+                    cond(e, mask);
+                    e.op(W.select);
+                    return cm.set(e, o.a);
+                }
+                cm.get(e, o.b);
+                e.k64(fv);
+                cond(e, mask);
+                e.op(W.select);
+                low32(e, w);
+                return cm.set(e, o.a);
+            }
+            cm.get(e, o.b);
+            if (inv and inc) {
+                // CSNEG: (~c) + 1 == 0 - c (saves 2 Wasm ops!)
+                e.k64(0);
+                cm.get(e, o.c);
+                e.op(W.i64_sub);
+            } else {
+                cm.get(e, o.c);
+                if (inv) not(e);
+                if (inc) {
+                    e.k64(1);
+                    e.op(W.i64_add);
+                }
+            }
+            cond(e, mask);
             e.op(W.select);
-            low32(e, o.imm & (1 << 18) != 0);
+            low32(e, w);
             cm.set(e, o.a);
         },
         .ccmp => {
@@ -1103,64 +1470,515 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     }
 }
 
+/// Push carry-in `C` (`!invert`) or borrow-in `1 - C` (`invert`) as an i64 in {0, 1}.
+fn pushCarryIn64(e: *Emit, invert: bool) void {
+    const x = &e.x.alu;
+    if (!x.ccmp) {
+        if (x.kind == .carry) {
+            e.get(l_fc);
+            if (invert) {
+                e.k64(1);
+                e.op(W.i64_xor);
+            }
+            return;
+        }
+        if (x.kind == .exact) {
+            if (invert) {
+                // bin = ((l_nzcv & (1 << 29)) == 0) ? 1 : 0 (5 ops)
+                e.get(cm.l_nzcv);
+                e.k64(1 << 29);
+                e.op(W.i64_and);
+                e.op(W.i64_eqz);
+                e.op(W.i64_ext_u);
+            } else {
+                // cin = (l_nzcv >> 29) & 1 (5 ops; compiles to ubfx x, x, #29, #1)
+                e.get(cm.l_nzcv);
+                e.k64(29);
+                e.op(W.i64_shr_u);
+                e.k64(1);
+                e.op(W.i64_and);
+            }
+            return;
+        }
+    }
+    cond(e, cond_masks[if (invert) 3 else 2]);
+    e.op(W.i64_ext_u);
+}
+
+/// Push zero-extended low 32 bits of `slot` as an i64 (`0` for XZR).
+fn pushU32(e: *Emit, slot: u8) void {
+    if (slot == ops.zr) return e.k64(0);
+    cm.get(e, slot);
+    e.op(W.i32_wrap);
+    e.op(W.i64_ext_u);
+}
+
+/// Push zero-extended bitwise NOT of low 32 bits of `slot` as an i64 (`0xffffffff` for XZR).
+fn pushNotU32(e: *Emit, slot: u8) void {
+    if (slot == ops.zr) return e.k64(0xffff_ffff);
+    cm.get(e, slot);
+    e.op(W.i32_wrap);
+    e.k32(-1);
+    e.op(W.i32_xor);
+    e.op(W.i64_ext_u);
+}
+
+/// OR the signed overflow bit `V << 28` (i32) onto the top of the stack for
+/// 64-bit `ADC(S)` / `SBC(S)` with original source slots `rb`, `rc` and
+/// result in `t_r`. Uses the bitwise identity `(a ^ r) & ((~b) ^ r) == (a ^ b) & (a ^ r)`
+/// for subtraction so `~b` is never needed.
+fn emitAdcOverflow64(e: *Emit, sub: bool, rb: u8, rc: u8, t_r: u32) void {
+    if (sub) {
+        if (rb == rc) return; // a - a - bin in {0, -1} never overflows
+        if (rb == ops.zr) {
+            cm.get(e, rc);
+        } else if (rc == ops.zr) {
+            cm.get(e, rb);
+        } else {
+            cm.get(e, rb);
+            cm.get(e, rc);
+            e.op(W.i64_xor);
+        }
+        if (rb == ops.zr) {
+            e.get(t_r);
+        } else {
+            cm.get(e, rb);
+            e.get(t_r);
+            e.op(W.i64_xor);
+        }
+        e.op(W.i64_and);
+    } else {
+        if (rb == ops.zr and rc == ops.zr) return; // 0 + 0 + cin in {0, 1} never overflows
+        if (rb == rc) {
+            cm.get(e, rb);
+            e.get(t_r);
+            e.op(W.i64_xor);
+        } else {
+            if (rb == ops.zr) {
+                e.get(t_r);
+            } else {
+                cm.get(e, rb);
+                e.get(t_r);
+                e.op(W.i64_xor);
+            }
+            if (rc == ops.zr) {
+                e.get(t_r);
+            } else {
+                cm.get(e, rc);
+                e.get(t_r);
+                e.op(W.i64_xor);
+            }
+            e.op(W.i64_and);
+        }
+    }
+    e.k64(0);
+    e.op(W.i64_lt_s);
+    e.k32(28);
+    e.op(W.i32_shl);
+    e.op(W.i32_or);
+}
+
+/// OR the signed overflow bit `V << 28` (i32) onto the top of the stack for
+/// 32-bit `ADC(S) W` / `SBC(S) W` with original source slots `rb`, `rc` and
+/// `sum64` in `t_r`.
+fn emitAdcOverflow32(e: *Emit, sub: bool, rb: u8, rc: u8, t_r: u32) void {
+    if (sub) {
+        if (rb == rc) return;
+        if (rb == ops.zr) {
+            cm.get(e, rc);
+            e.op(W.i32_wrap);
+        } else if (rc == ops.zr) {
+            cm.get(e, rb);
+            e.op(W.i32_wrap);
+        } else {
+            cm.get(e, rb);
+            e.op(W.i32_wrap);
+            cm.get(e, rc);
+            e.op(W.i32_wrap);
+            e.op(W.i32_xor);
+        }
+        if (rb == ops.zr) {
+            e.get(t_r);
+            e.op(W.i32_wrap);
+        } else {
+            cm.get(e, rb);
+            e.op(W.i32_wrap);
+            e.get(t_r);
+            e.op(W.i32_wrap);
+            e.op(W.i32_xor);
+        }
+        e.op(W.i32_and);
+    } else {
+        if (rb == ops.zr and rc == ops.zr) return;
+        if (rb == rc) {
+            cm.get(e, rb);
+            e.op(W.i32_wrap);
+            e.get(t_r);
+            e.op(W.i32_wrap);
+            e.op(W.i32_xor);
+        } else {
+            if (rb == ops.zr) {
+                e.get(t_r);
+                e.op(W.i32_wrap);
+            } else {
+                cm.get(e, rb);
+                e.op(W.i32_wrap);
+                e.get(t_r);
+                e.op(W.i32_wrap);
+                e.op(W.i32_xor);
+            }
+            if (rc == ops.zr) {
+                e.get(t_r);
+                e.op(W.i32_wrap);
+            } else {
+                cm.get(e, rc);
+                e.op(W.i32_wrap);
+                e.get(t_r);
+                e.op(W.i32_wrap);
+                e.op(W.i32_xor);
+            }
+            e.op(W.i32_and);
+        }
+    }
+    e.k32(0);
+    e.op(i32_lt_s);
+    e.k32(28);
+    e.op(W.i32_shl);
+    e.op(W.i32_or);
+}
+
 /// ADC, ADCS, SBC, SBCS: b + (c ^ -sub) + C; g: bit 0 SUB, bit 1 set
-/// flags, bit 2 write a, bit 3 W. The flags are computed exactly (the
-/// carry in is not known at emit time).
+/// flags, bit 2 write a, bit 3 W.
+///
+/// With `e.wide_mul` (WebAssembly `wide-arithmetic`: `i64.add128` 0xfc 0x13
+/// and `i64.sub128` 0xfc 0x14), 64-bit ADCS/SBCS compute `(result, cout)`
+/// natively with zero unsigned compares — and when `isCarryOnly(e, at)` holds
+/// (interior ops of multi-precision bignum add/sub chains), N/Z/V packing is
+/// omitted completely (16 Wasm ops, 0 scratch locals).
+/// 32-bit ADCS W / SBCS W compute the exact 33-bit unsigned sum in i64 so
+/// bit 32 is the exact carry out without any unsigned compares.
 fn adc(e: *Emit, o: Op, at: At) void {
     const g = o.g;
+    const sub = g & 1 != 0;
     const w = g & 8 != 0;
-    const cw: u6 = if (w) 32 else 0;
     const flags = g & 2 != 0 and !isDead(e, at);
     const write = g & 4 != 0;
     if (!flags and !write) return;
-    const t_cin = cm.l_t;
-    const t_a = cm.l_t + 1;
-    const t_b = cm.l_t + 2;
-    const t_s = cm.l_t + 3;
-    const t_r = cm.l_t + 4;
-    cond(e, cond_masks[2]); // CS: the carry in
-    e.op(W.i64_ext_u);
-    e.set(t_cin);
+
+    // Non-flag-setting ADC/SBC (or dead-flag ADCS/SBCS): zero scratch locals.
     if (!flags) {
-        cm.get(e, o.b);
-        cm.get(e, o.c);
-        if (g & 1 != 0) not(e);
-        e.op(W.i64_add);
-        e.get(t_cin);
-        e.op(W.i64_add);
+        if (sub) {
+            // a + ~b + C == a - b - (1 - C)
+            cm.get(e, o.b);
+            if (o.c != ops.zr) {
+                cm.get(e, o.c);
+                e.op(W.i64_sub);
+            }
+            pushCarryIn64(e, true);
+            e.op(W.i64_sub);
+        } else if (o.b == ops.zr and o.c == ops.zr) {
+            pushCarryIn64(e, false);
+            cm.set(e, o.a);
+            return;
+        } else {
+            if (o.b == ops.zr) {
+                cm.get(e, o.c);
+            } else if (o.c == ops.zr) {
+                cm.get(e, o.b);
+            } else {
+                cm.get(e, o.b);
+                cm.get(e, o.c);
+                e.op(W.i64_add);
+            }
+            pushCarryIn64(e, false);
+            e.op(W.i64_add);
+        }
         low32(e, w);
         cm.set(e, o.a);
         return;
     }
-    // As opexec: the flags of (b << cw) + ((c ^ -sub) << cw) + (cin << cw).
+
+    const carry_only = isCarryOnly(e, at);
+
+    // 32-bit ADCS W / SBCS W: exact 33-bit unsigned sum in i64 (bit 32 = C).
+    if (w) {
+        const t_r = cm.l_t;
+        if (!sub and o.b == ops.zr and o.c == ops.zr) {
+            pushCarryIn64(e, false);
+        } else if (!sub and o.b == ops.zr) {
+            pushU32(e, o.c);
+            pushCarryIn64(e, false);
+            e.op(W.i64_add);
+        } else if (!sub and o.c == ops.zr) {
+            pushU32(e, o.b);
+            pushCarryIn64(e, false);
+            e.op(W.i64_add);
+        } else {
+            pushU32(e, o.b);
+            if (sub) pushNotU32(e, o.c) else pushU32(e, o.c);
+            e.op(W.i64_add);
+            pushCarryIn64(e, false);
+            e.op(W.i64_add);
+        }
+        if (carry_only) {
+            if (write) e.tee(t_r);
+            e.k64(32);
+            e.op(W.i64_shr_u);
+            e.k64(29);
+            e.op(W.i64_shl);
+            e.set(cm.l_nzcv);
+            produced(e, at, .exact, null, false, 0);
+            if (write) {
+                e.get(t_r);
+                low32(e, true);
+                cm.set(e, o.a);
+            }
+            return;
+        }
+        e.tee(t_r);
+        // N (bit 31): r32 & 0x8000_0000
+        e.op(W.i32_wrap);
+        e.k32(@bitCast(@as(u32, 0x8000_0000)));
+        e.op(W.i32_and);
+        // Z (bit 30)
+        e.get(t_r);
+        e.op(W.i32_wrap);
+        e.op(W.i32_eqz);
+        e.k32(30);
+        e.op(W.i32_shl);
+        e.op(W.i32_or);
+        // C (bit 29) = (sum64 >> 32) << 29
+        e.get(t_r);
+        e.k64(32);
+        e.op(W.i64_shr_u);
+        e.op(W.i32_wrap);
+        e.k32(29);
+        e.op(W.i32_shl);
+        e.op(W.i32_or);
+        // V (bit 28)
+        emitAdcOverflow32(e, sub, o.b, o.c, t_r);
+        e.op(W.i64_ext_u);
+        e.set(cm.l_nzcv);
+        produced(e, at, .exact, null, false, 0);
+        if (write) {
+            e.get(t_r);
+            low32(e, true);
+            cm.set(e, o.a);
+        }
+        return;
+    }
+
+    // 64-bit ADCS Rd, Rn, Rn (doubling + carry in: a + a + cin = (a << 1) | cin,
+    // cout = a >>u 63). Completely breaks the serial carry dependency chain across
+    // multi-limb bignum left-shift loops (works both with and without wide_mul!).
+    if (!sub and o.b == o.c and o.b != ops.zr) {
+        if (carry_only) {
+            if (write and o.a == o.b) {
+                cm.get(e, o.b);
+                e.tee(cm.l_t);
+                e.k64(1);
+                e.op(W.i64_shl);
+                pushCarryIn64(e, false);
+                e.op(W.i64_or);
+                cm.set(e, o.a);
+                e.get(cm.l_t);
+            } else {
+                if (write) {
+                    cm.get(e, o.b);
+                    e.k64(1);
+                    e.op(W.i64_shl);
+                    pushCarryIn64(e, false);
+                    e.op(W.i64_or);
+                    cm.set(e, o.a);
+                }
+                cm.get(e, o.b);
+            }
+            e.k64(63);
+            e.op(W.i64_shr_u);
+            e.k64(29);
+            e.op(W.i64_shl);
+            e.set(cm.l_nzcv);
+            produced(e, at, .exact, null, false, 0);
+            return;
+        }
+        const t_r = cm.l_t;
+        cm.get(e, o.b);
+        e.k64(1);
+        e.op(W.i64_shl);
+        pushCarryIn64(e, false);
+        e.op(W.i64_or);
+        e.tee(t_r);
+        // N (bit 31)
+        e.k64(0);
+        e.op(W.i64_lt_s);
+        e.k32(31);
+        e.op(W.i32_shl);
+        // Z (bit 30)
+        e.get(t_r);
+        e.op(W.i64_eqz);
+        e.k32(30);
+        e.op(W.i32_shl);
+        e.op(W.i32_or);
+        // C (bit 29) = (a >>u 63) << 29
+        cm.get(e, o.b);
+        e.k64(63);
+        e.op(W.i64_shr_u);
+        e.op(W.i32_wrap);
+        e.k32(29);
+        e.op(W.i32_shl);
+        e.op(W.i32_or);
+        // V (bit 28) = ((a ^ r) <s 0) << 28
+        emitAdcOverflow64(e, false, o.b, o.c, t_r);
+        e.op(W.i64_ext_u);
+        e.set(cm.l_nzcv);
+        produced(e, at, .exact, null, false, 0);
+        if (write) {
+            e.get(t_r);
+            cm.set(e, o.a);
+        }
+        return;
+    }
+
+    // 64-bit ADCS / SBCS with native Wasm wide-arithmetic (i64.add128 / i64.sub128).
+    if (e.wide_mul) {
+        if (!sub) {
+            if (o.b == ops.zr and o.c == ops.zr) {
+                // 0 + 0 + cin -> r = cin, cout = 0
+                pushCarryIn64(e, false);
+                e.k64(0);
+            } else if (o.c == ops.zr) {
+                cm.get(e, o.b);
+                e.k64(0);
+                pushCarryIn64(e, false);
+                e.k64(0);
+                emitAdd128(e);
+            } else if (o.b == ops.zr) {
+                cm.get(e, o.c);
+                e.k64(0);
+                pushCarryIn64(e, false);
+                e.k64(0);
+                emitAdd128(e);
+            } else {
+                cm.get(e, o.b);
+                e.k64(0);
+                cm.get(e, o.c);
+                e.k64(0);
+                emitAdd128(e);
+                pushCarryIn64(e, false);
+                e.k64(0);
+                emitAdd128(e);
+            }
+        } else {
+            // 2^64 + a - b - (1 - C) in [0, 2^65 - 1]:
+            // low half = exact 64-bit difference, high half = exact AArch64 C in {0, 1}.
+            if (o.c == ops.zr) {
+                cm.get(e, o.b);
+                e.k64(1);
+                pushCarryIn64(e, true);
+                e.k64(0);
+                emitSub128(e);
+            } else {
+                cm.get(e, o.b);
+                e.k64(1);
+                cm.get(e, o.c);
+                e.k64(0);
+                emitSub128(e);
+                pushCarryIn64(e, true);
+                e.k64(0);
+                emitSub128(e);
+            }
+        }
+        // Stack: [r: i64, cout: i64 (0 or 1)]
+        if (carry_only) {
+            e.k64(29);
+            e.op(W.i64_shl);
+            e.set(cm.l_nzcv);
+            if (write) cm.set(e, o.a) else e.op(W.drop);
+            produced(e, at, .exact, null, false, 0);
+            return;
+        }
+        const t_c = cm.l_t;
+        const t_r = cm.l_t + 1;
+        e.set(t_c);
+        e.tee(t_r);
+        // N (bit 31)
+        e.k64(0);
+        e.op(W.i64_lt_s);
+        e.k32(31);
+        e.op(W.i32_shl);
+        // Z (bit 30)
+        e.get(t_r);
+        e.op(W.i64_eqz);
+        e.k32(30);
+        e.op(W.i32_shl);
+        e.op(W.i32_or);
+        // C (bit 29) = cout << 29
+        e.get(t_c);
+        e.op(W.i32_wrap);
+        e.k32(29);
+        e.op(W.i32_shl);
+        e.op(W.i32_or);
+        // V (bit 28)
+        emitAdcOverflow64(e, sub, o.b, o.c, t_r);
+        e.op(W.i64_ext_u);
+        e.set(cm.l_nzcv);
+        produced(e, at, .exact, null, false, 0);
+        if (write) {
+            e.get(t_r);
+            cm.set(e, o.a);
+        }
+        return;
+    }
+
+    // 64-bit ADCS / SBCS fallback without wide-arithmetic.
+    const t_cin = cm.l_t;
+    const t_a = cm.l_t + 1;
+    const t_s = cm.l_t + 2;
+    const t_r = cm.l_t + 3;
+    pushCarryIn64(e, false);
+    e.set(t_cin);
     cm.get(e, o.b);
-    shl(e, cw);
-    e.set(t_a);
+    e.tee(t_a);
     cm.get(e, o.c);
-    if (g & 1 != 0) not(e);
-    shl(e, cw);
-    e.tee(t_b);
-    e.get(t_a);
+    if (sub) not(e);
     e.op(W.i64_add);
     e.tee(t_s);
     e.get(t_cin);
-    shl(e, cw);
     e.op(W.i64_add);
     e.set(t_r);
-    // N
+    if (carry_only) {
+        e.get(t_s);
+        e.get(t_a);
+        e.op(W.i64_lt_u);
+        e.get(t_r);
+        e.get(t_s);
+        e.op(W.i64_lt_u);
+        e.op(W.i32_or);
+        e.op(W.i64_ext_u);
+        e.k64(29);
+        e.op(W.i64_shl);
+        e.set(cm.l_nzcv);
+        produced(e, at, .exact, null, false, 0);
+        if (write) {
+            e.get(t_r);
+            cm.set(e, o.a);
+        }
+        return;
+    }
+    // Pack N, Z, C, V in native i32 with a single trailing i64.extend_i32_u.
+    // N (bit 31)
     e.get(t_r);
-    e.k64(32);
-    e.op(W.i64_shr_u);
-    e.k64(0x8000_0000);
-    e.op(W.i64_and);
-    // Z
+    e.k64(0);
+    e.op(W.i64_lt_s);
+    e.k32(31);
+    e.op(W.i32_shl);
+    // Z (bit 30)
     e.get(t_r);
     e.op(W.i64_eqz);
-    e.op(W.i64_ext_u);
-    e.k64(30);
-    e.op(W.i64_shl);
-    e.op(W.i64_or);
-    // C = (s < a) | (r < s)
+    e.k32(30);
+    e.op(W.i32_shl);
+    e.op(W.i32_or);
+    // C (bit 29) = (s < a) | (r < s)
     e.get(t_s);
     e.get(t_a);
     e.op(W.i64_lt_u);
@@ -1168,28 +1986,16 @@ fn adc(e: *Emit, o: Op, at: At) void {
     e.get(t_s);
     e.op(W.i64_lt_u);
     e.op(W.i32_or);
+    e.k32(29);
+    e.op(W.i32_shl);
+    e.op(W.i32_or);
+    // V (bit 28)
+    emitAdcOverflow64(e, sub, o.b, o.c, t_r);
     e.op(W.i64_ext_u);
-    e.k64(29);
-    e.op(W.i64_shl);
-    e.op(W.i64_or);
-    // V = ((a ^ r) & (b ^ r)) >> 63
-    e.get(t_a);
-    e.get(t_r);
-    e.op(W.i64_xor);
-    e.get(t_b);
-    e.get(t_r);
-    e.op(W.i64_xor);
-    e.op(W.i64_and);
-    e.k64(63);
-    e.op(W.i64_shr_u);
-    e.k64(28);
-    e.op(W.i64_shl);
-    e.op(W.i64_or);
     e.set(cm.l_nzcv);
     produced(e, at, .exact, null, false, 0);
     if (write) {
         e.get(t_r);
-        shrU(e, cw);
         cm.set(e, o.a);
     }
 }
@@ -1535,4 +2341,289 @@ fn selfLoop(r: std.Random, out: []u32, pc: u64) usize {
 test "a64 jit alu: flags in a self-loop" {
     try kt.kind(.adds_i, selfLoop, .{ .rounds = 300, .words = 12, .budget = 1000 });
     try kt.kind(.adds_i, selfLoop, .{ .rounds = 100, .words = 12, .budget = 54_321, .seed = 2 });
+}
+
+fn cmnTstCselPair(r: std.Random, out: []u32, pc: u64) usize {
+    _ = pc;
+    const sf = kt.sf(r);
+    const n = src(r);
+    const m = src(r);
+    const d = kt.dst(r);
+    // Producer: CMN/ADDS #imm (including #0, #1, #4095, #1<<12), CMP/SUBS #imm, or TST/ANDS #imm.
+    out[0] = switch (r.uintLessThan(u32, 4)) {
+        0 => 0x3100_0000 | sf | (r.uintLessThan(u32, 2) << 22) | (imm12(r) << 10) | (n << 5) | 31, // CMN #imm
+        1 => 0x3100_0000 | sf | (r.uintLessThan(u32, 2) << 22) | (imm12(r) << 10) | (n << 5) | d, // ADDS #imm
+        2 => wAndsI(r, n, m), // TST/ANDS #imm
+        else => wAddsI(r, n, m), // CMP/SUBS/ADDS #imm
+    };
+    // Consumer: CSET, CSETM, CINC, CSNEG, CSEL, CSINC, CSINV across all 16 conds (incl. RZR & equal arms).
+    const cc = r.uintLessThan(u32, 16);
+    const c_sf = kt.sf(r);
+    out[1] = switch (r.uintLessThan(u32, 6)) {
+        0 => 0x1a9f_07e0 | c_sf | (cc << 12) | kt.dst(r), // CSET (CSINC d, zr, zr, cc)
+        1 => 0x5a9f_03e0 | c_sf | (cc << 12) | kt.dst(r), // CSETM (CSINV d, zr, zr, cc)
+        2 => 0x1a80_0400 | c_sf | (n << 16) | (cc << 12) | (n << 5) | kt.dst(r), // CINC (CSINC d, n, n, cc)
+        3 => 0x5a80_0400 | c_sf | (m << 16) | (cc << 12) | (n << 5) | kt.dst(r), // CSNEG
+        4 => 0x1a80_0000 | c_sf | (n << 16) | (cc << 12) | (n << 5) | kt.dst(r), // CSEL identical arms
+        else => wCsel(r, n, m),
+    };
+    return 2;
+}
+
+test "a64 jit alu: v9 fused CMN/TST/CMP + CSET/CSETM/CINC/CSNEG/CSEL parity" {
+    try kt.kind(.csel, cmnTstCselPair, .{ .rounds = 500, .words = 12 });
+}
+
+fn hasWideOp(bytes: []const u8, op: u8) bool {
+    var i: usize = 0;
+    while (i + 1 < bytes.len) : (i += 1) {
+        if (bytes[i] == 0xfc and bytes[i + 1] == op) return true;
+    }
+    return false;
+}
+
+test "a64 jit alu: emit wide add128/sub128 for ADCS/SBCS and carry-only chains" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const t = std.testing;
+    const mach = @import("../machine.zig");
+    var m = try mach.Machine.init(t.allocator);
+    defer m.deinit();
+    const buf = &m.cpu.priv.jit.buf;
+    const block = std.mem.zeroes(kwemu.Block);
+
+    // 1. 64-bit ADCS / SBCS full NZCV: emits 0xfc 0x13 / 0xfc 0x14 iff wide_mul is true.
+    const adcs_x: Op = .{ .h = .adc, .a = 2, .b = 0, .c = 1, .g = 6 }; // ADCS X2, X0, X1
+    const sbcs_x: Op = .{ .h = .adc, .a = 2, .b = 0, .c = 1, .g = 7 }; // SBCS X2, X0, X1
+    for ([_]Op{ adcs_x, sbcs_x }, [_]u8{ i64_add128, i64_sub128 }) |op_v, wide_opc| {
+        var ew: Emit = .{ .buf = buf, .mem32 = false, .wide_mul = true };
+        jit.emitOp(&ew, op_v, 0, 0, &block, false);
+        const w_bytes = ew.pos;
+        try t.expect(hasWideOp(buf[0..w_bytes], wide_opc));
+
+        var ef: Emit = .{ .buf = buf, .mem32 = false, .wide_mul = false };
+        jit.emitOp(&ef, op_v, 0, 0, &block, false);
+        try t.expect(!hasWideOp(buf[0..ef.pos], i64_add128));
+        try t.expect(!hasWideOp(buf[0..ef.pos], i64_sub128));
+        try t.expect(w_bytes < ef.pos);
+    }
+
+    // 2. Carry-only 64-bit ADCS / SBCS: emits compact 2x wide ops + l_nzcv = cout<<29 (zero N/Z/V!).
+    const carry_chain_add = [_]Op{
+        .{ .h = .adds_rr, .a = 2, .b = 0, .c = 1, .g = 2 }, // k=0: ADDS X2, X0, X1 (carry_only)
+        .{ .h = .adc, .a = 3, .b = 4, .c = 5, .g = 6 }, // k=1: ADCS X3, X4, X5 (carry_only)
+        .{ .h = .adc, .a = 6, .b = 7, .c = 8, .g = 6 }, // k=2: ADCS X6, X7, X8 (last -> full NZCV)
+    };
+    {
+        var e: Emit = .{ .buf = buf, .mem32 = false, .wide_mul = true };
+        beginMember(&e, &carry_chain_add);
+        try t.expect((e.x.alu.carry_only & 0b011) == 0b011);
+        try t.expect((e.x.alu.carry_only & 0b100) == 0);
+        // k=0: ADDS carry_only -> single i64.add128 -> Kind.carry in l_fc!
+        jit.emitOp(&e, carry_chain_add[0], 0, 0, &block, false);
+        try t.expectEqual(Kind.carry, e.x.alu.kind);
+        try t.expect(hasWideOp(buf[0..e.pos], i64_add128));
+        const p1 = e.pos;
+        // k=1: ADCS carry_only -> consumes l_fc directly into 2x i64.add128!
+        jit.emitOp(&e, carry_chain_add[1], 1, 4, &block, false);
+        try t.expect(hasWideOp(buf[p1..e.pos], i64_add128));
+        try t.expect(e.pos - p1 <= 26); // ultra-compact carry-only ADCS
+        // k=2: final ADCS -> full NZCV via i64.add128
+        const p2 = e.pos;
+        jit.emitOp(&e, carry_chain_add[2], 2, 8, &block, false);
+        try t.expect(hasWideOp(buf[p2..e.pos], i64_add128));
+    }
+
+    // 3. Carry-only 64-bit SUBS + SBCS + SBCS chain: emits 0xfc 0x14 (i64.sub128).
+    const carry_chain_sub = [_]Op{
+        .{ .h = .adds_rr, .a = 2, .b = 0, .c = 1, .g = 3 }, // k=0: SUBS X2, X0, X1 (carry_only)
+        .{ .h = .adc, .a = 3, .b = 4, .c = 5, .g = 7 }, // k=1: SBCS X3, X4, X5 (carry_only)
+        .{ .h = .adc, .a = 6, .b = 7, .c = 8, .g = 7 }, // k=2: SBCS X6, X7, X8 (last -> full NZCV)
+    };
+    {
+        var e: Emit = .{ .buf = buf, .mem32 = false, .wide_mul = true };
+        beginMember(&e, &carry_chain_sub);
+        try t.expect((e.x.alu.carry_only & 0b011) == 0b011);
+        try t.expect((e.x.alu.carry_only & 0b100) == 0);
+        jit.emitOp(&e, carry_chain_sub[0], 0, 0, &block, false);
+        try t.expectEqual(Kind.carry, e.x.alu.kind);
+        try t.expect(hasWideOp(buf[0..e.pos], i64_sub128));
+        const p1 = e.pos;
+        jit.emitOp(&e, carry_chain_sub[1], 1, 4, &block, false);
+        try t.expect(hasWideOp(buf[p1..e.pos], i64_sub128));
+        try t.expect(e.pos - p1 <= 30);
+    }
+}
+
+test "a64 jit alu: exhaustive ADC/ADCS/SBC/SBCS and 256-bit carry-chain parity (wide_mul on and off)" {
+    const t = std.testing;
+    const mach = @import("../machine.zig");
+    var m_jit = try mach.Machine.init(t.allocator);
+    defer m_jit.deinit();
+    var m_ref = try mach.Machine.init(t.allocator);
+    defer m_ref.deinit();
+
+    const edges = [_]u64{
+        0,
+        1,
+        2,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        0x1_0000_0000,
+        0x7fff_ffff_ffff_ffff,
+        0x8000_0000_0000_0000,
+        std.math.maxInt(u64),
+    };
+
+    // Program 1: single-op 64-bit & 32-bit ADC/ADCS/SBC/SBCS variants (including aliases and XZR).
+    // Program 2: 256-bit ADDS + 3x ADCS + ADC carry chain + 256-bit SUBS + 3x SBCS + CSET lo borrow chain.
+    const progs = [_][]const u32{
+        // ADCS x2, x0, x1
+        &.{ 0xba01_0002, mach.svc0 },
+        // SBCS x2, x0, x1
+        &.{ 0xfa01_0002, mach.svc0 },
+        // ADCS x0, x0, x1 (Rd == Rn)
+        &.{ 0xba01_0000, mach.svc0 },
+        // SBCS x1, x0, x1 (Rd == Rm)
+        &.{ 0xfa01_0001, mach.svc0 },
+        // ADCS x2, x0, x0 (Rn == Rm)
+        &.{ 0xba00_0002, mach.svc0 },
+        // SBCS x2, x0, x0 (Rn == Rm)
+        &.{ 0xfa00_0002, mach.svc0 },
+        // ADCS x2, x0, xzr & SBCS x2, x0, xzr & ADCS x2, xzr, x1 & SBCS x2, xzr, x1
+        &.{ 0xba1f_0002, mach.svc0 },
+        &.{ 0xfa1f_0002, mach.svc0 },
+        &.{ 0xba01_03e2, mach.svc0 },
+        &.{ 0xfa01_03e2, mach.svc0 },
+        // ADCS x2, xzr, xzr & SBCS x2, xzr, xzr & ADCS xzr, x0, x1 & SBCS xzr, x0, x1
+        &.{ 0xba1f_03e2, mach.svc0 },
+        &.{ 0xfa1f_03e2, mach.svc0 },
+        &.{ 0xba01_001f, mach.svc0 },
+        &.{ 0xfa01_001f, mach.svc0 },
+        // 32-bit ADCS w2, w0, w1 & SBCS w2, w0, w1 & ADCS w2, w0, w0 & SBCS w2, w0, w0
+        &.{ 0x3a01_0002, mach.svc0 },
+        &.{ 0x7a01_0002, mach.svc0 },
+        &.{ 0x3a00_0002, mach.svc0 },
+        &.{ 0x7a00_0002, mach.svc0 },
+        // 32-bit ADCS/SBCS with WZR
+        &.{ 0x3a1f_0002, mach.svc0 },
+        &.{ 0x7a1f_0002, mach.svc0 },
+        &.{ 0x3a01_03e2, mach.svc0 },
+        &.{ 0x7a01_03e2, mach.svc0 },
+        // 256-bit ADDS + 3x ADCS + ADC carry chain (exercises carry_only on interior ADCS!)
+        &.{
+            0xab04_0008, // adds x8, x0, x4
+            0xba05_0029, // adcs x9, x1, x5
+            0xba06_004a, // adcs x10, x2, x6
+            0xba07_006b, // adcs x11, x3, x7
+            0x9a1f_03ec, // adc  x12, xzr, xzr
+            mach.svc0,
+        },
+        // 256-bit SUBS + 3x SBCS + CSET lo borrow chain (exercises carry_only on interior SBCS!)
+        &.{
+            0xeb04_0008, // subs x8, x0, x4
+            0xfa05_0029, // sbcs x9, x1, x5
+            0xfa06_004a, // sbcs x10, x2, x6
+            0xfa07_006b, // sbcs x11, x3, x7
+            0x9a9f_27ec, // cset x12, lo (CC)
+            mach.svc0,
+        },
+        // Mixed ADCS -> SBCS -> ADCS W -> SBCS W chain testing all 4 flags at end
+        &.{
+            0xba01_0008, // adcs x8, x0, x1
+            0xfa02_0109, // sbcs x9, x8, x2
+            0x3a03_012a, // adcs w10, w9, w3
+            0x7a04_014b, // sbcs w11, w10, w4
+            mach.svc0,
+        },
+    };
+
+    const host_caps = if (jc.enabled) m_jit.cpu.priv.jit.caps else 0;
+    const modes: []const bool = if (jc.enabled and host_caps & jc.cap_wide_mul != 0) &.{ true, false } else &.{false};
+
+    for (modes) |wide| {
+        if (jc.enabled) m_jit.cpu.priv.jit.caps = if (wide) host_caps else host_caps & ~jc.cap_wide_mul;
+        var saw_add128 = false;
+        var saw_sub128 = false;
+
+        for (progs, 0..) |prog, pi| {
+            m_jit.cpu.resetCache();
+            m_ref.cpu.resetCache();
+            m_jit.code(kt.code_va, prog);
+            m_ref.code(kt.code_va, prog);
+            if (jc.enabled) m_jit.cpu.priv.jit.max_bytes = 0;
+
+            const is_chain = pi >= 22;
+            const step: usize = if (is_chain) 2 else 1;
+            var ai: usize = 0;
+            while (ai < edges.len) : (ai += step) {
+                var bi: usize = 0;
+                while (bi < edges.len) : (bi += step) {
+                    // Test both C=0 and C=1 with varied N, Z, V bits in input NZCV.
+                    for ([_]u32{ 0x0000_0000, 0x2000_0000, 0xd000_0000, 0xf000_0000 }) |nzcv_in| {
+                        var regs: @import("../common.zig").Regs = .{};
+                        regs.pc = kt.code_va;
+                        regs.nzcv = nzcv_in;
+                        regs.x[0] = edges[ai];
+                        regs.x[1] = edges[bi];
+                        regs.x[2] = edges[(ai + 3) % edges.len];
+                        regs.x[3] = edges[(bi + 5) % edges.len];
+                        regs.x[4] = edges[(ai + bi) % edges.len];
+                        regs.x[5] = edges[(ai * 3 + 1) % edges.len];
+                        regs.x[6] = edges[(bi * 3 + 2) % edges.len];
+                        regs.x[7] = edges[(ai + bi + 7) % edges.len];
+                        m_jit.regs = regs;
+                        m_ref.regs = regs;
+                        m_jit.cpu.icount = 0;
+                        m_ref.cpu.icount = 0;
+                        const ej = m_jit.run(100);
+                        const er = m_ref.runRef(100);
+                        try t.expectEqual(er, ej);
+                        try t.expectEqual(m_ref.cpu.icount, m_jit.cpu.icount);
+                        try t.expectEqual(m_ref.regs.nzcv, m_jit.regs.nzcv);
+                        for (0..16) |r| try t.expectEqual(m_ref.regs.x[r], m_jit.regs.x[r]);
+                    }
+                }
+            }
+            if (jc.enabled and m_jit.cpu.priv.jit.max_bytes > 0) {
+                const wasm = m_jit.cpu.priv.jit.buf[0..m_jit.cpu.priv.jit.max_bytes];
+                if (hasWideOp(wasm, i64_add128)) saw_add128 = true;
+                if (hasWideOp(wasm, i64_sub128)) saw_sub128 = true;
+            }
+        }
+        if (jc.enabled) {
+            try t.expectEqual(wide, saw_add128);
+            try t.expectEqual(wide, saw_sub128);
+        }
+    }
+}
+
+fn carryChainGen(r: std.Random, out: []u32, pc: u64) usize {
+    _ = pc;
+    const sf = kt.sf(r);
+    const sub: u32 = r.uintLessThan(u32, 2);
+    const len = 2 + r.uintLessThan(usize, 5); // 2..6 limb chain
+    var i: usize = 0;
+    // Head: ADDS or SUBS (reg or imm)
+    out[i] = 0x2b00_0000 | sf | (sub << 30) | (src(r) << 16) | (src(r) << 5) | dstz(r);
+    i += 1;
+    // Middle limbs: ADCS / SBCS (mostly same direction, occasionally mixed)
+    for (1..len) |_| {
+        const s_bit: u32 = if (r.uintLessThan(u32, 5) == 0) sub ^ 1 else sub;
+        const w_sf: u32 = if (r.uintLessThan(u32, 5) == 0) sf ^ (1 << 31) else sf;
+        out[i] = 0x3a00_0000 | w_sf | (s_bit << 30) | (src(r) << 16) | (src(r) << 5) | dstz(r);
+        i += 1;
+    }
+    // Tail consumer: ADC/SBC, CSET CS/CC, MRS NZCV, or B.cond
+    out[i] = switch (r.uintLessThan(u32, 4)) {
+        0 => 0x1a00_0000 | sf | (sub << 30) | (src(r) << 16) | (src(r) << 5) | kt.dst(r), // ADC/SBC
+        1 => 0x1a9f_07e0 | sf | ((2 + r.uintLessThan(u32, 2)) << 12) | kt.dst(r), // CSET CS/CC
+        2 => 0xd53b_4200 | kt.dst(r), // MRS Xd, NZCV
+        else => 0x5400_0040 | r.uintLessThan(u32, 16), // B.cond +8
+    };
+    return i + 1;
+}
+
+test "a64 jit alu: carry-chain fuzz (ADDS/ADCS/SUBS/SBCS/CSET/B.cond)" {
+    try kt.kind(.adc, carryChainGen, .{ .rounds = 300, .words = 20 });
 }

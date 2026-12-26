@@ -8,6 +8,12 @@
 //!   - `Module::deserialize` (warm AOT load)
 //!   - Multi-memory (`env.memory` mem 0 + `env.guest_va` mem 1) + SIMD + tail-call
 
+mod a64_interp;
+mod manifest;
+mod sha256;
+mod syscall;
+mod whole_elf;
+
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -931,12 +937,58 @@ fn bench_native_baselines(rounds: usize) {
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: elf-aot-runner <native | run <kernel> <wasm_path> <elf_path> <reg_abi:0|1> [rounds]>");
+        eprintln!(
+            "usage:\n  elf-aot-runner native [rounds]\n  elf-aot-runner run <kernel> <wasm_path> <elf_path> <reg_abi:0|1> [rounds]\n  elf-aot-runner run-elf <elf_path> <wasm_path> <manifest_path> [rounds]\n  elf-aot-runner run-elf-interp <elf_path>"
+        );
         std::process::exit(2);
     }
     if args[1] == "native" {
         let rounds: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(7);
         bench_native_baselines(rounds);
+        return Ok(());
+    }
+    if args[1] == "run-elf-interp" && args.len() >= 3 {
+        let elf_path = Path::new(&args[2]);
+        let (code, sha, preview, insns, ms) = whole_elf::run_elf_interpreter_only(elf_path)?;
+        println!(
+            "INTERP_JSON {{\"exit_code\":{code},\"stdout_sha256\":\"{sha}\",\"stdout_preview\":{preview:?},\"insns\":{insns},\"ms\":{ms:.3}}}"
+        );
+        return Ok(());
+    }
+    if args[1] == "run-elf" && args.len() >= 5 {
+        let elf_path = Path::new(&args[2]);
+        let wasm_path = Path::new(&args[3]);
+        let manifest_path = Path::new(&args[4]);
+        let rounds: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(5);
+        let guest_args: Vec<&str> = if args.len() > 6 {
+            args[6..].iter().map(String::as_str).collect()
+        } else {
+            Vec::new()
+        };
+        let manifest = manifest::load_manifest(manifest_path)?;
+        let r = whole_elf::run_whole_elf_aot(elf_path, wasm_path, &manifest, &guest_args, rounds)?;
+        println!(
+            "WHOLE_ELF_JSON {{\"exit_code\":{},\"stdout_bytes\":{},\"stdout_sha256\":\"{}\",\"stdout_preview\":{:?},\"med_ms\":{:.4},\"cv_pct\":{:.2},\"compile_ms\":{:.3},\"deser_ms\":{:.4},\"wasm_bytes\":{},\"cwasm_bytes\":{},\"is_pie\":{},\"pie_bias\":{},\"smc_safe\":{},\"lifted_funcs\":{},\"wasm_entries\":{},\"dispatch_calls\":{},\"svc_calls\":{},\"fallback_steps\":{},\"interp_insns\":{}}}",
+            r.exit_code,
+            r.stdout_bytes,
+            r.stdout_sha256,
+            r.stdout_preview,
+            r.med_ms,
+            r.cv_pct,
+            r.compile_ms,
+            r.deser_ms,
+            r.wasm_bytes,
+            r.cwasm_bytes,
+            r.is_pie,
+            r.pie_bias,
+            r.smc_safe,
+            r.lifted_funcs,
+            r.stats.wasm_entries,
+            r.stats.dispatch_calls,
+            r.stats.svc_calls,
+            r.stats.fallback_steps,
+            r.stats.interp_insns
+        );
         return Ok(());
     }
     if args[1] == "run" && args.len() >= 6 {

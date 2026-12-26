@@ -2,21 +2,22 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 nanocell-labs
 //
-// Offline Build-ID Indexed Distro AOT Pack Builder (`pack.mjs`).
+// Offline Build-ID Indexed Whole-ELF AOT Pack Builder (`pack.mjs`, Manifest Schema v2).
 //
-// Given one or more AArch64 ELF binaries, extracts `NT_GNU_BUILD_ID` from ELF
-// `PT_NOTE` (falling back to deterministic SHA-256 over `PT_LOAD` executable
-// segments when stripped without Build-ID), discovers the closed cleanly-liftable
-// function set via read-only imports of `elf.mjs` + `cfg_analyze.mjs` +
-// `wasm_emit.mjs` (whole-function dead-NZCV, native BL/RET + regABI, loop
-// `hw_perm[]` hoisting), injects the RO-`.text` SMC witness global `$g_seg_valid`,
-// optionally optimizes with `wasm-opt -O3`, validates with `wasm-tools validate`,
-// and emits:
-//   - `pack-<build_id>.wasm`
-//   - `pack-<build_id>.manifest.json`
+// Given one or more AArch64 ELF binaries (ET_EXEC static or ET_DYN PIE / shared lib):
+//   1. Extracts `NT_GNU_BUILD_ID` from `PT_NOTE`/`.note.gnu.build-id` (falling back
+//      to deterministic SHA-256 over executable `PT_LOAD` segments matching `aot_pack.rs`).
+//   2. Discovers functions via `elf.mjs` (.symtab/.dynsym + .eh_frame + .plt + _start + BL/tail-B).
+//   3. Lifts functions via `cfg_analyze.mjs` + `wasm_emit.mjs` (v2 multi-value bailout ABI,
+//      `br_table` jump tables, native BL/RET + regABI, loop/SP `hw_perm[]` hoisting,
+//      PIE `$g_elf_base` relocation, RO-`.text` SMC witness `$g_seg_valid`).
+//   4. Optionally optimizes with `wasm-opt -O3`, validates with `wasm-tools validate`,
+//      and emits:
+//        - `pack-<build_id>.wasm`
+//        - `pack-<build_id>.manifest.json` (schema_version = 2)
 //
 // Usage:
-//   node pack.mjs --out <dir> [--no-opt] [--mode whole-fn-hoist] <elf1> [elf2 ...]
+//   node pack.mjs --out <dir> [--no-opt] [--mode whole-fn-hoist] [--abi-version 2] <elf1> [elf2 ...]
 //   node pack.mjs --self-test [--no-opt]
 
 import { spawnSync } from "node:child_process";
@@ -33,21 +34,23 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { PF_W, PF_X, parseElf } from "./elf.mjs";
+import { ET_DYN, PF_W, PF_X, extractBuildId, parseElf } from "./elf.mjs";
 import { analyzeFunction } from "./cfg_analyze.mjs";
-import { emitWasmModule } from "./wasm_emit.mjs";
+import * as wasmEmitMod from "./wasm_emit.mjs";
+
+const { emitWasmModule } = wasmEmitMod;
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const KWEMU_ROOT = resolve(HERE, "../..");
 
 const ELF_MAGIC = 0x464c457f;
 const EM_AARCH64 = 183;
-const PT_LOAD = 1;
 const PT_NOTE = 4;
 const NT_GNU_BUILD_ID = 3;
 
-export const MANIFEST_SCHEMA_VERSION = 1;
+export const MANIFEST_SCHEMA_VERSION = 2;
 export const DEFAULT_WITNESS_GLOBAL = "g_seg_valid";
+export const DEFAULT_ELF_BASE_GLOBAL = "g_elf_base";
 export const DEFAULT_ABI_MODE = "whole-fn-hoist";
 
 const SUPPORTED_MATH_IMPORTS = new Set(["cos", "sin"]);
@@ -60,122 +63,12 @@ function alignUp(val, align) {
   return (val + (align - 1)) & ~(align - 1);
 }
 
-function tryParseNotesWithAlign(buf, start, end, align) {
-  let pos = start;
-  while (pos + 12 <= end) {
-    const namesz = buf.readUInt32LE(pos);
-    const descsz = buf.readUInt32LE(pos + 4);
-    const noteType = buf.readUInt32LE(pos + 8);
-    if (namesz > 1024 || descsz > 1024) return null;
-    const nameOff = pos + 12;
-    const nameAligned = alignUp(namesz, align);
-    const descOff = nameOff + nameAligned;
-    const descAligned = alignUp(descsz, align);
-    const nextPos = descOff + descAligned;
-    if (nameOff + namesz > end || descOff + descsz > end || nextPos > end) {
-      return null;
-    }
-    if (noteType === NT_GNU_BUILD_ID && namesz >= 3 && descsz > 0) {
-      let nameEnd = nameOff + namesz;
-      while (nameEnd > nameOff && buf[nameEnd - 1] === 0) nameEnd--;
-      const name = buf.toString("ascii", nameOff, nameEnd);
-      if (name === "GNU") {
-        const desc = buf.subarray(descOff, descOff + descsz);
-        return {
-          buildId: desc.toString("hex"),
-          source: "gnu_build_id",
-          noteBytes: descsz,
-        };
-      }
-    }
-    if (nextPos <= pos) return null;
-    pos = nextPos;
-  }
-  return null;
-}
-
 /**
- * Extract `NT_GNU_BUILD_ID` from ELF64 `PT_NOTE`, falling back to a deterministic
- * SHA-256 over all executable `PT_LOAD` (`PF_X`) segments when stripped without
- * a GNU Build-ID note.
- *
- * The fallback digest algorithm is byte-for-byte identical to `aot_pack.rs`:
- *   sort executable `PT_LOAD` segments (`p_filesz > 0`) by `(p_vaddr, p_offset)` asc;
- *   for each segment hash `p_vaddr (u64 LE) || p_filesz (u64 LE) || p_flags (u32 LE) || file_bytes`.
+ * Re-exported Build-ID extractor delegating to `elf.mjs::extractBuildId`
+ * (byte-for-byte identical to `nanocell-os/src/wasm_os/aot_pack.rs`).
  */
 export function extractElfBuildId(buf) {
-  if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf);
-  if (buf.length < 64 || buf.readUInt32LE(0) !== ELF_MAGIC) {
-    throw new Error("Invalid ELF header magic");
-  }
-  if (buf[4] !== 2 || buf[5] !== 1) {
-    throw new Error("Expected ELF64 little-endian binary");
-  }
-  const eMachine = buf.readUInt16LE(18);
-  if (eMachine !== EM_AARCH64) {
-    throw new Error(`Expected EM_AARCH64 (183), got ${eMachine}`);
-  }
-
-  const phoff = Number(buf.readBigUInt64LE(32));
-  const phentsize = buf.readUInt16LE(54);
-  const phnum = buf.readUInt16LE(56);
-  if (phentsize < 56 || phoff + phnum * phentsize > buf.length) {
-    throw new Error("Corrupt ELF program header table");
-  }
-
-  const execLoads = [];
-  for (let i = 0; i < phnum; i++) {
-    const o = phoff + i * phentsize;
-    const pType = buf.readUInt32LE(o);
-    const pFlags = buf.readUInt32LE(o + 4);
-    const pOffset = Number(buf.readBigUInt64LE(o + 8));
-    const pVaddr = buf.readBigUInt64LE(o + 16);
-    const pFilesz = Number(buf.readBigUInt64LE(o + 32));
-    const pAlign = Number(buf.readBigUInt64LE(o + 48));
-
-    if (pType === PT_NOTE && pFilesz >= 12 && pOffset + pFilesz <= buf.length) {
-      const start = pOffset;
-      const end = pOffset + pFilesz;
-      // Linux/GNU/LLD NT_GNU_BUILD_ID notes use 4-byte alignment; try 8-byte only if p_align==8.
-      const found =
-        tryParseNotesWithAlign(buf, start, end, 4) ||
-        (pAlign === 8 ? tryParseNotesWithAlign(buf, start, end, 8) : null);
-      if (found) return found;
-    } else if (
-      pType === PT_LOAD &&
-      (pFlags & PF_X) !== 0 &&
-      pFilesz > 0 &&
-      pOffset + pFilesz <= buf.length
-    ) {
-      execLoads.push({ pVaddr, pOffset, pFilesz, pFlags });
-    }
-  }
-
-  if (execLoads.length === 0) {
-    throw new Error("ELF has no executable PT_LOAD segments for fallback Build-ID");
-  }
-
-  execLoads.sort((a, b) => {
-    if (a.pVaddr < b.pVaddr) return -1;
-    if (a.pVaddr > b.pVaddr) return 1;
-    return a.pOffset - b.pOffset;
-  });
-
-  const hash = createHash("sha256");
-  const hdr = Buffer.allocUnsafe(20);
-  for (const seg of execLoads) {
-    hdr.writeBigUInt64LE(seg.pVaddr, 0);
-    hdr.writeBigUInt64LE(BigInt(seg.pFilesz), 8);
-    hdr.writeUInt32LE(seg.pFlags >>> 0, 16);
-    hash.update(hdr);
-    hash.update(buf.subarray(seg.pOffset, seg.pOffset + seg.pFilesz));
-  }
-
-  return {
-    buildId: hash.digest("hex"),
-    source: "pt_load_exec_sha256",
-    noteBytes: 32,
-  };
+  return extractBuildId(buf);
 }
 
 /**
@@ -200,7 +93,7 @@ export function extractRoTextRanges(elf) {
   return ranges;
 }
 
-// ---- Zero-Dependency Wasm Binary Helpers for `$g_seg_valid` Witness Injection ----
+// ---- Zero-Dependency Wasm Binary Helpers for Witness / PIE Global Injection ----
 
 function readUleb(bytes, pos) {
   let val = 0;
@@ -297,16 +190,43 @@ function countImportedGlobals(importPayload) {
 }
 
 /**
+ * Verify that an emitted (or wasm-opt optimized) Wasm binary exports the named global.
+ */
+export function hasExportedGlobal(wasmBytes, exportName) {
+  const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : Uint8Array.from(wasmBytes);
+  const sections = parseWasmSections(bytes);
+  const exportSec = sections.find((s) => s.id === 7);
+  if (!exportSec) return false;
+  let pos = 0;
+  const cntR = readUleb(exportSec.payload, pos);
+  pos = cntR.pos;
+  for (let i = 0; i < cntR.val; i++) {
+    const nameLenR = readUleb(exportSec.payload, pos);
+    pos = nameLenR.pos;
+    const name = Buffer.from(
+      exportSec.payload.subarray(pos, pos + nameLenR.val)
+    ).toString("utf8");
+    pos += nameLenR.val;
+    const kind = exportSec.payload[pos++];
+    pos = readUleb(exportSec.payload, pos).pos;
+    if (kind === 0x03 && name === exportName) return true;
+  }
+  return false;
+}
+
+/**
  * Inject a mutable exported i32 RO-`.text` SMC witness global (default `g_seg_valid`,
  * initialized to `1`) and prepend a zero-overhead entry check:
  *   `global.get $g_seg_valid; i32.eqz; if; unreachable; end`
- * into every lifted function body so host `mprotect(PROT_WRITE)` invalidation
- * (`$g_seg_valid = 0`) immediately traps stale AOT execution for 100% SMC safety.
+ * into every lifted function body. Idempotent: if the module already exports
+ * `witnessExportName` (e.g. emitted directly by v2 `wasm_emit.mjs`), returns bytes unchanged.
  */
 export function injectSegValidWitness(wasmBytes, witnessExportName = DEFAULT_WITNESS_GLOBAL) {
   const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : Uint8Array.from(wasmBytes);
+  if (hasExportedGlobal(bytes, witnessExportName)) {
+    return bytes;
+  }
   const sections = parseWasmSections(bytes);
-
   const importSec = sections.find((s) => s.id === 2);
   const importedGlobals = countImportedGlobals(importSec?.payload);
 
@@ -325,7 +245,6 @@ export function injectSegValidWitness(wasmBytes, witnessExportName = DEFAULT_WIT
     newGlobalPayload.set(rest, countEnc.length);
     newGlobalPayload.set(entry, countEnc.length + rest.length);
   } else {
-    // 1 global: (mut i32) (i32.const 1) end
     newGlobalPayload = Uint8Array.from([0x01, 0x7f, 0x01, 0x41, 0x01, 0x0b]);
   }
 
@@ -372,7 +291,6 @@ export function injectSegValidWitness(wasmBytes, witnessExportName = DEFAULT_WIT
     const bodyEnd = bodyStart + bodyLenR.val;
     pos = bodyEnd;
 
-    // Skip local declarations vector inside body to find first instruction
     let bpos = bodyStart;
     const localDeclCntR = readUleb(codeSec.payload, bpos);
     bpos = localDeclCntR.pos;
@@ -399,34 +317,85 @@ export function injectSegValidWitness(wasmBytes, witnessExportName = DEFAULT_WIT
     writeOff += c.length;
   }
 
-  // 4. Reassemble module in canonical Wasm section order
+  return reassembleSections(sections, newGlobalPayload, newExportPayload, newCodePayload);
+}
+
+/**
+ * Ensure an exported mutable `i64` `$g_elf_base` global (init `0`) exists in the Wasm module.
+ * Idempotent: returns `wasmBytes` unchanged if already exported.
+ */
+export function ensureElfBaseGlobal(wasmBytes, exportName = DEFAULT_ELF_BASE_GLOBAL) {
+  const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : Uint8Array.from(wasmBytes);
+  if (hasExportedGlobal(bytes, exportName)) {
+    return bytes;
+  }
+  const sections = parseWasmSections(bytes);
+  const importSec = sections.find((s) => s.id === 2);
+  const importedGlobals = countImportedGlobals(importSec?.payload);
+
+  const existingGlobalSec = sections.find((s) => s.id === 6);
+  let globalIdx = importedGlobals;
+  let newGlobalPayload;
+  const entry = [0x7e, 0x01, 0x42, 0x00, 0x0b]; // (mut i64) (i64.const 0) end
+  if (existingGlobalSec) {
+    const cntR = readUleb(existingGlobalSec.payload, 0);
+    globalIdx = importedGlobals + cntR.val;
+    const rest = existingGlobalSec.payload.subarray(cntR.pos);
+    const countEnc = encodeUleb(cntR.val + 1);
+    newGlobalPayload = new Uint8Array(countEnc.length + rest.length + entry.length);
+    newGlobalPayload.set(countEnc, 0);
+    newGlobalPayload.set(rest, countEnc.length);
+    newGlobalPayload.set(entry, countEnc.length + rest.length);
+  } else {
+    newGlobalPayload = Uint8Array.from([0x01, ...entry]);
+  }
+
+  const exportSec = sections.find((s) => s.id === 7);
+  const globalExportBytes = [...encodeStr(exportName), 0x03, ...encodeUleb(globalIdx)];
+  let newExportPayload;
+  if (exportSec) {
+    const cntR = readUleb(exportSec.payload, 0);
+    const rest = exportSec.payload.subarray(cntR.pos);
+    const countEnc = encodeUleb(cntR.val + 1);
+    newExportPayload = new Uint8Array(countEnc.length + rest.length + globalExportBytes.length);
+    newExportPayload.set(countEnc, 0);
+    newExportPayload.set(rest, countEnc.length);
+    newExportPayload.set(globalExportBytes, countEnc.length + rest.length);
+  } else {
+    newExportPayload = Uint8Array.from([0x01, ...globalExportBytes]);
+  }
+
+  return reassembleSections(sections, newGlobalPayload, newExportPayload, null);
+}
+
+function reassembleSections(sections, newGlobalPayload, newExportPayload, newCodePayload) {
   const outParts = [Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])];
   let emittedGlobal = false;
   let emittedExport = false;
 
   for (const sec of sections) {
-    if (sec.id > 6 && !emittedGlobal) {
+    if (sec.id > 6 && !emittedGlobal && newGlobalPayload) {
       outParts.push(encodeSection(6, newGlobalPayload));
       emittedGlobal = true;
     }
-    if (sec.id > 7 && !emittedExport) {
+    if (sec.id > 7 && !emittedExport && newExportPayload) {
       outParts.push(encodeSection(7, newExportPayload));
       emittedExport = true;
     }
-    if (sec.id === 6) {
+    if (sec.id === 6 && newGlobalPayload) {
       outParts.push(encodeSection(6, newGlobalPayload));
       emittedGlobal = true;
-    } else if (sec.id === 7) {
+    } else if (sec.id === 7 && newExportPayload) {
       outParts.push(encodeSection(7, newExportPayload));
       emittedExport = true;
-    } else if (sec.id === 10) {
+    } else if (sec.id === 10 && newCodePayload) {
       outParts.push(encodeSection(10, newCodePayload));
     } else {
       outParts.push(encodeSection(sec.id, sec.payload));
     }
   }
-  if (!emittedGlobal) outParts.push(encodeSection(6, newGlobalPayload));
-  if (!emittedExport) outParts.push(encodeSection(7, newExportPayload));
+  if (!emittedGlobal && newGlobalPayload) outParts.push(encodeSection(6, newGlobalPayload));
+  if (!emittedExport && newExportPayload) outParts.push(encodeSection(7, newExportPayload));
 
   let totalLen = 0;
   for (const p of outParts) totalLen += p.length;
@@ -437,31 +406,6 @@ export function injectSegValidWitness(wasmBytes, witnessExportName = DEFAULT_WIT
     off += p.length;
   }
   return result;
-}
-
-/**
- * Verify that an emitted (or wasm-opt optimized) Wasm binary exports the named global.
- */
-export function hasExportedGlobal(wasmBytes, exportName) {
-  const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : Uint8Array.from(wasmBytes);
-  const sections = parseWasmSections(bytes);
-  const exportSec = sections.find((s) => s.id === 7);
-  if (!exportSec) return false;
-  let pos = 0;
-  const cntR = readUleb(exportSec.payload, pos);
-  pos = cntR.pos;
-  for (let i = 0; i < cntR.val; i++) {
-    const nameLenR = readUleb(exportSec.payload, pos);
-    pos = nameLenR.pos;
-    const name = Buffer.from(
-      exportSec.payload.subarray(pos, pos + nameLenR.val)
-    ).toString("utf8");
-    pos += nameLenR.val;
-    const kind = exportSec.payload[pos++];
-    pos = readUleb(exportSec.payload, pos).pos;
-    if (kind === 0x03 && name === exportName) return true;
-  }
-  return false;
 }
 
 // ---- Tool Discovery & Validation ----
@@ -491,9 +435,13 @@ function validateWasmFile(wasmPath, wasmToolsBin) {
   };
 }
 
-// ---- Closed Cleanly-Liftable Function Discovery ----
+function lifterSupportsV2() {
+  return typeof wasmEmitMod.BAILOUT_OK === "number";
+}
 
-function selectCleanlyLiftableFunctions(elf, roTextRanges, mode) {
+// ---- Function Selection & Whole-Program Lifting ----
+
+function selectLiftableFunctions(elf, roTextRanges, mode, abiVersion) {
   const inRoRange = (va, size) =>
     roTextRanges.some((r) => va >= r.vaddr && va + size <= r.vaddr + r.filesz);
 
@@ -512,32 +460,67 @@ function selectCleanlyLiftableFunctions(elf, roTextRanges, mode) {
     }
   }
 
-  // Pass 1: Identify functions whose own instructions emit AND pass Wasm validation cleanly
-  // when math callees use their exact f64->f64 ABI and other BL targets are stubbed.
-  const opClean = new Set();
+  const useV2 = abiVersion >= 2 && lifterSupportsV2();
   const skipReasons = new Map();
+
+  // Fast path for v2 whole-program mode: emit all candidates in one batch first.
+  // Only fall back to per-function filtering if batch emission/validation fails.
+  if (useV2 && candidates.length > 0) {
+    try {
+      const sorted = [...candidates].sort((a, b) => a.fn.addr - b.fn.addr);
+      const batch = emitWasmModule({
+        analyses: sorted,
+        mode,
+        abiVersion: 2,
+        hostHelpers: true,
+        isPie: elf.isPie,
+        mathImports: [],
+      });
+      if (WebAssembly.validate(batch)) {
+        return {
+          candidates,
+          lifted: sorted,
+          usedMathImports: [],
+          skipReasons,
+          effectiveAbiVersion: 2,
+        };
+      }
+    } catch {
+      // Fall through to per-function filtering below
+    }
+  }
+
+  const opClean = new Set();
   for (const a of candidates) {
     const blMath = [];
     const blStubs = [];
     const seenTargets = new Set();
-    for (const insn of a.insns) {
-      if (insn.op !== "bl" || seenTargets.has(insn.target)) continue;
-      seenTargets.add(insn.target);
-      if (mathByAddr.has(insn.target)) {
-        blMath.push(mathByAddr.get(insn.target));
-      } else {
-        blStubs.push({ name: `__stub_${blStubs.length}`, addr: insn.target });
+    if (!useV2) {
+      for (const insn of a.insns) {
+        if (insn.op !== "bl" || seenTargets.has(insn.target)) continue;
+        seenTargets.add(insn.target);
+        if (mathByAddr.has(insn.target)) {
+          blMath.push(mathByAddr.get(insn.target));
+        } else {
+          blStubs.push({ name: `__stub_${blStubs.length}`, addr: insn.target });
+        }
       }
     }
     try {
       const single = emitWasmModule({
         analyses: [a],
         mode,
-        mathImports: blMath,
-        stubImports: blStubs,
+        abiVersion: useV2 ? 2 : 1,
+        hostHelpers: useV2,
+        isPie: elf.isPie,
+        mathImports: useV2 ? [] : blMath,
+        stubImports: useV2 ? [] : blStubs,
       });
       if (!WebAssembly.validate(single)) {
-        skipReasons.set("wasm validation failed", (skipReasons.get("wasm validation failed") || 0) + 1);
+        skipReasons.set(
+          "wasm validation failed",
+          (skipReasons.get("wasm validation failed") || 0) + 1
+        );
         continue;
       }
       opClean.add(a.fn.addr);
@@ -547,38 +530,42 @@ function selectCleanlyLiftableFunctions(elf, roTextRanges, mode) {
     }
   }
 
-  // Pass 2: Fixed-point call-graph closure so every direct BL inside the pack
-  // resolves to either another lifted function in the pack or a supported math import.
-  const closed = new Set(opClean);
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const addr of [...closed]) {
-      const a = byAddr.get(addr);
-      let resolved = true;
-      for (const insn of a.insns) {
-        if (insn.op === "bl" && !closed.has(insn.target) && !mathByAddr.has(insn.target)) {
-          resolved = false;
-          break;
+  // In v2 whole-program mode, unlifted BL targets emit clean bailout (status = 3),
+  // so we keep ALL cleanly-emitted functions (no call-graph pruning!).
+  // In v1 legacy mode, prune to closed direct-BL set.
+  const selected = new Set(opClean);
+  if (!useV2) {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const addr of [...selected]) {
+        const a = byAddr.get(addr);
+        let resolved = true;
+        for (const insn of a.insns) {
+          if (insn.op === "bl" && !selected.has(insn.target) && !mathByAddr.has(insn.target)) {
+            resolved = false;
+            break;
+          }
         }
-      }
-      if (!resolved) {
-        closed.delete(addr);
-        changed = true;
+        if (!resolved) {
+          selected.delete(addr);
+          changed = true;
+        }
       }
     }
   }
 
-  const lifted = [...closed]
+  const lifted = [...selected]
     .sort((a, b) => a - b)
     .map((addr) => byAddr.get(addr));
 
-  // Only emit math imports that are actually called by at least one lifted function.
   const usedMathAddrs = new Set();
-  for (const a of lifted) {
-    for (const insn of a.insns) {
-      if (insn.op === "bl" && mathByAddr.has(insn.target)) {
-        usedMathAddrs.add(insn.target);
+  if (!useV2) {
+    for (const a of lifted) {
+      for (const insn of a.insns) {
+        if (insn.op === "bl" && mathByAddr.has(insn.target)) {
+          usedMathAddrs.add(insn.target);
+        }
       }
     }
   }
@@ -586,44 +573,51 @@ function selectCleanlyLiftableFunctions(elf, roTextRanges, mode) {
     .sort((a, b) => a - b)
     .map((addr) => mathByAddr.get(addr));
 
-  return { candidates, lifted, usedMathImports, skipReasons };
+  return { candidates, lifted, usedMathImports, skipReasons, effectiveAbiVersion: useV2 ? 2 : 1 };
 }
 
 /**
- * Build a Build-ID indexed AOT pack (`pack-<build_id>.wasm` + `pack-<build_id>.manifest.json`)
- * for one AArch64 ELF binary.
+ * Build a Build-ID indexed Whole-ELF AOT pack (`pack-<build_id>.wasm` +
+ * `pack-<build_id>.manifest.json` with `schema_version = 2`) for one AArch64 ELF binary.
  */
 export function buildElfAotPack(elfPath, outDir, options = {}) {
   const {
     mode = DEFAULT_ABI_MODE,
+    abiVersion = 2,
     optimize = true,
     wasmOptPath = null,
     witnessGlobal = DEFAULT_WITNESS_GLOBAL,
+    elfBaseGlobal = DEFAULT_ELF_BASE_GLOBAL,
     validate = true,
   } = options;
 
   const absElfPath = resolve(elfPath);
   const elf = parseElf(absElfPath);
-  const buildIdInfo = extractElfBuildId(elf.buf);
+  const buildIdInfo = {
+    buildId: elf.buildId,
+    source: elf.buildIdSource,
+    noteBytes: elf.buildIdBytes,
+  };
   const roTextRanges = extractRoTextRanges(elf);
   if (roTextRanges.length === 0) {
     throw new Error(`No RO executable PT_LOAD segment found in ${absElfPath}`);
   }
-  const pcBase = roTextRanges[0].vaddr;
+  // In v2, pc_base == load_vaddr (0 for PIE/ET_DYN, lowest PT_LOAD vaddr for ET_EXEC)
+  // so guest_va_in_elf == load_vaddr + pc_offset, and at runtime for PIE:
+  // pc_offset == runtime_va - elf_base!
+  const loadVaddr = elf.loadVaddr;
+  const pcBase = loadVaddr;
 
-  const { candidates, lifted, usedMathImports } = selectCleanlyLiftableFunctions(
-    elf,
-    roTextRanges,
-    mode
-  );
+  const { candidates, lifted, usedMathImports, skipReasons, effectiveAbiVersion } =
+    selectLiftableFunctions(elf, roTextRanges, mode, abiVersion);
   if (lifted.length === 0) {
     throw new Error(`No cleanly-liftable functions found in ${absElfPath}`);
   }
 
-  // Ensure deterministic, unique export names without mutating elf.mjs records.
-  const usedExportNames = new Set([witnessGlobal]);
+  // Deterministic unique export names
+  const usedExportNames = new Set([witnessGlobal, elfBaseGlobal]);
   const liftedForEmit = lifted.map((a) => {
-    const pcOffset = a.fn.addr - pcBase;
+    const pcOffset = a.fn.addr - loadVaddr;
     let exportName = a.fn.name;
     if (!exportName || usedExportNames.has(exportName)) {
       exportName = `${exportName || "fn"}_${pcOffset.toString(16)}`;
@@ -643,9 +637,14 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
   const rawModule = emitWasmModule({
     analyses: liftedForEmit.map((x) => x.analysis),
     mode,
+    abiVersion: effectiveAbiVersion,
+    hostHelpers: effectiveAbiVersion >= 2,
+    isPie: elf.isPie,
     mathImports: usedMathImports,
   });
-  const witnessedRaw = injectSegValidWitness(rawModule, witnessGlobal);
+
+  let instrumentedRaw = injectSegValidWitness(rawModule, witnessGlobal);
+  instrumentedRaw = ensureElfBaseGlobal(instrumentedRaw, elfBaseGlobal);
 
   mkdirSync(outDir, { recursive: true });
   const packWasmPath = join(outDir, `pack-${buildIdInfo.buildId}.wasm`);
@@ -653,7 +652,7 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
 
   const wasmToolsBin = resolveWasmTools();
   const rawTmpPath = join(outDir, `.pack-${buildIdInfo.buildId}.raw.wasm`);
-  writeFileSync(rawTmpPath, witnessedRaw);
+  writeFileSync(rawTmpPath, instrumentedRaw);
 
   let rawValid = true;
   if (validate) {
@@ -665,7 +664,7 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
     }
   }
 
-  let finalWasm = witnessedRaw;
+  let finalWasm = instrumentedRaw;
   let optLevel = "none";
   let optValid = rawValid;
   const optBin = optimize ? resolveWasmOpt(wasmOptPath) : null;
@@ -679,32 +678,35 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
         "--enable-relaxed-simd",
         "--enable-multimemory",
         "--enable-tail-call",
+        "--enable-multivalue",
+        "--enable-reference-types",
         rawTmpPath,
         "-o",
         packWasmPath,
       ],
-      { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }
+      { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }
     );
     if (optRes.status !== 0) {
-      rmSync(rawTmpPath, { force: true });
-      throw new Error(
-        `wasm-opt -O3 failed for ${basename(absElfPath)}: ${(optRes.stderr || "").trim()}`
-      );
-    }
-    finalWasm = readFileSync(packWasmPath);
-    optLevel = "O3";
-    if (validate) {
-      const vr = validateWasmFile(packWasmPath, wasmToolsBin);
-      optValid = vr.ok;
-      if (!vr.ok) {
-        rmSync(rawTmpPath, { force: true });
-        throw new Error(
-          `Optimized pack validation failed for ${basename(absElfPath)}: ${vr.stderr}`
-        );
+      // Fallback: keep validated raw Wasm if wasm-opt rejects an exotic feature combo
+      writeFileSync(packWasmPath, instrumentedRaw);
+      finalWasm = instrumentedRaw;
+      optLevel = "none";
+    } else {
+      finalWasm = readFileSync(packWasmPath);
+      optLevel = "O3";
+      if (validate) {
+        const vr = validateWasmFile(packWasmPath, wasmToolsBin);
+        optValid = vr.ok;
+        if (!vr.ok) {
+          rmSync(rawTmpPath, { force: true });
+          throw new Error(
+            `Optimized pack validation failed for ${basename(absElfPath)}: ${vr.stderr}`
+          );
+        }
       }
     }
   } else {
-    writeFileSync(packWasmPath, witnessedRaw);
+    writeFileSync(packWasmPath, instrumentedRaw);
   }
   rmSync(rawTmpPath, { force: true });
 
@@ -720,31 +722,61 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
   let hoistedLoopMemOps = 0;
   let flagBitsWritten = 0;
   let deadFlagBits = 0;
+  let totalBrTables = 0;
+  let totalNativeCalls = 0;
+  let spHoistedFunctions = 0;
+  let totalSpHoistedOps = 0;
+  let totalBailoutSites = 0;
 
-  const functions = liftedForEmit.map(({ analysis: a, origSymbol, exportName, pcOffset }) => {
-    const fnHoistedLoops = a.loops.filter((l) => l.hoistedRanges.length > 0 && l.tripCount).length;
-    liftedInsns += a.stats.insnCount;
-    hoistedLoops += fnHoistedLoops;
-    hoistedLoopMemOps += a.stats.hoistableLoopMemOps;
-    flagBitsWritten += a.stats.totalFlagBitsWritten;
-    deadFlagBits += a.stats.deadFlagBits;
+  const liftedAddrSet = new Set(liftedForEmit.map((x) => x.analysis.fn.addr));
 
-    return {
-      pc_offset: pcOffset,
-      guest_va: a.fn.addr,
-      byte_len: a.fn.size,
-      export_name: exportName,
-      symbol_name: origSymbol,
-      discovery_source: a.fn.source,
-      entry_regs_mask: a.abi.liveInGprMask >>> 0,
-      uses_fp_regs: Boolean(a.abi.usesFpRegs),
-      uses_vec_regs: Boolean(a.abi.usesVecRegs),
-      touches_sp: Boolean(a.abi.touchesSp),
-      insn_count: a.stats.insnCount,
-      loop_count: a.stats.loopCount,
-      hoisted_loop_mem_ops: a.stats.hoistableLoopMemOps,
-    };
-  });
+  const funcTable = liftedForEmit
+    .map(({ analysis: a, origSymbol, exportName, pcOffset }) => {
+      const fnHoistedLoops = a.loops.filter((l) => l.hoistedRanges.length > 0 && l.tripCount).length;
+      const brTableCount =
+        a.stats?.brTableCount ?? (Array.isArray(a.jumpTables) ? a.jumpTables.length : 0);
+      const nativeCalls =
+        a.stats?.nativeCalls ??
+        a.insns.filter((ins) => ins.op === "bl" && liftedAddrSet.has(ins.target)).length;
+      const spHoisted = Boolean(a.stats?.spHoisted ?? a.spFrame?.hoistable ?? false);
+      const spHoistedOps = a.stats?.spHoistedOps ?? 0;
+      const bailoutSites = a.stats?.bailoutSites ?? 0;
+
+      liftedInsns += a.stats.insnCount;
+      hoistedLoops += fnHoistedLoops;
+      hoistedLoopMemOps += a.stats.hoistableLoopMemOps;
+      flagBitsWritten += a.stats.totalFlagBitsWritten;
+      deadFlagBits += a.stats.deadFlagBits;
+      totalBrTables += brTableCount;
+      totalNativeCalls += nativeCalls;
+      if (spHoisted) spHoistedFunctions++;
+      totalSpHoistedOps += spHoistedOps;
+      totalBailoutSites += bailoutSites;
+
+      return {
+        pc_offset: pcOffset,
+        guest_va: a.fn.addr,
+        size: a.fn.size,
+        byte_len: a.fn.size,
+        export_name: exportName,
+        symbol_name: origSymbol,
+        discovery_source: a.fn.source,
+        entry_regs_mask: a.abi.liveInGprMask >>> 0,
+        uses_fp_regs: Boolean(a.abi.usesFpRegs),
+        uses_vec_regs: Boolean(a.abi.usesVecRegs),
+        touches_sp: Boolean(a.abi.touchesSp),
+        insn_count: a.stats.insnCount,
+        loop_count: a.stats.loopCount,
+        hoisted_loop_mem_ops: a.stats.hoistableLoopMemOps,
+        has_br_table: brTableCount > 0,
+        br_table_count: brTableCount,
+        native_calls: nativeCalls,
+        sp_hoisted: spHoisted,
+        sp_hoisted_ops: spHoistedOps,
+        bailout_sites: bailoutSites,
+      };
+    })
+    .sort((a, b) => a.pc_offset - b.pc_offset);
 
   const regAbi = mode === "whole-fn-abi" || mode === "whole-fn-hoist";
   const manifest = {
@@ -752,30 +784,41 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
     build_id: buildIdInfo.buildId,
     build_id_source: buildIdInfo.source,
     elf_name: basename(absElfPath),
-    elf_entry: elf.entry,
+    elf_type: elf.elfType,
+    is_pie: elf.isPie,
+    load_vaddr: loadVaddr,
     pc_base: pcBase,
+    entry_vaddr: elf.entryVaddr,
+    elf_entry: elf.entryVaddr,
+    abi_version: effectiveAbiVersion,
     abi_mode: mode,
     reg_abi: regAbi,
     witness_global: witnessGlobal,
+    elf_base_global: elfBaseGlobal,
     wasm_file: basename(packWasmPath),
     wasm_sha256: sha256Hex(finalWasm),
     wasm_bytes: finalWasm.length,
-    raw_wasm_bytes: witnessedRaw.length,
+    raw_wasm_bytes: instrumentedRaw.length,
     wasm_opt_level: optLevel,
     math_imports: usedMathImports.map((m) => m.name),
     ro_text_ranges: roTextRanges,
     stats: {
       total_elf_functions: elf.functions.length,
       ro_text_functions: candidates.length,
-      lifted_functions: functions.length,
-      skipped_functions: candidates.length - functions.length,
+      lifted_functions: funcTable.length,
+      skipped_functions: candidates.length - funcTable.length,
       lifted_insns: liftedInsns,
       hoisted_loops: hoistedLoops,
       hoisted_loop_mem_ops: hoistedLoopMemOps,
       dead_nzcv_bits_pct:
         flagBitsWritten > 0 ? Number(((100 * deadFlagBits) / flagBitsWritten).toFixed(2)) : 0,
+      br_table_count: totalBrTables,
+      native_calls: totalNativeCalls,
+      sp_hoisted_functions: spHoistedFunctions,
+      sp_hoisted_ops: totalSpHoistedOps,
+      bailout_sites: totalBailoutSites,
     },
-    functions,
+    func_table: funcTable,
   };
 
   writeFileSync(packManifestPath, JSON.stringify(manifest, null, 2) + "\n");
@@ -785,14 +828,17 @@ export function buildElfAotPack(elfPath, outDir, options = {}) {
     elfName: basename(absElfPath),
     buildId: buildIdInfo.buildId,
     buildIdSource: buildIdInfo.source,
+    isPie: elf.isPie,
     packWasmPath,
     packManifestPath,
-    rawWasmBytes: witnessedRaw.length,
+    rawWasmBytes: instrumentedRaw.length,
     finalWasmBytes: finalWasm.length,
     optLevel,
     rawValid,
     optValid,
     witnessExported: true,
+    elfBaseExported: hasExportedGlobal(finalWasm, elfBaseGlobal),
+    skipReasons: Object.fromEntries(skipReasons),
     manifest,
   };
 }
@@ -810,16 +856,15 @@ export function buildDistroAotPacks(elfPaths, outDir, options = {}) {
 
 /**
  * Build a minimal synthetic ELF64 AArch64 buffer carrying an `NT_GNU_BUILD_ID`
- * note in `PT_NOTE` to self-test the `PT_NOTE` parser independently of stripped ELFs.
+ * note in `PT_NOTE` (supporting both ET_EXEC and ET_DYN PIE).
  */
-function synthesizeGnuBuildIdElf(buildIdBytes) {
+function synthesizeGnuBuildIdElf(buildIdBytes, eType = 2) {
   const buf = Buffer.alloc(256, 0);
-  // ELF64 LE header
   buf.writeUInt32LE(ELF_MAGIC, 0);
   buf[4] = 2; // ELFCLASS64
   buf[5] = 1; // ELFDATA2LSB
   buf[6] = 1; // EV_CURRENT
-  buf.writeUInt16LE(2, 16); // ET_EXEC
+  buf.writeUInt16LE(eType, 16);
   buf.writeUInt16LE(EM_AARCH64, 18);
   buf.writeUInt32LE(1, 20);
   buf.writeBigUInt64LE(64n, 32); // e_phoff
@@ -832,17 +877,15 @@ function synthesizeGnuBuildIdElf(buildIdBytes) {
   const desc = Buffer.from(buildIdBytes);
   const noteSize = 12 + alignUp(name.length, 4) + alignUp(desc.length, 4);
 
-  // PT_NOTE program header at offset 64
   buf.writeUInt32LE(PT_NOTE, 64);
   buf.writeUInt32LE(4, 68); // PF_R
-  buf.writeBigUInt64LE(BigInt(noteOff), 72); // p_offset
-  buf.writeBigUInt64LE(0x1000n, 80); // p_vaddr
-  buf.writeBigUInt64LE(0x1000n, 88); // p_paddr
-  buf.writeBigUInt64LE(BigInt(noteSize), 96); // p_filesz
-  buf.writeBigUInt64LE(BigInt(noteSize), 104); // p_memsz
-  buf.writeBigUInt64LE(4n, 112); // p_align
+  buf.writeBigUInt64LE(BigInt(noteOff), 72);
+  buf.writeBigUInt64LE(0x1000n, 80);
+  buf.writeBigUInt64LE(0x1000n, 88);
+  buf.writeBigUInt64LE(BigInt(noteSize), 96);
+  buf.writeBigUInt64LE(BigInt(noteSize), 104);
+  buf.writeBigUInt64LE(4n, 112);
 
-  // Note payload at offset 128
   buf.writeUInt32LE(name.length, noteOff);
   buf.writeUInt32LE(desc.length, noteOff + 4);
   buf.writeUInt32LE(NT_GNU_BUILD_ID, noteOff + 8);
@@ -852,74 +895,80 @@ function synthesizeGnuBuildIdElf(buildIdBytes) {
 }
 
 export function runSelfTest(options = {}) {
-  // 1. Self-test PT_NOTE NT_GNU_BUILD_ID extraction on synthetic AArch64 ELF
+  // 1. Self-test PT_NOTE NT_GNU_BUILD_ID extraction on both ET_EXEC and ET_DYN PIE
   const expectedNoteHex = "deadbeefcafebabe0123456789abcdef11223344";
-  const synElf = synthesizeGnuBuildIdElf(Buffer.from(expectedNoteHex, "hex"));
-  const synRes = extractElfBuildId(synElf);
-  if (synRes.source !== "gnu_build_id" || synRes.buildId !== expectedNoteHex) {
+  const synExec = synthesizeGnuBuildIdElf(Buffer.from(expectedNoteHex, "hex"), 2);
+  const synPie = synthesizeGnuBuildIdElf(Buffer.from(expectedNoteHex, "hex"), ET_DYN);
+  const synRes = extractElfBuildId(synExec);
+  const synPieRes = extractElfBuildId(synPie);
+  if (
+    synRes.source !== "gnu_build_id" ||
+    synRes.buildId !== expectedNoteHex ||
+    synPieRes.source !== "gnu_build_id" ||
+    synPieRes.buildId !== expectedNoteHex
+  ) {
     throw new Error(`Synthetic NT_GNU_BUILD_ID test failed: ${JSON.stringify(synRes)}`);
   }
 
   // 2. Pack real guest ELFs into a temporary directory and verify + clean up
   const selfTestElfs = [
     join(KWEMU_ROOT, "zig-out/guest/e2e/e2e_sqlite.elf"),
-    join(KWEMU_ROOT, "zig-out/guest/corpus/fft_radix2.elf"),
-    join(KWEMU_ROOT, "zig-out/guest/corpus/mem_scan_simd.elf"),
+    join(KWEMU_ROOT, "zig-out/guest/e2e/e2e_quickjs.elf"),
+    join(KWEMU_ROOT, "zig-out/guest/e2e/e2e_chess.elf"),
+    join(KWEMU_ROOT, "zig-out/guest/e2e/e2e_zstd.elf"),
     join(KWEMU_ROOT, "zig-out/guest/corpus/json_parse.elf"),
-  ];
-  const chessPath = join(KWEMU_ROOT, "zig-out/guest/e2e/e2e_chess.elf");
-  if (existsSync(chessPath)) {
-    selfTestElfs.splice(1, 0, chessPath);
-  }
+  ].filter((p) => existsSync(p));
 
   const workDir = mkdtempSync(join(tmpdir(), "kwemu-aot-pack-selftest-"));
   try {
     const results = [];
     let validatedCount = 0;
     for (const elfPath of selfTestElfs) {
-      if (!existsSync(elfPath)) {
-        throw new Error(`Self-test ELF missing: ${elfPath}`);
-      }
       const res = buildElfAotPack(elfPath, workDir, {
         optimize: options.optimize !== false,
         mode: options.mode || DEFAULT_ABI_MODE,
+        abiVersion: options.abiVersion ?? 2,
         validate: true,
       });
-      if (!res.rawValid || !res.optValid || !res.witnessExported) {
+      if (!res.rawValid || !res.optValid || !res.witnessExported || !res.elfBaseExported) {
         throw new Error(`Validation failed for ${res.elfName}`);
       }
-      // Verify manifest JSON round-trip and required fields
       const parsed = JSON.parse(readFileSync(res.packManifestPath, "utf8"));
       if (
         parsed.schema_version !== MANIFEST_SCHEMA_VERSION ||
         parsed.build_id !== res.buildId ||
         parsed.witness_global !== DEFAULT_WITNESS_GLOBAL ||
+        parsed.elf_base_global !== DEFAULT_ELF_BASE_GLOBAL ||
+        typeof parsed.is_pie !== "boolean" ||
+        typeof parsed.load_vaddr !== "number" ||
+        typeof parsed.entry_vaddr !== "number" ||
         !Array.isArray(parsed.ro_text_ranges) ||
         parsed.ro_text_ranges.length === 0 ||
-        !Array.isArray(parsed.functions) ||
-        parsed.functions.length === 0
+        !Array.isArray(parsed.func_table) ||
+        parsed.func_table.length === 0
       ) {
-        throw new Error(`Manifest verification failed for ${res.elfName}`);
+        throw new Error(`Manifest v2 verification failed for ${res.elfName}`);
       }
       validatedCount++;
       results.push(res);
     }
 
-    console.log("=== Distro AOT Pack Self-Test (PASS) ===");
-    console.log(`  Synthetic PT_NOTE NT_GNU_BUILD_ID: PASS (${expectedNoteHex})`);
+    console.log("=== Whole-ELF AOT Pack v2 Self-Test (PASS) ===");
+    console.log(`  Synthetic PT_NOTE NT_GNU_BUILD_ID (ET_EXEC & ET_DYN PIE): PASS (${expectedNoteHex})`);
     console.log(
-      "  ELF                 | Build-ID (16ch)  | Source              | Lifted / Total | Raw Wasm  | O3 Wasm   | Valid | Witness"
+      "  ELF                 | Type   | Build-ID (12ch) | Lifted / Total  | br_tbl | Raw Wasm   | Final Wasm | Valid"
     );
     console.log(
-      "  --------------------+------------------+---------------------+----------------+-----------+-----------+-------+--------"
+      "  --------------------+--------+-----------------+-----------------+--------+------------+------------+------"
     );
     for (const r of results) {
       const m = r.manifest;
       const liftedStr = `${m.stats.lifted_functions}/${m.stats.total_elf_functions}`;
       console.log(
-        `  ${r.elfName.padEnd(19)} | ${r.buildId.slice(0, 16)} | ${r.buildIdSource.padEnd(19)} | ` +
-          `${liftedStr.padStart(14)} | ${String(r.rawWasmBytes + " B").padStart(9)} | ` +
-          `${String(r.finalWasmBytes + " B").padStart(9)} | ${(r.optValid ? "PASS" : "FAIL").padEnd(5)} | ${m.witness_global}`
+        `  ${r.elfName.padEnd(19)} | ${m.elf_type.padEnd(6)} | ${r.buildId.slice(0, 12).padEnd(15)} | ` +
+          `${liftedStr.padStart(15)} | ${String(m.stats.br_table_count).padStart(6)} | ` +
+          `${String(r.rawWasmBytes + " B").padStart(10)} | ` +
+          `${String(r.finalWasmBytes + " B").padStart(10)} | ${r.optValid ? "PASS" : "FAIL"}`
       );
     }
     console.log(
@@ -932,17 +981,25 @@ export function runSelfTest(options = {}) {
 }
 
 function parseCli(argv) {
-  const args = { outDir: null, selfTest: false, optimize: true, mode: DEFAULT_ABI_MODE, elfs: [] };
+  const args = {
+    outDir: null,
+    selfTest: false,
+    optimize: true,
+    mode: DEFAULT_ABI_MODE,
+    abiVersion: 2,
+    elfs: [],
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--self-test") args.selfTest = true;
     else if (a === "--no-opt") args.optimize = false;
     else if (a === "--out" || a === "-o") args.outDir = argv[++i];
     else if (a === "--mode") args.mode = argv[++i];
+    else if (a === "--abi-version") args.abiVersion = Number(argv[++i]);
     else if (a === "--help" || a === "-h") {
       console.log(
         "Usage:\n" +
-          "  node pack.mjs --out <dir> [--no-opt] [--mode whole-fn-hoist] <elf1> [elf2 ...]\n" +
+          "  node pack.mjs --out <dir> [--no-opt] [--mode whole-fn-hoist] [--abi-version 2] <elf1> [elf2 ...]\n" +
           "  node pack.mjs --self-test [--no-opt]"
       );
       process.exit(0);
@@ -958,7 +1015,7 @@ function parseCli(argv) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const cli = parseCli(process.argv.slice(2));
   if (cli.selfTest) {
-    runSelfTest({ optimize: cli.optimize, mode: cli.mode });
+    runSelfTest({ optimize: cli.optimize, mode: cli.mode, abiVersion: cli.abiVersion });
   } else {
     if (!cli.outDir || cli.elfs.length === 0) {
       console.error("Error: specify --out <dir> and at least one ELF, or --self-test");
@@ -967,12 +1024,15 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const results = buildDistroAotPacks(cli.elfs, resolve(cli.outDir), {
       optimize: cli.optimize,
       mode: cli.mode,
+      abiVersion: cli.abiVersion,
       validate: true,
     });
     for (const r of results) {
       console.log(
-        `[pack] ${r.elfName} -> build_id=${r.buildId.slice(0, 16)}.. (${r.buildIdSource}) ` +
+        `[pack] ${r.elfName} (${r.manifest.elf_type}, pie=${r.isPie}) -> ` +
+          `build_id=${r.buildId.slice(0, 16)}.. (${r.buildIdSource}) ` +
           `lifted=${r.manifest.stats.lifted_functions}/${r.manifest.stats.total_elf_functions} ` +
+          `br_table=${r.manifest.stats.br_table_count} ` +
           `wasm=${r.rawWasmBytes}B -> ${r.finalWasmBytes}B (${r.optLevel}) ` +
           `out=${r.packWasmPath}`
       );

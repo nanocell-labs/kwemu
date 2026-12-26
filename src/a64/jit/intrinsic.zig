@@ -204,6 +204,7 @@ const W = struct {
     pub const i64_ge_u = 0x5a;
     pub const i32_add = 0x6a;
     pub const i32_and = 0x71;
+    pub const i32_shr_u = 0x76;
     pub const i64_add = 0x7c;
     pub const i64_sub = 0x7d;
     pub const i64_mul = 0x7e;
@@ -2411,15 +2412,50 @@ fn emitPoll(comptime Hooks: type, e: anytype) void {
     }
 }
 
-fn emitDivConstU(e: anytype, d: u64) void {
-    if (d == 1) return;
+/// Exact unsigned division `x / d` for ALL `0 <= x <= 0x7fff_ffff` (`2^31 - 1`)
+/// and any compile-time constant `d` in `1..=4096` with ZERO `i64.div_u`:
+///   - `d <= 1`: no-op
+///   - power of 2: single `i64.shr_u`
+///   - general `d`: single `i64.mul` + `i64.shr_u` using exact reciprocal
+///     `M = ceil(2^(32 + floor(log2 d)) / d) < 2^32` (so `x * M < 2^63`, no overflow,
+///     and `x * (M * d - 2^sh) < 2^31 * d < 2^sh`, 100% exact for all `x <= 2^31 - 1`).
+fn emitDivConstU31(e: anytype, d: u64) void {
+    if (d <= 1) return;
     if (std.math.isPowerOfTwo(d)) {
         e.k64(@as(u64, std.math.log2_int(u64, d)));
         e.op(W.i64_shr_u);
-    } else {
-        e.k64(d);
-        e.op(W.i64_div_u);
+        return;
     }
+    const k: u6 = @intCast(std.math.log2_int(u64, d));
+    const sh: u6 = 32 + k;
+    // `d <= 4096` in all patterns (holds for any `d < 2^30`), so `sh <= 61` and
+    // `(1 << sh) + d - 1` fits in native `u64` (zero `u128` / `__udivti3` import!).
+    const m: u64 = ((@as(u64, 1) << sh) + d - 1) / d;
+    e.k64(m);
+    e.op(W.i64_mul);
+    e.k64(sh);
+    e.op(W.i64_shr_u);
+}
+
+/// Exact unsigned division `x / d` for arbitrary `u64` `x` when the quotient
+/// will be clamped to `<= max_chunk_bytes / d`:
+///   - power of 2: exact 64-bit `i64.shr_u`
+///   - general `d`: clamps `x = min(x, 0x7fff_ffff)` first, then `emitDivConstU31(e, d)`.
+/// Uses `l_bytes` as temporary (caller guarantees `l_bytes` is dead).
+fn emitDivConstUCapped(e: anytype, d: u64) void {
+    if (d <= 1) return;
+    if (std.math.isPowerOfTwo(d)) {
+        e.k64(@as(u64, std.math.log2_int(u64, d)));
+        e.op(W.i64_shr_u);
+        return;
+    }
+    e.tee(l_bytes);
+    e.k64(0x7fff_ffff);
+    e.get(l_bytes);
+    e.k64(0x7fff_ffff);
+    e.op(W.i64_lt_u);
+    e.op(W.select);
+    emitDivConstU31(e, d);
 }
 
 fn emitMulConst(e: anytype, m: u64) void {
@@ -2433,18 +2469,53 @@ fn emitMulConst(e: anytype, m: u64) void {
     }
 }
 
-fn emitRemNonZero(e: anytype, d: u64) void {
-    if (std.math.isPowerOfTwo(d)) {
-        e.k64(d - 1);
+/// Given `x >= s` in `l_k` (and dead `l_bytes`), verify exact divisibility `x % s == 0`
+/// (branching to depth 0 `$skip` otherwise), store `l_k = x / s - 1`, and leave `l_k`
+/// on the operand stack with ZERO `i64.div_u` and ZERO `i64.rem_u`!
+fn emitDivExactSub1(e: anytype, s: u64) void {
+    if (s == 1) {
+        e.get(l_k);
+        e.k64(1);
+        e.op(W.i64_sub);
+        e.tee(l_k);
+        return;
+    }
+    if (std.math.isPowerOfTwo(s)) {
+        e.get(l_k);
+        e.k64(s - 1);
         e.op(W.i64_and);
         e.op(W.i64_eqz);
         e.op(W.i32_eqz);
-    } else {
-        e.k64(d);
-        e.op(W.i64_rem_u);
-        e.op(W.i64_eqz);
-        e.op(W.i32_eqz);
+        e.op(W.br_if);
+        e.uleb(0);
+        e.get(l_k);
+        e.k64(@as(u64, std.math.log2_int(u64, s)));
+        e.op(W.i64_shr_u);
+        e.k64(1);
+        e.op(W.i64_sub);
+        e.tee(l_k);
+        return;
     }
+    // Non-power-of-2 `s`: reject `x > 0x7fff_ffff` conservatively (falls back to normal loop)
+    // so 1-multiply `emitDivConstU31` + `q * s != x` is 100% exact with 0 div/rem instructions.
+    e.get(l_k);
+    e.k64(0x7fff_ffff);
+    e.op(W.i64_gt_u);
+    e.op(W.br_if);
+    e.uleb(0);
+    e.get(l_k);
+    emitDivConstU31(e, s);
+    e.tee(l_bytes);
+    e.k64(s);
+    e.op(W.i64_mul);
+    e.get(l_k);
+    e.op(W.i64_ne);
+    e.op(W.br_if);
+    e.uleb(0);
+    e.get(l_bytes);
+    e.k64(1);
+    e.op(W.i64_sub);
+    e.tee(l_k);
 }
 
 fn emitPushCtrl(e: anytype, ctrl: LoopCtrl) void {
@@ -2488,8 +2559,9 @@ fn emitPushLimSigned(e: anytype, ctrl: LoopCtrl) void {
     }
 }
 
-/// Emit exact `extra = N - 1` trip-count calculation into `l_k`; branches to
-/// `skip_depth` (`0` = enclosing `$skip` block) on wraparound / non-divisibility / `extra == 0`.
+/// Emit exact `extra = N - 1` trip-count calculation into `l_k` AND leave `l_k` on top
+/// of the operand stack; branches to `skip_depth` (`0` = enclosing `$skip` block) on
+/// wraparound / non-divisibility / `extra == 0`.
 fn emitTripCount(e: anytype, ctrl: LoopCtrl) void {
     const s = ctrl.step;
     const max_u: u64 = if (ctrl.w32) std.math.maxInt(u32) else std.math.maxInt(u64);
@@ -2499,21 +2571,15 @@ fn emitTripCount(e: anytype, ctrl: LoopCtrl) void {
         .sub_ne => {
             emitPushCtrl(e, ctrl);
             e.tee(l_k);
-            e.k64(s);
-            e.op(W.i64_lt_u);
+            if (s == 1) {
+                e.op(W.i64_eqz);
+            } else {
+                e.k64(s);
+                e.op(W.i64_lt_u);
+            }
             e.op(W.br_if);
             e.uleb(0);
-            if (s > 1) {
-                e.get(l_k);
-                emitRemNonZero(e, s);
-                e.op(W.br_if);
-                e.uleb(0);
-            }
-            e.get(l_k);
-            emitDivConstU(e, s);
-            e.k64(1);
-            e.op(W.i64_sub);
-            e.set(l_k);
+            emitDivExactSub1(e, s);
         },
         .add_ne => {
             e.k64(0);
@@ -2524,21 +2590,15 @@ fn emitTripCount(e: anytype, ctrl: LoopCtrl) void {
                 e.op(W.i64_and);
             }
             e.tee(l_k);
-            e.k64(s);
-            e.op(W.i64_lt_u);
+            if (s == 1) {
+                e.op(W.i64_eqz);
+            } else {
+                e.k64(s);
+                e.op(W.i64_lt_u);
+            }
             e.op(W.br_if);
             e.uleb(0);
-            if (s > 1) {
-                e.get(l_k);
-                emitRemNonZero(e, s);
-                e.op(W.br_if);
-                e.uleb(0);
-            }
-            e.get(l_k);
-            emitDivConstU(e, s);
-            e.k64(1);
-            e.op(W.i64_sub);
-            e.set(l_k);
+            emitDivExactSub1(e, s);
         },
         .sub_hi => {
             emitPushCtrl(e, ctrl);
@@ -2550,13 +2610,13 @@ fn emitTripCount(e: anytype, ctrl: LoopCtrl) void {
             e.get(l_k);
             e.k64(1);
             e.op(W.i64_sub);
-            emitDivConstU(e, s);
-            e.set(l_k);
+            emitDivConstUCapped(e, s);
+            e.tee(l_k);
         },
         .sub_hs => {
             emitPushCtrl(e, ctrl);
-            emitDivConstU(e, s);
-            e.set(l_k);
+            emitDivConstUCapped(e, s);
+            e.tee(l_k);
         },
         .sub_gt => {
             emitPushCtrlSigned(e, ctrl);
@@ -2568,8 +2628,8 @@ fn emitTripCount(e: anytype, ctrl: LoopCtrl) void {
             e.get(l_k);
             e.k64(1);
             e.op(W.i64_sub);
-            emitDivConstU(e, s);
-            e.set(l_k);
+            emitDivConstUCapped(e, s);
+            e.tee(l_k);
         },
         .sub_pl => {
             emitPushCtrlSigned(e, ctrl);
@@ -2579,8 +2639,8 @@ fn emitTripCount(e: anytype, ctrl: LoopCtrl) void {
             e.op(W.br_if);
             e.uleb(0);
             e.get(l_k);
-            emitDivConstU(e, s);
-            e.set(l_k);
+            emitDivConstUCapped(e, s);
+            e.tee(l_k);
         },
         .cmp_up_lo => {
             emitPushLim(e, ctrl);
@@ -2600,8 +2660,8 @@ fn emitTripCount(e: anytype, ctrl: LoopCtrl) void {
             e.op(W.i64_sub);
             e.k64(1);
             e.op(W.i64_sub);
-            emitDivConstU(e, s);
-            e.set(l_k);
+            emitDivConstUCapped(e, s);
+            e.tee(l_k);
         },
         .cmp_up_ne => {
             emitPushLim(e, ctrl);
@@ -2615,22 +2675,19 @@ fn emitTripCount(e: anytype, ctrl: LoopCtrl) void {
             e.get(l_bytes);
             e.get(l_k);
             e.op(W.i64_sub);
-            e.tee(l_k);
-            e.k64(s);
-            e.op(W.i64_lt_u);
-            e.op(W.br_if);
-            e.uleb(0);
-            if (s > 1) {
-                e.get(l_k);
-                emitRemNonZero(e, s);
+            if (s == 1) {
+                // `lim > iv` already verified, so `lim - iv >= 1` is guaranteed.
+                e.k64(1);
+                e.op(W.i64_sub);
+                e.tee(l_k);
+            } else {
+                e.tee(l_k);
+                e.k64(s);
+                e.op(W.i64_lt_u);
                 e.op(W.br_if);
                 e.uleb(0);
+                emitDivExactSub1(e, s);
             }
-            e.get(l_k);
-            emitDivConstU(e, s);
-            e.k64(1);
-            e.op(W.i64_sub);
-            e.set(l_k);
         },
         .cmp_up_lt => {
             emitPushLimSigned(e, ctrl);
@@ -2650,8 +2707,8 @@ fn emitTripCount(e: anytype, ctrl: LoopCtrl) void {
             e.op(W.i64_sub);
             e.k64(1);
             e.op(W.i64_sub);
-            emitDivConstU(e, s);
-            e.set(l_k);
+            emitDivConstUCapped(e, s);
+            e.tee(l_k);
         },
         .cmp_down_hi => {
             emitPushLim(e, ctrl);
@@ -2674,8 +2731,8 @@ fn emitTripCount(e: anytype, ctrl: LoopCtrl) void {
             e.op(W.i64_sub);
             e.k64(1);
             e.op(W.i64_sub);
-            emitDivConstU(e, s);
-            e.set(l_k);
+            emitDivConstUCapped(e, s);
+            e.tee(l_k);
         },
         .cmp_down_ne => {
             emitPushLim(e, ctrl);
@@ -2689,65 +2746,90 @@ fn emitTripCount(e: anytype, ctrl: LoopCtrl) void {
             e.get(l_k);
             e.get(l_bytes);
             e.op(W.i64_sub);
-            e.tee(l_k);
-            e.k64(s);
-            e.op(W.i64_lt_u);
-            e.op(W.br_if);
-            e.uleb(0);
-            if (s > 1) {
-                e.get(l_k);
-                emitRemNonZero(e, s);
+            if (s == 1) {
+                // `iv > lim` already verified, so `iv - lim >= 1` is guaranteed.
+                e.k64(1);
+                e.op(W.i64_sub);
+                e.tee(l_k);
+            } else {
+                e.tee(l_k);
+                e.k64(s);
+                e.op(W.i64_lt_u);
                 e.op(W.br_if);
                 e.uleb(0);
+                emitDivExactSub1(e, s);
             }
-            e.get(l_k);
-            emitDivConstU(e, s);
-            e.k64(1);
-            e.op(W.i64_sub);
-            e.set(l_k);
         },
     }
 }
 
+/// Expects `l_k` on top of the operand stack (left by `emitTripCount`).
 /// Clamp `l_k` by `min(l_k, l_jl / ninsn, max_chunk_bytes / step)`, verify
-/// `l_k >= min_iters`, and compute `l_bytes = l_k * step`.
+/// `l_k >= min_iters`, and compute `l_bytes = l_k * step` (when `step > 1`;
+/// when `step == 1`, callers alias `bytes_loc = l_k` directly with zero copy!).
+/// - `CAP_NO_BUDGET` (`e.no_budget`): skips `l_jl` check/division/clamp completely.
+/// - Budgeted (`!e.no_budget`): fast-checks `l_k * ninsn > l_jl` (unlikely cold path);
+///   inside the cold path `l_jl < 2^31` is guaranteed, so `emitDivConstU31` computes
+///   `l_jl / ninsn` with ZERO `i64.div_u` instructions!
 fn emitBudgetAndChunkClamp(e: anytype, ninsn: u64, step: u64) void {
+    const no_budget = isNoBudget(e);
     const min_iters = if (step >= 16) min_bulk_iters_wide else min_bulk_iters_narrow;
-    const max_iters = max_chunk_bytes / step;
+    const raw_max_iters = max_chunk_bytes / step;
+    const max_iters: u64 = if (no_budget or ninsn <= 1 or std.math.isPowerOfTwo(ninsn))
+        raw_max_iters
+    else
+        @min(raw_max_iters, 0x7fff_ffff / ninsn);
 
-    // l_k = min(l_k, l_jl / ninsn)
-    e.get(l_jl);
-    emitDivConstU(e, ninsn);
-    e.tee(l_bytes);
-    e.get(l_k);
-    e.get(l_bytes);
-    e.get(l_k);
-    e.op(W.i64_lt_u);
-    e.op(W.select);
-    e.tee(l_k);
-
-    // l_k = min(l_k, max_iters)
-    e.k64(max_iters);
-    e.get(l_k);
-    e.k64(max_iters);
-    e.op(W.i64_lt_u);
-    e.op(W.select);
-    e.tee(l_k);
-
-    // Require l_k >= min_iters
+    // Fast exit for tiny micro-loops (`l_k < min_iters`, using `l_k` already on stack!).
     e.k64(min_iters);
     e.op(W.i64_lt_u);
     e.op(W.br_if);
     e.uleb(0);
 
-    // l_bytes = l_k * step
+    // l_k = min(l_k, max_iters)
     e.get(l_k);
-    emitMulConst(e, step);
-    e.set(l_bytes);
+    e.k64(max_iters);
+    e.get(l_k);
+    e.k64(max_iters);
+    e.op(W.i64_lt_u);
+    e.op(W.select);
+
+    if (!no_budget) {
+        e.tee(l_k);
+        // Common case (99.9%): `l_k * ninsn <= l_jl` -> 0 divisions, 0 budget selects!
+        emitMulConst(e, ninsn);
+        e.get(l_jl);
+        e.op(W.i64_gt_u);
+        e.hintUnlikely();
+        e.open(W.@"if", W.void_t);
+        // Cold budget-exhaustion path: `l_jl < l_k * ninsn <= 0x7fff_ffff` (for non-pow2 ninsn).
+        e.get(l_jl);
+        emitDivConstU31(e, ninsn);
+        e.tee(l_k);
+        e.k64(min_iters);
+        e.op(W.i64_lt_u);
+        e.op(W.br_if);
+        e.uleb(1); // -> $skip (past if)
+        e.close();
+        if (step > 1) {
+            e.get(l_k);
+            emitMulConst(e, step);
+            e.set(l_bytes);
+        }
+    } else {
+        if (step > 1) {
+            e.tee(l_k);
+            emitMulConst(e, step);
+            e.set(l_bytes);
+        } else {
+            e.set(l_k);
+        }
+    }
 }
 
 /// Compute effective address into `out_loc` (`start` if forward, `hi_end` if backward)
-/// and verify the entire `[start, end)` lies inside `[0, 4 GiB]` without wraparound.
+/// and verify the entire `[start, end)` lies inside `[0, 4 GiB]` without wraparound
+/// in ONE single unsigned compare (exact because `1 <= bytes <= max_chunk_bytes < 4 GiB`).
 fn emitRangeCheck(
     e: anytype,
     addr_mode: AddrMode,
@@ -2757,6 +2839,7 @@ fn emitRangeCheck(
     off: i64,
     stride: i64,
     out_loc: u32,
+    bytes_loc: u32,
 ) void {
     const step: u64 = @abs(stride);
     const backward = stride < 0;
@@ -2779,58 +2862,77 @@ fn emitRangeCheck(
     e.tee(out_loc);
 
     if (!backward) {
-        // Forward: start < 4 GiB AND start + l_bytes <= 4 GiB
+        // Forward: `start < 4 GiB && start + bytes <= 4 GiB` <=> `start <= 4 GiB - bytes`.
         e.k64(aperture_limit);
-        e.op(W.i64_ge_u);
-        e.op(W.br_if);
-        e.uleb(0);
-        e.get(out_loc);
-        e.get(l_bytes);
-        e.op(W.i64_add);
-        e.k64(aperture_limit);
+        e.get(bytes_loc);
+        e.op(W.i64_sub);
         e.op(W.i64_gt_u);
         e.op(W.br_if);
         e.uleb(0);
     } else {
-        // Backward: hi_end <= 4 GiB AND hi_end >= l_bytes (implies hi_end - l_bytes >= 0)
+        // Backward: `bytes <= hi_end <= 4 GiB` <=> `(hi_end -% bytes) <= 4 GiB - bytes`.
+        e.get(bytes_loc);
+        e.op(W.i64_sub);
         e.k64(aperture_limit);
+        e.get(bytes_loc);
+        e.op(W.i64_sub);
         e.op(W.i64_gt_u);
-        e.op(W.br_if);
-        e.uleb(0);
-        e.get(out_loc);
-        e.get(l_bytes);
-        e.op(W.i64_lt_u);
         e.op(W.br_if);
         e.uleb(0);
     }
 }
 
-/// Scan `hw_perm[]` over all 4 KiB pages covering `[base, base + l_bytes)` (forward)
-/// or `[hi_end - l_bytes, hi_end)` (backward) for `perm_bit` (`0x01` R or `0x02` W+D+!code).
-/// Uses an 8-page-per-iteration `i64.load` fast loop + 1-page byte tail.
-/// On encountering an unpermitted page, clamps `l_bytes` to `(safe_prefix - step)` so
-/// at least ONE full non-faulting iteration always executes in the normal loop right
-/// before the faulting/SMC page (keeping `NZCV` and `Rt`/`Qt` 100% exact at faults!).
-fn emitPermScan(e: anytype, addr_loc: u32, is_write: bool, backward: bool, step: u64) void {
+/// Scan `hw_perm[]` over all 4 KiB pages covering `[base, base + bytes)` (forward)
+/// or `[hi_end - bytes, hi_end)` (backward) for `perm_bit` (`0x01` R or `0x02` W+D+!code).
+/// Fast-paths single-page buffers (1 byte load, 0 loops, 0 realignment!), and uses
+/// an 8-page-per-iteration `i64.load` loop + 1-page byte tail for multi-page ranges.
+/// On encountering an unpermitted page, clamps `l_k` (and `bytes_loc` if `step > 1`)
+/// inside the cold failure branch to `floor((safe_prefix - step) / step)` so at least
+/// ONE full non-faulting iteration always executes in the normal loop before any fault
+/// (keeping `NZCV` and `Rt`/`Qt` 100% exact at faults and ZERO hot-path realignment!).
+fn emitPermScan(e: anytype, addr_loc: u32, bytes_loc: u32, is_write: bool, backward: bool, step: u64) void {
     const perm_bit: i32 = if (is_write) 2 else 1;
     const mask8: u64 = if (is_write) 0x0202_0202_0202_0202 else 0x0101_0101_0101_0101;
+    const min_iters = if (step >= 16) min_bulk_iters_wide else min_bulk_iters_narrow;
+    const min_safe_prefix = (min_iters + 1) * step;
 
     if (!backward) {
-        // l_scan0 = first_vpn = addr >> 12
+        // 1. Check first page immediately (single-page fast path + early fail exit!).
+        // l_scan0 = first_vpn = addr >> 12 (addr < 4 GiB verified by emitRangeCheck).
         e.get(addr_loc);
         e.k64(12);
         e.op(W.i64_shr_u);
-        e.set(l_scan0);
+        e.tee(l_scan0);
+        e.op(W.i32_wrap);
+        e.ptrPerm32();
+        e.op(W.i32_add);
+        e.mem(W.i32_load8_u, 0, 0);
+        e.k32(perm_bit);
+        e.op(W.i32_and);
+        e.op(W.i32_eqz);
+        e.op(W.br_if);
+        e.uleb(0); // first page failed -> br $skip
 
-        // l_scan1 = last_vpn = (addr + l_bytes - 1) >> 12
+        // 2. l_scan1 = last_vpn = (addr + bytes - 1) >> 12
         e.get(addr_loc);
-        e.get(l_bytes);
+        e.get(bytes_loc);
         e.op(W.i64_add);
         e.k64(1);
         e.op(W.i64_sub);
         e.k64(12);
         e.op(W.i64_shr_u);
-        e.set(l_scan1);
+        e.tee(l_scan1);
+
+        // 3. Multi-page scan only when `last_vpn != first_vpn` (skips both loops for <= 4 KiB buffers!).
+        e.get(l_scan0);
+        e.op(W.i64_ne);
+        e.open(W.@"if", W.void_t); // depth 0 = if, 1 = $skip
+
+        // First page already passed -> start scanning at `first_vpn + 1`.
+        e.get(l_scan0);
+        e.k64(1);
+        e.op(W.i64_add);
+        e.set(l_scan0);
 
         // Fast 8-page loop: while (l_scan0 + 7 <= l_scan1)
         e.open(W.block, W.void_t); // $done8
@@ -2879,7 +2981,7 @@ fn emitPermScan(e: anytype, addr_loc: u32, is_write: bool, backward: bool, step:
         e.op(W.i32_and);
         e.op(W.i32_eqz);
         e.op(W.br_if);
-        e.uleb(1); // -> $done1 (failed at l_scan0)
+        e.uleb(1); // -> $done1 (failed at l_scan0 > first_vpn)
         e.get(l_scan0);
         e.k64(1);
         e.op(W.i64_add);
@@ -2889,55 +2991,78 @@ fn emitPermScan(e: anytype, addr_loc: u32, is_write: bool, backward: bool, step:
         e.close(); // end $loop1
         e.close(); // end $done1
 
-        // If l_scan0 <= l_scan1: page l_scan0 failed -> clamp l_bytes = (l_scan0 << 12) - addr_loc - step
-        // (leaving >= 1 full permitted iteration before the fault so NZCV & Rt/Qt stay exact at the fault!).
+        // Cold failure clamping: if `l_scan0 <= l_scan1`, page `l_scan0 > first_vpn` failed ->
+        // `safe_prefix = (l_scan0 << 12) - addr_loc` (guaranteed > 0).
+        // Require `safe_prefix >= (min_iters + 1) * step`, then set `l_k = (safe_prefix - step) / step`.
         e.get(l_scan0);
         e.get(l_scan1);
         e.op(W.i64_le_u);
         e.hintUnlikely();
-        e.open(W.@"if", W.void_t);
+        e.open(W.@"if", W.void_t); // depth 0 = inner if, 1 = outer if, 2 = $skip
         e.get(l_scan0);
         e.k64(12);
         e.op(W.i64_shl);
-        e.tee(l_scan1); // bad_page_va
-        e.get(addr_loc);
-        e.op(W.i64_le_u);
-        e.op(W.br_if);
-        e.uleb(1); // first page itself failed -> br $skip (depth 1: past if to $skip)
-        e.get(l_scan1);
         e.get(addr_loc);
         e.op(W.i64_sub);
         e.tee(l_scan1); // safe_prefix
-        e.k64(step);
-        e.op(W.i64_le_u);
+        e.k64(min_safe_prefix);
+        e.op(W.i64_lt_u);
         e.op(W.br_if);
-        e.uleb(1); // <= 1 iteration before fault -> let normal loop run from start
+        e.uleb(2); // -> $skip
         e.get(l_scan1);
         e.k64(step);
         e.op(W.i64_sub);
-        e.set(l_bytes);
-        e.close();
+        emitDivConstU31(e, step);
+        if (step > 1) {
+            e.tee(l_k);
+            emitMulConst(e, step);
+            e.set(bytes_loc);
+        } else {
+            e.set(l_k);
+        }
+        e.close(); // end inner if
+        e.close(); // end outer if
     } else {
         // Backward scan from last_vpn down to first_vpn!
-        // l_scan0 = cur_vpn = (hi_end - 1) >> 12
+        // 1. Check last page immediately (single-page fast path + early fail exit!).
         e.get(addr_loc);
         e.k64(1);
         e.op(W.i64_sub);
         e.k64(12);
         e.op(W.i64_shr_u);
-        e.set(l_scan0);
+        e.tee(l_scan0);
+        e.op(W.i32_wrap);
+        e.ptrPerm32();
+        e.op(W.i32_add);
+        e.mem(W.i32_load8_u, 0, 0);
+        e.k32(perm_bit);
+        e.op(W.i32_and);
+        e.op(W.i32_eqz);
+        e.op(W.br_if);
+        e.uleb(0); // last page failed -> br $skip
 
-        // l_scan1 = rem_pages = last_vpn - first_vpn + 1
-        e.get(l_scan0);
+        // 2. l_scan1 = first_vpn = (hi_end - bytes) >> 12
         e.get(addr_loc);
-        e.get(l_bytes);
+        e.get(bytes_loc);
         e.op(W.i64_sub);
         e.k64(12);
         e.op(W.i64_shr_u);
+        e.tee(l_scan1);
+
+        // 3. Multi-page downward scan only when `first_vpn != last_vpn`.
+        e.get(l_scan0);
+        e.op(W.i64_ne);
+        e.open(W.@"if", W.void_t); // depth 0 = if, 1 = $skip
+
+        // Last page already passed -> `rem_pages = last_vpn - first_vpn`, `cur_vpn = last_vpn - 1`.
+        e.get(l_scan0);
+        e.get(l_scan1);
         e.op(W.i64_sub);
-        e.k64(1);
-        e.op(W.i64_add);
         e.set(l_scan1);
+        e.get(l_scan0);
+        e.k64(1);
+        e.op(W.i64_sub);
+        e.set(l_scan0);
 
         // Fast 8-page downward loop: while (rem_pages >= 8)
         e.open(W.block, W.void_t); // $done8
@@ -2989,7 +3114,7 @@ fn emitPermScan(e: anytype, addr_loc: u32, is_write: bool, backward: bool, step:
         e.op(W.i32_and);
         e.op(W.i32_eqz);
         e.op(W.br_if);
-        e.uleb(1); // -> $done1 (failed at cur_vpn = l_scan0)
+        e.uleb(1); // -> $done1 (failed at cur_vpn = l_scan0 < last_vpn)
         e.get(l_scan0);
         e.k64(1);
         e.op(W.i64_sub);
@@ -3003,52 +3128,39 @@ fn emitPermScan(e: anytype, addr_loc: u32, is_write: bool, backward: bool, step:
         e.close();
         e.close();
 
-        // If rem_pages > 0: page l_scan0 failed -> safe_start = (l_scan0 + 1) << 12
-        // safe_bytes = hi_end - safe_start - step (leaving >= 1 full permitted iteration before fault!).
+        // Cold failure clamping: if `rem_pages != 0`, page `l_scan0 < last_vpn` failed ->
+        // `safe_prefix = hi_end - ((l_scan0 + 1) << 12)` (guaranteed > 0).
         e.get(l_scan1);
         e.k64(0);
         e.op(W.i64_ne);
         e.hintUnlikely();
-        e.open(W.@"if", W.void_t);
+        e.open(W.@"if", W.void_t); // depth 0 = inner if, 1 = outer if, 2 = $skip
+        e.get(addr_loc);
         e.get(l_scan0);
         e.k64(1);
         e.op(W.i64_add);
         e.k64(12);
         e.op(W.i64_shl);
-        e.tee(l_scan1); // safe_start
-        e.get(addr_loc);
-        e.op(W.i64_ge_u);
-        e.op(W.br_if);
-        e.uleb(1); // -> $skip
-        e.get(addr_loc);
-        e.get(l_scan1);
         e.op(W.i64_sub);
         e.tee(l_scan1); // safe_prefix
-        e.k64(step);
-        e.op(W.i64_le_u);
+        e.k64(min_safe_prefix);
+        e.op(W.i64_lt_u);
         e.op(W.br_if);
-        e.uleb(1); // <= 1 iteration before fault -> let normal loop run from start
+        e.uleb(2); // -> $skip
         e.get(l_scan1);
         e.k64(step);
         e.op(W.i64_sub);
-        e.set(l_bytes);
-        e.close();
+        emitDivConstU31(e, step);
+        if (step > 1) {
+            e.tee(l_k);
+            emitMulConst(e, step);
+            e.set(bytes_loc);
+        } else {
+            e.set(l_k);
+        }
+        e.close(); // end inner if
+        e.close(); // end outer if
     }
-}
-
-/// Re-derive `l_k = l_bytes / step` after permission clamping and re-check `min_iters`.
-fn emitRealignAfterPerm(e: anytype, step: u64) void {
-    const min_iters = if (step >= 16) min_bulk_iters_wide else min_bulk_iters_narrow;
-    e.get(l_bytes);
-    emitDivConstU(e, step);
-    e.tee(l_k);
-    e.k64(min_iters);
-    e.op(W.i64_lt_u);
-    e.op(W.br_if);
-    e.uleb(0);
-    e.get(l_k);
-    emitMulConst(e, step);
-    e.set(l_bytes);
 }
 
 fn emitUpdateCtrlReg(e: anytype, ctrl: LoopCtrl) void {
@@ -3086,6 +3198,7 @@ fn isNoBudget(e: anytype) bool {
 }
 
 fn emitBudgetDeduct(e: anytype, ninsn: u64) void {
+    if (isNoBudget(e)) return;
     e.get(l_jl);
     e.get(l_k);
     emitMulConst(e, ninsn);
@@ -3104,6 +3217,7 @@ pub fn emitMemsetWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemsetP
     if (!e.hw_mmu) return;
     const step: u64 = @abs(pat.stride);
     const backward = pat.stride < 0;
+    const bytes_loc: u32 = if (step == 1) l_k else l_bytes;
 
     e.open(W.block, W.void_t); // $skip
 
@@ -3112,16 +3226,10 @@ pub fn emitMemsetWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemsetP
     e.op(W.br_if);
     e.uleb(0);
 
-    // 2. Extract fill byte into `l_fill` and verify byte uniformity if multi-byte.
+    // 2. Verify byte uniformity for multi-byte fills (and extract into `l_fill`).
+    //    For `.zero` and `.gpr_byte`, skip redundant `l_fill` copies completely!
     switch (pat.val_kind) {
-        .zero => {
-            e.k64(0);
-            e.set(l_fill);
-        },
-        .gpr_byte => {
-            getReg(e, pat.val_reg);
-            e.set(l_fill);
-        },
+        .zero, .gpr_byte => {},
         .gpr_wide => {
             emitUniformScalarCheck(e, pat.val_reg, pat.elem_width);
         },
@@ -3155,15 +3263,14 @@ pub fn emitMemsetWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemsetP
     // 3. Exact trip count `extra = N - 1` into `l_k`.
     emitTripCount(e, pat.ctrl);
 
-    // 4. Budget & chunk clamp -> `l_k`, `l_bytes = l_k * step`.
+    // 4. Budget & chunk clamp -> `l_k`, `bytes_loc = l_k * step`.
     emitBudgetAndChunkClamp(e, b.ninsn, step);
 
     // 5. Destination 4 GiB aperture range check -> `l_dst`.
-    emitRangeCheck(e, pat.addr_mode, pat.dst_reg, pat.idx_reg, pat.idx_scale, pat.dst_off, pat.stride, l_dst);
+    emitRangeCheck(e, pat.addr_mode, pat.dst_reg, pat.idx_reg, pat.idx_scale, pat.dst_off, pat.stride, l_dst, bytes_loc);
 
-    // 6. 4 KiB `hw_perm[]` write+dirty+!code (`0x02`) scan with prefix clamping.
-    emitPermScan(e, l_dst, true, backward, step);
-    emitRealignAfterPerm(e, step);
+    // 6. 4 KiB `hw_perm[]` write+dirty+!code (`0x02`) scan with cold prefix clamping.
+    emitPermScan(e, l_dst, bytes_loc, true, backward, step);
 
     // 7. Execute native hardware memset via `memory.fill 1` (`0xfc 0x0b 0x01`)!
     if (!backward) {
@@ -3171,22 +3278,31 @@ pub fn emitMemsetWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemsetP
         e.op(W.i32_wrap);
     } else {
         e.get(l_dst);
-        e.get(l_bytes);
+        e.get(bytes_loc);
         e.op(W.i64_sub);
         e.op(W.i32_wrap);
     }
-    e.get(l_fill);
-    e.op(W.i32_wrap);
-    e.get(l_bytes);
+    switch (pat.val_kind) {
+        .zero => e.k32(0),
+        .gpr_byte => {
+            getReg(e, pat.val_reg);
+            e.op(W.i32_wrap);
+        },
+        .gpr_wide, .vec_reg => {
+            e.get(l_fill);
+            e.op(W.i32_wrap);
+        },
+    }
+    e.get(bytes_loc);
     e.op(W.i32_wrap);
     emitMemoryFill(e, guest_va_memidx);
 
-    // 8. Deduct `l_k * b.ninsn` from `l_jl` and update all induction registers.
+    // 8. Deduct `l_k * b.ninsn` from `l_jl` (skipped under CAP_NO_BUDGET) and update induction regs.
     emitBudgetDeduct(e, b.ninsn);
     switch (pat.addr_mode) {
         .ptr_step => {
             getReg(e, pat.dst_reg);
-            e.get(l_bytes);
+            e.get(bytes_loc);
             e.op(if (backward) W.i64_sub else W.i64_add);
             setReg(e, pat.dst_reg);
             if (pat.ctrl.reg != pat.dst_reg) emitUpdateCtrlReg(e, pat.ctrl);
@@ -3243,6 +3359,7 @@ pub fn emitMemcpyWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemcpyP
     if (!e.hw_mmu) return;
     const step: u64 = @abs(pat.stride);
     const backward = pat.stride < 0;
+    const bytes_loc: u32 = if (step == 1) l_k else l_bytes;
 
     e.open(W.block, W.void_t); // $skip
 
@@ -3254,34 +3371,34 @@ pub fn emitMemcpyWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemcpyP
     // 2. Exact trip count `extra = N - 1` into `l_k`.
     emitTripCount(e, pat.ctrl);
 
-    // 3. Budget & chunk clamp -> `l_k`, `l_bytes = l_k * step`.
+    // 3. Budget & chunk clamp -> `l_k`, `bytes_loc = l_k * step`.
     emitBudgetAndChunkClamp(e, b.ninsn, step);
 
     // 4. Destination & source 4 GiB aperture range checks -> `l_dst`, `l_src`.
-    emitRangeCheck(e, pat.addr_mode, pat.dst_reg, pat.idx_reg, pat.idx_scale, pat.dst_off, pat.stride, l_dst);
-    emitRangeCheck(e, pat.addr_mode, pat.src_reg, pat.idx_reg, pat.idx_scale, pat.src_off, pat.stride, l_src);
+    emitRangeCheck(e, pat.addr_mode, pat.dst_reg, pat.idx_reg, pat.idx_scale, pat.dst_off, pat.stride, l_dst, bytes_loc);
+    emitRangeCheck(e, pat.addr_mode, pat.src_reg, pat.idx_reg, pat.idx_scale, pat.src_off, pat.stride, l_src, bytes_loc);
 
     // 5. Overlap safety check (`memmove` semantics vs repeating-pattern overlap).
     if (pat.overlap_safe_same_dir) {
         if (!backward) {
-            // Forward: safe iff `(dst_start -% src_start) >= l_bytes`
+            // Forward: safe iff `(dst_start -% src_start) >= bytes`
             // (covers both disjoint ranges and `dst < src` left-shift memmove;
             // rejects `src < dst < src + len` repeating overlap and `dst == src`).
             e.get(l_dst);
             e.get(l_src);
             e.op(W.i64_sub);
-            e.get(l_bytes);
+            e.get(bytes_loc);
             e.op(W.i64_lt_u);
             e.op(W.br_if);
             e.uleb(0);
         } else {
-            // Backward: safe iff `(hi_src -% hi_dst) >= l_bytes`
+            // Backward: safe iff `(hi_src -% hi_dst) >= bytes`
             // (covers both disjoint ranges and `dst > src` right-shift memmove;
             // rejects `dst < src < dst + len` repeating overlap and `dst == src`).
             e.get(l_src);
             e.get(l_dst);
             e.op(W.i64_sub);
-            e.get(l_bytes);
+            e.get(bytes_loc);
             e.op(W.i64_lt_u);
             e.op(W.br_if);
             e.uleb(0);
@@ -3291,12 +3408,12 @@ pub fn emitMemcpyWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemcpyP
         if (!backward) {
             e.get(l_dst);
             e.get(l_src);
-            e.get(l_bytes);
+            e.get(bytes_loc);
             e.op(W.i64_add);
             e.op(W.i64_lt_u);
             e.get(l_src);
             e.get(l_dst);
-            e.get(l_bytes);
+            e.get(bytes_loc);
             e.op(W.i64_add);
             e.op(W.i64_lt_u);
             e.op(W.i32_and);
@@ -3304,12 +3421,12 @@ pub fn emitMemcpyWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemcpyP
             e.uleb(0);
         } else {
             e.get(l_dst);
-            e.get(l_bytes);
+            e.get(bytes_loc);
             e.op(W.i64_sub);
             e.get(l_src);
             e.op(W.i64_lt_u);
             e.get(l_src);
-            e.get(l_bytes);
+            e.get(bytes_loc);
             e.op(W.i64_sub);
             e.get(l_dst);
             e.op(W.i64_lt_u);
@@ -3320,10 +3437,9 @@ pub fn emitMemcpyWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemcpyP
     }
 
     // 6. 4 KiB `hw_perm[]` scans: `src` readable (`0x01`), `dst` writable+dirty+!code (`0x02`).
-    // Both clamp `l_bytes` monotonically downward so `l_bytes = min(safe_src, safe_dst)`.
-    emitPermScan(e, l_src, false, backward, step);
-    emitPermScan(e, l_dst, true, backward, step);
-    emitRealignAfterPerm(e, step);
+    // Both clamp `l_k` / `bytes_loc` monotonically downward inside their cold failure branch.
+    emitPermScan(e, l_src, bytes_loc, false, backward, step);
+    emitPermScan(e, l_dst, bytes_loc, true, backward, step);
 
     // 7. Execute native hardware memcpy/memmove via `memory.copy 1 1` (`0xfc 0x0a 0x01 0x01`)!
     if (!backward) {
@@ -3333,29 +3449,29 @@ pub fn emitMemcpyWith(comptime Hooks: type, e: anytype, b: anytype, pat: MemcpyP
         e.op(W.i32_wrap);
     } else {
         e.get(l_dst);
-        e.get(l_bytes);
+        e.get(bytes_loc);
         e.op(W.i64_sub);
         e.op(W.i32_wrap);
         e.get(l_src);
-        e.get(l_bytes);
+        e.get(bytes_loc);
         e.op(W.i64_sub);
         e.op(W.i32_wrap);
     }
-    e.get(l_bytes);
+    e.get(bytes_loc);
     e.op(W.i32_wrap);
     emitMemoryCopy(e, guest_va_memidx, guest_va_memidx);
 
-    // 8. Deduct `l_k * b.ninsn` from `l_jl` and update all induction registers.
+    // 8. Deduct `l_k * b.ninsn` from `l_jl` (skipped under CAP_NO_BUDGET) and update induction regs.
     emitBudgetDeduct(e, b.ninsn);
     switch (pat.addr_mode) {
         .ptr_step => {
             getReg(e, pat.dst_reg);
-            e.get(l_bytes);
+            e.get(bytes_loc);
             e.op(if (backward) W.i64_sub else W.i64_add);
             setReg(e, pat.dst_reg);
 
             getReg(e, pat.src_reg);
-            e.get(l_bytes);
+            e.get(bytes_loc);
             e.op(if (backward) W.i64_sub else W.i64_add);
             setReg(e, pat.src_reg);
 
@@ -3427,7 +3543,19 @@ fn emitNeedleSplat(e: anytype, n: Needle) void {
     e.vop(S.i8x16_splat);
 }
 
-fn emitEffAddrTo(e: anytype, mode: AddrMode, base_reg: u8, idx_reg: u8, off: i64, out_loc: u32) void {
+/// Compute effective start address into `ptr_loc`, verify `ptr_loc < 0xffff_fff0`
+/// and `hw_perm[ptr_loc >> 12] & 1 != 0`, and set `safe_loc = (((ptr_loc >> 12) + 1) << 12) - 17`
+/// so the inner SIMD loop guard is a single `ptr_loc > safe_loc` compare (0 `+ 17` per iter!).
+/// Branches to depth 0 (`$skip`) on failure.
+fn emitEffAddrAndPageInit(
+    e: anytype,
+    mode: AddrMode,
+    base_reg: u8,
+    idx_reg: u8,
+    off: i64,
+    ptr_loc: u32,
+    safe_loc: u32,
+) void {
     getReg(e, base_reg);
     if (mode == .indexed) {
         getReg(e, idx_reg);
@@ -3437,13 +3565,7 @@ fn emitEffAddrTo(e: anytype, mode: AddrMode, base_reg: u8, idx_reg: u8, off: i64
         e.k64(@bitCast(off));
         e.op(W.i64_add);
     }
-    e.set(out_loc);
-}
-
-/// Verify `ptr_loc < 0xffff_fff0` and `hw_perm[ptr_loc >> 12] & 1 != 0`, and set
-/// `safe_loc = ((ptr_loc >> 12) + 1) << 12`. Branches to depth 0 (`$skip`) on failure.
-fn emitScanPageInit(e: anytype, ptr_loc: u32, safe_loc: u32) void {
-    e.get(ptr_loc);
+    e.tee(ptr_loc);
     e.k64(0xffff_fff0);
     e.op(W.i64_ge_u);
     e.op(W.br_if);
@@ -3468,35 +3590,38 @@ fn emitScanPageInit(e: anytype, ptr_loc: u32, safe_loc: u32) void {
     e.op(W.i64_add);
     e.k64(12);
     e.op(W.i64_shl);
+    e.k64(17);
+    e.op(W.i64_sub);
     e.set(safe_loc);
 }
 
 /// Inside `$simd_loop` (depth 0 = `$simd_loop`, depth 1 = `$done`):
-/// ensure `[ptr_loc .. ptr_loc + 17)` lies within verified readable pages (`<= safe_loc`).
-/// On crossing a 4 KiB page boundary, verifies the next page's read permission bit (`0x01`)
-/// before extending `safe_loc += 4096`; branches to `$done` (depth 2 inside `if`) if unmapped!
+/// ensure `[ptr_loc .. ptr_loc + 17)` lies within verified readable pages (`ptr_loc <= safe_loc`,
+/// where `safe_loc = page_end - 17`).
+/// On crossing a 4 KiB page boundary, verifies `next_page < 4 GiB` (`safe_loc < 0xffff_ffef`)
+/// and `hw_perm[(safe_loc >> 12) + 1] & 1 != 0` before extending `safe_loc += 4096`;
+/// branches to `$done` (depth 2 inside `if`) if unmapped!
 fn emitScanPageGuard(e: anytype, ptr_loc: u32, safe_loc: u32) void {
     e.get(ptr_loc);
-    e.k64(17);
-    e.op(W.i64_add);
     e.get(safe_loc);
     e.op(W.i64_gt_u);
     e.hintUnlikely();
     e.open(W.@"if", W.void_t); // depth 0 = if, 1 = $simd_loop, 2 = $done
 
     e.get(safe_loc);
-    e.k64(@as(u64, 1) << 32);
+    e.k64(0xffff_ffef);
     e.op(W.i64_ge_u);
     e.op(W.br_if);
     e.uleb(2);
 
+    // `safe_loc < 0xffff_ffef < 2^32`, so `(safe_loc >> 12) + 1` is the exact next VPN.
     e.ptrPerm32();
     e.get(safe_loc);
-    e.k64(12);
-    e.op(W.i64_shr_u);
     e.op(W.i32_wrap);
+    e.k32(12);
+    e.op(W.i32_shr_u);
     e.op(W.i32_add);
-    e.mem(W.i32_load8_u, 0, 0);
+    e.mem(W.i32_load8_u, 0, 1);
     e.k32(1);
     e.op(W.i32_and);
     e.op(W.i32_eqz);
@@ -3510,22 +3635,21 @@ fn emitScanPageGuard(e: anytype, ptr_loc: u32, safe_loc: u32) void {
     e.close();
 }
 
-/// Emit `l_s_rem` setup for bounded or unbounded byte-scan loops (inside `$skip`, depth 0 = `$skip`).
+/// Emit `l_s_rem` setup (guaranteed `>= 16` and already aligned down to a multiple of 16)
+/// for bounded or unbounded byte-scan loops (inside `$skip`, depth 0 = `$skip`).
+/// Fuses `l_jl` budget into `l_s_rem` up-front (using ZERO `i64.div_u`!) so the 16-byte
+/// SIMD loop never checks or updates `l_jl` on every iteration!
 fn emitScanBudgetInit(e: anytype, ninsn: u64, ctrl_opt: ?LoopCtrl, pre_bound_post_update: bool) void {
     const no_budget = isNoBudget(e);
     const step_insns: u64 = 16 * ninsn;
-    if (!no_budget) {
-        e.get(l_jl);
-        e.k64(step_insns);
-        e.op(W.i64_lt_u);
-        e.op(W.br_if);
-        e.uleb(0);
-    }
+    const max_rem: u64 = if (no_budget or ninsn <= 1 or std.math.isPowerOfTwo(ninsn))
+        max_chunk_bytes
+    else
+        @min(max_chunk_bytes, 0x7fff_ffff / ninsn);
 
     if (ctrl_opt) |ctrl| {
-        emitTripCount(e, ctrl); // sets `l_s_rem` (`l_k`) = extra
+        emitTripCount(e, ctrl); // sets `l_s_rem` (`l_k`) = extra AND leaves it on stack
         if (pre_bound_post_update) {
-            e.get(l_s_rem);
             e.k64(17);
             e.op(W.i64_lt_u);
             e.op(W.br_if);
@@ -3533,24 +3657,64 @@ fn emitScanBudgetInit(e: anytype, ninsn: u64, ctrl_opt: ?LoopCtrl, pre_bound_pos
             e.get(l_s_rem);
             e.k64(1);
             e.op(W.i64_sub);
-            e.set(l_s_rem);
+            e.tee(l_s_rem);
         } else {
-            e.get(l_s_rem);
             e.k64(16);
             e.op(W.i64_lt_u);
             e.op(W.br_if);
             e.uleb(0);
+            e.get(l_s_rem);
         }
-        // Clamp l_s_rem = min(l_s_rem, max_chunk_bytes)
+        // Clamp `l_s_rem = min(l_s_rem, max_rem)` (top of stack already holds `l_s_rem`).
+        e.k64(max_rem);
         e.get(l_s_rem);
-        e.k64(max_chunk_bytes);
-        e.get(l_s_rem);
-        e.k64(max_chunk_bytes);
+        e.k64(max_rem);
         e.op(W.i64_lt_u);
         e.op(W.select);
+        if (!no_budget) {
+            e.tee(l_s_rem);
+            emitMulConst(e, ninsn);
+            e.get(l_jl);
+            e.op(W.i64_gt_u);
+            e.hintUnlikely();
+            e.open(W.@"if", W.void_t);
+            e.get(l_jl);
+            emitDivConstU31(e, ninsn);
+            e.tee(l_s_rem);
+            e.k64(16);
+            e.op(W.i64_lt_u);
+            e.op(W.br_if);
+            e.uleb(1); // -> $skip (past if)
+            e.close();
+            e.get(l_s_rem);
+            e.k64(~@as(u64, 15));
+            e.op(W.i64_and);
+            e.set(l_s_rem);
+        } else {
+            e.k64(~@as(u64, 15));
+            e.op(W.i64_and);
+            e.set(l_s_rem);
+        }
+    } else if (no_budget) {
+        e.k64(max_chunk_bytes);
         e.set(l_s_rem);
     } else {
-        e.k64(max_chunk_bytes);
+        e.get(l_jl);
+        e.k64(step_insns);
+        e.op(W.i64_lt_u);
+        e.op(W.br_if);
+        e.uleb(0);
+        // `l_s_rem = (min(l_jl, max_rem * ninsn) / ninsn) & ~15` (guaranteed >= 16, 0 i64.div_u!).
+        const max_budget: u64 = max_rem * ninsn;
+        e.get(l_jl);
+        e.k64(max_budget);
+        e.get(l_jl);
+        e.k64(max_budget);
+        e.op(W.i64_lt_u);
+        e.op(W.select);
+        emitDivConstU31(e, ninsn);
+        e.k64(~@as(u64, 15));
+        e.op(W.i64_and);
         e.set(l_s_rem);
     }
 }
@@ -3573,7 +3737,6 @@ fn emitStrScanWith(
 ) void {
     if (!e.hw_mmu or !e.simd) return;
     const no_budget = isNoBudget(e);
-    const step_insns: u64 = 16 * @as(u64, b.ninsn);
 
     e.open(W.block, W.void_t); // $skip
 
@@ -3586,35 +3749,24 @@ fn emitStrScanWith(
     emitNeedleRangeGuard(e, needle);
     if (has_needle2) emitNeedleRangeGuard(e, needle2);
 
-    // 3. Budget & (optional) bound trip-count init -> `l_s_rem`.
+    // 3. Budget & (optional) bound trip-count init -> `l_s_rem` (multiple of 16, >= 16).
     emitScanBudgetInit(e, b.ninsn, ctrl_opt, pre_bound_post_update);
 
     // 4. Effective start address -> `l_s_p1` and initial 4 KiB page check -> `l_s_safe1`.
-    emitEffAddrTo(e, addr_mode, ptr_reg, idx_reg, off, l_s_p1);
-    emitScanPageInit(e, l_s_p1, l_s_safe1);
+    emitEffAddrAndPageInit(e, addr_mode, ptr_reg, idx_reg, off, l_s_p1, l_s_safe1);
 
-    // 5. `l_s_adv = 0`, then 16-byte `v128` SIMD scan loop!
-    e.k64(0);
-    e.set(l_s_adv);
+    // 5. Save `start_p1` in unused `l_s_p2`, set loop-invariant `l_s_rem = start_p1 + rem`,
+    //    and run bottom-tested 16-byte `v128` SIMD scan loop (ONLY `l_s_p1` mutated per 16 B!).
+    e.get(l_s_p1);
+    e.tee(l_s_p2);
+    e.get(l_s_rem);
+    e.op(W.i64_add);
+    e.set(l_s_rem);
 
     e.open(W.block, W.void_t); // $done
     e.open(W.loop, W.void_t); // $simd_loop
 
-    // Check remaining bound/chunk iterations & instruction budget.
-    e.get(l_s_rem);
-    e.k64(16);
-    e.op(W.i64_lt_u);
-    e.op(W.br_if);
-    e.uleb(1); // -> $done
-    if (!no_budget) {
-        e.get(l_jl);
-        e.k64(step_insns);
-        e.op(W.i64_lt_u);
-        e.op(W.br_if);
-        e.uleb(1); // -> $done
-    }
-
-    // Verify 17 safe bytes `[l_s_p1 .. l_s_p1 + 17)` (0 perm loads in common case!).
+    // Verify 17 safe bytes `[l_s_p1 .. l_s_p1 + 17)` (1 compare, 0 perm loads in common case!).
     emitScanPageGuard(e, l_s_p1, l_s_safe1);
 
     // 16-byte SIMD probe on memory 1 (`env.guest_va`), strictly on operand stack (0 v128 locals!).
@@ -3635,39 +3787,33 @@ fn emitStrScanWith(
     e.op(W.br_if);
     e.uleb(1); // match found in these 16 bytes -> exit to normal scalar loop!
 
-    // No match in all 16 bytes -> advance by 16!
+    // No match in all 16 bytes -> advance `l_s_p1` by 16 and continue while `< end_p1`!
     e.get(l_s_p1);
     e.k64(16);
     e.op(W.i64_add);
-    e.set(l_s_p1);
-
-    e.get(l_s_adv);
-    e.k64(16);
-    e.op(W.i64_add);
-    e.set(l_s_adv);
-
+    e.tee(l_s_p1);
     e.get(l_s_rem);
-    e.k64(16);
-    e.op(W.i64_sub);
-    e.set(l_s_rem);
-
-    if (!no_budget) {
-        e.get(l_jl);
-        e.k64(step_insns);
-        e.op(W.i64_sub);
-        e.set(l_jl);
-    }
-
-    e.op(W.br);
+    e.op(W.i64_lt_u);
+    e.op(W.br_if);
     e.uleb(0); // -> $simd_loop
     e.close(); // end $simd_loop
     e.close(); // end $done
 
-    // 6. Commit `l_s_adv` to guest pointer/index/ctrl/aux registers if non-zero.
-    e.get(l_s_adv);
-    e.k64(0);
-    e.op(W.i64_ne);
+    // 6. Compute `l_s_adv = l_s_p1 - start_p1` and commit if non-zero.
+    e.get(l_s_p1);
+    e.get(l_s_p2);
+    e.op(W.i64_sub);
+    e.tee(l_s_adv);
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
     e.open(W.@"if", W.void_t);
+    if (!no_budget) {
+        e.get(l_jl);
+        e.get(l_s_adv);
+        emitMulConst(e, b.ninsn);
+        e.op(W.i64_sub);
+        e.set(l_jl);
+    }
     switch (addr_mode) {
         .ptr_step => {
             getReg(e, ptr_reg);
@@ -3714,7 +3860,6 @@ fn emitStrCmpWith(
 ) void {
     if (!e.hw_mmu or !e.simd) return;
     const no_budget = isNoBudget(e);
-    const step_insns: u64 = 16 * @as(u64, b.ninsn);
 
     e.open(W.block, W.void_t); // $skip
 
@@ -3735,34 +3880,20 @@ fn emitStrCmpWith(
         e.uleb(0);
     }
 
-    // 3. Budget & (optional) bound trip-count init -> `l_s_rem`.
+    // 3. Budget & (optional) bound trip-count init -> `l_s_rem` (multiple of 16, >= 16).
     emitScanBudgetInit(e, b.ninsn, ctrl_opt, pre_bound_post_update);
 
     // 4. Effective start addresses -> `l_s_p1`, `l_s_p2` and initial 4 KiB page checks.
-    emitEffAddrTo(e, addr_mode, p1_reg, idx_reg, off1, l_s_p1);
-    emitScanPageInit(e, l_s_p1, l_s_safe1);
-    emitEffAddrTo(e, addr_mode, p2_reg, idx_reg, off2, l_s_p2);
-    emitScanPageInit(e, l_s_p2, l_s_safe2);
+    emitEffAddrAndPageInit(e, addr_mode, p1_reg, idx_reg, off1, l_s_p1, l_s_safe1);
+    emitEffAddrAndPageInit(e, addr_mode, p2_reg, idx_reg, off2, l_s_p2, l_s_safe2);
 
-    // 5. `l_s_adv = 0`, then 16-byte `v128` SIMD dual-buffer compare loop!
+    // 5. `l_s_adv = 0`, then bottom-tested 16-byte `v128` SIMD dual-buffer compare loop!
+    //    `l_s_rem` is loop-invariant and `l_jl` is deducted ONCE after the loop.
     e.k64(0);
     e.set(l_s_adv);
 
     e.open(W.block, W.void_t); // $done
     e.open(W.loop, W.void_t); // $simd_loop
-
-    e.get(l_s_rem);
-    e.k64(16);
-    e.op(W.i64_lt_u);
-    e.op(W.br_if);
-    e.uleb(1); // -> $done
-    if (!no_budget) {
-        e.get(l_jl);
-        e.k64(step_insns);
-        e.op(W.i64_lt_u);
-        e.op(W.br_if);
-        e.uleb(1); // -> $done
-    }
 
     // Independently verify 17 safe readable bytes for BOTH `p1` and `p2`!
     emitScanPageGuard(e, l_s_p1, l_s_safe1);
@@ -3801,7 +3932,7 @@ fn emitStrCmpWith(
     e.op(W.br_if);
     e.uleb(1); // diff or NUL found in these 16 bytes -> exit to normal scalar loop!
 
-    // All 16 bytes equal (and non-NUL for `strcmp`) -> advance both pointers by 16!
+    // All 16 bytes equal (and non-NUL for `strcmp`) -> advance pointers & `l_s_adv` by 16!
     e.get(l_s_p1);
     e.k64(16);
     e.op(W.i64_add);
@@ -3815,30 +3946,26 @@ fn emitStrCmpWith(
     e.get(l_s_adv);
     e.k64(16);
     e.op(W.i64_add);
-    e.set(l_s_adv);
-
+    e.tee(l_s_adv);
     e.get(l_s_rem);
-    e.k64(16);
-    e.op(W.i64_sub);
-    e.set(l_s_rem);
-
-    if (!no_budget) {
-        e.get(l_jl);
-        e.k64(step_insns);
-        e.op(W.i64_sub);
-        e.set(l_jl);
-    }
-
-    e.op(W.br);
+    e.op(W.i64_lt_u);
+    e.op(W.br_if);
     e.uleb(0); // -> $simd_loop
     e.close(); // end $simd_loop
     e.close(); // end $done
 
-    // 6. Commit `l_s_adv` to guest registers if non-zero.
+    // 6. Commit `l_s_adv` to guest registers and deduct budget ONCE if non-zero.
     e.get(l_s_adv);
-    e.k64(0);
-    e.op(W.i64_ne);
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
     e.open(W.@"if", W.void_t);
+    if (!no_budget) {
+        e.get(l_jl);
+        e.get(l_s_adv);
+        emitMulConst(e, b.ninsn);
+        e.op(W.i64_sub);
+        e.set(l_jl);
+    }
     switch (addr_mode) {
         .ptr_step => {
             getReg(e, p1_reg);
@@ -4024,6 +4151,7 @@ const MockEmit = struct {
     ok: bool = true,
     hw_mmu: bool = true,
     simd: bool = true,
+    no_budget: bool = false,
     nest: u32 = 0,
 
     pub fn bytes(self: *const MockEmit) []const u8 {
@@ -4764,6 +4892,12 @@ const VmTest = struct {
                         const a = stack[top - 1].i32;
                         const b = stack[top].i32;
                         stack[top - 1] = .{ .i32 = a & b };
+                    },
+                    W.i32_shr_u => {
+                        top -= 1;
+                        const a = stack[top - 1].i32;
+                        const b = stack[top].i32;
+                        stack[top - 1] = .{ .i32 = a >> @truncate(b) };
                     },
                     W.i64_add => {
                         top -= 1;
@@ -6466,5 +6600,407 @@ test "intrinsic: emitted v128 SIMD string scan Wasm modules contain exact v128.l
         const mod = try wrapTestWasmModule(tt.allocator, e.bytes());
         defer tt.allocator.free(mod);
         try tt.expect(mod.len > 64);
+    }
+}
+
+// ---- Wave 14 Track 9 Tests: Zero i64.div_u / i64.rem_u, CAP_NO_BUDGET & Budget Parity ----
+
+/// Walk a Wasm instruction stream emitted by `MockEmit` and count `i64.div_u` (0x80)
+/// and `i64.rem_u` (0x82) opcodes accurately (skipping LEB128 immediates).
+fn countDivRemOpcodes(code: []const u8) struct { div_u: u32, rem_u: u32 } {
+    var pc: usize = 0;
+    var div_u: u32 = 0;
+    var rem_u: u32 = 0;
+    while (pc < code.len) {
+        const opc = code[pc];
+        pc += 1;
+        switch (opc) {
+            W.i64_div_u => div_u += 1,
+            W.i64_rem_u => rem_u += 1,
+            W.block, W.loop, W.@"if" => pc += 1,
+            W.br, W.br_if, W.local_get, W.local_set, W.local_tee => _ = VmTest.WasmVm.readUleb(code, &pc),
+            W.i32_const, W.i64_const => _ = VmTest.WasmVm.readSleb(code, &pc),
+            W.i32_load, W.i64_load, W.i32_load8_u => {
+                _ = VmTest.WasmVm.readUleb(code, &pc);
+                _ = VmTest.WasmVm.readUleb(code, &pc);
+            },
+            0xfc => {
+                const sub = VmTest.WasmVm.readUleb(code, &pc);
+                _ = VmTest.WasmVm.readUleb(code, &pc);
+                if (sub == wasm_memory_copy) _ = VmTest.WasmVm.readUleb(code, &pc);
+            },
+            0xfd => {
+                const sub = VmTest.WasmVm.readUleb(code, &pc);
+                if (sub == S.v128_load) {
+                    const fl = VmTest.WasmVm.readUleb(code, &pc);
+                    if ((fl & 0x40) != 0) _ = VmTest.WasmVm.readUleb(code, &pc);
+                    _ = VmTest.WasmVm.readUleb(code, &pc);
+                } else if (sub == S.i8x16_extract_lane_u or sub == S.i64x2_extract_lane) {
+                    pc += 1;
+                }
+            },
+            else => {},
+        }
+    }
+    return .{ .div_u = div_u, .rem_u = rem_u };
+}
+
+test "intrinsic: ZERO i64.div_u (0x80) and ZERO i64.rem_u (0x82) across all 6 intrinsics (budgeted & no_budget)" {
+    // Include memset (fwd/bwd, odd step=3), memcpy (fwd/bwd, odd step=3), strlen, memchr, memcmp, strcmp!
+    const cases = [_][]const Op{
+        // memset stride 1 (ninsn=3, odd!)
+        &[_]Op{ opSubsI(2, 2, 1, false), opStrW(.str8_w, 1, 8, 1, false), opBcond(1, 0x10000) },
+        // memset backward stride -1
+        &[_]Op{ opStrW(.str8_w, 13, 0, -1, true), opCmpR(0, 20, false), opBcond(8, 0x10000) },
+        // memset odd step=3 (3x strb per iter, sub_ne)
+        &[_]Op{
+            opStrI(.str8_i, 1, 8, 0),
+            opStrI(.str8_i, 1, 8, 1),
+            opStrI(.str8_i, 1, 8, 2),
+            opAddI(8, 8, 3, false),
+            opSubsI(2, 2, 3, false),
+            opBcond(1, 0x10000),
+        },
+        // memset odd step=3 with sub_hi
+        &[_]Op{
+            opStrI(.str8_i, 1, 8, 0),
+            opStrI(.str8_i, 1, 8, 1),
+            opStrI(.str8_i, 1, 8, 2),
+            opAddI(8, 8, 3, false),
+            opSubsI(2, 2, 3, false),
+            opBcond(8, 0x10000),
+        },
+        // memcpy stride 16
+        &[_]Op{ opLdrW(.ldr_q_w, vs(0), 10, 16, false), opSubsI(8, 8, 1, false), opStrW(.str_q_w, vs(0), 9, 16, false), opBcond(1, 0x10000) },
+        // memcpy backward stride -16
+        &[_]Op{ opLdrW(.ldr_q_w, vs(0), 11, -16, false), opSubsI(10, 10, 1, false), opStrW(.str_q_w, vs(0), 9, -16, false), opBcond(1, 0x10000) },
+        // memcpy odd step=3 (3-byte RGB copy!)
+        &[_]Op{
+            opLdrI(.ldr8_i, 11, 10, 0),
+            opLdrI(.ldr8_i, 12, 10, 1),
+            opLdrI(.ldr8_i, 13, 10, 2),
+            opStrI(.str8_i, 11, 9, 0),
+            opStrI(.str8_i, 12, 9, 1),
+            opStrI(.str8_i, 13, 9, 2),
+            opAddI(10, 10, 3, false),
+            opAddI(9, 9, 3, false),
+            opSubsI(8, 8, 3, false),
+            opBcond(1, 0x10000),
+        },
+        // strlen
+        &[_]Op{ opLdrR(.ldr8_r, 9, 0, 8, 0), opAddI(8, 8, 1, false), opCbnz(9, true, 0x10000) },
+        // memchr
+        &[_]Op{ opLdrR(.ldr8_r, 9, 1, 8, 0), opCmpRUxtb(9, 3), opBcondX(0, 0x20000), opAddI(8, 8, 1, false), opCmpR(2, 8, false), opBcond(1, 0x10000) },
+        // memcmp
+        &[_]Op{ opLdrW(.ldr8_w, 8, 0, 1, false), opLdrW(.ldr8_w, 9, 1, 1, false), opSubsR(8, 8, 9, true), opBcondX(1, 0x20000), opSubsI(2, 2, 1, false), opBcond(1, 0x10000) },
+        // strcmp
+        &[_]Op{ opAddI(11, 11, 1, false), opAddI(12, 12, 1, false), opLdrI(.ldr8_i, 13, 11, 0), opLdrI(.ldr8_i, 14, 12, 0), opCmpR(13, 14, true), opBcondX(1, 0x20000), opCbnz(13, true, 0x10000) },
+    };
+
+    for ([_]bool{ false, true }) |no_budget| {
+        for ([_]u32{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15 }) |ninsn| {
+            for (cases) |ops_case| {
+                var e: MockEmit = .{ .hw_mmu = true, .simd = true, .no_budget = no_budget };
+                const blk: MockBlock = .{ .ninsn = ninsn };
+                try tt.expect(tryEmitLoopPreheader(&e, &blk, ops_case));
+                try tt.expect(e.ok);
+                try tt.expectEqual(@as(u32, 0), e.nest);
+                const cnt = countDivRemOpcodes(e.bytes());
+                try tt.expectEqual(@as(u32, 0), cnt.div_u);
+                try tt.expectEqual(@as(u32, 0), cnt.rem_u);
+            }
+        }
+    }
+}
+
+test "intrinsic: emitDivConstU31 exact arithmetic across divisors 2..16 and boundary dividends" {
+    const divisors = [_]u64{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 48, 99, 4095 };
+    const dividends = [_]u64{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 99, 100, 101, 4094, 4095, 4096, 65535, 1_000_000, 0x7fff_fffe, 0x7fff_ffff };
+    var mem0: [64]u8 = @splat(0);
+    var mem1: [64]u8 = @splat(0);
+    for (divisors) |d| {
+        var e: MockEmit = .{};
+        e.get(l_k);
+        emitDivConstU31(&e, d);
+        e.set(l_bytes);
+        try tt.expect(e.ok);
+        const cnt = countDivRemOpcodes(e.bytes());
+        try tt.expectEqual(@as(u32, 0), cnt.div_u);
+        for (dividends) |x| {
+            var vm: VmTest.WasmVm = .{ .mem0 = &mem0, .mem1 = &mem1 };
+            vm.locals_i64[l_k] = x;
+            try vm.exec(e.bytes());
+            try tt.expectEqual(x / d, vm.locals_i64[l_bytes]);
+        }
+        // Also test exact multiples & multiple-1 near 0x7fff_ffff
+        const q_max = 0x7fff_ffff / d;
+        for ([_]u64{ q_max * d - 1, q_max * d, d - 1, d, d + 1 }) |x| {
+            var vm: VmTest.WasmVm = .{ .mem0 = &mem0, .mem1 = &mem1 };
+            vm.locals_i64[l_k] = x;
+            try vm.exec(e.bytes());
+            try tt.expectEqual(x / d, vm.locals_i64[l_bytes]);
+        }
+    }
+}
+
+test "intrinsic VM equivalence: exact budget boundary parity (0, 1, 2, 3, 4, 7, 100, 1<<40)" {
+    const budgets = [_]u64{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 47, 48, 49, 95, 96, 97, 100, 1000, @as(u64, 1) << 40 };
+    const pages = 8;
+    const mem_size = pages * 4096;
+    const buf = try tt.allocator.alloc(u8, mem_size);
+    defer tt.allocator.free(buf);
+    const perm: [pages]u8 = @splat(3);
+
+    // 1. memset (ninsn=3, odd!)
+    const ops_memset = [_]Op{
+        opSubsI(2, 2, 1, false),
+        opStrW(.str8_w, 1, 8, 1, false),
+        opBcond(1, 0x10000),
+    };
+    // 2. memcpy (ninsn=5, odd! via nop)
+    const ops_memcpy5 = [_]Op{
+        .{ .h = .nop },
+        opLdrW(.ldr_q_w, vs(0), 10, 16, false),
+        opSubsI(8, 8, 1, false),
+        opStrW(.str_q_w, vs(0), 9, 16, false),
+        opBcond(1, 0x10000),
+    };
+    // 3. strlen (ninsn=3, odd!)
+    const ops_strlen = [_]Op{
+        opLdrR(.ldr8_r, 9, 0, 8, 0),
+        opAddI(8, 8, 1, false),
+        opCbnz(9, true, 0x10000),
+    };
+    // 4. memchr (ninsn=6, non-pow2!)
+    const ops_memchr = [_]Op{
+        opLdrR(.ldr8_r, 9, 1, 8, 0),
+        opCmpRUxtb(9, 3),
+        opBcondX(0, 0x20000),
+        opAddI(8, 8, 1, false),
+        opCmpR(2, 8, false),
+        opBcond(1, 0x10000),
+    };
+    // 5. memcmp (ninsn=6, non-pow2!)
+    const ops_memcmp = [_]Op{
+        opLdrW(.ldr8_w, 8, 0, 1, false),
+        opLdrW(.ldr8_w, 9, 1, 1, false),
+        opSubsR(8, 8, 9, true),
+        opBcondX(1, 0x20000),
+        opSubsI(2, 2, 1, false),
+        opBcond(1, 0x10000),
+    };
+    // 6. strcmp (ninsn=7, odd!)
+    const ops_strcmp = [_]Op{
+        opAddI(11, 11, 1, false),
+        opAddI(12, 12, 1, false),
+        opLdrI(.ldr8_i, 13, 11, 0),
+        opLdrI(.ldr8_i, 14, 12, 0),
+        opCmpR(13, 14, true),
+        opBcondX(1, 0x20000),
+        opCbnz(13, true, 0x10000),
+    };
+
+    for (budgets) |jl| {
+        // memset
+        {
+            var x: [32]u64 = @splat(0);
+            x[1] = 0x5a;
+            x[2] = 200;
+            x[8] = 0x1000;
+            _ = try VmTest.checkEquivalence(&ops_memset, x, @splat(@splat(0)), 0, jl, 0, pages, &perm, 900 + (jl & 0xff));
+        }
+        // memcpy (ninsn=5)
+        {
+            var x: [32]u64 = @splat(0);
+            x[10] = 0x1000;
+            x[9] = 0x4000;
+            x[8] = 100;
+            _ = try VmTest.checkEquivalence(&ops_memcpy5, x, @splat(@splat(0)), 0, jl, 0, pages, &perm, 910 + (jl & 0xff));
+        }
+        // strlen
+        {
+            @memset(buf, 'A');
+            buf[0x1000 + 200] = 0;
+            var x: [32]u64 = @splat(0);
+            x[0] = 0x1000;
+            x[8] = 0;
+            _ = try VmTest.checkEquivalenceBuf(&ops_strlen, x, @splat(@splat(0)), 0, jl, 0, buf, &perm);
+        }
+        // memchr
+        {
+            @memset(buf, 'B');
+            buf[0x1000 + 180] = 'Z';
+            var x: [32]u64 = @splat(0);
+            x[1] = 0x1000;
+            x[2] = 200;
+            x[3] = 'Z';
+            x[8] = 0;
+            _ = try VmTest.checkEquivalenceBuf(&ops_memchr, x, @splat(@splat(0)), 0, jl, 0, buf, &perm);
+        }
+        // memcmp
+        {
+            @memset(buf, 'C');
+            buf[0x3000 + 190] = 'D';
+            var x: [32]u64 = @splat(0);
+            x[0] = 0x1000;
+            x[1] = 0x3000;
+            x[2] = 200;
+            _ = try VmTest.checkEquivalenceBuf(&ops_memcmp, x, @splat(@splat(0)), 0, jl, 0, buf, &perm);
+        }
+        // strcmp
+        {
+            @memset(buf, 'E');
+            buf[0x1001 + 200] = 0;
+            buf[0x3001 + 200] = 0;
+            var x: [32]u64 = @splat(0);
+            x[11] = 0x1000;
+            x[12] = 0x3000;
+            _ = try VmTest.checkEquivalenceBuf(&ops_strcmp, x, @splat(@splat(0)), 0, jl, 0, buf, &perm);
+        }
+    }
+}
+
+test "intrinsic VM equivalence: CAP_NO_BUDGET skips l_jl completely (even when l_jl == 0)" {
+    const pages = 6;
+    const mem_size = pages * 4096;
+    const mem0 = try tt.allocator.alloc(u8, 0x100 + pages + 16);
+    defer tt.allocator.free(mem0);
+    @memset(mem0, 0);
+    @memset(mem0[0x100 .. 0x100 + pages], 3);
+    const mem_jit = try tt.allocator.alloc(u8, mem_size);
+    defer tt.allocator.free(mem_jit);
+    const mem_ref = try tt.allocator.alloc(u8, mem_size);
+    defer tt.allocator.free(mem_ref);
+    const perm: [pages]u8 = @splat(3);
+
+    // 1. memset with no_budget=true and l_jl == 0 MUST still execute memory.fill 1 and leave l_jl == 0!
+    {
+        const ops_memset = [_]Op{ opSubsI(2, 2, 1, false), opStrW(.str8_w, 1, 8, 1, false), opBcond(1, 0x10000) };
+        var e: MockEmit = .{ .hw_mmu = true, .simd = true, .no_budget = true };
+        const blk: MockBlock = .{ .ninsn = 3 };
+        try tt.expect(tryEmitLoopPreheader(&e, &blk, &ops_memset));
+        try tt.expectEqual(@as(u32, 0), countDivRemOpcodes(e.bytes()).div_u);
+        @memset(mem_jit, 0x11);
+        @memset(mem_ref, 0x11);
+        var vm: VmTest.WasmVm = .{ .mem0 = mem0, .mem1 = mem_jit };
+        vm.locals_i64[l_irq] = 0x40;
+        vm.locals_i64[l_jl] = 0; // simulates v2 cluster transfer under CAP_NO_BUDGET!
+        vm.locals_i64[l_xbase + 1] = 0xab;
+        vm.locals_i64[l_xbase + 2] = 5000;
+        vm.locals_i64[l_xbase + 8] = 0x1000;
+        try vm.exec(e.bytes());
+        try tt.expectEqual(@as(u32, 1), vm.bulk_fills);
+        try tt.expectEqual(@as(u64, 4999), vm.bulk_bytes);
+        try tt.expectEqual(@as(u64, 0), vm.locals_i64[l_jl]); // untouched!
+
+        var jit_state: VmTest.RefState = .{ .mem = mem_jit, .perm = &perm, .jl = 1_000_000 };
+        for (0..32) |r| jit_state.x[r] = vm.locals_i64[l_xbase + r];
+        jit_state.runLoop(&ops_memset);
+
+        var ref: VmTest.RefState = .{ .mem = mem_ref, .perm = &perm, .jl = 1_000_000 };
+        ref.x[1] = 0xab;
+        ref.x[2] = 5000;
+        ref.x[8] = 0x1000;
+        ref.runLoop(&ops_memset);
+        try tt.expectEqualSlices(u8, mem_ref, mem_jit);
+        for (0..32) |r| try tt.expectEqual(ref.x[r], jit_state.x[r]);
+        try tt.expectEqual(ref.nzcv, jit_state.nzcv);
+    }
+
+    // 2. memcpy with no_budget=true and l_jl == 0 MUST still execute memory.copy 1 1!
+    {
+        const ops_memcpy = [_]Op{ opLdrW(.ldr_q_w, vs(0), 10, 16, false), opSubsI(8, 8, 1, false), opStrW(.str_q_w, vs(0), 9, 16, false), opBcond(1, 0x10000) };
+        var e: MockEmit = .{ .hw_mmu = true, .simd = true, .no_budget = true };
+        const blk: MockBlock = .{ .ninsn = 4 };
+        try tt.expect(tryEmitLoopPreheader(&e, &blk, &ops_memcpy));
+        for (0..mem_size) |i| {
+            mem_jit[i] = @truncate(i *% 37);
+            mem_ref[i] = @truncate(i *% 37);
+        }
+        var vm: VmTest.WasmVm = .{ .mem0 = mem0, .mem1 = mem_jit };
+        vm.locals_i64[l_irq] = 0x40;
+        vm.locals_i64[l_jl] = 0;
+        vm.locals_i64[l_xbase + 10] = 0x1000;
+        vm.locals_i64[l_xbase + 9] = 0x3000;
+        vm.locals_i64[l_xbase + 8] = 128;
+        try vm.exec(e.bytes());
+        try tt.expectEqual(@as(u32, 1), vm.bulk_copies);
+        try tt.expectEqual(@as(u64, 127 * 16), vm.bulk_bytes);
+        try tt.expectEqual(@as(u64, 0), vm.locals_i64[l_jl]);
+
+        var jit_state: VmTest.RefState = .{ .mem = mem_jit, .perm = &perm, .jl = 1_000_000 };
+        for (0..32) |r| jit_state.x[r] = vm.locals_i64[l_xbase + r];
+        jit_state.runLoop(&ops_memcpy);
+
+        var ref: VmTest.RefState = .{ .mem = mem_ref, .perm = &perm, .jl = 1_000_000 };
+        ref.x[10] = 0x1000;
+        ref.x[9] = 0x3000;
+        ref.x[8] = 128;
+        ref.runLoop(&ops_memcpy);
+        try tt.expectEqualSlices(u8, mem_ref, mem_jit);
+        for (0..32) |r| try tt.expectEqual(ref.x[r], jit_state.x[r]);
+        try tt.expectEqual(ref.nzcv, jit_state.nzcv);
+    }
+
+    // 3. strlen with no_budget=true and l_jl == 0 MUST still execute v128.load 1!
+    {
+        const ops_strlen = [_]Op{ opLdrR(.ldr8_r, 9, 0, 8, 0), opAddI(8, 8, 1, false), opCbnz(9, true, 0x10000) };
+        var e: MockEmit = .{ .hw_mmu = true, .simd = true, .no_budget = true };
+        const blk: MockBlock = .{ .ninsn = 3 };
+        try tt.expect(tryEmitLoopPreheader(&e, &blk, &ops_strlen));
+        @memset(mem_jit, 'X');
+        mem_jit[0x1000 + 250] = 0;
+        var vm: VmTest.WasmVm = .{ .mem0 = mem0, .mem1 = mem_jit };
+        vm.locals_i64[l_irq] = 0x40;
+        vm.locals_i64[l_jl] = 0;
+        vm.locals_i64[l_xbase + 0] = 0x1000;
+        vm.locals_i64[l_xbase + 8] = 0;
+        try vm.exec(e.bytes());
+        try tt.expect(vm.simd_loads >= 15);
+        try tt.expectEqual(@as(u64, 0), vm.locals_i64[l_jl]);
+        try tt.expectEqual(@as(u64, 240), vm.locals_i64[l_xbase + 8]);
+    }
+}
+
+test "intrinsic VM equivalence: non-power-of-2 step (3-byte RGB memset & memcpy) with zero div/rem" {
+    const pages = 8;
+    var perm: [pages]u8 = @splat(3);
+    const ops_memset3 = [_]Op{
+        opStrI(.str8_i, 1, 8, 0),
+        opStrI(.str8_i, 1, 8, 1),
+        opStrI(.str8_i, 1, 8, 2),
+        opAddI(8, 8, 3, false),
+        opSubsI(2, 2, 3, false),
+        opBcond(1, 0x10000),
+    };
+    // Exact multiple of 3 (divisible -> accelerated!)
+    {
+        var x: [32]u64 = @splat(0);
+        x[1] = 0x7e;
+        x[2] = 3 * 2000;
+        x[8] = 0x1001;
+        const r = try VmTest.checkEquivalence(&ops_memset3, x, @splat(@splat(0)), 0, 1_000_000, 0, pages, &perm, 950);
+        try tt.expectEqual(@as(u32, 1), r.bulk_fills);
+        try tt.expectEqual(@as(u64, 3 * 1999), r.bulk_bytes);
+    }
+    // Non-multiple of 3 (not divisible -> rejected cleanly, 0 bulk fills!)
+    {
+        var x: [32]u64 = @splat(0);
+        x[1] = 0x7e;
+        x[2] = 3 * 20 + 1;
+        x[8] = 0x1001;
+        const r = try VmTest.checkEquivalence(&ops_memset3, x, @splat(@splat(0)), 0, 500, 0, pages, &perm, 951);
+        try tt.expectEqual(@as(u32, 0), r.bulk_fills);
+    }
+    // Partial page failure on odd step=3 (tests cold perm clamping with emitDivConstU31(3)!)
+    {
+        perm[3] = 1; // R-only at 0x3000!
+        var x: [32]u64 = @splat(0);
+        x[1] = 0x7e;
+        x[2] = 3 * 4000;
+        x[8] = 0x1001; // safe_prefix = 0x3000 - 0x1001 = 0x1fff = 8191; (8191 - 3) / 3 = 2729 iters = 8187 bytes
+        const r = try VmTest.checkEquivalence(&ops_memset3, x, @splat(@splat(0)), 0, 1_000_000, 0, pages, &perm, 952);
+        try tt.expectEqual(@as(u32, 1), r.bulk_fills);
+        try tt.expectEqual(@as(u64, 2729 * 3), r.bulk_bytes);
     }
 }

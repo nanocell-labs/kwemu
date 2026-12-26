@@ -71,10 +71,13 @@ const options = @import("kwemu_options");
 const kwemu = @import("kwemu.zig");
 const core = @import("../cpu/core.zig");
 const trace_prof = @import("../a64/jit/trace_prof.zig");
+const fn_tag = @import("fn_tag.zig");
 const Cpu = kwemu.Cpu;
 const Block = kwemu.Block;
 
 pub const enabled = options.jit and builtin.cpu.arch == .wasm64;
+/// Footprint of `fn_tag.FnTracker` in `State` (0 when JIT is disabled).
+pub const fn_tracker_size: usize = if (enabled) @sizeOf(fn_tag.FnTracker) else 0;
 
 /// Pool entries of the default `struct kw_cpu`, and the most a larger one has
 /// (kwemu.zig `Layout`): kwemu owns that many table slots (stub functions).
@@ -99,7 +102,7 @@ pub const buf_size = 32 * 1024;
 /// Room for the emission state (`Jit(I).Emit`, the ISA's `EmitExt` with its
 /// Flat IR and planner scratch included), which lives in the CPU rather than
 /// on the kernel stack (16 KiB, no guard).
-pub const emit_size = 24 * 1024;
+pub const emit_size = 28 * 1024;
 /// Largest `jl` passed in (keeps `jl << 8` in 63 bits).
 pub const max_jl: u64 = (1 << 55) - 1;
 /// Result codes (low 8 bits of `enter`'s result): below code_done, op k
@@ -198,6 +201,14 @@ pub const chain_grow_shift = options.jit_chain_grow_shift;
 /// v2 without tail calls: member transfers nested deeper than this leave
 /// to `run` instead (a module global counts them).
 pub const v2_depth = 64;
+/// v2 DAG cluster coalescing limits (tuned to eliminate `transferV2` spills
+/// while keeping Cranelift regalloc fast and modules under `buf_size`).
+pub const v2_cluster_max: u8 = 8;
+pub const v2_cluster_insns_max: u16 = 384;
+/// Maximum guest instructions for an already-compiled RO-sealed leaf callee
+/// pulled into a caller's region as a guest member (`expandRegion`).
+const ro_leaf_max_insns: u8 = 20;
+const max_guest_callees: usize = 4;
 /// v2: a cluster function's jl carries the position of the member to enter
 /// (bits 55..62; `max_jl` keeps jl below them) and, from `f`, bit 63: the
 /// member was validated and charged by `run` (enter it unchecked).
@@ -357,7 +368,7 @@ pub inline fn ivEnter(b: *Block, comptime is_loop: anytype, ops: anytype) void {
     ivCount(b, 1, b.ninsn);
 }
 /// Most blocks in one compiled region (see "regions" below).
-pub const max_members = 16;
+pub const max_members = 32;
 /// A region compiled for a page also takes the blocks of that page that have
 /// counted at least threshold >> warm_shift towards the compile threshold
 /// (`pageWarm`).
@@ -517,7 +528,14 @@ pub const State = if (enabled) extern struct {
     /// = 2 KiB; populated during cold warmup in `opexec.zig`, read by region
     /// formation and dynamic Wasm 3.0 branch hinting).
     branch_prof: trace_prof.Table,
+    /// Zero-allocation O(1) online function tracker (`fn_tag.FnTracker`, ~30.6 KiB)
+    /// stored as 8-byte-aligned words so `State` remains an `extern struct`.
+    fn_tracker_raw: [(@sizeOf(fn_tag.FnTracker) + 7) / 8]u64,
     buf: [buf_size]u8,
+
+    pub inline fn fnTracker(self: *@This()) *fn_tag.FnTracker {
+        return @ptrCast(&self.fn_tracker_raw);
+    }
 } else extern struct {};
 
 /// One pool entry: a table slot and the region compiled into it. The entries
@@ -714,8 +732,18 @@ pub fn forgetHost(cpu: *Cpu) void {
     const sr: [*]volatile u8 = &st.slot_ref;
     for (0..npool_max) |i| sr[i] = 0;
     trace_prof.clearVolatile(&st.branch_prof);
+    resetFnTracker(cpu);
     st.xfer_log_n = xfer_log_cap + 1;
     clearXfer(cpu);
+}
+
+/// Reset `fn_tag.FnTracker` state using volatile stores (zero external memset imports).
+pub fn resetFnTracker(cpu: *Cpu) void {
+    if (!enabled) return;
+    const st = &cpu.priv.jit;
+    const w: [*]volatile u64 = &st.fn_tracker_raw;
+    for (0..st.fn_tracker_raw.len) |i| w[i] = 0;
+    st.fnTracker().min_range_start = std.math.maxInt(u64);
 }
 
 pub inline fn xferSet(pc: u64) usize {
@@ -776,6 +804,7 @@ pub fn init(cpu: *Cpu) void {
     const sr: [*]volatile u8 = &st.slot_ref;
     for (0..npool_max) |i| sr[i] = 0;
     trace_prof.clearVolatile(&st.branch_prof);
+    resetFnTracker(cpu);
     st.xfer_log_n = xfer_log_cap + 1;
     clearXfer(cpu);
     // 0: never (no member counts that many exits)
@@ -972,6 +1001,7 @@ pub fn releaseAll(cpu: *Cpu) void {
     for (pool(cpu), 0..) |e, i| {
         if (e.owner != 0) freeSlot(cpu, i, .other);
     }
+    resetFnTracker(cpu);
 }
 
 /// Free all JIT slots compiled with `ro_sealed = true` (atomic trap-upgrade
@@ -1774,8 +1804,10 @@ pub const Region = struct {
     /// Member being emitted, and number of members in the current `emitMembersOf` list.
     cur: usize = 0,
     k: usize = 0,
-    /// Nesting levels of the dispatch loop and of the current member's loop.
+    /// Nesting levels of the dispatch loop, the optional shared indirect-BR
+    /// dispatch block (`$shared_br`, 0 when absent), and the current member's loop.
     top: u32 = 0,
+    br_block: u32 = 0,
     self: u32 = 0,
     /// v2 (`emitRegionV2` sets them): per member, its cluster (function 1 +
     /// cluster holds it), its position in that function's `br_table`, and the
@@ -2773,8 +2805,7 @@ pub fn Jit(comptime I: type) type {
                 e.mem(W.i32_load8_u, 0, 0);
                 e.k32(bit);
                 e.op(W.i32_and);
-                e.k32(bit);
-                e.op(W.i32_xor);
+                e.op(W.i32_eqz);
                 e.hwPermHi32();
                 e.op(W.i32_or);
                 if (len > 1) {
@@ -2803,7 +2834,7 @@ pub fn Jit(comptime I: type) type {
                     e.k32(both);
                     e.op(W.i32_and);
                     e.k32(both);
-                    e.op(W.i32_xor);
+                    e.op(W.i32_ne);
                     e.hwPermHi32();
                     e.op(W.i32_or);
                     e.open(W.@"if", W.void_t);
@@ -2885,8 +2916,7 @@ pub fn Jit(comptime I: type) type {
                 e.mem(W.i32_load8_u, 0, 0);
                 e.k32(bit);
                 e.op(W.i32_and);
-                e.k32(bit);
-                e.op(W.i32_xor);
+                e.op(W.i32_eqz);
                 e.hwPermHi32();
                 e.op(W.i32_or);
                 if (span > 1) {
@@ -2908,7 +2938,7 @@ pub fn Jit(comptime I: type) type {
                     e.k32(both);
                     e.op(W.i32_and);
                     e.k32(both);
-                    e.op(W.i32_xor);
+                    e.op(W.i32_ne);
                     e.hwPermHi32();
                     e.op(W.i32_or);
                     e.op(W.@"else");
@@ -2978,7 +3008,8 @@ pub fn Jit(comptime I: type) type {
             /// member being run (an indirect jump) needs no op or generation
             /// test, and continues in the member's own loop.
             pub fn toMember(e: *Emit, rg: *Region, t: usize) void {
-                {
+                const from_member = rg.cur < rg.n;
+                if (from_member) {
                     const cur_b = rg.block(rg.cur);
                     const all = I.ops(e.cpu(), cur_b);
                     if (all.len > 0 and condBranchKind(all[all.len - 1]) == .term) {
@@ -2996,7 +3027,7 @@ pub fn Jit(comptime I: type) type {
                         }
                     }
                 }
-                if (t == rg.cur) {
+                if (from_member and t == rg.cur) {
                     const b = rg.block(t);
                     I.poll(e);
                     if (!e.no_budget) {
@@ -3024,24 +3055,28 @@ pub fn Jit(comptime I: type) type {
                     e.uleb(e.nest - rg.self);
                     return;
                 }
-                if ((rg.block(t).pc ^ rg.block(rg.cur).pc) >> 12 != 0) e.statInc(Jx.region_cross);
-                if (e.v2 and rg.cl[t] != rg.cl[rg.cur]) return e.transferV2(rg, t);
-                const pos_cur: usize = if (e.v2) rg.pos[rg.cur] else rg.cur;
+                if (from_member and (rg.block(t).pc ^ rg.block(rg.cur).pc) >> 12 != 0) e.statInc(Jx.region_cross);
+                const cur_cl: u8 = if (from_member) rg.cl[rg.cur] else rg.cur_cl;
+                if (e.v2 and rg.cl[t] != cur_cl) return e.transferV2(rg, t);
                 const pos_t: usize = if (e.v2) rg.pos[t] else t;
                 e.site = 2;
                 if (@hasDecl(I, "syncToMember")) I.syncToMember(e, t) else I.sync(e);
-                if (pos_t > pos_cur) {
-                    // Structured forward branch directly to member t's checked entry,
-                    // bypassing the dispatch loop and br_table indirect jump.
-                    const nest_target = rg.top + 2 * @as(u32, @intCast(rg.k)) - 2 * @as(u32, @intCast(pos_t));
-                    e.op(W.br);
-                    e.uleb(e.nest - nest_target);
-                } else {
-                    e.k64(2 * @as(u64, pos_t));
-                    e.set(l_next);
-                    e.op(W.br);
-                    e.uleb(e.nest - rg.top);
+                if (from_member) {
+                    const pos_cur: usize = if (e.v2) rg.pos[rg.cur] else rg.cur;
+                    if (pos_t > pos_cur) {
+                        // Structured forward branch directly to member t's checked entry,
+                        // bypassing the dispatch loop and br_table indirect jump.
+                        const base_nest = if (rg.br_block != 0) rg.br_block else rg.top;
+                        const nest_target = base_nest + 2 * @as(u32, @intCast(rg.k)) - 2 * @as(u32, @intCast(pos_t));
+                        e.op(W.br);
+                        e.uleb(e.nest - nest_target);
+                        return;
+                    }
                 }
+                e.k64(2 * @as(u64, pos_t));
+                e.set(l_next);
+                e.op(W.br);
+                e.uleb(e.nest - rg.top);
             }
 
             /// Code ran that may have changed blocks or exec-TLB entries (an
@@ -3520,6 +3555,201 @@ pub fn Jit(comptime I: type) type {
                 e.ops(&.{ 0x00, 0x0a, 0x08, 'k', 'w', 'e', 'm', 'u', '.', 'r', 'o', 0x01 });
             }
 
+            inline fn sliceHasPc(pcs: []const u64, pc: u64) bool {
+                for (pcs) |v| {
+                    if (v == pc) return true;
+                }
+                return false;
+            }
+
+            /// Append `"kwemu.fn"` v1 custom section for relocatable / Super-AOT-eligible
+            /// modules (`cap_relocatable`), right after `roSection()` so code-section and
+            /// `metadata.code.branch_hint` offsets stay 100% untouched. Never overflows
+            /// `e.buf` or causes a compile failure.
+            fn fnSection(e: *Emit, b: *const Block, rg: ?*const Region, single_u: usize) void {
+                if (!e.relocatable) return;
+                const c_cpu = e.cpu();
+                const tr = c_cpu.priv.jit.fnTracker();
+
+                var member_pcs: [max_members]u64 = undefined;
+                var n_members: usize = 0;
+                if (rg) |r| {
+                    n_members = r.n;
+                    for (0..r.n) |m| member_pcs[m] = r.block(m).pc;
+                } else {
+                    n_members = 1;
+                    member_pcs[0] = b.pc;
+                }
+                const mslice = member_pcs[0..n_members];
+
+                const OpT = @typeInfo(@TypeOf(I.ops(c_cpu, b))).pointer.child;
+                const H = @FieldType(OpT, "h");
+
+                // Pass 1: note all direct `BL`/`BL_F` call targets first so known callees
+                // (including inlined guest RO leaf callees inside `rg`) are never re-parented.
+                var guest_callee_mask: u32 = 0;
+                for (0..n_members) |m| {
+                    const blk = if (rg) |r| r.block(m) else b;
+                    const all = I.ops(c_cpu, blk);
+                    const max_u = if (rg == null) single_u else all.len;
+                    var u: usize = 0;
+                    while (u < all.len and u < max_u and I.supported(all[u])) u += 1;
+                    for (all[0..u]) |o| {
+                        var callee_opt: ?u64 = null;
+                        if (comptime @hasField(H, "bl")) {
+                            if (o.h == .bl) callee_opt = I.targets(o, blk)[0];
+                        }
+                        if (callee_opt == null and comptime @hasField(H, "bl_f")) {
+                            if (o.h == .bl_f and o.imm != 0) callee_opt = o.imm;
+                        }
+                        if (callee_opt) |callee| {
+                            tr.noteCallTarget(callee);
+                            if (rg) |r| {
+                                if (r.memberAt(callee)) |cm| {
+                                    if (cm != 0) guest_callee_mask |= @as(u32, 1) << @intCast(cm);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Pass 2: collect outgoing control-flow edges and total covered instructions.
+                var total_insns: u32 = 0;
+                var exits: [128]fn_tag.ExitEdge = undefined;
+                var n_exits: usize = 0;
+                const pushExit = struct {
+                    fn add(buf: *[128]fn_tag.ExitEdge, n: *usize, edge: fn_tag.ExitEdge) void {
+                        for (buf[0..n.*]) |prev| {
+                            if (prev.target_pc == edge.target_pc and prev.kind == edge.kind) return;
+                        }
+                        if (n.* < buf.len) {
+                            buf[n.*] = edge;
+                            n.* += 1;
+                        }
+                    }
+                }.add;
+
+                for (0..n_members) |m| {
+                    const blk = if (rg) |r| r.block(m) else b;
+                    const all = I.ops(c_cpu, blk);
+                    const max_u = if (rg == null) single_u else all.len;
+                    var u: usize = 0;
+                    while (u < all.len and u < max_u and I.supported(all[u])) u += 1;
+                    total_insns +|= if (u == all.len) blk.ninsn else @intCast(u);
+                    // Skip exits of guest RO leaf callees pulled into this caller's region:
+                    // their own module already tracks their function ownership and exits.
+                    if (m > 0 and (guest_callee_mask & (@as(u32, 1) << @intCast(m))) != 0) continue;
+
+                    var pc = blk.pc;
+                    for (all[0..u]) |o| {
+                        if (comptime @hasField(H, "bl")) {
+                            if (o.h == .bl) {
+                                const ts = I.targets(o, blk);
+                                if (ts[0]) |callee| pushExit(&exits, &n_exits, .{ .target_pc = callee, .kind = .call });
+                                if (ts[1]) |ret_pc| {
+                                    if (!sliceHasPc(mslice, ret_pc)) {
+                                        pushExit(&exits, &n_exits, .{ .target_pc = ret_pc, .kind = .call_return });
+                                    }
+                                }
+                                pc = I.nextPc(o, pc);
+                                continue;
+                            }
+                        }
+                        if (comptime @hasField(H, "bl_f")) {
+                            if (o.h == .bl_f) {
+                                if (o.imm != 0) pushExit(&exits, &n_exits, .{ .target_pc = o.imm, .kind = .call });
+                                const ts = I.targets(o, blk);
+                                if (ts[0]) |ret_pc| {
+                                    if (!sliceHasPc(mslice, ret_pc)) {
+                                        pushExit(&exits, &n_exits, .{ .target_pc = ret_pc, .kind = .call_return });
+                                    }
+                                }
+                                pc = I.nextPc(o, pc);
+                                continue;
+                            }
+                        }
+                        if (comptime @hasField(H, "blr")) {
+                            if (o.h == .blr) {
+                                const ts = I.targets(o, blk);
+                                if (ts[0]) |ret_pc| {
+                                    if (!sliceHasPc(mslice, ret_pc)) {
+                                        pushExit(&exits, &n_exits, .{ .target_pc = ret_pc, .kind = .call_return });
+                                    }
+                                }
+                                pc = I.nextPc(o, pc);
+                                continue;
+                            }
+                        }
+                        if (comptime @hasField(H, "br")) {
+                            if (o.h == .br) {
+                                if (o.d != 0) {
+                                    pushExit(&exits, &n_exits, .{ .target_pc = 0, .kind = .ret });
+                                } else {
+                                    pushExit(&exits, &n_exits, .{ .target_pc = 0, .kind = .indirect_branch });
+                                }
+                                pc = I.nextPc(o, pc);
+                                continue;
+                            }
+                        }
+                        if (comptime @hasField(H, "generic")) {
+                            if (o.h == .generic) {
+                                if ((o.aux() & 0xffe0_001f) == 0xd400_0001) {
+                                    pushExit(&exits, &n_exits, .{ .target_pc = 0, .kind = .syscall });
+                                }
+                                pc = I.nextPc(o, pc);
+                                continue;
+                            }
+                        }
+                        for (I.targets(o, blk)) |t_opt| {
+                            if (t_opt) |tpc| {
+                                if (!sliceHasPc(mslice, tpc)) {
+                                    pushExit(&exits, &n_exits, .{ .target_pc = tpc, .kind = .branch });
+                                }
+                            }
+                        }
+                        pc = I.nextPc(o, pc);
+                    }
+                    if (u < all.len) {
+                        const o = all[u];
+                        const is_svc = (comptime @hasField(H, "generic")) and o.h == .generic and (o.aux() & 0xffe0_001f) == 0xd400_0001;
+                        if (is_svc) {
+                            pushExit(&exits, &n_exits, .{ .target_pc = 0, .kind = .syscall });
+                        } else {
+                            pushExit(&exits, &n_exits, .{ .target_pc = pc, .kind = .branch });
+                        }
+                    }
+                }
+
+                // If `entry_pc` is not yet owned, adopt any non-callee member's existing
+                // tracked function owner so fragments of one function share `fn_entry_pc`.
+                const entry_pc = mslice[0];
+                if (n_members > 1 and tr.resolveFnEntry(entry_pc) == entry_pc and !tr.isKnownFnEntry(entry_pc)) {
+                    for (mslice[1..], 1..) |mpc, m| {
+                        if ((guest_callee_mask & (@as(u32, 1) << @intCast(m))) != 0) continue;
+                        if (tr.isKnownFnEntry(mpc)) continue;
+                        const cand = tr.resolveFnEntry(mpc);
+                        if (cand != mpc) {
+                            tr.associateBlock(entry_pc, cand);
+                            break;
+                        }
+                    }
+                }
+
+                const extra: u8 = if (e.ro_sealed) fn_tag.flag_ro_sealed else 0;
+                const meta = tr.classifyAndTrackRegion(
+                    entry_pc,
+                    total_insns,
+                    mslice,
+                    exits[0..n_exits],
+                    extra,
+                ) catch return;
+                const need = meta.encodedLen();
+                if (e.pos + need > buf_size) return;
+                const written = fn_tag.encodeFnSection(e.buf[e.pos..buf_size], meta) catch return;
+                e.pos += written;
+                e.hint_len += written;
+            }
+
             fn tailCallSlot(e: *Emit, lt: u32) void {
                 e.get(l_x);
                 e.get(l_cpu);
@@ -3861,7 +4091,7 @@ pub fn Jit(comptime I: type) type {
             const orig_n = rg.n;
             addMember(&rg, blockIndex(cpu, b));
             const min_grow_n = rg.n;
-            const batch_cap = @min(limit, min_grow_n + 4);
+            const batch_cap = @min(limit, min_grow_n + 6);
             // Batched grow: also pull other warm compiled targets already climbing
             // toward grow from existing members, plus compiled 1-hop direct targets
             // of the newly added guest `b`, collapsing multi-step grows into one
@@ -4301,6 +4531,7 @@ pub fn Jit(comptime I: type) type {
             }
             const moved = e.hintSection(code_at);
             e.roSection();
+            e.fnSection(b, rg, u);
             // `install` patches the members' op numbers in afterwards.
             if (rg) |r| for (r.op_patch[0..r.n]) |*at| {
                 if (at.* != 0) at.* += moved;
@@ -4324,11 +4555,9 @@ pub fn Jit(comptime I: type) type {
         /// A region that is a single cluster is emitted as v1 (null).
         fn emitRegionV2(cpu: *Cpu, rg: *Region, closed: bool) Error!?usize {
             const n = rg.n;
-            const v2_cluster_max: u8 = 4;
             // Edges and their transitive closure (n <= max_members bits), plus
             // profile-weighted direct edge weights for hot-cold cluster coalescing.
             const prof = &cpu.priv.jit.branch_prof;
-            const v2_cluster_insns_max: u16 = 192;
             var reach: [max_members]u32 = undefined;
             var edge_w: [max_members][max_members]u8 = @splat(@splat(0));
             for (0..n) |m| {
@@ -4338,7 +4567,7 @@ pub fn Jit(comptime I: type) type {
                 for (all, 0..) |o, k| {
                     if (!I.supported(o)) break;
                     const ed = I.clusterEdges(o, b);
-                    if (ed.all) r |= (@as(u32, 1) << @intCast(n)) - 1;
+                    if (ed.all) r |= if (n == 32) std.math.maxInt(u32) else (@as(u32, 1) << @intCast(n)) - 1;
                     for (ed.t, 0..) |t, ti| if (t) |pc| if (rg.memberAt(pc)) |x| {
                         r |= @as(u32, 1) << @intCast(x);
                         const sc = @max(@as(u8, 1), edgeScore(prof, b, o, k, ti));
@@ -4653,6 +4882,7 @@ pub fn Jit(comptime I: type) type {
             }
             const moved = e.hintSectionMulti(code_at, fn_hint_end[0 .. 1 + nc]);
             e.roSection();
+            e.fnSection(rg.block(0), rg, 0);
             for (rg.op_patch[0..rg.n]) |*at| {
                 if (at.* != 0) at.* += moved;
             }
@@ -4742,30 +4972,85 @@ pub fn Jit(comptime I: type) type {
             return null;
         }
 
+        /// Whether already-compiled block `c` is a small, RO-sealed leaf callee
+        /// eligible to join a caller's region as a guest member (`CAP_RO_ZERO_SMC`
+        /// tracks `page_ro_has_guest` & `ro_guest_slots` for exact SMC safety).
+        fn isRoLeafCallee(cpu: *Cpu, c: *const Block) bool {
+            if (c.jx.st < compiled or c.ninsn == 0 or c.ninsn > ro_leaf_max_insns) return false;
+            if (c.op == kwemu.op_gone or !cpu.isBlockRoSealed(c)) return false;
+            const all = I.ops(cpu, c);
+            if (all.len == 0 or !I.supported(all[0])) return false;
+            if (I.selfLoop(all[all.len - 1], c)) return false;
+            const H = @TypeOf(all[0].h);
+            for (all) |o| {
+                if (!I.supported(o)) return false;
+                if (comptime @hasField(H, "bl") and @hasField(H, "blr")) {
+                    if (o.h == .bl or o.h == .blr) return false;
+                }
+            }
+            return true;
+        }
+
+        /// Already-compiled small RO leaf callee at pc `t` that may join RO-sealed
+        /// block `b`'s region as a guest member.
+        fn guestCalleeCandidate(cpu: *Cpu, b: *const Block, t: u64) ?u32 {
+            const set = cpu.blockSet(t);
+            for (cpu.blocks()[set..][0..kwemu.block_ways], set..) |*c, i| {
+                if (c.pc != t) continue;
+                if ((t ^ b.pc) >> 12 == 0) {
+                    if (c.tgen != b.tgen or c.host >> 12 != b.host >> 12) continue;
+                } else if (!current(cpu, c)) continue;
+                if (!isRoLeafCallee(cpu, c)) return null;
+                return @intCast(i);
+            }
+            return null;
+        }
+
         /// Profile-guided trace expansion from `rg.idx[start_q..rg.n)`:
         /// - Prioritizes hot edges (`>= 5%` with `>= 8` samples, and unconditional
         ///   edges) into the region FIRST in descending probability order;
         /// - Excludes strongly cold edges (`< 2%` with `>= 8` samples, score 0) so
         ///   rare error/slow blocks stay as compact side exits and never bloat the
         ///   32 KiB emit budget or evict hot loops;
+        /// - Under `CAP_RO_ZERO_SMC` (non-FastJIT), also pulls already-compiled
+        ///   small RO leaf direct `BL` callees as guest members (tracked by
+        ///   `page_ro_has_guest` & `ro_guest_slots`) so `BL` + `RET` lowers to
+        ///   zero-spill intra-function jumps;
         /// - Expands unprofiled (`< 8` samples) / lukewarm (`2%..5%`) edges only
         ///   after hot edges are exhausted (preserving eager-test compatibility).
         fn expandRegion(cpu: *Cpu, b: *const Block, rg: *Region, limit: usize, start_q: usize) void {
-            const prof = &cpu.priv.jit.branch_prof;
+            const st = &cpu.priv.jit;
+            const prof = &st.branch_prof;
+            const ro_guest_ok = (st.caps & cap_ro_zero_smc != 0) and (st.caps & cap_fast_jit == 0) and cpu.isBlockRoSealed(b);
             const cand_cap = 64;
             var c_idx: [cand_cap]u32 = undefined;
             var c_score: [cand_cap]u8 = undefined;
+            var c_guest: [cand_cap]bool = undefined;
             var c_n: usize = 0;
+            var guests_added: usize = 0;
             var scanned: usize = start_q;
             while (rg.n < limit) {
                 while (scanned < rg.n) : (scanned += 1) {
                     const m = rg.block(scanned);
+                    const m_is_home = m.jx.st < compiled;
                     for (I.ops(cpu, m), 0..) |o, k| {
+                        const is_direct_bl = comptime @hasField(@TypeOf(o.h), "bl");
+                        const op_is_bl = is_direct_bl and o.h == .bl;
                         for (I.targets(o, m), 0..) |t_opt, ti| {
                             const pc = t_opt orelse continue;
-                            const sc = edgeScore(prof, m, o, k, ti);
+                            var sc = edgeScore(prof, m, o, k, ti);
                             if (sc == 0) continue; // Hot-cold split: exclude < 2% cold edge
-                            const ci = candidate(cpu, b, pc) orelse continue;
+                            var is_guest = false;
+                            const ci = candidate(cpu, b, pc) orelse blk_g: {
+                                if (ro_guest_ok and m_is_home and op_is_bl and ti == 0 and guests_added < max_guest_callees) {
+                                    if (guestCalleeCandidate(cpu, b, pc)) |gi| {
+                                        is_guest = true;
+                                        sc = 160; // Below unconditional/hot home edges, above lukewarm/unprofiled
+                                        break :blk_g gi;
+                                    }
+                                }
+                                continue;
+                            };
                             var in_rg = false;
                             for (rg.idx[0..rg.n]) |x| {
                                 if (x == ci) {
@@ -4778,6 +5063,7 @@ pub fn Jit(comptime I: type) type {
                             for (0..c_n) |fi| {
                                 if (c_idx[fi] == ci) {
                                     if (sc > c_score[fi]) c_score[fi] = sc;
+                                    if (!is_guest) c_guest[fi] = false;
                                     found = true;
                                     break;
                                 }
@@ -4785,6 +5071,7 @@ pub fn Jit(comptime I: type) type {
                             if (!found and c_n < cand_cap) {
                                 c_idx[c_n] = ci;
                                 c_score[c_n] = sc;
+                                c_guest[c_n] = is_guest;
                                 c_n += 1;
                             }
                         }
@@ -4793,6 +5080,7 @@ pub fn Jit(comptime I: type) type {
                 var best: ?usize = null;
                 var best_sc: u8 = 0;
                 for (0..c_n) |fi| {
+                    if (c_guest[fi] and guests_added >= max_guest_callees) continue;
                     if (c_score[fi] > best_sc) {
                         best_sc = c_score[fi];
                         best = fi;
@@ -4800,12 +5088,15 @@ pub fn Jit(comptime I: type) type {
                 }
                 const pick = best orelse break;
                 const ci = c_idx[pick];
+                const is_g = c_guest[pick];
                 var j = pick;
                 while (j + 1 < c_n) : (j += 1) {
                     c_idx[j] = c_idx[j + 1];
                     c_score[j] = c_score[j + 1];
+                    c_guest[j] = c_guest[j + 1];
                 }
                 c_n -= 1;
+                if (is_g) guests_added += 1;
                 addMember(rg, ci);
             }
         }
@@ -4836,19 +5127,102 @@ pub fn Jit(comptime I: type) type {
             }
         }
 
-        /// Add the blocks of b's page that could be members (`candidate`) and have
-        /// counted at least threshold >> warm_shift: most of them would get hot
-        /// later, one at a time, and each would compile the region again to join
-        /// it (`findRegion`). Probes every pc of the page (A64: instructions are
-        /// 4-byte aligned); runs before the breadth-first search, so a module
-        /// that does not fit the buffer drops cold members first.
+        /// True if any member currently in `rg` contains a non-RET indirect `BR`
+        /// (switch table or bytecode/threaded-interpreter dispatcher).
+        fn regionHasIndirectBr(cpu: *Cpu, rg: *const Region) bool {
+            for (0..rg.n) |m| {
+                const blk = rg.block(m);
+                const all = I.ops(cpu, blk);
+                if (all.len > 0 and I.clusterEdges(all[all.len - 1], blk).all) return true;
+            }
+            return false;
+        }
+
+        /// True if block `c` ends in a non-RET indirect `BR` or has a static
+        /// target pointing to a member of `rg` (typical switch/VM case handler).
+        fn isSwitchHandlerFor(cpu: *Cpu, c: *const Block, rg: *const Region) bool {
+            const all = I.ops(cpu, c);
+            if (all.len == 0) return false;
+            if (I.clusterEdges(all[all.len - 1], c).all) return true;
+            for (all) |o| {
+                for (I.targets(o, c)) |t_opt| {
+                    if (t_opt) |tpc| if (rg.memberAt(tpc) != null) return true;
+                }
+            }
+            return false;
+        }
+
+        /// Add the hottest warm blocks of `b`'s page (and, when `rg` contains an
+        /// indirect `BR` switch/VM dispatcher, confirmed warm uncompiled switch
+        /// handlers on `b`'s page and adjacent pages `±4 KiB`). Sorted by
+        /// descending heat so the hottest blocks claim slots first and a single
+        /// compile captures an entire switch/bytecode dispatch loop with zero
+        /// duplicate code.
         fn pageWarm(cpu: *Cpu, b: *const Block, rg: *Region, limit: usize) void {
-            const min = cpu.priv.jit.threshold >> warm_shift;
+            const st = &cpu.priv.jit;
+            const min = st.threshold >> warm_shift;
+            const has_br = (st.caps & cap_fast_jit == 0) and regionHasIndirectBr(cpu, rg);
+            const br_min = @max(@as(u32, 1), st.threshold >> 5);
             const base = b.pc & ~@as(u64, 0xfff);
-            var pc = base;
-            while (pc < base + 4096 and rg.n < limit) : (pc += 4) {
-                const i = candidate(cpu, b, pc) orelse continue;
-                if (heatOf(cpu, &cpu.blocks()[i]) >= min) addMember(rg, i);
+
+            const cap = max_members;
+            var w_idx: [cap]u32 = undefined;
+            var w_score: [cap]u32 = undefined;
+            var w_n: usize = 0;
+            const slots_left = limit -| rg.n;
+            if (slots_left == 0) return;
+            const want = @min(slots_left, cap);
+
+            const consider = struct {
+                fn add(rg_: *const Region, wi: *[cap]u32, ws: *[cap]u32, wn: *usize, want_: usize, idx: u32, sc: u32) void {
+                    for (rg_.idx[0..rg_.n]) |x| if (x == idx) return;
+                    for (wi[0..wn.*]) |x| if (x == idx) return;
+                    if (wn.* < want_) {
+                        var pos = wn.*;
+                        while (pos > 0 and ws[pos - 1] < sc) : (pos -= 1) {
+                            wi[pos] = wi[pos - 1];
+                            ws[pos] = ws[pos - 1];
+                        }
+                        wi[pos] = idx;
+                        ws[pos] = sc;
+                        wn.* += 1;
+                    } else if (sc > ws[want_ - 1]) {
+                        var pos = want_ - 1;
+                        while (pos > 0 and ws[pos - 1] < sc) : (pos -= 1) {
+                            wi[pos] = wi[pos - 1];
+                            ws[pos] = ws[pos - 1];
+                        }
+                        wi[pos] = idx;
+                        ws[pos] = sc;
+                    }
+                }
+            }.add;
+
+            // Scan b's own page, plus ±4 KiB pages when `rg` has an indirect BR.
+            const pages = if (has_br)
+                [_]?u64{ base, if (base >= 4096) base - 4096 else null, base +% 4096 }
+            else
+                [_]?u64{ base, null, null };
+
+            for (pages, 0..) |pg_opt, pi| {
+                const pg = pg_opt orelse continue;
+                var pc = pg;
+                const end = pg + 4096;
+                while (pc < end) : (pc += 4) {
+                    const ci = candidate(cpu, b, pc) orelse continue;
+                    const c = &cpu.blocks()[ci];
+                    const h = heatOf(cpu, c);
+                    if (pi == 0 and h >= min) {
+                        const boost: u32 = if (has_br and isSwitchHandlerFor(cpu, c, rg)) (st.threshold >> 2) else 0;
+                        consider(rg, &w_idx, &w_score, &w_n, want, ci, h +| boost);
+                    } else if (has_br and h >= br_min and isSwitchHandlerFor(cpu, c, rg)) {
+                        consider(rg, &w_idx, &w_score, &w_n, want, ci, h +| (st.threshold >> 2));
+                    }
+                }
+            }
+            for (w_idx[0..w_n]) |ci| {
+                if (rg.n >= limit) break;
+                addMember(rg, ci);
             }
         }
 
@@ -4873,6 +5247,7 @@ pub fn Jit(comptime I: type) type {
                 var fall_sc: u8 = 0;
                 for (all[0..u], 0..) |o, k| {
                     const bk = condBranchKind(o);
+                    const is_bl_call = (comptime @hasField(@TypeOf(o.h), "bl")) and o.h == .bl;
                     const ts = I.targets(o, blk);
                     for (ts, 0..) |t_opt, ti| {
                         const pc = t_opt orelse continue;
@@ -4884,9 +5259,28 @@ pub fn Jit(comptime I: type) type {
                         // Place the hottest terminator successor last in DFS so
                         // it lands at `pos + 1` (zero-instruction fall-through in
                         // `branch.zig` & `lower.zig`); default to `blk.end_pc`.
+                        // For `BL`, lay out `caller -> callee -> ret_site` so
+                        // both the call and leaf `RET` become forward branches.
                         const is_term_edge = bk == .term;
                         const is_static_fall = ti == 1 and pc == blk.end_pc;
-                        if (is_term_edge) {
+                        if (is_bl_call) {
+                            if (ti == 0) {
+                                if (fall_m) |prev_f| {
+                                    if (n_ed[m] < 7) {
+                                        edges[m][n_ed[m]] = prev_f;
+                                        n_ed[m] += 1;
+                                    }
+                                }
+                                fall_m = @intCast(t);
+                                fall_sc = 255;
+                            } else if (fall_m == null) {
+                                fall_m = @intCast(t);
+                                fall_sc = 255;
+                            } else if (n_ed[m] < 7) {
+                                edges[m][n_ed[m]] = @intCast(t);
+                                n_ed[m] += 1;
+                            }
+                        } else if (is_term_edge) {
                             const sc = edgeScore(prof, blk, o, k, ti);
                             // Only override static `blk.end_pc` fall-through when taken
                             // is decisively hotter (>= 67%, >= 2:1 bias), keeping
@@ -5020,6 +5414,9 @@ pub fn Jit(comptime I: type) type {
         /// a checked entry falls through into its member, and a member never falls
         /// through (every path of it ends in a branch).
         fn emitMembers(e: *Emit, cpu: *Cpu, rg: *Region) void {
+            var all: [max_members]u8 = undefined;
+            for (0..rg.n) |m| all[m] = @intCast(m);
+            const has_back = clusterHasBackEdge(cpu, rg, all[0..rg.n], false);
             // l_g = 1 << m (entered member is checked), l_next = 2 * m + 1.
             // `emitMember` sets l_cur before any checkedEntry or exit can run.
             e.ptrCpu();
@@ -5029,7 +5426,7 @@ pub fn Jit(comptime I: type) type {
                 e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
             }
             e.mem(W.i64_load8_u, 0, jst_off + 2);
-            if (!e.ro_sealed) {
+            if (!e.ro_sealed and has_back) {
                 e.tee(l_next);
                 e.k64(1);
                 e.get(l_next);
@@ -5041,9 +5438,21 @@ pub fn Jit(comptime I: type) type {
             e.k64(1);
             e.op(W.i64_or);
             e.set(l_next);
-            var all: [max_members]u8 = undefined;
-            for (0..rg.n) |m| all[m] = @intCast(m);
-            emitMembersOf(e, cpu, rg, all[0..rg.n], true);
+            emitMembersOf(e, cpu, rg, all[0..rg.n], has_back);
+        }
+
+        /// Number of members in `list` whose full-block terminator is a non-RET
+        /// indirect branch (`clusterEdges.all`, i.e. switch/threaded-VM `BR`).
+        fn countNonRetIndirect(cpu: *Cpu, rg: *const Region, list: []const u8) usize {
+            var cnt: usize = 0;
+            for (list) |m| {
+                const b = rg.block(m);
+                const all = I.ops(cpu, b);
+                var u: usize = 0;
+                while (u < all.len and I.supported(all[u])) u += 1;
+                if (u == all.len and u > 0 and I.clusterEdges(all[u - 1], b).all) cnt += 1;
+            }
+            return cnt;
         }
 
         /// The dispatch loop over the members in `list` (all of a v1 region, or
@@ -5051,6 +5460,7 @@ pub fn Jit(comptime I: type) type {
         fn emitMembersOf(e: *Emit, cpu: *Cpu, rg: *Region, list: []const u8, has_back: bool) void {
             const k = list.len;
             rg.k = k;
+            rg.br_block = 0;
             if (k == 1) {
                 // Single-member v2 cluster: no dispatch loop or br_table needed.
                 // l_g is 1 when entered via `f` (already checked/charged) and 0
@@ -5099,6 +5509,12 @@ pub fn Jit(comptime I: type) type {
                     emitMember(e, cpu, rg, m);
                 }
             } else {
+                const use_shared_br = has_back and (comptime @hasDecl(I, "branch") and @hasDecl(I.branch, "dispatchSharedBr")) and
+                    countNonRetIndirect(cpu, rg, list) >= 2;
+                if (use_shared_br) {
+                    e.open(W.block, W.void_t);
+                    rg.br_block = e.nest;
+                }
                 for (0..2 * k) |_| e.open(W.block, W.void_t);
                 e.get(l_next);
                 e.op(W.i32_wrap);
@@ -5112,6 +5528,17 @@ pub fn Jit(comptime I: type) type {
                     checkedEntry(e, rg, m, !has_back);
                     e.close();
                     emitMember(e, cpu, rg, m);
+                }
+                if (use_shared_br) {
+                    e.close(); // closes $shared_br -> e.nest == rg.top
+                    rg.br_block = 0;
+                    rg.cur = std.math.maxInt(usize);
+                    I.beginMember(e, &.{});
+                    if (comptime @hasDecl(I, "branch") and @hasDecl(I.branch, "dispatchSharedBr")) {
+                        I.branch.dispatchSharedBr(e, rg);
+                    }
+                    e.statInc(Jx.region_out);
+                    e.brExit();
                 }
             }
             if (has_back) e.close();
@@ -5269,6 +5696,10 @@ comptime {
     // occupies byte 2 of `BlockState.st` (little-endian Wasm linear memory).
     std.debug.assert(blocks_off > 0);
     std.debug.assert(member_shift == 16);
+    if (enabled) {
+        std.debug.assert(@alignOf(fn_tag.FnTracker) <= 8);
+        std.debug.assert(@sizeOf(fn_tag.FnTracker) <= @sizeOf(@FieldType(State, "fn_tracker_raw")));
+    }
     std.debug.assert(npool_max == kwemu.Layout.of(kwemu.cpu_size_max).npool);
     std.debug.assert(npool_max <= cur_slot_mask);
     // TLB index (va >> 8) & dtlb_mask assumes 16-byte entries, a power-of-two

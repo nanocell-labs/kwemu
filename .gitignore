@@ -3,3 +3,4 @@ zig-out/
 vendor/
 tmp/
 .DS_Store
+tools/elf-aot/runner/target/

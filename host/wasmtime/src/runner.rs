@@ -17,7 +17,7 @@ use crate::engine::{
 use crate::hw_mmu::{APERTURE_PAGES, HwMmuController, HwMmuMemoryCreator};
 use crate::jit_host::{HostState, JitConfig, JitStats, TimingStats, register_host_imports};
 use crate::super_aot::{
-    SUPER_MANIFEST_VERSION, SuperAotManifest, SuperLinkOptions, SuperModuleRuntime,
+    InputModule, SUPER_MANIFEST_VERSION, SuperAotManifest, SuperLinkOptions, SuperModuleRuntime,
     link_super_module,
 };
 use clap::ValueEnum;
@@ -423,7 +423,31 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     let (module, actual_mem32, harness_load_ns, harness_wasm_bytes) =
         load_harness_module(&engine, &effective_opts, cache_subdir.as_deref())?;
 
+    // Optional Whole-ELF AOT Pack seeding via `KWEMU_AOT_PACK=<path.kw-aot.wasm>`.
+    let aot_pack_seed: Option<(PathBuf, String)> = match std::env::var_os("KWEMU_AOT_PACK") {
+        Some(raw) if !raw.is_empty() => {
+            let p = PathBuf::from(raw);
+            let k = file_stat_key(&p).with_context(|| {
+                format!(
+                    "KWEMU_AOT_PACK path unreadable or missing: {}",
+                    p.display()
+                )
+            })?;
+            Some((p, k))
+        }
+        _ => None,
+    };
+
     let has_unkernel = module.imports().any(|i| i.module() == "unkernel");
+    if aot_pack_seed.is_some()
+        && has_unkernel
+        && !effective_opts.jit_off
+        && effective_opts.jit_mode != Some(JitModePreset::Off)
+        && effective_opts.super_aot_dir.is_none()
+    {
+        effective_opts.super_aot = true;
+    }
+
     let mut caps = if has_unkernel {
         compute_caps(&effective_opts, &probed, actual_mem32, hw_ctrl.is_some())
     } else {
@@ -434,8 +458,16 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     // parallel warm-AOT prefetching (works in both per-guest and shared caches!).
     let guest_key = file_stat_key(guest_elf).ok();
     let idx_filename = guest_key.as_ref().map(|k| format!("guest-{k}-{caps}.idx"));
+    let super_cache_stem = {
+        let key = guest_key.as_deref().unwrap_or("guest");
+        if let Some((_, ref aot_key)) = aot_pack_seed {
+            format!("super-{key}-{caps}-aot-{aot_key}")
+        } else {
+            format!("super-{key}-{caps}")
+        }
+    };
 
-    // Resolve optional Super-Module AOT paths (`--super-aot` / `--super-aot-dir`).
+    // Resolve optional Super-Module AOT paths (`--super-aot` / `--super-aot-dir` / `KWEMU_AOT_PACK`).
     let want_super_aot = effective_opts.super_aot || effective_opts.super_aot_dir.is_some();
     let super_load_paths: Option<(PathBuf, PathBuf, bool)> = if let Some(ref explicit_dir) =
         effective_opts.super_aot_dir
@@ -451,9 +483,8 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
         let base_dir = cache_subdir
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("kwemu-super-aot-cache").join(&fp));
-        let key = guest_key.as_deref().unwrap_or("guest");
-        let cwasm = base_dir.join(format!("super-{key}-{caps}.cwasm"));
-        let manifest = base_dir.join(format!("super-{key}-{caps}.json"));
+        let cwasm = base_dir.join(format!("{super_cache_stem}.cwasm"));
+        let manifest = base_dir.join(format!("{super_cache_stem}.json"));
         if cwasm.exists() && manifest.exists() {
             Some((cwasm, manifest, false))
         } else {
@@ -783,18 +814,35 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     state.drain_bg_pool();
     state.jit_stats.installed_end = state.saved_slots.len() as u64;
 
-    // Cold `--super-aot` build: link all unique collected micro-modules into 1 unified
-    // Super-Module `.wasm`, compile ONCE across cores (`parallel_compilation: true`),
-    // and atomically persist `super-<guest>-<caps>.{cwasm,json}` for future warm runs.
+    // Cold `--super-aot` build: link optional Whole-ELF AOT pack (`KWEMU_AOT_PACK`) plus all
+    // unique collected micro-modules into 1 unified Super-Module `.wasm`, compile ONCE across
+    // cores (`parallel_compilation: true`), and atomically persist `<stem>.{cwasm,json}` for
+    // future warm runs.
     if let Some(build_dir) = super_build_dir {
-        if !state.super_collected.is_empty() {
+        if !state.super_collected.is_empty() || aot_pack_seed.is_some() {
             let t_build = Instant::now();
             let link_opts = SuperLinkOptions {
                 max_direct_targets: effective_opts.super_aot_max_targets,
                 pgo_layout: effective_opts.super_aot_pgo,
                 direct_calls: effective_opts.super_aot_direct_calls,
             };
-            if let Ok(linked) = link_super_module(&state.super_collected, &link_opts) {
+            let mut seeded_inputs: Vec<InputModule> = Vec::new();
+            let link_inputs: &[InputModule] = if let Some((ref aot_path, _)) = aot_pack_seed {
+                let aot_bytes = std::fs::read(aot_path).with_context(|| {
+                    format!("failed to read KWEMU_AOT_PACK {}", aot_path.display())
+                })?;
+                let aot_name = aot_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("aot_pack");
+                seeded_inputs.reserve(1 + state.super_collected.len());
+                seeded_inputs.push(InputModule::from_aot_wasm(aot_name, aot_bytes));
+                seeded_inputs.extend(state.super_collected.iter().cloned());
+                &seeded_inputs
+            } else {
+                &state.super_collected
+            };
+            if let Ok(linked) = link_super_module(link_inputs, &link_opts) {
                 let (compile_eng, target_fp) = if effective_opts.winch_to_aot.is_some() {
                     let cl_tuning = EngineTuning {
                         opt_level: effective_opts.opt_level,
@@ -831,9 +879,8 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
                 };
 
                 if let Ok(cwasm) = compile_eng.precompile_module(&linked.super_wasm) {
-                    let key = guest_key.as_deref().unwrap_or("guest");
-                    let cwasm_path = build_dir.join(format!("super-{key}-{caps}.cwasm"));
-                    let manifest_path = build_dir.join(format!("super-{key}-{caps}.json"));
+                    let cwasm_path = build_dir.join(format!("{super_cache_stem}.cwasm"));
+                    let manifest_path = build_dir.join(format!("{super_cache_stem}.json"));
                     let manifest = SuperAotManifest {
                         version: SUPER_MANIFEST_VERSION,
                         caps,

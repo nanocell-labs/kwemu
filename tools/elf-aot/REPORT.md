@@ -1,35 +1,41 @@
-# Phase 4 Track A: Offline Whole-Function AArch64 ELF -> Wasm AOT Report
+# Layer 1 Whole-ELF AArch64 -> Wasm AOT End-to-End Benchmark Report
 
-- **Runtime**: 100% Stock Wasmtime `52.0.1` (`Engine::precompile_module` -> `.cwasm`, `OptLevel::Speed`)
-- **Optimizer**: `wasm-opt version 134` (`-O3 --enable-simd --enable-multimemory --enable-tail-call`)
-- **Validator**: `wasm-tools validate --features all` (100% PASS across all 40 emitted modules)
+- **Timestamp**: 2026-12-26T11:00:54.078Z
+- **Runtime**: 100% stock `crates.io` `wasmtime = "52.0.1"` (`Engine::precompile_module` -> `.cwasm`, `OptLevel::Speed`, ZERO Wasmtime fork)
+- **Manifest Schema**: v2 (`is_pie`, `load_vaddr`, `entry_vaddr`, `func_table`, `g_elf_base`, `g_seg_valid`)
+- **Optimizer**: `wasm-opt version 134` (`none`) | **Validator**: `wasm-tools validate --features all` (100% PASS)
+- **Baselines**: Bare-Metal Apple M5 (`bench/bare-metal-m5-v8.md`) & `kwemu` v9 `wasmtime-aot-warm` (`bench/v9.md`)
 
-## 1. Whole-Binary Static Analysis (5 Real AArch64 ELFs)
+## 1. Whole-Program End-to-End Execution (`_start` -> `exit_group(0)`)
 
-| ELF | Discovery (sym/eh/bl) | Insns | BBs | Loops | Dead `NZCV` Bits | Fused/Dead Flag Ops | `regs.nzcv` Spill Elim | Native `BL` (`call`) | `RET` (`return`) | Tail (`return_call`) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `e2e_sqlite.elf` (stripped) | 1584 (0/1511/73) | 234899 | 54269 | 2518 | **64.8%** | **95.4%** | **100.0%** | 8765/10267 (**85.4%**) | 1866 (100%) | 501 |
-| `e2e_chess.elf` (stripped) | 62 (0/27/35) | 8435 | 1554 | 99 | **67.4%** | **83.4%** | **100.0%** | 191/197 (**97.0%**) | 116 (100%) | 5 |
-| `json_parse.elf` | 108 (107/0/1) | 10463 | 2108 | 136 | **66.2%** | **80.8%** | **100.0%** | 426/434 (**98.2%**) | 170 (100%) | 15 |
-| `fft_radix2.elf` | 84 (83/0/1) | 7576 | 1379 | 110 | **65.5%** | **79.5%** | **100.0%** | 192/198 (**97.0%**) | 152 (100%) | 10 |
-| `mem_scan_simd.elf` | 80 (79/0/1) | 6516 | 1274 | 96 | **67.4%** | **78.0%** | **100.0%** | 191/197 (**97.0%**) | 131 (100%) | 10 |
+| Benchmark | Minsns | Bare-Metal M5 | `kwemu` v9 `aot-warm` (% M5) | **Whole-ELF AOT (ms)** | **CV%** | **Whole-ELF MIPS** | **% of Bare-Metal M5** | **Speedup vs v9** | `stdout_sha256` | SMC |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
+| `e2e_sqlite.elf` | 297.5 | 17.23 ms | 322.5 ms (5.3%) | **165.44 ms** | 5.7% | **1798** | **10.4%** | **1.95×** | EXACT | PASS |
+| `e2e_quickjs.elf` | 396.5 | 15.30 ms | 385.2 ms (4.0%) | **339.82 ms** | 11.6% | **1167** | **4.5%** | **1.13×** | EXACT | PASS |
+| `e2e_chess.elf` | 517.6 | 27.75 ms | 252.2 ms (11.0%) | **139.22 ms** | 2.9% | **3718** | **19.9%** | **1.81×** | EXACT | PASS |
+| `e2e_zstd.elf` | 319.7 | 14.79 ms | 152.0 ms (9.7%) | **146.19 ms** | 2.3% | **2187** | **10.1%** | **1.04×** | EXACT | PASS |
+| `json_parse.elf` | 100.4 | 2.75 ms | 81.1 ms (3.4%) | **35.64 ms** | 0.4% | **2817** | **7.7%** | **2.28×** | EXACT | PASS |
 
-## 2. Stock Wasmtime 52.0.1 Execution Benchmark (Ablation vs Bare-Metal M5 & v7 `aot-warm`)
+## 2. Whole-ELF Lifting Coverage, `br_table`, Compilation & Bailout Telemetry
 
-| Lifted ELF Kernel | Bare-Metal M5 | `bb-emu` | `whole-fn` | `whole-fn-abi` | `whole-fn-hoist` | **`whole-fn-hoist+O3`** | **% of M5** | Speedup vs `bb-emu` | v7 `aot-warm` (% M5) | Projected vs v7 | Fault Safe |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `fft_radix2 :: fft` | 1.07 ms | 4.75 ms | 3.77 ms | 3.07 ms | 2.43 ms | **2.20 ms** | **48.8%** | **2.16×** | 26.7% | **1.83×** | EXACT |
-| `mem_scan_simd :: simd_memcmp` | 10.40 ms | 402.70 ms | 200.74 ms | 164.24 ms | 12.97 ms | **40.63 ms** | **25.6%** | **9.91×** | 15.0% | **1.71×** | EXACT |
-| `json_parse :: hash_ast+strlen` | 54.17 ms | 752.30 ms | 278.31 ms | 107.40 ms | 128.51 ms | **169.61 ms** | **31.9%** | **4.44×** | 6.5% | **4.91×** | EXACT |
-| `e2e_chess :: bishop_att (.eh_frame)` | 7.57 ms | 296.12 ms | 58.55 ms | 57.48 ms | 65.47 ms | **56.01 ms** | **13.5%** | **5.29×** | 28.9% | **0.47×** | EXACT |
-| `e2e_sqlite :: splitmix_prng (.eh_frame)` | 120.81 ms | 255.35 ms | 73.67 ms | 64.53 ms | 28.92 ms | **40.05 ms** | **301.6%** | **6.38×** | 14.1% | **21.39×** | EXACT |
+| Benchmark | Lifted / Total Fns | `br_table` | SP-Hoisted Fns | Final Wasm | `.cwasm` | Precompile | Warm Deser | Wasm Entries | `dispatch_call` | `handle_svc` | `fallback` | Interp Insns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `e2e_sqlite.elf` | **1592/1592** (100.0%) | 28 | 999 | 11156.0 KiB | 19789.4 KiB | 4823.6 ms | 2.49 ms | 6441 | 6908 | 1179 | 176397 | 226762 |
+| `e2e_quickjs.elf` | **1521/1521** (100.0%) | 310 | 1038 | 9191.0 KiB | 16067.0 KiB | 3309.2 ms | 2.46 ms | 188 | 122 | 493 | 84295 | 3294 |
+| `e2e_chess.elf` | **66/66** (100.0%) | 2 | 36 | 249.6 KiB | 458.9 KiB | 84.9 ms | 0.18 ms | 5 | 2 | 3 | 1 | 36 |
+| `e2e_zstd.elf` | **574/574** (100.0%) | 10 | 299 | 4430.5 KiB | 7125.5 KiB | 1584.4 ms | 0.98 ms | 2827 | 2100 | 37 | 993296 | 74338 |
+| `json_parse.elf` | **109/109** (100.0%) | 3 | 73 | 366.4 KiB | 688.7 KiB | 120.5 ms | 0.17 ms | 1 | 0 | 9 | 3841 | 0 |
 
-## 3. Wasm & `.cwasm` Code Size + Precompile Latency
+## 3. Real Linux Distro PIE (`ET_DYN`) + `.note.gnu.build-id` Verification
 
-| Lifted ELF Kernel | `bb-emu` Wasm | `whole-fn-hoist` Raw | `whole-fn-hoist+O3` | Size Reduction | `.cwasm` Size | Precompile (ms) | Warm Deser (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `fft_radix2 :: fft` | 7514 B | 5996 B | **5243 B** | **-30.2%** | 50640 B | 6.98 | 0.197 |
-| `mem_scan_simd :: simd_memcmp` | 7177 B | 3113 B | **2442 B** | **-66.0%** | 50536 B | 4.38 | 0.201 |
-| `json_parse :: hash_ast+strlen` | 10922 B | 4588 B | **3728 B** | **-65.9%** | 50840 B | 6.97 | 0.191 |
-| `e2e_chess :: bishop_att (.eh_frame)` | 11609 B | 3276 B | **1511 B** | **-87.0%** | 50496 B | 2.55 | 0.156 |
-| `e2e_sqlite :: splitmix_prng (.eh_frame)` | 1704 B | 1100 B | **715 B** | **-58.0%** | 50536 B | 2.19 | 0.167 |
+| Binary | ELF Type | PIE | Build-ID (`NT_GNU_BUILD_ID`) | Lifted / Total Fns | `br_table` | Final Wasm | `wasm-tools validate` |
+| --- | :---: | :---: | --- | ---: | ---: | ---: | :---: |
+| `busybox (Alpine static-pie)` | `ET_DYN` | true | `0856dcce34dcd093089577f787e03f7316a85e13` | **2567/2569** (99.9%) | 43 | 8955.5 KiB | PASS |
+
+## 4. Exact Verified `stdout_sha256` Digests
+
+- `e2e_sqlite.elf`: `1d0fb35306880150aa35c8c8c74df855e7bda8b8afdb023d1e6d3e8eb50b29b5` (`OK e2e_sqlite 5ad6bc9587c8a2a4`, exit `0`)
+- `e2e_quickjs.elf`: `29511a93fad3ff6d51d0c6acb3c246cbb2ce4ec79c04d8de47bcea2a8c718475` (`OK e2e_quickjs 7c59b8b3f7e4fca6`, exit `0`)
+- `e2e_chess.elf`: `c67da854f7e9ba64afe418869872ae13e12b6a6c20ac7633c88b2442d97a9cd8` (`OK e2e_chess de614c627e31b56e`, exit `0`)
+- `e2e_zstd.elf`: `1b2083f707c4244087e8c631bd29b5fdfa617df5cf8a18973515fc4a06a309be` (`OK e2e_zstd 955f585f9c73f705`, exit `0`)
+- `json_parse.elf`: `0625de72eac524ca5ab4de291ecedf9608e474dcdfe8e5574029a1f14818885f` (`OK json_parse 43d2f2a8dc8c3361`, exit `0`)

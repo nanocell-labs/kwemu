@@ -156,12 +156,18 @@ pub fn decode(raw: u32) ?Fast {
         0x9eaf_0000 => return .{ .kind = .ins64, .d = d, .n = n, .h = 1 }, // fmov vd.d[1], xn
         else => {},
     }
-    // MRS Xt, <reg> (L = 1, op0 = 3, op1 = 3)
+    // MRS Xt, <reg> (L = 1, op0 = 3, op1 = 3 or 0)
     switch (raw & 0xffff_ffe0) {
         0xd53b_4400 => return .{ .kind = .mrs_fp, .d = d, .h = 0 }, // FPCR
         0xd53b_4420 => return .{ .kind = .mrs_fp, .d = d, .h = 1 }, // FPSR
         0xd53b_4200 => return .{ .kind = .mrs_nzcv, .d = d },
-        0xd53b_00e0 => return .{ .kind = .mrs_k, .d = d, .k = branch.dczid },
+        0xd53b_00e0 => return .{ .kind = .mrs_k, .d = d, .k = branch.dczid }, // DCZID_EL0
+        0xd53b_0020 => return .{ .kind = .mrs_k, .d = d, .k = branch.ctr }, // CTR_EL0
+        0xd53b_e000 => return .{ .kind = .mrs_k, .d = d, .k = branch.cntfrq }, // CNTFRQ_EL0
+        0xd53b_d060 => return .{ .kind = .mrs_k, .d = d, .k = 0 }, // TPIDRRO_EL0
+        0xd538_0000 => return .{ .kind = .mrs_k, .d = d, .k = branch.midr }, // MIDR_EL1
+        0xd538_00a0 => return .{ .kind = .mrs_k, .d = d, .k = branch.mpidr }, // MPIDR_EL1
+        0xd538_00c0 => return .{ .kind = .mrs_k, .d = d, .k = 0 }, // REVIDR_EL1
         else => {},
     }
     // AdvSIMD modified immediate: MOVI, MVNI (not ORR/BIC, not FMOV half)
@@ -446,6 +452,7 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             cm.set(e, xs(f.d));
         },
         .from_x => {
+            if (at.k < e.x.scalar_end) return;
             if (f.mask == 0xffff_ffff) {
                 if (cm.isSOnly(e, f.d)) {
                     cm.get(e, xs(f.n));
@@ -486,6 +493,7 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             cm.set(e, vlo(f.d) + f.h);
         },
         .movi => {
+            if (at.k < e.x.scalar_end) return;
             if (!f.q and cm.isDOnly(e, f.d)) {
                 e.kf(@bitCast(f.k));
                 e.set(cm.vloc(f.d));
@@ -655,18 +663,19 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
                     e.set(next_fl);
                     break :blk next_fl;
                 };
-                // On Winch (no CSE), `FCMP x, #0.0` checks NaN in one op (`x != x`) instead of
-                // two compares with 0.0. On Cranelift, `(la < lb) | (la >= lb)` shares one `fcmp`.
-                if (e.fast_jit and f.zero) {
+                // `FCMP x, #0.0`: check NaN in one op (`x != x`) instead of two
+                // compares with 0.0 (saves two float constants + or + eqz).
+                // For `FCMP x, y`, `(la < lb) | (la >= lb)` shares one `fcmp`.
+                if (f.zero) {
                     e.get(la);
                     e.get(la);
                     e.op(if (dbl) Fo.f64_ne else Fo.f32_ne);
                 } else {
                     e.get(la);
-                    if (f.zero) fzero(e, dbl) else e.get(lb);
+                    e.get(lb);
                     e.op(if (dbl) Fo.f64_lt else Fo.f32_lt);
                     e.get(la);
-                    if (f.zero) fzero(e, dbl) else e.get(lb);
+                    e.get(lb);
                     e.op(if (dbl) Fo.f64_ge else Fo.f32_ge);
                     e.op(W.i32_or);
                     e.op(W.i32_eqz);
@@ -757,7 +766,7 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
         },
         .fjcvtzs => fjcvtzs(e, f, at),
         .fcvt, .fminmax => {
-            if (at.k >= e.x.scalar_end and !emitRangeRun(e, f, at)) fpFast(e, f, at);
+            if (at.k >= e.x.scalar_end and !emitRangeRun(e, f, at) and (f.kind != .fminmax or !emitFpScalarRun(e, f, at))) fpFast(e, f, at);
         },
         .farith, .fsqrt, .fmadd => {
             if (e.x.vec.seg.on) {
@@ -766,7 +775,11 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             }
             if (at.k >= e.x.scalar_end and !emitFpScalarRun(e, f, at)) fpFast(e, f, at);
         },
-        .cvtf, .cvtz, .cvta, .cvtr => fpFast(e, f, at),
+        .cvtf => {
+            if (at.k < e.x.scalar_end) return;
+            fpFast(e, f, at);
+        },
+        .cvtz, .cvta, .cvtr => fpFast(e, f, at),
         .fcvth => fcvtFromHalf(e, f, at),
         .frint => frint(e, f, at),
         .fmov1 => {
@@ -794,21 +807,42 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             if (e.simd) {
                 const dbl_m = f.h == 1;
                 if (dbl_m and cm.isDOnly(e, f.n)) {
+                    k128(e, 0, 0);
                     e.get(cm.vloc(f.n));
-                    e.vop(0x14); // f64x2.splat
-                } else if (!dbl_m and cm.isSOnly(e, f.n)) {
-                    e.get(cm.vloc(f.n));
-                    e.vop(0x13); // f32x4.splat
-                } else {
-                    cm.getV(e, f.n);
+                    switch (f.op) {
+                        1 => e.op(Fo.f64_abs),
+                        2 => e.op(Fo.f64_neg),
+                        else => {},
+                    }
+                    e.vlane(cm.S.f64x2_replace_lane, 0);
+                    cm.setV(e, f.d);
+                    return;
                 }
+                if (!dbl_m and cm.isSOnly(e, f.n)) {
+                    k128(e, 0, 0);
+                    e.get(cm.vloc(f.n));
+                    switch (f.op) {
+                        1 => e.op(Fo.f32_abs),
+                        2 => e.op(Fo.f32_neg),
+                        else => {},
+                    }
+                    e.vlane(cm.S.f32x4_replace_lane, 0);
+                    cm.setV(e, f.d);
+                    return;
+                }
+                cm.getV(e, f.n);
                 switch (f.op) {
                     1 => e.vop(if (dbl_m) cm.S.f64x2_abs else cm.S.f32x4_abs),
                     2 => e.vop(if (dbl_m) cm.S.f64x2_neg else cm.S.f32x4_neg),
                     else => {},
                 }
-                k128(e, if (dbl_m) ~@as(u64, 0) else 0xffff_ffff, 0);
-                e.vop(cm.S.v128_and);
+                if (dbl_m) {
+                    e.k64(0);
+                    e.vlane(cm.S.i64x2_replace_lane, 1);
+                } else {
+                    k128(e, 0xffff_ffff, 0);
+                    e.vop(cm.S.v128_and);
+                }
                 cm.setV(e, f.d);
                 return;
             }
@@ -846,6 +880,7 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             cm.setScalar(e, vlo(f.d));
         },
         .fcsel => {
+            if (at.k < e.x.scalar_end) return;
             if (f.h == 1 and cm.isDOnly(e, f.d)) {
                 cm.getF64(e, f.n);
                 cm.getF64(e, f.m);
@@ -965,8 +1000,12 @@ const Fo = struct {
     const f64_lt = 0x63;
     const f64_gt = 0x64;
     const f64_ge = 0x66;
+    const i32_trunc_f32_s = 0xa8;
+    const i32_trunc_f32_u = 0xa9;
     const i32_trunc_f64_s = 0xaa;
     const i32_trunc_f64_u = 0xab;
+    const i64_trunc_f32_s = 0xae;
+    const i64_trunc_f32_u = 0xaf;
     const i64_trunc_f64_s = 0xb0;
     const i64_trunc_f64_u = 0xb1;
     const f32_convert_i32_s = 0xb2;
@@ -1372,26 +1411,50 @@ fn scalarFmaDeadExtract(member: []const ops.Op, k: usize, end: usize, d: u8, seg
     return false;
 }
 
-/// True if scalar FP register `r` is already provably safe (zero or |r| >= thresh)
-/// at `at_k` from a prior `.fimm`, `.fmov1`, or `.fsqrt` in `member[start .. at_k]`
-/// given already-checked factor mask `checked`.
-fn isSafeSegFactor(member: []const ops.Op, start: usize, at_k: usize, r: u8, seg_h: u8, checked: u32) bool {
-    const rbit = @as(u32, 1) << @intCast(r);
+/// True if scalar FP register `r` is already provably safe (zero or |r| >= thresh
+/// and finite) at `at_k` from a prior `.fimm`, `.cvtf`, `.movi`, `.fmov1`, or
+/// `.fsqrt` in `member[0 .. at_k]` given already-checked factor mask `checked`
+/// (valid from `checked_start` onward).
+fn isSafeSegFactor(member: []const ops.Op, checked_start: usize, at_k: usize, r_init: u8, seg_h: u8, checked: u32) bool {
+    var r = r_init;
+    var rbit = @as(u32, 1) << @intCast(r);
     var overwritten: u32 = 0;
     var k = at_k;
-    while (k > start) {
+    while (k > 0) {
         k -= 1;
         const o = member[k];
         const u = jit.usage(o);
+        if (o.h == .generic and decode(o.aux()) == null and u.read == 0 and u.write == 0 and u.vread == 0 and u.vwrite == 0 and !u.flags_read and !u.flags_write and !u.tpidr_read and !u.tpidr_write) {
+            return false; // conservative stop at untranslated generic call
+        }
         if ((u.vwrite & rbit) != 0) {
             if (o.h != .generic) return false;
             const f = decode(o.aux()) orelse return false;
-            if (f.h != seg_h) return false;
             switch (f.kind) {
-                .fimm => return true, // FMOV #imm is always normal and >= 0.125
-                .fmov1, .fsqrt => {
+                .fimm => return f.h == seg_h, // FMOV #imm is always normal and >= 0.125
+                .cvtf => return f.h == seg_h and (f.fbits == 0 or (seg_h == 1 and f.fbits <= 64) or (seg_h == 0 and f.fbits <= 40)),
+                .movi => {
+                    if (f.k == 0) return true;
+                    if (seg_h == 1) {
+                        const v: f64 = @bitCast(f.k);
+                        return @abs(v) >= 0x1p-450 and @abs(v) < std.math.inf(f64);
+                    }
+                    const v: f32 = @bitCast(@as(u32, @truncate(f.k)));
+                    return @abs(v) >= 0x1p-40 and @abs(v) < std.math.inf(f32);
+                },
+                .fmov1 => {
+                    if (f.h != seg_h) return false;
                     const nbit = @as(u32, 1) << @intCast(f.n);
-                    return (overwritten & nbit) == 0 and (checked & nbit) != 0;
+                    if (k >= checked_start and (overwritten & nbit) == 0 and (checked & nbit) != 0) return true;
+                    r = f.n;
+                    rbit = nbit;
+                    overwritten |= u.vwrite;
+                    continue;
+                },
+                .fsqrt => {
+                    if (f.h != seg_h) return false;
+                    const nbit = @as(u32, 1) << @intCast(f.n);
+                    return k >= checked_start and (overwritten & nbit) == 0 and (checked & nbit) != 0;
                 },
                 else => return false,
             }
@@ -1417,8 +1480,9 @@ fn emitScalarSegOp(e: *Emit, f: Fast, at: At) void {
         for (factors) |r| {
             const rbit = @as(u32, 1) << @intCast(r);
             if ((s.sc_checked_fac & rbit) != 0) continue;
+            const prev_checked = s.sc_checked_fac;
             s.sc_checked_fac |= rbit;
-            if (isSafeSegFactor(e.x.member, s.start, at.k, r, f.h, s.sc_checked_fac)) continue;
+            if (isSafeSegFactor(e.x.member, s.start, at.k, r, f.h, prev_checked)) continue;
             const unboxed_r = if (dbl) cm.isDOnly(e, r) else cm.isSOnly(e, r);
             if (dbl) e.kf(1.0) else kf32(e, 0x3f80_0000);
             if (unboxed_r) {
@@ -1553,12 +1617,28 @@ pub fn emitScalarSegCheck(e: *Emit, dbl: bool, needs_min: bool, has_fma: bool) v
     e.op(W.i32_eqz);
 }
 
-/// Batch a contiguous run of >= 2 scalar FP arithmetic / FMADD ops (all same
-/// precision `f64` or `f32`, writing unboxed `d_only`/`s_only` regs) behind an
-/// FP entry check (`fp_checked and !fp_calls`) with ONE end-of-run check and
-/// register rollback on failure. Eliminates per-op cross-bank reinterprets and
-/// branches across straight-line scalar FP kernels (`kbench-fp`, `nbody_mandel`,
-/// `raytrace`, `fft_radix2`, `gemm_lu`).
+/// Helper: store unboxed scalar `f64`/`f32` value on top of stack into `vloc(d)`
+/// and optionally fold into `max_loc`.
+fn storeRunScalar(e: *Emit, d: u8, dbl: bool, track_max: bool, max_loc: u32, have_max: *bool, lvl2: bool) void {
+    if (!track_max) {
+        e.set(cm.vloc(d));
+        return;
+    }
+    e.tee(cm.vloc(d));
+    if (!lvl2) e.op(if (dbl) Fo.f64_abs else Fo.f32_abs);
+    if (have_max.*) {
+        e.get(max_loc);
+        e.op(if (dbl) Fo.f64_max else Fo.f32_max);
+    }
+    e.set(max_loc);
+    have_max.* = true;
+}
+
+/// Batch a contiguous run of >= 2 scalar FP arithmetic / FMADD / FMINMAX ops
+/// (all same precision `f64` or `f32`, writing unboxed `d_only`/`s_only` regs,
+/// bridging pure `.fmov1`/`.fimm`/`.from_x`/`.fcsel`/`.cvtf`/`.movi`) behind
+/// an FP entry check (`fp_checked and !fp_calls`) with ONE end-of-run check
+/// and register rollback on failure.
 fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
     if (!e.simd or !e.x.fp_checked or e.x.fp_calls or e.x.fp_level == 3) return false;
     const dbl = first.h == 1;
@@ -1567,35 +1647,41 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
     const max_loc = fl_base;
     const min_loc = fl_base + 1;
     const abs_loc = fl_base + 2;
-    const save_base = fl_base + 3; // 5 save slots (fl_base + 3..7)
+    const save_base = fl_base + 3; // 5 unboxed save slots (fl_base + 3..7)
 
     var run: [32]Fast = undefined;
     var count: usize = 0;
     var fp_ops: usize = 0;
-    var saved: [5]u8 = undefined;
-    var n_saved: usize = 0;
+    var saved_sc: [5]u8 = undefined;
+    var n_saved_sc: usize = 0;
     var saved_mask: u32 = 0;
     var needs_min = false;
     var has_fma = false;
+    var sim_checked: u32 = 0;
+    var n_fac_checks: usize = 0;
+    const lvl2 = e.x.fp_level == 2;
 
-    for (e.x.member[at.k..]) |o| {
+    for (e.x.member[at.k..], at.k..) |o, cur_k| {
         if (count == run.len or o.h != .generic) break;
         const f = if (count == 0) first else decode(o.aux()) orelse break;
-        if (f.h != first.h) break;
         const unboxed_d = if (dbl) cm.isDOnly(e, f.d) else cm.isSOnly(e, f.d);
         if (!unboxed_d) break;
         const is_checked_op = switch (f.kind) {
-            .farith => if (f.op == 1) break else true, // FADD/FSUB/FMUL/FNMUL (leave FDIV per-op)
-            .fsqrt => true,
-            .fmadd => if (jc.fma_ok) true else break,
-            .fmov1, .fimm => false,
+            .farith => if (f.h != first.h or f.op == 1) break else true, // FADD/FSUB/FMUL/FNMUL (leave FDIV per-op)
+            .fsqrt => if (f.h != first.h) break else true,
+            .fmadd => if (f.h != first.h or !jc.fma_ok) break else true,
+            .fminmax => if (f.h != first.h) break else true,
+            .fmov1, .fimm, .fcsel => if (f.h != first.h) break else false,
+            .from_x => if ((dbl and f.mask == ~@as(u64, 0)) or (!dbl and f.mask == 0xffff_ffff)) false else break,
+            .cvtf => if (f.vr or f.h != first.h) break else false,
+            .movi => if (!f.q and f.k == 0) false else break,
             else => break,
         };
         const dbit = @as(u32, 1) << @intCast(f.d);
         if ((saved_mask & dbit) == 0) {
-            if (n_saved == saved.len) break;
-            saved[n_saved] = f.d;
-            n_saved += 1;
+            if (n_saved_sc == saved_sc.len) break;
+            saved_sc[n_saved_sc] = f.d;
+            n_saved_sc += 1;
             saved_mask |= dbit;
         }
         if (is_checked_op) {
@@ -1606,32 +1692,71 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
             } else if (f.kind == .farith and f.op == 0) {
                 needs_min = true;
             }
+            if (!lvl2 and (f.kind == .fmadd or (f.kind == .farith and f.op == 0))) {
+                const factors: []const u8 = if (f.n == f.m) &.{f.n} else &.{ f.n, f.m };
+                for (factors) |r| {
+                    const rbit = @as(u32, 1) << @intCast(r);
+                    if ((sim_checked & rbit) != 0) continue;
+                    const prev = sim_checked;
+                    sim_checked |= rbit;
+                    if (!isSafeSegFactor(e.x.member, at.k, cur_k, r, first.h, prev)) {
+                        n_fac_checks += 1;
+                    }
+                }
+            }
+        }
+        // Track provably-safe destinations for accurate factor-check estimation.
+        switch (f.kind) {
+            .fimm, .movi => sim_checked |= dbit,
+            .cvtf => if (dbl or f.fbits <= 40) {
+                sim_checked |= dbit;
+            } else {
+                sim_checked &= ~dbit;
+            },
+            .fmov1 => if ((sim_checked & (@as(u32, 1) << @intCast(f.n))) != 0) {
+                sim_checked |= dbit;
+            } else {
+                sim_checked &= ~dbit;
+            },
+            .fcsel, .fminmax => if ((sim_checked & (@as(u32, 1) << @intCast(f.n))) != 0 and (sim_checked & (@as(u32, 1) << @intCast(f.m))) != 0) {
+                sim_checked |= dbit;
+            } else {
+                sim_checked &= ~dbit;
+            },
+            else => sim_checked &= ~dbit,
         }
         run[count] = f;
         count += 1;
     }
-    // Trim trailing pure moves/immediates so they don't needlessly stay inside the run.
-    while (count > 0 and (run[count - 1].kind == .fmov1 or run[count - 1].kind == .fimm)) count -= 1;
+    // Trim trailing pure/bridged ops so the last op in the run is always checked.
+    while (count > 0) {
+        const lk = run[count - 1].kind;
+        if (lk == .farith or lk == .fsqrt or lk == .fmadd or lk == .fminmax) break;
+        count -= 1;
+    }
     if (fp_ops < 2) return false;
-    // At level 1 with mul/fma factor checks, require >= 3 checked ops so short
-    // 2-op butterflies (e.g. fft_radix2) don't pay extra factor-check overhead.
-    if (e.x.fp_level == 1 and needs_min and fp_ops < 3) return false;
+    // At level 1 with mul/fma factor checks, only batch 2-op runs when <= 1
+    // runtime factor check is needed (e.g. FMUL(x,const)+FADD, FMUL(x,x)+FADD,
+    // FSQRT(x)+FMADD with constant); 2+ runtime `nz_abs` factor checks on a
+    // 2-op run add more FP-port pressure than 2 per-op checks.
+    if (e.x.fp_level == 1 and needs_min and fp_ops == 2 and n_fac_checks > 1) return false;
 
     // Recompute exact saved regs after trailing trim.
-    n_saved = 0;
+    n_saved_sc = 0;
     saved_mask = 0;
     for (run[0..count]) |f| {
         const dbit = @as(u32, 1) << @intCast(f.d);
         if ((saved_mask & dbit) == 0) {
-            saved[n_saved] = f.d;
-            n_saved += 1;
+            saved_sc[n_saved_sc] = f.d;
+            n_saved_sc += 1;
             saved_mask |= dbit;
         }
     }
 
     e.x.scalar_end = at.k + count;
-    // Save pre-run values of all overwritten scalar FP regs for exact rollback on failure.
-    for (saved[0..n_saved], 0..) |r, idx| {
+    if (e.x.vec.seg.end < at.k + count) e.x.vec.seg.end = at.k + count;
+    // Save pre-run values of all overwritten FP regs for exact rollback on failure.
+    for (saved_sc[0..n_saved_sc], 0..) |r, idx| {
         e.get(cm.vloc(r));
         e.set(save_base + @as(u32, @intCast(idx)));
     }
@@ -1640,16 +1765,18 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
     var have_min = false;
     var checked_factors: u32 = 0;
     var q_reg: u8 = 0xff;
-    const lvl2 = e.x.fp_level == 2;
     for (run[0..count], 0..) |f, ri| {
-        // At level 1, check each distinct factor of FMUL/FNMUL/FMADD once (before any overwrite of f.d):
-        // nz_abs(x) = (x == 0.0) ? 1.0 : |x|. Exact zeros (0 * x = 0, 0 * x + c = c) pass with 0 handbacks!
+        const dbit = @as(u32, 1) << @intCast(f.d);
+        // At level 1, check each distinct unchecked factor of FMUL/FNMUL/FMADD once
+        // (before any overwrite of f.d): nz_abs(x) = (x == 0.0) ? 1.0 : |x|.
         if (!lvl2 and (f.kind == .fmadd or (f.kind == .farith and f.op == 0))) {
             const factors: []const u8 = if (f.n == f.m) &.{f.n} else &.{ f.n, f.m };
             for (factors) |r| {
                 const rbit = @as(u32, 1) << @intCast(r);
                 if ((checked_factors & rbit) != 0) continue;
+                const prev_checked = checked_factors;
                 checked_factors |= rbit;
+                if (isSafeSegFactor(e.x.member, at.k, at.k + ri, r, first.h, prev_checked)) continue;
                 const unboxed_r = if (dbl) cm.isDOnly(e, r) else cm.isSOnly(e, r);
                 if (dbl) e.kf(1.0) else kf32(e, 0x3f80_0000);
                 if (unboxed_r) {
@@ -1683,8 +1810,6 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
                 }
                 e.set(cm.vloc(f.d));
                 if (q_reg == f.d) q_reg = 0xff;
-                // FMOV/FABS/FNEG preserve |x| and zero-ness, so f.d inherits f.n's checked bit.
-                const dbit = @as(u32, 1) << @intCast(f.d);
                 if ((checked_factors & (@as(u32, 1) << @intCast(f.n))) != 0)
                     checked_factors |= dbit
                 else
@@ -1695,9 +1820,77 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
                 if (dbl) e.kf(@bitCast(f.k)) else kf32(e, @truncate(f.k));
                 e.set(cm.vloc(f.d));
                 if (q_reg == f.d) q_reg = 0xff;
-                // FMOV #imm constants always have exponent in [124..131] (f32) / [1020..1027] (f64)
-                // (well above 2^-40 / 2^-450 and finite), so f.d needs no runtime factor check!
-                checked_factors |= @as(u32, 1) << @intCast(f.d);
+                checked_factors |= dbit;
+                continue;
+            },
+            .movi => {
+                fzero(e, dbl);
+                e.set(cm.vloc(f.d));
+                if (q_reg == f.d) q_reg = 0xff;
+                checked_factors |= dbit;
+                continue;
+            },
+            .from_x => {
+                cm.get(e, xs(f.n));
+                if (dbl) {
+                    e.op(Fo.f64_reinterpret);
+                } else {
+                    e.op(W.i32_wrap);
+                    e.op(Fo.f32_reinterpret);
+                }
+                e.set(cm.vloc(f.d));
+                if (q_reg == f.d) q_reg = 0xff;
+                checked_factors &= ~dbit;
+                continue;
+            },
+            .fcsel => {
+                if (dbl) cm.getF64(e, f.n) else cm.getF32(e, f.n);
+                if (dbl) cm.getF64(e, f.m) else cm.getF32(e, f.m);
+                alu.cond(e, @intCast(f.k));
+                e.op(W.select);
+                e.set(cm.vloc(f.d));
+                if (q_reg == f.d) q_reg = 0xff;
+                if ((checked_factors & (@as(u32, 1) << @intCast(f.n))) != 0 and (checked_factors & (@as(u32, 1) << @intCast(f.m))) != 0)
+                    checked_factors |= dbit
+                else
+                    checked_factors &= ~dbit;
+                continue;
+            },
+            .cvtf => {
+                cm.get(e, xs(f.n));
+                if (!f.q) {
+                    e.op(W.i32_wrap);
+                    e.op(if (dbl)
+                        (if (f.op == 1) Fo.f64_convert_i32_u else Fo.f64_convert_i32_s)
+                    else if (f.op == 1) Fo.f32_convert_i32_u else Fo.f32_convert_i32_s);
+                } else {
+                    e.op(if (dbl)
+                        (if (f.op == 1) Fo.f64_convert_i64_u else Fo.f64_convert_i64_s)
+                    else if (f.op == 1) Fo.f32_convert_i64_u else Fo.f32_convert_i64_s);
+                }
+                if (f.fbits != 0) {
+                    if (dbl) e.kf(@bitCast(@as(u64, 1023 - @as(u64, f.fbits)) << 52)) else kf32(e, @as(u32, 127 - @as(u32, f.fbits)) << 23);
+                    fop(e, dbl, Fo.f64_mul, Fo.f32_mul);
+                }
+                e.set(cm.vloc(f.d));
+                if (q_reg == f.d) q_reg = 0xff;
+                if (dbl or f.fbits <= 40)
+                    checked_factors |= dbit
+                else
+                    checked_factors &= ~dbit;
+                continue;
+            },
+            .fminmax => {
+                if (dbl) cm.getF64(e, f.n) else cm.getF32(e, f.n);
+                if (dbl) cm.getF64(e, f.m) else cm.getF32(e, f.m);
+                fop(e, dbl, if (f.op & 1 != 0) Fo.f64_min else Fo.f64_max, if (f.op & 1 != 0) Fo.f32_min else Fo.f32_max);
+                if (q_reg == f.d) q_reg = 0xff;
+                const track = !scalarResultConsumed(e.x.member, at.k + ri, at.k + count, f.d, first.h);
+                storeRunScalar(e, f.d, dbl, track, max_loc, &have_max, lvl2);
+                if ((checked_factors & (@as(u32, 1) << @intCast(f.n))) != 0 and (checked_factors & (@as(u32, 1) << @intCast(f.m))) != 0)
+                    checked_factors |= dbit
+                else
+                    checked_factors &= ~dbit;
                 continue;
             },
             .farith => {
@@ -1706,11 +1899,19 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
                 farithOp(e, f.op, dbl);
                 if (f.neg) e.op(if (dbl) Fo.f64_neg else Fo.f32_neg);
                 if (q_reg == f.d) q_reg = 0xff;
+                checked_factors &= ~dbit;
+                const track = !scalarResultConsumed(e.x.member, at.k + ri, at.k + count, f.d, first.h);
+                storeRunScalar(e, f.d, dbl, track, max_loc, &have_max, lvl2);
+                continue;
             },
             .fsqrt => {
                 if (dbl) cm.getF64(e, f.n) else cm.getF32(e, f.n);
                 e.op(if (dbl) Fo.f64_sqrt else Fo.f32_sqrt);
                 if (q_reg == f.d) q_reg = 0xff;
+                checked_factors &= ~dbit;
+                const track = !scalarResultConsumed(e.x.member, at.k + ri, at.k + count, f.d, first.h);
+                storeRunScalar(e, f.d, dbl, track, max_loc, &have_max, lvl2);
+                continue;
             },
             .fmadd => {
                 const neg_a = (f.op & 2) != 0;
@@ -1754,27 +1955,23 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
                     (if (neg_p) cm.S.f64x2_relaxed_nmadd else cm.S.f64x2_relaxed_madd)
                 else if (neg_p) cm.S.f32x4_relaxed_nmadd else cm.S.f32x4_relaxed_madd);
                 q_reg = 0xff;
-                if (scalarFmaNextReads(e.x.member, at.k + ri, at.k + count, f.d, f.h)) {
+                checked_factors &= ~dbit;
+                if (scalarFmaDeadExtract(e.x.member, at.k + ri, at.k + count, f.d, first.h)) {
+                    e.set(cm.l_q);
+                    q_reg = f.d;
+                    continue;
+                }
+                if (scalarFmaNextReads(e.x.member, at.k + ri, at.k + count, f.d, first.h)) {
                     e.tee(cm.l_q);
                     q_reg = f.d;
                 }
                 e.vlane(if (dbl) cm.S.f64x2_extract_lane else cm.S.f32x4_extract_lane, 0);
+                const track = !scalarResultConsumed(e.x.member, at.k + ri, at.k + count, f.d, first.h);
+                storeRunScalar(e, f.d, dbl, track, max_loc, &have_max, lvl2);
+                continue;
             },
             else => unreachable,
         }
-        checked_factors &= ~(@as(u32, 1) << @intCast(f.d));
-        if (scalarResultConsumed(e.x.member, at.k + ri, at.k + count, f.d, f.h)) {
-            e.set(cm.vloc(f.d));
-            continue;
-        }
-        e.tee(cm.vloc(f.d));
-        if (!lvl2) e.op(if (dbl) Fo.f64_abs else Fo.f32_abs);
-        if (have_max) {
-            e.get(max_loc);
-            e.op(if (dbl) Fo.f64_max else Fo.f32_max);
-        }
-        e.set(max_loc);
-        have_max = true;
     }
 
     // Single end-of-run check!
@@ -1799,7 +1996,7 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
     }
     e.hintUnlikely();
     e.open(W.@"if", W.void_t);
-    for (saved[0..n_saved], 0..) |r, idx| {
+    for (saved_sc[0..n_saved_sc], 0..) |r, idx| {
         e.get(save_base + @as(u32, @intCast(idx)));
         e.set(cm.vloc(r));
     }
@@ -1808,11 +2005,11 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
     return true;
 }
 
-/// A run of scalar FCVT and min/max only selects or changes the precision
-/// of its inputs. For zeros and normals exactly representable as binary32,
-/// none of these operations can round, signal or flush, under any FPCR.
-/// Check each live-in once. A differently sized read of a previous result
-/// is a bit reinterpretation and ends the run.
+/// Emit a pure run of >= 2 scalar `FMIN`/`FMAX`/`FMINNM`/`FMAXNM` (same
+/// precision) or >= 2 scalar `FCVT Dd, Sn` widening conversions behind ONE
+/// combined non-NaN live-in check (+ ONE `fzClear` check when `!fp_checked`).
+/// Also handles mixed `FCVT` + `FMIN`/`FMAX` runs of >= 2 ops (converting
+/// through exact binary32 values when all inputs are representable as binary32).
 fn emitRangeRun(e: *Emit, first: Fast, at: At) bool {
     if (e.x.fp_checked and e.x.fp_level == 3) return false;
     var run: [cm.n_u]Fast = undefined;
@@ -1822,6 +2019,9 @@ fn emitRangeRun(e: *Emit, first: Fast, at: At) bool {
     var doubles: u32 = 0;
     var single_in: u32 = 0;
     var double_in: u32 = 0;
+    var same_h = true;
+    var all_widen = true;
+    var raw_dep = false;
     for (e.x.member[at.k..]) |o| {
         if (count == run.len or o.h != .generic) break;
         const f = if (count == 0) first else decode(o.aux()) orelse break;
@@ -1829,6 +2029,9 @@ fn emitRangeRun(e: *Emit, first: Fast, at: At) bool {
         const inputs = (@as(u32, 1) << @intCast(f.n)) | (if (f.kind == .fminmax) @as(u32, 1) << @intCast(f.m) else 0);
         const dbl = f.h == 1;
         if (inputs & writes & (if (dbl) ~doubles else doubles) != 0) break;
+        if (inputs & writes != 0) raw_dep = true;
+        if (f.h != first.h) same_h = false;
+        if (f.kind != .fcvt or f.h != 0) all_widen = false;
         if (dbl) double_in |= inputs & ~writes else single_in |= inputs & ~writes;
         const d = @as(u32, 1) << @intCast(f.d);
         writes |= d;
@@ -1837,8 +2040,114 @@ fn emitRangeRun(e: *Emit, first: Fast, at: At) bool {
         run[count] = f;
         count += 1;
     }
-    if (count < 3 or conversions == 0 or conversions == count) return false;
+    if (count < 2) return false;
+
+    // Case 1: Pure same-precision FMIN/FMAX/FMINNM/FMAXNM run (no demote needed!).
+    if (conversions == 0 and same_h) {
+        const dbl = first.h == 1;
+        e.x.scalar_end = at.k + count;
+        if (e.x.vec.seg.end < at.k + count) e.x.vec.seg.end = at.k + count;
+        var mask = if (dbl) double_in else single_in;
+        var first_chk = true;
+        while (mask != 0) : (mask &= mask - 1) {
+            const r: u8 = @intCast(@ctz(mask));
+            fp(e, r, dbl);
+            fp(e, r, dbl);
+            e.op(if (dbl) Fo.f64_eq else Fo.f32_eq);
+            if (!first_chk) e.op(W.i32_and);
+            first_chk = false;
+        }
+        if (!e.x.fp_checked) {
+            fzClear(e);
+            if (!first_chk) e.op(W.i32_and);
+        }
+        e.op(W.i32_eqz);
+        e.hintUnlikely();
+        e.open(W.@"if", W.void_t);
+        for (run[0..count], 0..) |f, i| {
+            var next = at;
+            next.k += i;
+            next.pc +%= 4 * i;
+            fpFast(e, f, next);
+        }
+        e.op(W.@"else");
+        for (run[0..count]) |f| {
+            const unboxed_d = if (dbl) cm.isDOnly(e, f.d) else cm.isSOnly(e, f.d);
+            if (e.simd and !unboxed_d) k128(e, 0, 0);
+            fp(e, f.n, dbl);
+            fp(e, f.m, dbl);
+            fop(e, dbl, if (f.op & 1 != 0) Fo.f64_min else Fo.f64_max, if (f.op & 1 != 0) Fo.f32_min else Fo.f32_max);
+            if (unboxed_d) {
+                e.set(cm.vloc(f.d));
+            } else if (e.simd) {
+                e.vlane(if (dbl) cm.S.f64x2_replace_lane else cm.S.f32x4_replace_lane, 0);
+                cm.setV(e, f.d);
+            } else {
+                if (dbl) e.op(Fo.i64_reinterpret) else {
+                    e.op(Fo.i32_reinterpret);
+                    e.op(W.i64_ext_u);
+                }
+                cm.setScalar(e, vlo(f.d));
+            }
+        }
+        e.close();
+        return true;
+    }
+
+    // Case 2: Pure FCVT Dd, Sn widening run (independent sources, exact for all non-NaNs when FZ=0).
+    if (conversions == count and all_widen and !raw_dep) {
+        e.x.scalar_end = at.k + count;
+        if (e.x.vec.seg.end < at.k + count) e.x.vec.seg.end = at.k + count;
+        var mask = single_in;
+        var first_chk = true;
+        while (mask != 0) : (mask &= mask - 1) {
+            const r: u8 = @intCast(@ctz(mask));
+            fp(e, r, false);
+            fp(e, r, false);
+            e.op(Fo.f32_eq);
+            if (!first_chk) e.op(W.i32_and);
+            first_chk = false;
+        }
+        if (!e.x.fp_checked) {
+            fzClear(e);
+            if (!first_chk) e.op(W.i32_and);
+        }
+        e.op(W.i32_eqz);
+        e.hintUnlikely();
+        e.open(W.@"if", W.void_t);
+        for (run[0..count], 0..) |f, i| {
+            var next = at;
+            next.k += i;
+            next.pc +%= 4 * i;
+            fpFast(e, f, next);
+        }
+        e.op(W.@"else");
+        for (run[0..count]) |f| {
+            if (cm.isDOnly(e, f.d)) {
+                fp(e, f.n, false);
+                e.op(Fo.f64_promote);
+                e.set(cm.vloc(f.d));
+            } else if (e.simd) {
+                k128(e, 0, 0);
+                fp(e, f.n, false);
+                e.op(Fo.f64_promote);
+                e.vlane(cm.S.f64x2_replace_lane, 0);
+                cm.setV(e, f.d);
+            } else {
+                fp(e, f.n, false);
+                e.op(Fo.f64_promote);
+                e.op(Fo.i64_reinterpret);
+                cm.setScalar(e, vlo(f.d));
+            }
+        }
+        e.close();
+        return true;
+    }
+
+    // Case 3: Mixed FCVT + FMIN/FMAX run (>= 2 ops).
+    if (conversions == 0 or conversions == count) return false;
     e.x.scalar_end = at.k + count;
+    if (e.x.vec.seg.end < at.k + count) e.x.vec.seg.end = at.k + count;
     e.k32(1);
     inline for (.{ false, true }) |dbl| {
         var mask = if (dbl) double_in else single_in;
@@ -1884,15 +2193,20 @@ fn emitRangeRun(e: *Emit, first: Fast, at: At) bool {
         values[d].?.push(e);
         if ((doubles >> @intCast(d)) & 1 != 0) {
             e.op(Fo.f64_promote);
-            e.op(Fo.i64_reinterpret);
-        } else {
+            if (!cm.isDOnly(e, @intCast(d))) e.op(Fo.i64_reinterpret);
+        } else if (!cm.isSOnly(e, @intCast(d))) {
             e.op(Fo.i32_reinterpret);
             e.op(W.i64_ext_u);
         }
     }
     while (writes != 0) {
         const d: u5 = @intCast(31 - @clz(writes));
-        cm.setScalar(e, vlo(d));
+        const is_d = (doubles >> d) & 1 != 0;
+        if ((is_d and cm.isDOnly(e, d)) or (!is_d and cm.isSOnly(e, d))) {
+            e.set(cm.vloc(d));
+        } else {
+            cm.setScalar(e, vlo(d));
+        }
         writes &= ~(@as(u32, 1) << d);
     }
     e.op(W.@"else");
@@ -2472,6 +2786,30 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
         if (e.simd and jc.fma_ok) return fmaFused(e, f, at);
         return fmaSoft(e, f, at);
     }
+    // SCVTF/UCVTF Dd, Wn[, #fbits] (32-bit int -> f64): ALWAYS 100% exact
+    // under EVERY FPCR (<= 32 significant bits <= 53, normal exp >= -32,
+    // 0 -> +0.0 under all RMode, integer source ignores FZ, zero flags!).
+    if (f.kind == .cvtf and !f.vr and f.h == 1 and !f.q) {
+        const d_unboxed = cm.isDOnly(e, f.d);
+        if (e.simd and !d_unboxed) k128(e, 0, 0);
+        cm.get(e, xs(f.n));
+        e.op(W.i32_wrap);
+        e.op(if (f.op == 1) Fo.f64_convert_i32_u else Fo.f64_convert_i32_s);
+        if (f.fbits != 0) {
+            e.kf(@bitCast(@as(u64, 1023 - @as(u64, f.fbits)) << 52));
+            e.op(Fo.f64_mul);
+        }
+        if (d_unboxed) {
+            e.set(cm.vloc(f.d));
+        } else if (e.simd) {
+            e.vlane(cm.S.f64x2_replace_lane, 0);
+            cm.setV(e, f.d);
+        } else {
+            e.op(Fo.i64_reinterpret);
+            cm.setScalar(e, vlo(f.d));
+        }
+        return;
+    }
     // Fast checked paths that avoid i64 boxing completely.
     if (f.kind == .cvtf and e.x.fp_checked) {
         if (e.simd and f.vr and !f.q and f.h == 0 and f.fbits == 0) {
@@ -2909,7 +3247,7 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
         return putRes(e, f, t0);
     }
     if (!(e.x.fp_checked and f.kind == .fcvt)) {
-        if (f.kind == .fcvt and !dbl) fpcrFast(e) else fastIxc(e, t7);
+        if (f.kind == .fcvt and !dbl) fzClear(e) else fastIxc(e, t7);
         e.op(W.i32_and);
     }
     e.open(W.@"if", W.void_t);
@@ -3966,10 +4304,11 @@ fn fjcvtzs(e: *Emit, f: Fast, at: At) void {
 /// saturation set IOC. An in-range fraction sets IXC. Only a
 /// subnormal flushed by FPCR.FZ needs the interpreter for IDC.
 fn fpToInt(e: *Emit, f: Fast, at: At) void {
-    // Opt-in CAP_FAST_FP (`fp_level == 3`): emit Wasm saturating trunc_sat
-    // (`0xfc 0x00..0x07`), matching ARMv8's exact NaN->0 / min / max saturation
-    // in a single native instruction with zero branches or FPSR RMWs.
-    if (e.x.fp_checked and e.x.fp_level == 3) {
+    // Zero-branch saturating `trunc_sat` (`0xfc 0x00..0x07`): matches ARMv8's
+    // exact NaN->0 / min / max saturation in one native instruction. Exact in
+    // strict mode at `fp_level == 2` (FZ=0 and IOC+IXC already set in FPSR) as
+    // well as opt-in `CAP_FAST_FP` (`fp_level == 3`).
+    if (e.x.fp_checked and e.x.fp_level >= 2) {
         if (f.kind == .cvtz and f.fbits == 0) {
             const dbl = f.h == 1;
             fp(e, f.n, dbl);
@@ -4035,6 +4374,68 @@ fn fpToInt(e: *Emit, f: Fast, at: At) void {
             if (f.vr) cm.setScalar(e, vlo(f.d)) else cm.set(e, xs(f.d));
             return;
         }
+    }
+    // Direct f32 path for `FCVTZS`/`FCVTZU` under `fp_checked` (fp_level == 1):
+    // avoids `f64.promote_f32`, uses compact 5-byte `f32.const` bounds and MVP
+    // `i32/i64.trunc_f32_{s,u}` (zero `0xfc` opcodes, exact IOC on saturation/NaN).
+    if (e.x.fp_checked and f.kind == .cvtz and f.h == 0 and f.fbits == 0 and
+        (cm.isSOnly(e, f.n) or (e.x.lm.active and e.x.lm.map[cm.l_irf32] != 0xffff)))
+    {
+        const n_is_s = cm.isSOnly(e, f.n);
+        const fx: u32 = if (n_is_s) cm.vloc(f.n) else cm.l_irf32;
+        if (!n_is_s) {
+            fp(e, f.n, false);
+            e.set(fx);
+        }
+        const lo_bits: u32, const hi_bits: u32, const lo_op: u8 = if (f.op == 1)
+            .{ 0xbf80_0000, if (f.q) 0x5f80_0000 else 0x4f80_0000, Fo.f32_gt }
+        else if (f.q)
+            .{ 0xdf00_0000, 0x5f00_0000, Fo.f32_ge }
+        else
+            .{ 0xcf00_0000, 0x4f00_0000, Fo.f32_ge };
+        const width: u6 = if (f.q) 63 else 31;
+        const umax: u64 = if (f.q) ~@as(u64, 0) else 0xffff_ffff;
+        const smin: u64 = if (f.op == 1) 0 else @as(u64, 1) << width;
+        const smax: u64 = if (f.op == 1) umax else (@as(u64, 1) << width) - 1;
+        e.get(fx);
+        kf32(e, lo_bits);
+        e.op(lo_op);
+        e.get(fx);
+        kf32(e, hi_bits);
+        e.op(Fo.f32_lt);
+        e.op(W.i32_and);
+        e.op(W.i32_eqz);
+        e.hintUnlikely();
+        e.open(W.@"if", W.void_t);
+        e.k64(0);
+        e.k64(smin);
+        e.k64(smax);
+        e.get(fx);
+        f32zero(e);
+        e.op(Fo.f32_lt);
+        e.op(W.select);
+        e.get(fx);
+        e.get(fx);
+        e.op(Fo.f32_ne);
+        e.op(W.select);
+        if (f.vr) cm.setScalar(e, vlo(f.d)) else cm.set(e, xs(f.d));
+        e.ptrX();
+        e.ptrX();
+        e.mem(W.i32_load, 2, fpsr_off);
+        e.k32(c.FPSR_IOC);
+        e.op(W.i32_or);
+        e.mem(W.i32_store, 2, fpsr_off);
+        e.op(W.@"else");
+        e.get(fx);
+        if (!f.q) {
+            e.op(if (f.op == 1) Fo.i32_trunc_f32_u else Fo.i32_trunc_f32_s);
+            e.op(W.i64_ext_u);
+        } else {
+            e.op(if (f.op == 1) Fo.i64_trunc_f32_u else Fo.i64_trunc_f32_s);
+        }
+        if (f.vr) cm.setScalar(e, vlo(f.d)) else cm.set(e, xs(f.d));
+        e.close();
+        return;
     }
     // Native f64-local fast path (zero f64.reinterpret_i64 round-trips, zero
     // FPSR/trunc overhead under fp_checked!).
@@ -4386,6 +4787,50 @@ fn frint(e: *Emit, f: Fast, at: At) void {
             return;
         }
     }
+    // Direct f32 path for `FRINT[NPMZXI]` under `fp_checked` (FZ=0, RMode=0, IXC=1):
+    // avoids `f64.promote_f32` + `f32.demote_f64` round-trip, checking only NaN.
+    if (!dbl and e.x.fp_checked and f.rnd != 4 and
+        (cm.isSOnly(e, f.n) or (e.x.lm.active and e.x.lm.map[cm.l_irf32] != 0xffff)))
+    {
+        const n_is_s = cm.isSOnly(e, f.n);
+        const fx: u32 = if (n_is_s) cm.vloc(f.n) else cm.l_irf32;
+        if (!n_is_s) {
+            fp(e, f.n, false);
+            e.set(fx);
+        }
+        e.get(fx);
+        e.get(fx);
+        e.op(Fo.f32_ne);
+        e.hintUnlikely();
+        e.open(W.@"if", W.void_t);
+        fpSlow(e, f, at);
+        e.op(W.@"else");
+        const opc: u8 = switch (f.rnd) {
+            0, 6, 7 => Fo.f32_nearest,
+            1 => Fo.f32_ceil,
+            2 => Fo.f32_floor,
+            else => Fo.f32_trunc,
+        };
+        if (cm.isSOnly(e, f.d)) {
+            e.get(fx);
+            e.op(opc);
+            e.set(cm.vloc(f.d));
+        } else if (e.simd) {
+            k128(e, 0, 0);
+            e.get(fx);
+            e.op(opc);
+            e.vlane(cm.S.f32x4_replace_lane, 0);
+            cm.setV(e, f.d);
+        } else {
+            e.get(fx);
+            e.op(opc);
+            e.op(Fo.i32_reinterpret);
+            e.op(W.i64_ext_u);
+            cm.setScalar(e, vlo(f.d));
+        }
+        e.close();
+        return;
+    }
     const t7 = cm.l_t + 7;
     const dyn = f.rnd >= 6;
     if (e.x.lm.active and e.x.lm.map[cm.l_irf64 + 2] != 0xffff) {
@@ -4565,4 +5010,370 @@ fn fineProduct(e: *Emit, la: u32, lb: u32, dbl: bool) void {
     }
     e.k64(if (dbl) 1076 else 151);
     e.op(W.i64_ge_u);
+}
+
+// ---- unit tests -----------------------------------------------------------------
+
+const kt = @import("kindtest.zig");
+const mach = @import("../machine.zig");
+
+fn runParity(code_words: []const u32, init_regs: *const c.Regs) !c.Regs {
+    const gpa = std.testing.allocator;
+    var m1 = try mach.Machine.init(gpa);
+    defer m1.deinit();
+    var m2 = try mach.Machine.init(gpa);
+    defer m2.deinit();
+
+    inline for (.{ &m1, &m2 }) |m| {
+        m.mapData(kt.data_va, 4);
+        m.code(kt.code_va, code_words);
+        // Trailing SVC #0 terminates execution cleanly.
+        const svc_off = code_words.len * 4;
+        std.mem.writeInt(u32, m.at(kt.code_va + svc_off)[0..4], 0xd400_0001, .little);
+        m.regs = init_regs.*;
+        m.regs.pc = kt.code_va;
+        m.regs.sp = kt.data_va + 0x1800;
+        m.regs.x[20] = kt.data_va + 0x200;
+        m.regs.x[21] = kt.data_va + 0x800;
+    }
+
+    const ev1 = m1.run(10_000);
+    const ev2 = m2.runRef(10_000);
+    try std.testing.expectEqual(ev2, ev1);
+    try std.testing.expectEqual(m2.cpu.icount, m1.cpu.icount);
+    try std.testing.expectEqualSlices(u64, &m2.regs.x, &m1.regs.x);
+    try std.testing.expectEqual(m2.regs.sp, m1.regs.sp);
+    try std.testing.expectEqual(m2.regs.pc, m1.regs.pc);
+    try std.testing.expectEqual(m2.regs.nzcv, m1.regs.nzcv);
+    try std.testing.expectEqual(m2.regs.fpcr, m1.regs.fpcr);
+    try std.testing.expectEqual(m2.regs.fpsr, m1.regs.fpsr);
+    try std.testing.expectEqualSlices(u128, &m2.regs.v, &m1.regs.v);
+    for (0..4) |p| {
+        const va = kt.data_va + p * 4096;
+        try std.testing.expectEqualSlices(u8, m2.at(va)[0..4096], m1.at(va)[0..4096]);
+    }
+    return m1.regs;
+}
+
+test "a64 jit: generic, MRS constant system registers" {
+    const words = [_]u32{
+        0xd53b_0020 | 0, // mrs x0, CTR_EL0
+        0xd53b_e000 | 1, // mrs x1, CNTFRQ_EL0
+        0xd53b_d060 | 2, // mrs x2, TPIDRRO_EL0
+        0xd538_0000 | 3, // mrs x3, MIDR_EL1
+        0xd538_00a0 | 4, // mrs x4, MPIDR_EL1
+        0xd538_00c0 | 5, // mrs x5, REVIDR_EL1
+        0xd53b_00e0 | 6, // mrs x6, DCZID_EL0
+    };
+    for (words) |w| {
+        const f = decode(w) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(Kind.mrs_k, f.kind);
+    }
+    var init_r: c.Regs = .{};
+    const r = try runParity(&words, &init_r);
+    try std.testing.expectEqual(branch.ctr, r.x[0]);
+    try std.testing.expectEqual(branch.cntfrq, r.x[1]);
+    try std.testing.expectEqual(@as(u64, 0), r.x[2]);
+    try std.testing.expectEqual(branch.midr, r.x[3]);
+    try std.testing.expectEqual(branch.mpidr, r.x[4]);
+    try std.testing.expectEqual(@as(u64, 0), r.x[5]);
+    try std.testing.expectEqual(branch.dczid, r.x[6]);
+}
+
+test "a64 jit: generic, LDNP/STNP/LDPSW parity" {
+    // Verify STNP/LDNP (W, X, S, D, Q) and LDPSW (offset, pre-index, post-index)
+    // match the reference interpreter bit-for-bit.
+    const prog = [_]u32{
+        0x2800_0680, // stnp w0, w1, [x20, #0]
+        0x2840_0e82, // ldnp w2, w3, [x20, #0]
+        0xa801_1684, // stnp x4, x5, [x20, #16]
+        0xa841_1e86, // ldnp x6, x7, [x20, #16]
+        0x2c02_0680, // stnp s0, s1, [x20, #16] (scaled 4: imm7=4 -> +16)
+        0x2c42_0e82, // ldnp s2, s3, [x20, #16]
+        0x6c04_1684, // stnp d4, d5, [x20, #64] (scaled 8: imm7=8 -> +64)
+        0x6c44_1e86, // ldnp d6, d7, [x20, #64]
+        0xac04_2688, // stnp q8, q9, [x20, #128] (scaled 16: imm7=8 -> +128)
+        0xac44_2e8a, // ldnp q10, q11, [x20, #128]
+        // LDPSW: offset, pre-index, post-index with negative 32-bit words
+        0x2800_06a0, // stnp w0, w1, [x21, #0]
+        0x2801_06a0, // stnp w0, w1, [x21, #8]
+        0x6940_26a8, // ldpsw x8, x9, [x21, #0]
+        0x69c1_2eaa, // ldpsw x10, x11, [x21, #8]!
+        0x68c1_36ac, // ldpsw x12, x13, [x21], #8
+    };
+    var init_r: c.Regs = .{};
+    init_r.x[0] = 0x8000_0001; // negative i32 -> sign-extends to 0xffff_ffff_8000_0001
+    init_r.x[1] = 0x7fff_fffe; // positive i32 -> sign-extends to 0x0000_0000_7fff_fffe
+    init_r.x[4] = 0xdead_beef_cafe_babe;
+    init_r.x[5] = 0x0123_4567_89ab_cdef;
+    init_r.v[0] = 0xaaaa_bbbb_3f80_0000;
+    init_r.v[1] = 0xcccc_dddd_bf80_0000;
+    init_r.v[4] = 0x1111_2222_3333_4444_4009_21fb_5444_2d18;
+    init_r.v[5] = 0x5555_6666_7777_8888_bff0_0000_0000_0000;
+    init_r.v[8] = (@as(u128, 0x0102_0304_0506_0708) << 64) | 0x090a_0b0c_0d0e_0f10;
+    init_r.v[9] = (@as(u128, 0xf1f2_f3f4_f5f6_f7f8) << 64) | 0xf9fa_fbfc_fdfe_ff00;
+    const r = try runParity(&prog, &init_r);
+    try std.testing.expectEqual(@as(u64, 0xffff_ffff_8000_0001), r.x[8]);
+    try std.testing.expectEqual(@as(u64, 0x0000_0000_7fff_fffe), r.x[9]);
+    try std.testing.expectEqual(r.x[8], r.x[10]);
+    try std.testing.expectEqual(r.x[9], r.x[11]);
+    try std.testing.expectEqual(r.x[8], r.x[12]);
+    try std.testing.expectEqual(r.x[9], r.x[13]);
+    try std.testing.expectEqual(@as(u64, 0x3f80_0000), @as(u64, @truncate(r.v[2])));
+    try std.testing.expectEqual(@as(u128, 0x3f80_0000), r.v[2]);
+    try std.testing.expectEqual(init_r.v[8], r.v[10]);
+    try std.testing.expectEqual(init_r.v[9], r.v[11]);
+}
+
+test "a64 jit: generic, zero-guard FMOV/FABS/FNEG/FCSEL/CVTF on sNaN and non-default FPCR" {
+    // Per ARMv8, FMOV (imm/reg/GPR<->FPR), FABS, FNEG, FCSEL never trap, never
+    // modify FPSR, and never quiet/canonicalize NaNs regardless of FPCR.DN/FZ/RMode.
+    // SCVTF/UCVTF Dd, Wn[, #fbits] are always exact (<=32 bits in f64) with zero flags.
+    const prog = [_]u32{
+        0x1e60_4001, // fmov d1, d0       (sNaN payload preserved)
+        0x1e60_c002, // fabs d2, d0       (clears sign of -sNaN without quieting)
+        0x1e61_4003, // fneg d3, d0       (flips sign of sNaN without quieting)
+        0x1e61_0c04, // fcsel d4, d0, d1, eq
+        0x1e62_1c05, // fcsel d5, d0, d2, ne
+        0x1e70_1006, // fmov d6, #1.0
+        0x9e66_0000, // fmov x0, d0
+        0x9e67_0007, // fmov d7, x0
+        0x1e20_4109, // fmov s9, s8       (single sNaN)
+        0x1e20_c10a, // fabs s10, s8
+        0x1e21_410b, // fneg s11, s8
+        0x1e29_0d0c, // fcsel s12, s8, s9, eq
+        0x1e26_0101, // fmov w1, s8
+        0x1e27_002d, // fmov s13, w1
+        0x1e62_004e, // scvtf d14, w2     (zero-guard 32->f64)
+        0x1e63_006f, // ucvtf d15, w3     (zero-guard u32->f64)
+        0x1e42_c050, // scvtf d16, w2, #16 (fixed-point 32->f64)
+        0x1e43_a071, // ucvtf d17, w3, #24 (fixed-point u32->f64)
+        0x1e62_03f2, // scvtf d18, wzr    (0 -> +0.0 even in RM mode!)
+    };
+    const fpcrs = [_]u32{
+        0,
+        c.FPCR_DN | c.FPCR_FZ | (0 << c.FPCR_RMODE_SHIFT),
+        c.FPCR_DN | c.FPCR_FZ | (1 << c.FPCR_RMODE_SHIFT),
+        c.FPCR_DN | c.FPCR_FZ | (2 << c.FPCR_RMODE_SHIFT),
+        c.FPCR_DN | c.FPCR_FZ | (3 << c.FPCR_RMODE_SHIFT),
+    };
+    for (fpcrs) |fc| {
+        var init_r: c.Regs = .{};
+        init_r.fpcr = fc;
+        init_r.fpsr = 0;
+        init_r.nzcv = c.Z; // EQ holds
+        init_r.v[0] = 0xfff0_0000_0000_1234; // negative double sNaN with payload
+        init_r.v[8] = 0xff80_0567; // negative single sNaN with payload
+        init_r.x[2] = 0x8000_0001; // negative i32 (-2147483647)
+        init_r.x[3] = 0xffff_ffff; // max u32
+        const r = try runParity(&prog, &init_r);
+        try std.testing.expectEqual(@as(u32, 0), r.fpsr);
+        try std.testing.expectEqual(@as(u128, 0xfff0_0000_0000_1234), r.v[1]);
+        try std.testing.expectEqual(@as(u128, 0x7ff0_0000_0000_1234), r.v[2]);
+        try std.testing.expectEqual(@as(u128, 0x7ff0_0000_0000_1234), r.v[3]);
+        try std.testing.expectEqual(@as(u128, 0xff80_0567), r.v[9]);
+        try std.testing.expectEqual(@as(u128, 0x7f80_0567), r.v[10]);
+        try std.testing.expectEqual(@as(u128, 0x7f80_0567), r.v[11]);
+        try std.testing.expectEqual(@as(u128, 0), r.v[18]); // +0.0 even under RM!
+    }
+}
+
+fn genStrictBatch(r: std.Random, out: []u32, pc: u64) usize {
+    _ = pc;
+    const vreg = struct {
+        fn f(rr: std.Random) u32 {
+            return rr.uintLessThan(u32, 8);
+        }
+    }.f;
+    const x9: u32 = 9;
+    switch (r.uintLessThan(u32, 16)) {
+        0 => { // 2-op FMUL + FADD (strict fp_level == 1 2-op batching!)
+            const dbl: u32 = r.uintLessThan(u32, 2) << 22;
+            const d = vreg(r);
+            out[0] = 0x1e20_0800 | dbl | (vreg(r) << 16) | (vreg(r) << 5) | d; // fmul
+            out[1] = 0x1e20_2800 | dbl | (vreg(r) << 16) | (d << 5) | d; // fadd
+            return 2;
+        },
+        1 => { // raytrace pattern: FSQRT + FMOV D, X + FIMM + FMADD + FCVTZS
+            const d = vreg(r);
+            const n = vreg(r);
+            const a = (d + 1) & 7;
+            out[0] = 0x1e61_c000 | (n << 5) | d; // fsqrt dD, dN
+            out[1] = 0x9e67_0000 | (kt.anyReg(r) << 5) | n; // fmov dN, xR
+            out[2] = 0x1e6c_1000 | a; // fmov dA, #0.5
+            out[3] = 0x1f40_0000 | (n << 16) | (a << 10) | (d << 5) | d; // fmadd dD, dD, dN, dA
+            out[4] = 0x1e78_0000 | (d << 5) | kt.dst(r); // fcvtzs wD, dD
+            return 5;
+        },
+        2 => { // Bridged SCVTF + FADD + FCSEL + FMIN + FMUL
+            const dbl: u32 = r.uintLessThan(u32, 2) << 22;
+            const d0 = vreg(r);
+            const d1 = (d0 + 1) & 7;
+            out[0] = 0x1e22_0000 | dbl | (kt.anyReg(r) << 5) | d0; // scvtf s/d0, wR
+            out[1] = 0x1e20_2800 | dbl | (vreg(r) << 16) | (d0 << 5) | d1; // fadd
+            out[2] = 0x1e20_0c00 | dbl | (d0 << 16) | (r.uintLessThan(u32, 16) << 12) | (d1 << 5) | d0; // fcsel
+            out[3] = 0x1e20_5800 | dbl | (vreg(r) << 16) | (d0 << 5) | d0; // fmin
+            out[4] = 0x1e20_0800 | dbl | (d1 << 16) | (d0 << 5) | d0; // fmul
+            return 5;
+        },
+        3 => { // Pure FMIN/FMAX clamping chain (emitRangeRun Case 1)
+            const dbl: u32 = r.uintLessThan(u32, 2) << 22;
+            const d = vreg(r);
+            out[0] = 0x1e20_4800 | dbl | (vreg(r) << 16) | (r.uintLessThan(u32, 4) << 12) | (vreg(r) << 5) | d;
+            out[1] = 0x1e20_4800 | dbl | (vreg(r) << 16) | (r.uintLessThan(u32, 4) << 12) | (d << 5) | d;
+            out[2] = 0x1e20_4800 | dbl | (vreg(r) << 16) | (r.uintLessThan(u32, 4) << 12) | (d << 5) | d;
+            return 3;
+        },
+        4 => { // Pure FCVT D, S widening chain (emitRangeRun Case 2)
+            out[0] = 0x1e22_c000 | (0 << 5) | 4; // fcvt d4, s0
+            out[1] = 0x1e22_c000 | (1 << 5) | 5; // fcvt d5, s1
+            out[2] = 0x1e22_c000 | (2 << 5) | 6; // fcvt d6, s2
+            return 3;
+        },
+        5 => { // 2-op mixed FCVT + FMIN/FMAX (emitRangeRun Case 3)
+            const d = vreg(r);
+            out[0] = 0x1e22_c000 | (vreg(r) << 5) | d; // fcvt dD, sN
+            out[1] = 0x1e60_4800 | (vreg(r) << 16) | (r.uintLessThan(u32, 4) << 12) | (d << 5) | d; // fmax/min/nm
+            return 2;
+        },
+        6 => { // Mixed v128 + scalar FP (forces v0..v1 to be v128 while v4..v7 are s_only/d_only)
+            const dbl: u32 = r.uintLessThan(u32, 2) << 22;
+            out[0] = if (dbl != 0) 0x4e61_d400 else 0x4e21_d400; // fadd v0.2d/4s, v0, v1
+            out[1] = 0x1e20_2800 | dbl | (0 << 16) | (4 << 5) | 1; // fadd s/d1, s/d4, s/d0
+            out[2] = 0x1e20_0800 | dbl | (5 << 16) | (1 << 5) | 4; // fmul s/d4, s/d1, s/d5
+            out[3] = 0x1e20_2800 | dbl | (1 << 16) | (4 << 5) | 0; // fadd s/d0, s/d4, s/d1
+            return 4;
+        },
+        7, 8 => { // Edge float values (NaN, sNaN, Inf, subnormals, +-0, huge/tiny)
+            const vd = vreg(r);
+            const dbl = r.boolean();
+            const exps = [_]u32{ 0, 1, 2, 0x3fe, 0x3ff, 0x41e, 0x41f, 0x43e, 0x7fe, 0x7ff };
+            const sexps = [_]u32{ 0, 1, 2, 0x7e, 0x7f, 0x9e, 0x9f, 0xfe, 0xff };
+            const sign: u32 = r.uintLessThan(u32, 2) << 15;
+            if (dbl) {
+                const top = sign | (exps[r.uintLessThan(usize, exps.len)] << 4) | r.uintLessThan(u32, 16);
+                out[0] = 0xd2e0_0000 | (top << 5) | x9;
+                out[1] = 0xf280_0000 | (r.uintLessThan(u32, 4) << 5) | x9;
+                out[2] = 0x9e67_0000 | (x9 << 5) | vd;
+            } else {
+                const top = sign | (sexps[r.uintLessThan(usize, sexps.len)] << 7) | r.uintLessThan(u32, 128);
+                out[0] = 0x52a0_0000 | (top << 5) | x9;
+                out[1] = 0x7280_0000 | (r.uintLessThan(u32, 4) << 5) | x9;
+                out[2] = 0x1e27_0000 | (x9 << 5) | vd;
+            }
+            return 3;
+        },
+        9 => { // FCVTZS/FCVTZU/FCVTAS/FCVT[NPM][SU] (straight-line trunc_sat parity!)
+            const sf: u32 = r.uintLessThan(u32, 2) << 31;
+            const dbl: u32 = r.uintLessThan(u32, 2) << 22;
+            const u: u32 = r.uintLessThan(u32, 2) << 16;
+            const d = if (r.uintLessThan(u32, 8) == 0) 31 else kt.dst(r);
+            out[0] = switch (r.uintLessThan(u32, 5)) {
+                0 => 0x1e38_0000 | sf | dbl | u | (vreg(r) << 5) | d, // fcvtzs/u
+                1 => 0x1e24_0000 | sf | dbl | u | (vreg(r) << 5) | d, // fcvtas/u
+                2 => 0x1e20_0000 | sf | dbl | u | (vreg(r) << 5) | d, // fcvtns/u
+                3 => 0x1e28_0000 | sf | dbl | u | (vreg(r) << 5) | d, // fcvtps/u
+                else => 0x1e30_0000 | sf | dbl | u | (vreg(r) << 5) | d, // fcvtms/u
+            };
+            return 1;
+        },
+        10 => { // FCMP #0.0 & reg
+            const dbl: u32 = r.uintLessThan(u32, 2) << 22;
+            out[0] = 0x1e20_2000 | dbl | (vreg(r) << 16) | (vreg(r) << 5) | (r.uintLessThan(u32, 4) << 3);
+            return 1;
+        },
+        11 => { // FPSR = IXC (enables fp_level == 1) or 0x9f (fp_level == 2) or 0
+            const fs: u32 = switch (r.uintLessThan(u32, 3)) {
+                0 => 0x10,
+                1 => 0x9f,
+                else => 0,
+            };
+            out[0] = 0xd280_0000 | (fs << 5) | x9;
+            out[1] = 0xd51b_4420 | x9;
+            return 2;
+        },
+        12 => { // FPCR default (mostly) or DN/FZ/RMode
+            const fc: u32 = if (r.uintLessThan(u32, 3) != 0) 0 else (r.uintLessThan(u32, 8) << 6) | (r.uintLessThan(u32, 2) << 9);
+            out[0] = 0xd2a0_0000 | (fc << 5) | x9;
+            out[1] = 0xd51b_4400 | x9;
+            return 2;
+        },
+        13 => { // Observe FPSR into a GPR then reset to IXC
+            out[0] = 0xd53b_4420 | kt.dst(r);
+            out[1] = 0xd280_0200 | x9; // movz x9, #0x10
+            out[2] = 0xd51b_4420 | x9;
+            return 3;
+        },
+        14 => { // FMA accumulator chain (tests scalarFmaDeadExtract in emitFpScalarRun!)
+            const dbl: u32 = r.uintLessThan(u32, 2) << 22;
+            out[0] = 0x1f00_0000 | dbl | (1 << 16) | (0 << 10) | (2 << 5) | 0; // fmadd d0, d2, d1, d0
+            out[1] = 0x1f00_0000 | dbl | (3 << 16) | (0 << 10) | (4 << 5) | 0; // fmadd d0, d4, d3, d0
+            out[2] = 0x1f00_0000 | dbl | (5 << 16) | (0 << 10) | (6 << 5) | 0; // fmadd d0, d6, d5, d0
+            return 3;
+        },
+        else => { // SCVTF/UCVTF Dd, Wn[, #fbits]
+            const u: u32 = r.uintLessThan(u32, 2) << 16;
+            if (r.boolean()) {
+                out[0] = 0x1e62_0000 | u | (kt.anyReg(r) << 5) | vreg(r);
+            } else {
+                const scale: u32 = 32 + r.uintLessThan(u32, 32);
+                out[0] = 0x1e42_0000 | u | (scale << 10) | (kt.anyReg(r) << 5) | vreg(r);
+            }
+            return 1;
+        },
+    }
+}
+
+test "a64 jit: generic, widened strict-mode FP batching and trunc_sat parity" {
+    try kt.kind(.generic, genStrictBatch, .{ .rounds = 300, .words = 48 });
+    try kt.kind(.generic, genStrictBatch, .{ .seed = 2, .rounds = 300, .words = 48 });
+
+    // Exhaustive f32 FCVTZS/FCVTZU (W/X) and FRINT[NPMZXI] boundary parity across
+    // fp_level 0, 1 (IXC), and 2 (FPSR_CUMULATIVE) against reference interpreter.
+    const f32_edges = [_]u32{
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x0000_0001, // min subnormal
+        0xbf7f_ffff, // -0.99999994 (largest f32 > -1.0)
+        0xbf80_0000, // -1.0
+        0x3fc0_0000, // +1.5
+        0xc020_0000, // -2.5
+        0x4eff_ffff, // 2^31 - 128 (largest f32 < 2^31)
+        0x4f00_0000, // +2^31
+        0xcf00_0000, // -2^31
+        0xcf00_0001, // -2^31 - 256
+        0x4f7f_ffff, // 2^32 - 256 (largest f32 < 2^32)
+        0x4f80_0000, // +2^32
+        0x5eff_ffff, // < +2^63
+        0x5f00_0000, // +2^63
+        0xdf00_0000, // -2^63
+        0xdf00_0001, // < -2^63
+        0x5f7f_ffff, // < +2^64
+        0x5f80_0000, // +2^64
+        0x7f80_0000, // +Inf
+        0xff80_0000, // -Inf
+        0x7fc0_1234, // qNaN
+        0x7f80_0001, // sNaN
+    };
+    const prog = [_]u32{
+        0x1e38_0000, // fcvtzs w0, s0
+        0x1e39_0001, // fcvtzu w1, s0
+        0x9e38_0002, // fcvtzs x2, s0
+        0x9e39_0003, // fcvtzu x3, s0
+        0x1e24_4001, // frintn s1, s0
+        0x1e24_c002, // frintp s2, s0
+        0x1e25_4003, // frintm s3, s0
+        0x1e25_c004, // frintz s4, s0
+        0x1e27_4005, // frintx s5, s0
+        0x1e27_c006, // frinti s6, s0
+    };
+    const fpsr_modes = [_]u32{ 0, c.FPSR_IXC, c.FPSR_CUMULATIVE };
+    for (fpsr_modes) |fpsr0| {
+        for (f32_edges) |raw_bits| {
+            var init_r: c.Regs = .{};
+            init_r.fpsr = fpsr0;
+            init_r.v[0] = raw_bits;
+            _ = try runParity(&prog, &init_r);
+        }
+    }
 }

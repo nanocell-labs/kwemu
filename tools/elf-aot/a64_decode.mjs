@@ -293,8 +293,10 @@ export function decodeInsn(word, pc) {
       return insn;
     }
     if ((w >>> 22) === 0b1101010100) {
-      // System / hints / MRS / MSR
-      if (w === 0xd503201f) {
+      // System / hints / barriers / MRS / MSR
+      // All hint space (NOP, YIELD, WFE, WFI, SEV, SEVL, BTI, PAC hints, CSDB) & barriers (CLREX, DSB, DMB, ISB)
+      const sysTop = (w & 0xfffff000) >>> 0;
+      if (sysTop === 0xd5032000 || sysTop === 0xd5033000) {
         insn.op = "nop";
       } else if ((w >>> 20) === 0xd53) {
         insn.op = "mrs";
@@ -321,6 +323,108 @@ export function decodeInsn(word, pc) {
     const op2_ls = (w >>> 23) & 3;
     const op3_ls = (w >>> 16) & 0x3f;
     const op4_ls = (w >>> 10) & 3;
+
+    // Advanced SIMD load/store multiple structures: LD1/ST1 (1..4 regs), LD2/ST2, LD4/ST4
+    // 0 Q 001100 post L 0 Rm opcode size Rn Rt
+    if (((w >>> 31) & 1) === 0 && ((w >>> 24) & 0x3f) === 0b001100 && ((w >>> 21) & 1) === 0) {
+      const Q = (w >>> 30) & 1;
+      const post = (w >>> 23) & 1;
+      const L = (w >>> 22) & 1;
+      const rm = (w >>> 16) & 31;
+      const opc = (w >>> 12) & 0xf;
+      const size = (w >>> 10) & 3;
+      const rn = (w >>> 5) & 31;
+      const rt = w & 31;
+      const ld1NregsMap = { 0b0111: 1, 0b1010: 2, 0b0110: 3, 0b0010: 4 };
+      const ld1Nregs = ld1NregsMap[opc];
+      if (ld1Nregs) {
+        const regBytes = Q === 1 ? 16 : 8;
+        const totalSize = ld1Nregs * regBytes;
+        insn.op = L ? "simd_ld1_multi" : "simd_st1_multi";
+        insn.rn = rn;
+        insn.rt = rt;
+        insn.rm = post ? rm : -1;
+        insn.vec = { Q, nregs: ld1Nregs, regBytes };
+        insn.mem = {
+          isLoad: L === 1, isStore: L === 0, size: regBytes, totalSize,
+          isPair: false, isVec: true, isSigned: false,
+          mode: post ? (rm === 31 ? "post" : "post_reg") : "uimm",
+          imm: post && rm === 31 ? totalSize : 0,
+          idxReg: post && rm !== 31 ? rm : -1, idxShift: 0, extType: -1,
+        };
+        return insn;
+      }
+      if ((opc === 0b1000 || opc === 0b0000) && (Q === 1 || size < 3)) {
+        // LD2/ST2 (opc=0b1000, nregs=2) and LD4/ST4 (opc=0b0000, nregs=4)
+        const nregs = opc === 0b1000 ? 2 : 4;
+        const regBytes = Q === 1 ? 16 : 8;
+        const totalSize = nregs * regBytes;
+        insn.op = opc === 0b1000 ? (L ? "simd_ld2" : "simd_st2") : (L ? "simd_ld4" : "simd_st4");
+        insn.rn = rn;
+        insn.rt = rt;
+        insn.rm = post ? rm : -1;
+        insn.vec = { Q, nregs, regBytes, elemBytes: 1 << size, size };
+        insn.mem = {
+          isLoad: L === 1, isStore: L === 0, size: regBytes, totalSize,
+          isPair: false, isVec: true, isSigned: false,
+          mode: post ? (rm === 31 ? "post" : "post_reg") : "uimm",
+          imm: post && rm === 31 ? totalSize : 0,
+          idxReg: post && rm !== 31 ? rm : -1, idxShift: 0, extType: -1,
+        };
+        return insn;
+      }
+    }
+
+    // Advanced SIMD load/store single structure & LD1R (0 Q 001101 post L 0 Rm opcode S size Rn Rt)
+    if (((w >>> 31) & 1) === 0 && ((w >>> 24) & 0x3f) === 0b001101 && ((w >>> 21) & 1) === 0) {
+      const Q = (w >>> 30) & 1;
+      const post = (w >>> 23) & 1;
+      const L = (w >>> 22) & 1;
+      const rm = (w >>> 16) & 31;
+      const opc = (w >>> 13) & 7;
+      const S = (w >>> 12) & 1;
+      const size = (w >>> 10) & 3;
+      const rn = (w >>> 5) & 31;
+      const rt = w & 31;
+      // LD1R: L=1, opc=0b110, S=0
+      if (L === 1 && opc === 0b110 && S === 0) {
+        const eb = 1 << size;
+        insn.op = "simd_ld1r";
+        insn.rn = rn;
+        insn.rt = rt;
+        insn.rm = post ? rm : -1;
+        insn.vec = { Q, elemBytes: eb };
+        insn.mem = {
+          isLoad: true, isStore: false, size: eb, totalSize: eb,
+          isPair: false, isVec: true, isSigned: false,
+          mode: post ? (rm === 31 ? "post" : "post_reg") : "uimm",
+          imm: post && rm === 31 ? eb : 0,
+          idxReg: post && rm !== 31 ? rm : -1, idxShift: 0, extType: -1,
+        };
+        return insn;
+      }
+      // Single-lane LD1/ST1: opc=0b000 (8b), opc=0b010 & (size&1)==0 (16b), opc=0b100 & size==0 (32b), opc=0b100 & size==1 & S==0 (64b)
+      let eb = 0, lane = 0;
+      if (opc === 0b000) { eb = 1; lane = (Q << 3) | (S << 2) | size; }
+      else if (opc === 0b010 && (size & 1) === 0) { eb = 2; lane = (Q << 2) | (S << 1) | (size >> 1); }
+      else if (opc === 0b100 && size === 0) { eb = 4; lane = (Q << 1) | S; }
+      else if (opc === 0b100 && size === 1 && S === 0) { eb = 8; lane = Q; }
+      if (eb > 0) {
+        insn.op = L ? "simd_ld1_lane" : "simd_st1_lane";
+        insn.rn = rn;
+        insn.rt = rt;
+        insn.rm = post ? rm : -1;
+        insn.vec = { Q: 1, elemBytes: eb, lane };
+        insn.mem = {
+          isLoad: L === 1, isStore: L === 0, size: eb, totalSize: eb,
+          isPair: false, isVec: true, isSigned: false,
+          mode: post ? (rm === 31 ? "post" : "post_reg") : "uimm",
+          imm: post && rm === 31 ? eb : 0,
+          idxReg: post && rm !== 31 ? rm : -1, idxShift: 0, extType: -1,
+        };
+        return insn;
+      }
+    }
 
     // Load/store register pair (LDP/STP/LDNP/STNP):
     // bits [31:30] = opc, [29:27] = 101, [26] = V, [25:23] = mode (0xx), [22] = L
@@ -379,6 +483,56 @@ export function decodeInsn(word, pc) {
       const rn = (w >>> 5) & 31;
       const rt = w & 31;
 
+      const bit21 = (w >>> 21) & 1;
+
+      // PRFM (prefetch memory): V=0, size=3, opc=2 -> architectural NOP hint
+      if (V === 0 && sizeBits === 3 && opc === 2) {
+        insn.op = "nop";
+        return insn;
+      }
+
+      // RCpc LDAPR: V=0, isUnsignedImm=0, opc=2 (or 0? actually bits[23:21]=101, bits[20:10]=00000110000)
+      if (V === 0 && isUnsignedImm === 0 && opc === 2 && bit21 === 1 && ((w >>> 10) & 0x7ff) === 0b00000_1100_00) {
+        const memSize = 1 << sizeBits;
+        insn.op = "ldar";
+        insn.is64 = sizeBits === 3;
+        insn.rt = rt;
+        insn.rn = rn;
+        insn.mem = {
+          isLoad: true, isStore: false, size: memSize, totalSize: memSize,
+          isPair: false, isVec: false, isSigned: false, mode: "uimm",
+          imm: 0, idxReg: -1, idxShift: 0, extType: -1,
+        };
+        return insn;
+      }
+
+      // LSE Atomics (LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP):
+      // size 111 0 00 A R 1 Rs o3 opc 00 Rn Rt
+      if (V === 0 && isUnsignedImm === 0 && bit21 === 1 && op4_ls === 0b00) {
+        const rs = (w >>> 16) & 31;
+        const o3 = (w >>> 15) & 1;
+        const aopc = (w >>> 12) & 7;
+        const memSize = 1 << sizeBits;
+        const atomOps = ["ldadd", "ldclr", "ldeor", "ldset", "ldsmax", "ldsmin", "ldumax", "ldumin"];
+        if (o3 === 0) {
+          insn.op = atomOps[aopc];
+        } else if (o3 === 1 && aopc === 0) {
+          insn.op = "swp";
+        } else {
+          return insn;
+        }
+        insn.is64 = sizeBits === 3;
+        insn.rn = rn;
+        insn.rt = rt;
+        insn.rm = rs;
+        insn.mem = {
+          isLoad: true, isStore: true, size: memSize, totalSize: memSize,
+          isPair: false, isVec: false, isSigned: false, mode: "atomic",
+          imm: 0, idxReg: -1, idxShift: 0, extType: -1,
+        };
+        return insn;
+      }
+
       let scale = sizeBits;
       let isLoad = false;
       let isSigned = false;
@@ -412,7 +566,6 @@ export function decodeInsn(word, pc) {
         return insn;
       }
 
-      const bit21 = (w >>> 21) & 1;
       if (bit21 === 1 && op4_ls === 0b10) {
         // Register offset: LDR/STR Rt, [Rn, Rm, ext #shift]
         const rm = (w >>> 16) & 31;
@@ -450,12 +603,17 @@ export function decodeInsn(word, pc) {
     if (((w >>> 27) & 0x7) === 0b011 && ((w >>> 24) & 3) === 0) {
       const opc = (w >>> 30) & 3;
       const V = (w >>> 26) & 1;
+      if (V === 0 && opc === 3) {
+        // PRFM literal -> NOP
+        insn.op = "nop";
+        return insn;
+      }
       const imm19 = sext((w >>> 5) & 0x7ffff, 19);
       const rt = w & 31;
-      const memSize = V ? (4 << opc) : (opc === 0 ? 4 : 8);
+      const memSize = V ? (4 << opc) : (opc === 1 ? 8 : 4); // opc=0: W(4), opc=1: X(8), opc=2: SW(4)
       insn.op = V ? "ldr_v_lit" : "ldr_lit";
       insn.rt = rt;
-      insn.is64 = memSize >= 8;
+      insn.is64 = V ? (memSize >= 8) : (opc !== 0);
       insn.imm = pc + imm19 * 4;
       insn.mem = {
         isLoad: true, isStore: false, size: memSize, totalSize: memSize,
@@ -465,17 +623,61 @@ export function decodeInsn(word, pc) {
       return insn;
     }
 
-    // Load/store exclusive or atomic (mark as mem for analysis)
-    if (op0_ls === 0b0000 || op0_ls === 0b0100 || op0_ls === 0b1000 || op0_ls === 0b1100) {
-      if (((w >>> 24) & 0x3f) === 0b001000) {
-        const L = (w >>> 22) & 1;
-        insn.op = L ? "ldxr" : "stxr";
-        insn.rn = (w >>> 5) & 31;
-        insn.rt = w & 31;
+    // Load/store exclusive, acquire/release, and CAS: bits [29:24] = 001000
+    if (((w >>> 24) & 0x3f) === 0b001000) {
+      const sizeBits = (w >>> 30) & 3;
+      const o2 = (w >>> 23) & 1;
+      const L = (w >>> 22) & 1;
+      const o1 = (w >>> 21) & 1;
+      const rs = (w >>> 16) & 31;
+      const rt2 = (w >>> 10) & 31;
+      const rn = (w >>> 5) & 31;
+      const rt = w & 31;
+      const memSize = 1 << sizeBits;
+      insn.rn = rn;
+      insn.rt = rt;
+      insn.is64 = sizeBits === 3;
+      if (o2 === 1 && o1 === 1 && rt2 === 31) {
+        // CAS / CASA / CASL / CASAL
+        insn.op = "cas";
+        insn.rm = rs;
         insn.mem = {
-          isLoad: L === 1, isStore: L === 0, size: 1 << ((w >>> 30) & 3),
-          totalSize: 1 << ((w >>> 30) & 3), isPair: false, isVec: false,
-          isSigned: false, mode: "excl", imm: 0, idxReg: -1, idxShift: 0, extType: -1,
+          isLoad: true, isStore: true, size: memSize, totalSize: memSize,
+          isPair: false, isVec: false, isSigned: false, mode: "atomic",
+          imm: 0, idxReg: -1, idxShift: 0, extType: -1,
+        };
+        return insn;
+      }
+      if (o2 === 1 && o1 === 0) {
+        // LDAR / LDLAR / STLR / STLLR (ordered load/store, no status reg!)
+        insn.op = L ? "ldar" : "stlr";
+        insn.mem = {
+          isLoad: L === 1, isStore: L === 0, size: memSize, totalSize: memSize,
+          isPair: false, isVec: false, isSigned: false, mode: "uimm",
+          imm: 0, idxReg: -1, idxShift: 0, extType: -1,
+        };
+        return insn;
+      }
+      if (o2 === 0 && o1 === 0) {
+        // LDXR / LDAXR / STXR / STLXR
+        insn.op = L ? "ldxr" : "stxr";
+        insn.rm = L ? -1 : rs;
+        insn.mem = {
+          isLoad: L === 1, isStore: L === 0, size: memSize, totalSize: memSize,
+          isPair: false, isVec: false, isSigned: false, mode: "excl",
+          imm: 0, idxReg: -1, idxShift: 0, extType: -1,
+        };
+        return insn;
+      }
+      if (o2 === 0 && o1 === 1 && (sizeBits === 2 || sizeBits === 3)) {
+        // LDXP / LDAXP / STXP / STLXP
+        insn.op = L ? "ldxp" : "stxp";
+        insn.rt2 = rt2;
+        insn.rm = L ? -1 : rs;
+        insn.mem = {
+          isLoad: L === 1, isStore: L === 0, size: memSize, totalSize: memSize * 2,
+          isPair: true, isVec: false, isSigned: false, mode: "excl",
+          imm: 0, idxReg: -1, idxShift: 0, extType: -1,
         };
         return insn;
       }
@@ -690,7 +892,7 @@ export function decodeInsn(word, pc) {
     const ftype = (w >>> 22) & 3; // 0=f32, 1=f64
 
     // Scalar FP 3-source: FMADD, FMSUB, FNMADD, FNMSUB (bits [31:24] = 00011111)
-    if ((w >>> 24) === 0b00011111) {
+    if ((w >>> 24) === 0b00011111 && (ftype === 0 || ftype === 1)) {
       const o1 = (w >>> 21) & 1;
       const rm = (w >>> 16) & 31;
       const o0 = (w >>> 15) & 1;
@@ -708,7 +910,7 @@ export function decodeInsn(word, pc) {
     }
 
     // Scalar FP (bits [28:24] = 11110)
-    if (((w >>> 24) & 0x1f) === 0b11110) {
+    if (((w >>> 24) & 0x1f) === 0b11110 && (ftype === 0 || ftype === 1 || ftype === 2)) {
       const sf = (w >>> 31) & 1;
       const S = (w >>> 29) & 1;
       const bit21 = (w >>> 21) & 1;
@@ -720,72 +922,101 @@ export function decodeInsn(word, pc) {
       if (S === 0 && bit21 === 1) {
         const low10 = (w >>> 10) & 0x3f;
         // FP-integer conversion & FMOV GPR<->FP: bits [15:10] = 000000
-        if (low10 === 0 && ((w >>> 30) & 1) === 0) {
+        if (low10 === 0 && ((w >>> 30) & 1) === 0 && (ftype === 0 || ftype === 1)) {
           const rmode = (w >>> 19) & 3;
           const opcode = (w >>> 16) & 7;
           insn.rd = rd;
           insn.rn = rn;
+          if (rmode === 0 && opcode === 0) { insn.op = "fcvtns"; insn.imm = sf; return insn; }
+          if (rmode === 0 && opcode === 1) { insn.op = "fcvtnu"; insn.imm = sf; return insn; }
           if (rmode === 0 && opcode === 2) { insn.op = "scvtf"; insn.imm = sf; return insn; }
           if (rmode === 0 && opcode === 3) { insn.op = "ucvtf"; insn.imm = sf; return insn; }
           if (rmode === 0 && opcode === 4) { insn.op = "fcvtas"; insn.imm = sf; return insn; }
           if (rmode === 0 && opcode === 5) { insn.op = "fcvtau"; insn.imm = sf; return insn; }
+          if (rmode === 1 && opcode === 0) { insn.op = "fcvtps"; insn.imm = sf; return insn; }
+          if (rmode === 1 && opcode === 1) { insn.op = "fcvtpu"; insn.imm = sf; return insn; }
+          if (rmode === 2 && opcode === 0) { insn.op = "fcvtms"; insn.imm = sf; return insn; }
+          if (rmode === 2 && opcode === 1) { insn.op = "fcvtmu"; insn.imm = sf; return insn; }
           if (rmode === 3 && opcode === 0) { insn.op = "fcvtzs"; insn.imm = sf; return insn; }
           if (rmode === 3 && opcode === 1) { insn.op = "fcvtzu"; insn.imm = sf; return insn; }
           if (rmode === 0 && opcode === 6) { insn.op = "fmov_to_gpr"; insn.imm = sf; return insn; }
           if (rmode === 0 && opcode === 7) { insn.op = "fmov_from_gpr"; insn.imm = sf; return insn; }
         }
-        // FP 2-source: bits [11:10] = 10
-        if ((w & 0xc00) === 0x800 && ((w >>> 30) & 3) === 0) {
-          const opcode = (w >>> 12) & 0xf;
-          const map = {
-            0: "fmul", 1: "fdiv", 2: "fadd", 3: "fsub",
-            4: "fmax", 5: "fmin", 6: "fmaxnm", 7: "fminnm", 8: "fnmul",
-          };
-          insn.op = map[opcode] || "fp2src";
-          insn.rd = rd;
-          insn.rn = rn;
-          insn.rm = rm;
-          return insn;
+        // FMOV top 64-bit lane of v128 (ftype=2, rmode=1, opcode=6/7)
+        if (low10 === 0 && ((w >>> 30) & 1) === 0 && ftype === 2 && sf === 1) {
+          const rmode = (w >>> 19) & 3;
+          const opcode = (w >>> 16) & 7;
+          if (rmode === 1 && opcode === 6) { insn.op = "fmov_top_to_gpr"; insn.rd = rd; insn.rn = rn; insn.is64 = true; return insn; }
+          if (rmode === 1 && opcode === 7) { insn.op = "fmov_top_from_gpr"; insn.rd = rd; insn.rn = rn; insn.is64 = true; return insn; }
         }
-        // FP 1-source: bits [14:10] = 10000
-        if (((w >>> 10) & 0x1f) === 0b10000 && ((w >>> 30) & 3) === 0) {
-          const opcode = (w >>> 15) & 0x3f;
-          const map = {
-            0: "fmov_reg", 1: "fabs", 2: "fneg", 3: "fsqrt",
-            4: "fcvt_to_s", 5: "fcvt_to_d",
-          };
-          insn.op = map[opcode] || "fp1src";
-          insn.rd = rd;
-          insn.rn = rn;
-          return insn;
-        }
-        // FP compare: bits [13:10] = 1000
-        if (((w >>> 10) & 0x3f) === 0b001000 && ((w >>> 30) & 3) === 0) {
-          const op_fcmp = (w >>> 3) & 3; // bit 3 = zero compare
-          insn.op = (op_fcmp & 1) ? "fcmp_zero" : "fcmp";
-          insn.rn = rn;
-          insn.rm = (op_fcmp & 1) ? -1 : rm;
-          insn.setsFlags = FLAG_ALL;
-          return insn;
-        }
-        // FP immediate: bits [12:10] = 100
-        if (((w >>> 10) & 0x7) === 0b100 && ((w >>> 30) & 3) === 0 && ((w >>> 5) & 0x1f) === 0) {
-          const imm8 = (w >>> 13) & 0xff;
-          insn.op = "fmov_imm";
-          insn.rd = rd;
-          insn.imm = decodeFpImm8(imm8);
-          return insn;
-        }
-        // FP conditional select: bits [11:10] = 11
-        if ((w & 0xc00) === 0xc00 && ((w >>> 30) & 3) === 0) {
-          const cond = (w >>> 12) & 0xf;
-          insn.op = "fcsel";
-          insn.rd = rd;
-          insn.rn = rn;
-          insn.rm = rm;
-          insn.cond = cond;
-          insn.readsFlags = condFlagMask(cond);
-          return insn;
+        if (ftype === 0 || ftype === 1) {
+          // FP 2-source: bits [11:10] = 10
+          if ((w & 0xc00) === 0x800 && ((w >>> 30) & 3) === 0) {
+            const opcode = (w >>> 12) & 0xf;
+            const map = {
+              0: "fmul", 1: "fdiv", 2: "fadd", 3: "fsub",
+              4: "fmax", 5: "fmin", 6: "fmaxnm", 7: "fminnm", 8: "fnmul",
+            };
+            insn.op = map[opcode] || "fp2src";
+            insn.rd = rd;
+            insn.rn = rn;
+            insn.rm = rm;
+            return insn;
+          }
+          // FP 1-source: bits [14:10] = 10000
+          if (((w >>> 10) & 0x1f) === 0b10000 && ((w >>> 30) & 3) === 0) {
+            const opcode = (w >>> 15) & 0x3f;
+            const map = {
+              0: "fmov_reg", 1: "fabs", 2: "fneg", 3: "fsqrt",
+              4: "fcvt_to_s", 5: "fcvt_to_d",
+              8: "frintn", 9: "frintp", 10: "frintm", 11: "frintz",
+              12: "frinta", 14: "frintx", 15: "frinti",
+            };
+            insn.op = map[opcode] || "fp1src";
+            insn.rd = rd;
+            insn.rn = rn;
+            return insn;
+          }
+          // FP compare: bits [13:10] = 1000
+          if (((w >>> 10) & 0x3f) === 0b001000 && ((w >>> 30) & 3) === 0) {
+            const op_fcmp = (w >>> 3) & 3; // bit 3 = zero compare
+            insn.op = (op_fcmp & 1) ? "fcmp_zero" : "fcmp";
+            insn.rn = rn;
+            insn.rm = (op_fcmp & 1) ? -1 : rm;
+            insn.setsFlags = FLAG_ALL;
+            return insn;
+          }
+          // FP conditional compare (FCCMP/FCCMPE): bits [11:10] = 01
+          if ((w & 0xc00) === 0x400 && ((w >>> 30) & 3) === 0) {
+            const cond = (w >>> 12) & 0xf;
+            insn.op = "fccmp";
+            insn.rn = rn;
+            insn.rm = rm;
+            insn.cond = cond;
+            insn.shift = w & 0xf;
+            insn.readsFlags = condFlagMask(cond);
+            insn.setsFlags = FLAG_ALL;
+            return insn;
+          }
+          // FP immediate: bits [12:10] = 100
+          if (((w >>> 10) & 0x7) === 0b100 && ((w >>> 30) & 3) === 0 && ((w >>> 5) & 0x1f) === 0) {
+            const imm8 = (w >>> 13) & 0xff;
+            insn.op = "fmov_imm";
+            insn.rd = rd;
+            insn.imm = decodeFpImm8(imm8);
+            return insn;
+          }
+          // FP conditional select: bits [11:10] = 11
+          if ((w & 0xc00) === 0xc00 && ((w >>> 30) & 3) === 0) {
+            const cond = (w >>> 12) & 0xf;
+            insn.op = "fcsel";
+            insn.rd = rd;
+            insn.rn = rn;
+            insn.rm = rm;
+            insn.cond = cond;
+            insn.readsFlags = condFlagMask(cond);
+            return insn;
+          }
         }
       }
     }
@@ -813,14 +1044,58 @@ export function decodeInsn(word, pc) {
       return insn;
     }
 
+    // DUP (element): 0 Q 0 01110000 imm5 000001 Rn Rd
+    if (((w >>> 31) & 1) === 0 && ((w >>> 21) & 0x1ff) === 0b001110000 && ((w >>> 10) & 0x3f) === 0b000001) {
+      const imm5 = (w >>> 16) & 0x1f;
+      const tz = imm5 & -imm5;
+      if (tz > 0) {
+        const lane = imm5 >> (Math.log2(tz) + 1);
+        insn.op = "simd_dup_elem";
+        insn.rd = rd;
+        insn.rn = rn;
+        insn.vec = { Q, elemBytes: tz, lane };
+        return insn;
+      }
+    }
+
+    // INS (general): 0 1 0 01110000 imm5 000111 Rn Rd
+    if (((w >>> 30) & 3) === 1 && ((w >>> 21) & 0x1ff) === 0b001110000 && ((w >>> 10) & 0x3f) === 0b000111) {
+      const imm5 = (w >>> 16) & 0x1f;
+      const tz = imm5 & -imm5;
+      if (tz > 0) {
+        const lane = imm5 >> (Math.log2(tz) + 1);
+        insn.op = "simd_ins_gpr";
+        insn.rd = rd;
+        insn.rn = rn;
+        insn.vec = { Q: 1, elemBytes: tz, lane };
+        return insn;
+      }
+    }
+
+    // SMOV: 0 Q 0 01110000 imm5 001011 Rn Rd
+    if (((w >>> 31) & 1) === 0 && ((w >>> 21) & 0x1ff) === 0b001110000 && ((w >>> 10) & 0x3f) === 0b001011) {
+      const imm5 = (w >>> 16) & 0x1f;
+      const tz = imm5 & -imm5;
+      if (tz > 0) {
+        const lane = imm5 >> (Math.log2(tz) + 1);
+        insn.op = "simd_smov";
+        insn.rd = rd;
+        insn.rn = rn;
+        insn.is64 = Q === 1;
+        insn.vec = { elemBytes: tz, lane };
+        return insn;
+      }
+    }
+
     // DUP (general): 0 Q 0 01110000 imm5 000011 Rn Rd
     if (((w >>> 31) & 1) === 0 && ((w >>> 21) & 0x1ff) === 0b001110000 && ((w >>> 10) & 0x3f) === 0b000011) {
       const imm5 = (w >>> 16) & 0x1f;
+      const tz = imm5 & -imm5;
       insn.op = "simd_dup_gpr";
       insn.rd = rd;
       insn.rn = rn;
       insn.imm = imm5;
-      insn.vec = { Q };
+      insn.vec = { Q, elemBytes: tz || 8 };
       return insn;
     }
 
@@ -838,7 +1113,19 @@ export function decodeInsn(word, pc) {
       return insn;
     }
 
-    // Across-lanes: UMAXV / SMAXV / ADDV (0 Q U 01110 size 11000 opcode 10 Rn Rd)
+    // EXT: 0 Q 101110 000 Rm 0 imm4 0 Rn Rd
+    if (((w >>> 31) & 1) === 0 && ((w >>> 21) & 0x1ff) === 0b101110000 && ((w >>> 15) & 1) === 0 && ((w >>> 10) & 1) === 0) {
+      const imm4 = (w >>> 11) & 0xf;
+      insn.op = "simd_ext";
+      insn.rd = rd;
+      insn.rn = rn;
+      insn.rm = rm;
+      insn.imm = imm4;
+      insn.vec = { Q };
+      return insn;
+    }
+
+    // Across-lanes: UMAXV / SMAXV / ADDV / UADDLV (0 Q U 01110 size 11000 opcode 10 Rn Rd)
     if (((w >>> 24) & 0x1f) === 0b01110 && ((w >>> 17) & 0x1f) === 0b11000 && ((w >>> 10) & 3) === 0b10 && ((w >>> 31) & 1) === 0) {
       const opcode = (w >>> 12) & 0x1f;
       if (U === 1 && opcode === 0b01010) {
@@ -855,6 +1142,13 @@ export function decodeInsn(word, pc) {
         insn.vec = { Q, elemBytes: 1 << size };
         return insn;
       }
+      if (U === 0 && opcode === 0b11011) {
+        insn.op = "simd_addv";
+        insn.rd = rd;
+        insn.rn = rn;
+        insn.vec = { Q, elemBytes: 1 << size };
+        return insn;
+      }
     }
 
     // Three same: 0 Q U 01110 size 1 Rm opcode 1 Rn Rd
@@ -864,24 +1158,48 @@ export function decodeInsn(word, pc) {
       insn.rn = rn;
       insn.rm = rm;
       insn.vec = { Q, U, size };
-      if (U === 1 && size === 0 && opcode === 0b00011) { insn.op = "simd_eor"; return insn; }
-      if (U === 0 && size === 0 && opcode === 0b00011) { insn.op = "simd_and"; return insn; }
-      if (U === 0 && size === 2 && opcode === 0b00011) { insn.op = "simd_orr"; return insn; }
+      if (opcode === 0b00011) {
+        if (U === 0 && size === 0) { insn.op = "simd_and"; return insn; }
+        if (U === 0 && size === 1) { insn.op = "simd_bic"; return insn; }
+        if (U === 0 && size === 2) { insn.op = "simd_orr"; return insn; }
+        if (U === 0 && size === 3) { insn.op = "simd_orn"; return insn; }
+        if (U === 1 && size === 0) { insn.op = "simd_eor"; return insn; }
+        if (U === 1 && size === 1) { insn.op = "simd_bsl"; return insn; }
+        if (U === 1 && size === 2) { insn.op = "simd_bit"; return insn; }
+        if (U === 1 && size === 3) { insn.op = "simd_bif"; return insn; }
+      }
+      if (U === 0 && opcode === 0b10000) { insn.op = "simd_add"; return insn; }
+      if (U === 1 && opcode === 0b10000) { insn.op = "simd_sub"; return insn; }
+      if (U === 0 && opcode === 0b10011 && size <= 2) { insn.op = "simd_mul"; return insn; }
       if (U === 1 && opcode === 0b10001) { insn.op = "simd_cmeq"; return insn; }
-      if (U === 1 && opcode === 0b11011) { insn.op = "simd_fmul"; return insn; }
-      if (U === 0 && opcode === 0b11010) { insn.op = "simd_fadd"; return insn; }
-      if (U === 0 && opcode === 0b11010 && (size & 2)) { insn.op = "simd_fsub"; return insn; }
+      if (U === 0 && opcode === 0b00110) { insn.op = "simd_cmgt"; return insn; }
+      if (U === 0 && opcode === 0b00111) { insn.op = "simd_cmge"; return insn; }
+      if (U === 1 && opcode === 0b00110) { insn.op = "simd_cmhi"; return insn; }
+      if (U === 1 && opcode === 0b00111) { insn.op = "simd_cmhs"; return insn; }
+      if (U === 0 && opcode === 0b01100 && size <= 2) { insn.op = "simd_smax"; return insn; }
+      if (U === 0 && opcode === 0b01101 && size <= 2) { insn.op = "simd_smin"; return insn; }
+      if (U === 1 && opcode === 0b01100 && size <= 2) { insn.op = "simd_umax"; return insn; }
+      if (U === 1 && opcode === 0b01101 && size <= 2) { insn.op = "simd_umin"; return insn; }
+      if (U === 1 && opcode === 0b11011 && (size === 0 || size === 1)) { insn.op = "simd_fmul"; return insn; }
+      if (U === 0 && opcode === 0b11010) {
+        insn.op = (size & 2) ? "simd_fsub" : "simd_fadd";
+        insn.vec = { Q, U, size: size & 1 };
+        return insn;
+      }
+      if (U === 1 && opcode === 0b11111 && (size === 0 || size === 1)) { insn.op = "simd_fdiv"; return insn; }
       insn.op = "simd_3same";
       return insn;
     }
 
-    // Two-reg misc (CNT, etc.): 0 Q U 01110 size 10000 opcode 10 Rn Rd
+    // Two-reg misc (CNT, NOT, etc.): 0 Q U 01110 size 10000 opcode 10 Rn Rd
     if (((w >>> 24) & 0x1f) === 0b01110 && ((w >>> 17) & 0x1f) === 0b10000 && ((w >>> 10) & 3) === 0b10 && ((w >>> 31) & 1) === 0) {
       const opcode = (w >>> 12) & 0x1f;
       insn.rd = rd;
       insn.rn = rn;
       insn.vec = { Q, U, size };
-      if (U === 0 && opcode === 0b00101) { insn.op = "simd_cnt"; return insn; }
+      if (U === 0 && opcode === 0b00101 && size === 0) { insn.op = "simd_cnt"; return insn; }
+      if (U === 1 && opcode === 0b00101 && size === 0) { insn.op = "simd_not"; return insn; }
+      if (U === 0 && opcode === 0b00000 && size <= 2) { insn.op = "simd_rev64"; return insn; }
       insn.op = "simd_2misc";
       return insn;
     }

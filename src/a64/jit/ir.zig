@@ -94,6 +94,10 @@ pub const InstFlags = packed struct(u8) {
     _pad: u1 = 0,
 };
 
+pub const mem_sz_mask: u16 = 3; // 0=1B, 1=2B, 2=4B, 3=8B
+pub const mem_signed: u16 = 1 << 2; // LDRSB/LDRSH/LDRSW
+pub const mem_w32_mask: u16 = 1 << 3; // LDRSB W / LDRSH W (sign-ext then mask to 32)
+
 pub const Op = enum(u8) {
     nop,
 
@@ -182,6 +186,23 @@ pub const Op = enum(u8) {
     test_cond,
     /// Pack `a: flags` into architectural NZCV word (bits 31..28) -> `i64`.
     pack_nzcv,
+
+    // ---- First-class SSA memory ops ---------------------------------------
+    /// Scalar integer load at member op index `aux`:
+    ///  - `a`: SSA `i64` virtual address (`va`)
+    ///  - `b`: live lazy `flags` (`no_val` if clean/not needed)
+    ///  - `aux16`: `log2(size) | (signed << 2) | (w32_mask << 3)`
+    ///  - `fl.sub`: true iff plan guarantees no TLB/perm fault (`no_fault`)
+    ///  - `fl.w32`: true iff narrowed to native `i32.load*` (`ty == .i32`)
+    mem_load,
+    /// Scalar integer store at member op index `aux`:
+    ///  - `a`: SSA `i64` virtual address (`va`)
+    ///  - `b`: SSA store value (`i64`, or `i32` when `fl.w32`)
+    ///  - `c`: live lazy `flags` (`no_val` if clean/not needed)
+    ///  - `aux16`: `log2(size)`
+    ///  - `fl.sub`: true iff plan guarantees no TLB/perm fault (`no_fault`)
+    ///  - `fl.w32`: true iff narrowed to native `i32.store*`
+    mem_store,
 
     // ---- Legacy / escape-hatch barrier ------------------------------------
     /// Delegates member op index `aux` (`aux16` = pc low/index) to the
@@ -363,13 +384,13 @@ pub const IrBuf = struct {
         return switch (op) {
             .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .udiv32, .sdiv32, .cmp32, .sel32,
             .add64, .sub64, .mul64, .mulhu64, .mulhs64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .udiv64, .sdiv64, .cmp64, .sel64,
-            .flags_sub, .flags_add, .flags_ccmp, .legacy_op, .side_exit, .term_goto, .term_cond, .term_indirect => true,
+            .flags_sub, .flags_add, .flags_ccmp, .mem_load, .mem_store, .legacy_op, .side_exit, .term_goto, .term_cond, .term_indirect => true,
             else => false,
         };
     }
     pub fn hasC(op: Op) bool {
         return switch (op) {
-            .sel32, .sel64 => true,
+            .sel32, .sel64, .mem_store => true,
             else => false,
         };
     }

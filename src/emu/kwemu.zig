@@ -167,7 +167,7 @@ const nsets_default: u32 = 8192;
 /// compiled (`tenure`). A full nursery is reset without touching compiled
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
-const nops_default = 448 * 1024 - dtlb_extra_ops - xfer_extra_ops - fp_extra_ops - iv_extra_ops - pool_extra_ops - xtlb_extra_ops - members_extra_ops - emit_extra_ops - hw_mmu_extra_ops - slot_ref_extra_ops;
+const nops_default = 448 * 1024 - dtlb_extra_ops - xfer_extra_ops - fp_extra_ops - iv_extra_ops - pool_extra_ops - xtlb_extra_ops - members_extra_ops - emit_extra_ops - hw_mmu_extra_ops - slot_ref_extra_ops - fn_tag_extra_ops;
 /// Fast log of dirty 64 KiB VA chunks mapped into memory 1 (`CAP_HW_MMU`).
 const hw_log_cap = 128;
 /// Direct-mapped cache of active `memory 1` `hw_gran` mappings so A/D upgrades
@@ -187,6 +187,9 @@ const hw_mmu_extra_ops = (24 + 16 + (if (jc.enabled) 1024 * 8 + hw_log_cap * 2 +
 /// Ops given up for `jc.State.slot_ref` (4 KiB) + `last_svc_ret` + `ro_guest_slots`,
 /// so `KW_CPU_SIZE` stays unchanged.
 const slot_ref_extra_ops = if (jc.enabled) (jc.npool_max + 16 + @sizeOf(Slot) - 1) / @sizeOf(Slot) else 0;
+/// Ops given up for `jc.State.fn_tracker_raw` (`fn_tag.FnTracker`, ~30.6 KiB),
+/// so `KW_CPU_SIZE` stays unchanged at 9 MiB.
+const fn_tag_extra_ops = if (jc.enabled) (jc.fn_tracker_size + @sizeOf(Slot) - 1) / @sizeOf(Slot) else 0;
 /// Ops given up for the expanded JIT EmitArea (Flat IR + LocalMap scratch)
 /// beyond its original 8 KiB, so `KW_CPU_SIZE` stays unchanged.
 const emit_extra_ops = if (jc.enabled and jc.emit_size > 8 * 1024) (jc.emit_size - 8 * 1024 + @sizeOf(Slot) - 1) / @sizeOf(Slot) else 0;
@@ -195,7 +198,7 @@ const emit_extra_ops = if (jc.enabled and jc.emit_size > 8 * 1024) (jc.emit_size
 const xtlb_extra_ops = (2 * (tlb_n - 256) * @sizeOf(XTlb) + @sizeOf(XLog) + @sizeOf(Slot) - 1) / @sizeOf(Slot);
 /// Ops given up for region members as 32-bit block indexes instead of 16-bit
 /// ones (jitcore.zig `PoolEntry.members`), so `KW_CPU_SIZE` stays unchanged.
-const members_extra_ops = if (jc.enabled) jc.npool_default * jc.max_members * 2 / @sizeOf(Slot) else 0;
+const members_extra_ops = if (jc.enabled) jc.npool_default * (jc.max_members * 6 - 64) / @sizeOf(Slot) + (if (stats_on) @as(usize, 640) else 0) else 0;
 /// Ops given up for the JIT transfer cache (`jc.xfer_n` 16-byte entries + log + page filter)
 /// so `KW_CPU_SIZE` stays unchanged.
 const xfer_extra_ops = if (jc.enabled) jc.xfer_n + 64 else 0;
@@ -2394,6 +2397,7 @@ pub fn cpuInit(cpu: *Cpu, size: usize) void {
 pub fn setPgd(cpu: *Cpu, pgd: u64) void {
     cpu.pgd = pgd;
     cpu.flushAll();
+    if (jc.enabled) jc.resetFnTracker(cpu);
     cpu.priv.hart.resv = core.no_resv;
 }
 

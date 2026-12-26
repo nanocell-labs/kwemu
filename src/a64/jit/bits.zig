@@ -8,10 +8,11 @@
 //! X, i32 ops on the low halves for W, zero-extended); madd/maddl i64.mul;
 //! umulh/smulh use wide multiplication when available, otherwise a 32x32
 //! decomposition (`mulhu`, with a sign correction for smulh); udiv/sdiv guard
-//! the zero divisor (result 0) and, for sdiv, MIN / -1 (wasm traps on both; -1 is
-//! done as a negation), W forms on the low halves as dp_reg.sdiv does;
-//! rev1: i64.clz/i32.clz, byte and bit reversals by mask swaps (MVP wasm
-//! has no bswap or bit reverse). None of them touches NZCV.
+//! the zero divisor (result 0) and, for sdiv, MIN / -1 (wasm traps on both)
+//! via a single unlikely `(d + 1) <=_u 1` guard, W forms on the low halves as
+//! dp_reg.sdiv does; rev1: i64.clz/i32.clz, and byte/bit reversals via v128
+//! `i8x16.shuffle`/`i8x16.swizzle` when `e.simd` is set (scalar mask-swap
+//! fallback otherwise). None of them touches NZCV.
 
 const std = @import("std");
 const ops = @import("../ops.zig");
@@ -32,6 +33,12 @@ pub const kinds = [_]ops.H{
 pub const Ext = struct {};
 
 const i32_sub: u8 = 0x6b; // not in jc.W
+const i32_mul: u8 = 0x6c;
+const i32_ext8_s: u8 = 0xc0;
+const i32_ext16_s: u8 = 0xc1;
+const i64_ext8_s: u8 = 0xc2;
+const i64_ext16_s: u8 = 0xc3;
+const i64_ext32_s: u8 = 0xc4;
 
 pub fn supported(o: Op) bool {
     return jit.family(o.h) == .bits;
@@ -47,6 +54,22 @@ pub fn usage(o: Op) Use {
 }
 
 const ones: u64 = std.math.maxInt(u64);
+
+const rev16_mask = [16]u8{ 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14 };
+const rev32_mask = [16]u8{ 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12 };
+const rev64_mask = [16]u8{ 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8 };
+// Nibble bit-reversal LUTs: low nibble pre-shifted << 4 (rev4_hi), high nibble unshifted (rev4_lo).
+const rev4_lo = [16]u8{ 0x00, 0x08, 0x04, 0x0c, 0x02, 0x0a, 0x06, 0x0e, 0x01, 0x09, 0x05, 0x0d, 0x03, 0x0b, 0x07, 0x0f };
+const rev4_hi = [16]u8{ 0x00, 0x80, 0x40, 0xc0, 0x20, 0xa0, 0x60, 0xe0, 0x10, 0x90, 0x50, 0xd0, 0x30, 0xb0, 0x70, 0xf0 };
+
+fn vconst16(e: *Emit, bytes: [16]u8) void {
+    e.vop(cm.S.v128_const);
+    for (bytes) |b| e.op(b);
+}
+fn vshuffle(e: *Emit, idx: [16]u8) void {
+    e.vop(cm.S.i8x16_shuffle);
+    for (idx) |b| e.op(b);
+}
 
 fn shift(e: *Emit, opc: u8, n: u64) void {
     if (n == 0) return;
@@ -150,26 +173,149 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     _ = at;
     switch (o.h) {
         .ubfm => { // ((b << d) >> e) << f
+            // W-mode fast paths (`UXTB`/`UXTH`/`LSL W`/`LSR W`/`UBFX W`/`UBFIZ W`).
+            if (o.d >= 32 and o.e >= 32 and o.d < 64 and o.e < 64) {
+                if (o.f == 0) {
+                    lo32(e, o.b);
+                    if (o.d == o.e and o.d > 32) {
+                        const m32: u32 = @as(u32, 0xffff_ffff) >> @intCast(o.d - 32);
+                        e.k32(@bitCast(m32));
+                        e.op(W.i32_and);
+                    } else if (o.e > o.d and o.d > 32) {
+                        e.k32(@intCast(o.e - o.d));
+                        e.op(W.i32_shr_u);
+                        const m32: u32 = @as(u32, 0xffff_ffff) >> @intCast(o.e - 32);
+                        e.k32(@bitCast(m32));
+                        e.op(W.i32_and);
+                    } else {
+                        if (o.d > 32) {
+                            e.k32(@intCast(o.d - 32));
+                            e.op(W.i32_shl);
+                        }
+                        if (o.e > 32) {
+                            e.k32(@intCast(o.e - 32));
+                            e.op(W.i32_shr_u);
+                        }
+                    }
+                    e.op(W.i64_ext_u);
+                    cm.set(e, o.a);
+                    return;
+                } else if (o.d == o.e and o.f < 32 and o.d >= 32 + o.f) {
+                    lo32(e, o.b);
+                    if (o.d > 32 + o.f) {
+                        const m32: u32 = @as(u32, 0xffff_ffff) >> @intCast(o.d - 32);
+                        e.k32(@bitCast(m32));
+                        e.op(W.i32_and);
+                    }
+                    e.k32(@intCast(o.f));
+                    e.op(W.i32_shl);
+                    e.op(W.i64_ext_u);
+                    cm.set(e, o.a);
+                    return;
+                }
+            }
             cm.get(e, o.b);
-            shift(e, W.i64_shl, o.d);
-            shift(e, W.i64_shr_u, o.e);
-            shift(e, W.i64_shl, o.f);
+            if (o.d == o.e and o.f == 0 and o.d > 0) {
+                mask(e, ones >> @intCast(o.d));
+            } else if (o.d == o.e and o.f > 0 and o.d >= o.f) {
+                if (o.d > o.f) mask(e, ones >> @intCast(o.d));
+                shift(e, W.i64_shl, o.f);
+            } else if (o.e > o.d and o.d > 0 and o.f == 0) {
+                shift(e, W.i64_shr_u, o.e - o.d);
+                mask(e, ones >> @intCast(o.e));
+            } else {
+                shift(e, W.i64_shl, o.d);
+                shift(e, W.i64_shr_u, o.e);
+                shift(e, W.i64_shl, o.f);
+            }
             cm.set(e, o.a);
         },
         .sbfm => { // (((b << d) >>a e) << f) & (~0 >> g)
+            // W-mode fast paths (`SXTB W`/`SXTH W`/`ASR W`/`SBFX W`/`SBFIZ W`).
+            if (o.g == 32 and o.d >= 32 and o.e >= 32 and o.d < 64 and o.e < 64 and o.f < 32) {
+                lo32(e, o.b);
+                if (o.f == 0 and o.d == o.e and (o.d == 56 or o.d == 48)) {
+                    e.op(if (o.d == 56) i32_ext8_s else i32_ext16_s);
+                } else {
+                    if (o.d > 32) {
+                        e.k32(@intCast(o.d - 32));
+                        e.op(W.i32_shl);
+                    }
+                    if (o.e > 32) {
+                        e.k32(@intCast(o.e - 32));
+                        e.op(W.i32_shr_s);
+                    }
+                    if (o.f > 0) {
+                        e.k32(@intCast(o.f));
+                        e.op(W.i32_shl);
+                    }
+                }
+                e.op(W.i64_ext_u);
+                cm.set(e, o.a);
+                return;
+            }
             cm.get(e, o.b);
-            shift(e, W.i64_shl, o.d);
-            shift(e, W.i64_shr_s, o.e);
-            shift(e, W.i64_shl, o.f);
+            if (o.f == 0 and o.d == o.e and (o.d == 56 or o.d == 48 or o.d == 32)) {
+                e.op(switch (o.d) {
+                    56 => i64_ext8_s,
+                    48 => i64_ext16_s,
+                    else => i64_ext32_s,
+                });
+            } else {
+                shift(e, W.i64_shl, o.d);
+                shift(e, W.i64_shr_s, o.e);
+                shift(e, W.i64_shl, o.f);
+            }
             mask(e, ones >> @intCast(o.g));
             cm.set(e, o.a);
         },
         .bfm => { // ((a & ~imm) | ((b << d) >> e) << f) & (~0 >> g)
+            if (o.g == 32 and o.d >= 32 and o.e >= 32 and o.d < 64 and o.e < 64 and o.f < 32) {
+                lo32(e, o.a);
+                const keep: u32 = ~@as(u32, @truncate(o.imm));
+                if (keep != 0xffff_ffff) {
+                    e.k32(@bitCast(keep));
+                    e.op(W.i32_and);
+                }
+                lo32(e, o.b);
+                if (o.d == o.e and o.d > 32) {
+                    const m32: u32 = @as(u32, 0xffff_ffff) >> @intCast(o.d - 32);
+                    e.k32(@bitCast(m32));
+                    e.op(W.i32_and);
+                } else if (o.e > o.d and o.d > 32) {
+                    e.k32(@intCast(o.e - o.d));
+                    e.op(W.i32_shr_u);
+                    const m32: u32 = @as(u32, 0xffff_ffff) >> @intCast(o.e - 32);
+                    e.k32(@bitCast(m32));
+                    e.op(W.i32_and);
+                } else {
+                    if (o.d > 32) {
+                        e.k32(@intCast(o.d - 32));
+                        e.op(W.i32_shl);
+                    }
+                    if (o.e > 32) {
+                        e.k32(@intCast(o.e - 32));
+                        e.op(W.i32_shr_u);
+                    }
+                }
+                if (o.f > 0) {
+                    e.k32(@intCast(o.f));
+                    e.op(W.i32_shl);
+                }
+                e.op(W.i32_or);
+                e.op(W.i64_ext_u);
+                cm.set(e, o.a);
+                return;
+            }
             cm.get(e, o.a);
             mask(e, ~o.imm);
             cm.get(e, o.b);
-            shift(e, W.i64_shl, o.d);
-            shift(e, W.i64_shr_u, o.e);
+            if (o.d == o.e and o.d > 0) {
+                mask(e, ones >> @intCast(o.d));
+            } else {
+                shift(e, W.i64_shl, o.d);
+                shift(e, W.i64_shr_u, o.e);
+            }
             shift(e, W.i64_shl, o.f);
             e.op(W.i64_or);
             mask(e, ones >> @intCast(o.g));
@@ -177,6 +323,21 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .extr => { // EXTR(b:c, d) at 64 (e = 0) or 32 bits, d in 1..63
             const lsb: u64 = o.d;
+            if (o.b == o.c) {
+                // ROR immediate alias -> single native rotate!
+                if (o.e == 0) {
+                    cm.get(e, o.b);
+                    e.k64(lsb);
+                    e.op(W.i64_rotr);
+                } else {
+                    lo32(e, o.b);
+                    e.k32(@intCast(lsb));
+                    e.op(W.i32_rotr);
+                    e.op(W.i64_ext_u);
+                }
+                cm.set(e, o.a);
+                return;
+            }
             if (o.e == 0) {
                 cm.get(e, o.c);
                 shift(e, W.i64_shr_u, lsb);
@@ -184,14 +345,15 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 shift(e, W.i64_shl, 64 - lsb);
                 e.op(W.i64_or);
             } else {
-                // ((c & m) | (b << 32)) >> lsb, & m
-                cm.get(e, o.c);
-                mask(e, 0xffff_ffff);
-                cm.get(e, o.b);
-                shift(e, W.i64_shl, 32);
-                e.op(W.i64_or);
-                shift(e, W.i64_shr_u, lsb);
-                mask(e, 0xffff_ffff);
+                // Native 32-bit EXTR W: (w_c >> lsb) | (w_b << (32 - lsb)).
+                lo32(e, o.c);
+                e.k32(@intCast(lsb));
+                e.op(W.i32_shr_u);
+                lo32(e, o.b);
+                e.k32(@intCast(32 - lsb));
+                e.op(W.i32_shl);
+                e.op(W.i32_or);
+                e.op(W.i64_ext_u);
             }
             cm.set(e, o.a);
         },
@@ -220,22 +382,46 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             cm.set(e, o.a);
         },
         .madd => { // d + b * c or d - b * c (e: SUB), & (~0 >> f)
-            cm.get(e, o.d);
-            cm.get(e, o.b);
-            cm.get(e, o.c);
-            e.op(W.i64_mul);
-            e.op(if (o.e != 0) W.i64_sub else W.i64_add);
+            const sub = o.e != 0;
+            if (o.f == 32) {
+                if (o.d == ops.zr and !sub) {
+                    lo32(e, o.b);
+                    lo32(e, o.c);
+                    e.op(i32_mul);
+                } else {
+                    lo32(e, o.d);
+                    lo32(e, o.b);
+                    lo32(e, o.c);
+                    e.op(i32_mul);
+                    e.op(if (sub) i32_sub else W.i32_add);
+                }
+                e.op(W.i64_ext_u);
+                cm.set(e, o.a);
+                return;
+            }
+            if (o.d == ops.zr and !sub) {
+                cm.get(e, o.b);
+                cm.get(e, o.c);
+                e.op(W.i64_mul);
+            } else {
+                cm.get(e, o.d);
+                cm.get(e, o.b);
+                cm.get(e, o.c);
+                e.op(W.i64_mul);
+                e.op(if (sub) W.i64_sub else W.i64_add);
+            }
             mask(e, ones >> @intCast(o.f));
             cm.set(e, o.a);
         },
         .maddl => { // d +- ext(b) * ext(c): f = 1 sign, 0 zero extension of the low halves
-            cm.get(e, o.d);
+            const sub = o.e != 0;
+            if (!(o.d == ops.zr and !sub)) cm.get(e, o.d);
             for ([_]u8{ o.b, o.c }) |s| {
                 lo32(e, s);
                 e.op(if (o.f != 0) W.i64_ext_s else W.i64_ext_u);
             }
             e.op(W.i64_mul);
-            e.op(if (o.e != 0) W.i64_sub else W.i64_add);
+            if (!(o.d == ops.zr and !sub)) e.op(if (sub) W.i64_sub else W.i64_add);
             cm.set(e, o.a);
         },
         .umulh, .smulh => {
@@ -258,11 +444,31 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .udiv => { // c == 0: 0 (d = w32: the low halves)
             const t = cm.l_t;
+            if (o.d == 32) {
+                // Native 32-bit unsigned division (keeps t as i64 so !simd / !mem32 needs no i32 local).
+                lo32(e, o.c);
+                e.op(W.i64_ext_u);
+                e.tee(t);
+                e.op(W.i64_eqz);
+                e.hintUnlikely();
+                e.open(W.@"if", W.i32_t);
+                e.k32(0);
+                e.op(W.@"else");
+                lo32(e, o.b);
+                e.get(t);
+                e.op(W.i32_wrap);
+                e.op(W.i32_div_u);
+                e.close();
+                e.op(W.i64_ext_u);
+                cm.set(e, o.a);
+                return;
+            }
             const m = ones >> @intCast(o.d);
             cm.get(e, o.c);
             mask(e, m);
             e.tee(t);
             e.op(W.i64_eqz);
+            e.hintUnlikely();
             e.open(W.@"if", W.i64_t);
             e.k64(0);
             e.op(W.@"else");
@@ -280,52 +486,51 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
 }
 
 /// SDIV (dp_reg.sdiv): towards zero, 0 for a zero divisor, -1 as a negation
-/// (MIN / -1 = MIN; wasm's div_s traps on it). W: on the low halves,
-/// zero-extended.
+/// (MIN / -1 = MIN; wasm's div_s traps on both). Single unlikely guard:
+/// `(d + 1) <=_u 1` matches iff `d == 0` or `d == -1`; on the cold arm
+/// `b * d` yields 0 for `d == 0` and wrapping `-b` for `d == -1`.
+/// W: on the low halves, zero-extended.
 fn sdiv(e: *Emit, o: Op) void {
     const t = cm.l_t;
     if (o.d == 0) {
         cm.get(e, o.c);
         e.tee(t);
-        e.k64(ones);
-        e.op(W.i64_eq);
+        e.k64(1);
+        e.op(W.i64_add);
+        e.k64(1);
+        e.op(W.i64_le_u);
+        e.hintUnlikely();
         e.open(W.@"if", W.i64_t);
-        e.k64(0);
+        // Cold arm (d == 0 or d == -1): 0 when d == 0, wrapping -b when d == -1.
         cm.get(e, o.b);
-        e.op(W.i64_sub);
-        e.op(W.@"else");
         e.get(t);
-        e.op(W.i64_eqz);
-        e.open(W.@"if", W.i64_t);
-        e.k64(0);
+        e.op(W.i64_mul);
         e.op(W.@"else");
         cm.get(e, o.b);
         e.get(t);
         e.op(W.i64_div_s);
         e.close();
-        e.close();
     } else {
-        // t = the low half of c, sign-extended (only compared and divided by)
+        // t = the low half of c, sign-extended (0 -> 0, -1 -> -1, all others -> (t+1) >_u 1)
         lo32(e, o.c);
         e.op(W.i64_ext_s);
         e.tee(t);
-        e.k64(ones);
-        e.op(W.i64_eq);
+        e.k64(1);
+        e.op(W.i64_add);
+        e.k64(1);
+        e.op(W.i64_le_u);
+        e.hintUnlikely();
         e.open(W.@"if", W.i32_t);
-        e.k32(0);
+        // Cold arm (d == 0 or d == -1): 0 when d == 0, wrapping -b when d == -1.
         lo32(e, o.b);
-        e.op(i32_sub);
-        e.op(W.@"else");
         e.get(t);
-        e.op(W.i64_eqz);
-        e.open(W.@"if", W.i32_t);
-        e.k32(0);
+        e.op(W.i32_wrap);
+        e.op(i32_mul);
         e.op(W.@"else");
         lo32(e, o.b);
         e.get(t);
         e.op(W.i32_wrap);
         e.op(W.i32_div_s);
-        e.close();
         e.close();
         e.op(W.i64_ext_u);
     }
@@ -339,22 +544,83 @@ fn rev1(e: *Emit, o: Op) void {
     const t = cm.l_t;
     switch (o.d) {
         0, 1, 2, 3 => {
-            cm.get(e, o.b);
-            e.set(t);
-            if (o.d == 0) {
-                swap(e, t, 1, 0x5555_5555_5555_5555);
-                swap(e, t, 2, 0x3333_3333_3333_3333);
-                swap(e, t, 4, 0x0f0f_0f0f_0f0f_0f0f);
-            }
-            swap(e, t, 8, 0x00ff_00ff_00ff_00ff);
-            if (o.d != 1) swap(e, t, 16, 0x0000_ffff_0000_ffff);
-            // each word of t is reversed (by bits or bytes) in place now
-            e.get(t);
-            if (w) {
-                mask(e, 0xffff_ffff); // RBIT W, REV16 W, REV W
-            } else if (o.d == 0 or o.d == 3) {
-                e.k64(32); // RBIT, REV: swap the words too
-                e.op(W.i64_rotr);
+            if (e.simd) {
+                // Stack-only v128 lowering (zero v128 scratch locals required).
+                if (o.d == 0) {
+                    // RBIT X/W: bit-reverse every byte via dual nibble swizzle LUTs
+                    // (low nibble pre-shifted << 4 in rev4_hi, high nibble in rev4_lo),
+                    // then reverse bytes with i8x16.shuffle.
+                    vconst16(e, rev4_hi);
+                    cm.get(e, o.b);
+                    e.vop(cm.S.i64x2_splat);
+                    e.k32(0x0f);
+                    e.vop(cm.S.i8x16_splat);
+                    e.vop(cm.S.v128_and);
+                    e.vop(cm.S.i8x16_swizzle);
+                    vconst16(e, rev4_lo);
+                    cm.get(e, o.b);
+                    e.vop(cm.S.i64x2_splat);
+                    e.k32(4);
+                    e.vop(cm.S.i8x16_shr_u);
+                    e.vop(cm.S.i8x16_swizzle);
+                    e.vop(cm.S.v128_or);
+                    // Second shuffle operand is unreferenced (all lane indices < 16);
+                    // reusing splat(b) lets GVN/DCE fold it away with zero v128 locals.
+                    cm.get(e, o.b);
+                    e.vop(cm.S.i64x2_splat);
+                    vshuffle(e, if (w) rev32_mask else rev64_mask);
+                } else {
+                    // REV16 / REV32 / REV X / REV W: single canonical NEON shuffle.
+                    const m = switch (o.d) {
+                        1 => rev16_mask,
+                        2 => rev32_mask,
+                        else => if (w) rev32_mask else rev64_mask,
+                    };
+                    cm.get(e, o.b);
+                    e.vop(cm.S.i64x2_splat);
+                    cm.get(e, o.b);
+                    e.vop(cm.S.i64x2_splat);
+                    vshuffle(e, m);
+                }
+                if (w) {
+                    e.vlane(cm.S.i32x4_extract_lane, 0);
+                    e.op(W.i64_ext_u);
+                } else {
+                    e.vlane(cm.S.i64x2_extract_lane, 0);
+                }
+            } else {
+                cm.get(e, o.b);
+                e.set(t);
+                if (w) {
+                    // 32-bit RBIT W / REV16 W / REV W: 32-bit masks already clear upper 32 bits,
+                    // and halfword swap is a single i32.rotr 16.
+                    if (o.d == 0) {
+                        swap(e, t, 1, 0x5555_5555);
+                        swap(e, t, 2, 0x3333_3333);
+                        swap(e, t, 4, 0x0f0f_0f0f);
+                    }
+                    swap(e, t, 8, 0x00ff_00ff);
+                    e.get(t);
+                    if (o.d != 1) {
+                        e.op(W.i32_wrap);
+                        e.k32(16);
+                        e.op(W.i32_rotr);
+                        e.op(W.i64_ext_u);
+                    }
+                } else {
+                    if (o.d == 0) {
+                        swap(e, t, 1, 0x5555_5555_5555_5555);
+                        swap(e, t, 2, 0x3333_3333_3333_3333);
+                        swap(e, t, 4, 0x0f0f_0f0f_0f0f_0f0f);
+                    }
+                    swap(e, t, 8, 0x00ff_00ff_00ff_00ff);
+                    if (o.d != 1) swap(e, t, 16, 0x0000_ffff_0000_ffff);
+                    e.get(t);
+                    if (o.d == 0 or o.d == 3) {
+                        e.k64(32); // RBIT, REV: swap the words too
+                        e.op(W.i64_rotr);
+                    }
+                }
             }
         },
         4 => { // CLZ
@@ -367,18 +633,32 @@ fn rev1(e: *Emit, o: Op) void {
                 e.op(W.i64_clz);
             }
         },
-        5 => { // CLS: clz(a ^ (a << 1) | 1); W on v = b << 32 with the 1 at bit 32
-            const s: u64 = if (w) 32 else 0;
-            cm.get(e, o.b);
-            shift(e, W.i64_shl, s);
-            e.tee(t);
-            e.get(t);
-            e.k64(1);
-            e.op(W.i64_shl);
-            e.op(W.i64_xor);
-            e.k64(@as(u64, 1) << @intCast(s));
-            e.op(W.i64_or);
-            e.op(W.i64_clz);
+        5 => { // CLS: clz((a ^ (a << 1)) | 1) in native 32-bit or 64-bit
+            if (w) {
+                cm.get(e, o.b);
+                e.set(t);
+                e.get(t);
+                e.op(W.i32_wrap);
+                e.get(t);
+                e.op(W.i32_wrap);
+                e.k32(1);
+                e.op(W.i32_shl);
+                e.op(W.i32_xor);
+                e.k32(1);
+                e.op(W.i32_or);
+                e.op(W.i32_clz);
+                e.op(W.i64_ext_u);
+            } else {
+                cm.get(e, o.b);
+                e.tee(t);
+                e.get(t);
+                e.k64(1);
+                e.op(W.i64_shl);
+                e.op(W.i64_xor);
+                e.k64(1);
+                e.op(W.i64_or);
+                e.op(W.i64_clz);
+            }
         },
         else => unreachable,
     }
@@ -599,4 +879,267 @@ test "a64 jit bits: sdiv" {
 }
 test "a64 jit bits: rev1 (RBIT, REV16, REV32, REV, CLZ, CLS)" {
     try kt.kind(.rev1, Rel(wRev1), .{});
+}
+
+test "a64 jit bits: tight lowering for ROR, SXTB/H/W, LSL, MUL, UDIV W, REV W" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const mach = @import("../machine.zig");
+    var m = try mach.Machine.init(std.testing.allocator);
+    defer m.deinit();
+    const buf = &m.cpu.priv.jit.buf;
+    const block = std.mem.zeroes(@import("../../emu/kwemu.zig").Block);
+
+    // ROR X2, X1, #7 (extr with b == c) -> i64.rotr (1 op!)
+    {
+        var e: Emit = .{ .buf = buf, .mem32 = false };
+        jit.emitOp(&e, .{ .h = .extr, .a = 2, .b = 1, .c = 1, .d = 7, .e = 0 }, 0, 0, &block, false);
+        try std.testing.expectEqualSlices(u8, &.{
+            W.local_get, @intCast(cm.local(1)), W.i64_const, 7, W.i64_rotr, W.local_set, @intCast(cm.local(2)),
+        }, buf[0..e.pos]);
+    }
+    // ROR W2, W1, #13 (extr W with b == c) -> i32.rotr + i64.extend_i32_u
+    {
+        var e: Emit = .{ .buf = buf, .mem32 = false };
+        jit.emitOp(&e, .{ .h = .extr, .a = 2, .b = 1, .c = 1, .d = 13, .e = 32 }, 0, 0, &block, false);
+        try std.testing.expectEqualSlices(u8, &.{
+            W.local_get, @intCast(cm.local(1)), W.i32_wrap, W.i32_const, 13, W.i32_rotr, W.i64_ext_u, W.local_set, @intCast(cm.local(2)),
+        }, buf[0..e.pos]);
+    }
+    // SXTB/SXTH/SXTW X2, W1 -> i64.extend8/16/32_s
+    for ([_]struct { d: u8, op: u8 }{ .{ .d = 56, .op = i64_ext8_s }, .{ .d = 48, .op = i64_ext16_s }, .{ .d = 32, .op = i64_ext32_s } }) |case| {
+        var e: Emit = .{ .buf = buf, .mem32 = false };
+        jit.emitOp(&e, .{ .h = .sbfm, .a = 2, .b = 1, .d = case.d, .e = case.d, .f = 0, .g = 0 }, 0, 0, &block, false);
+        try std.testing.expectEqualSlices(u8, &.{
+            W.local_get, @intCast(cm.local(1)), case.op, W.local_set, @intCast(cm.local(2)),
+        }, buf[0..e.pos]);
+    }
+    // LSL X2, X1, #5 (ubfm d=e=f=5) -> single i64.shl!
+    {
+        var e: Emit = .{ .buf = buf, .mem32 = false };
+        jit.emitOp(&e, .{ .h = .ubfm, .a = 2, .b = 1, .d = 5, .e = 5, .f = 5 }, 0, 0, &block, false);
+        try std.testing.expectEqualSlices(u8, &.{
+            W.local_get, @intCast(cm.local(1)), W.i64_const, 5, W.i64_shl, W.local_set, @intCast(cm.local(2)),
+        }, buf[0..e.pos]);
+    }
+    // MUL X2, X0, X1 (madd with Ra=XZR, sub=0) -> skips `0 +`
+    {
+        var e: Emit = .{ .buf = buf, .mem32 = false };
+        jit.emitOp(&e, .{ .h = .madd, .a = 2, .b = 0, .c = 1, .d = ops.zr, .e = 0, .f = 0 }, 0, 0, &block, false);
+        try std.testing.expectEqualSlices(u8, &.{
+            W.local_get, @intCast(cm.local(0)), W.local_get, @intCast(cm.local(1)), W.i64_mul, W.local_set, @intCast(cm.local(2)),
+        }, buf[0..e.pos]);
+    }
+}
+
+test "a64 jit bits: SIMD REV/REV32/REV16/RBIT and single-branch SDIV/UDIV bytecode" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const t = std.testing;
+    const mach = @import("../machine.zig");
+    var m = try mach.Machine.init(t.allocator);
+    defer m.deinit();
+    const buf = &m.cpu.priv.jit.buf;
+    const block = std.mem.zeroes(@import("../../emu/kwemu.zig").Block);
+
+    const hasSub = struct {
+        fn f(hay: []const u8, needle: []const u8) bool {
+            return std.mem.indexOf(u8, hay, needle) != null;
+        }
+    }.f;
+
+    // REV X / REV32 X / REV16 X / REV W / REV16 W: SIMD uses i8x16.shuffle (0xfd 0x0d), !simd emits no 0xfd.
+    const rev_cases = [_]struct { d: u8, e: u8, mask: [16]u8 }{
+        .{ .d = 3, .e = 0, .mask = rev64_mask }, // REV X
+        .{ .d = 2, .e = 0, .mask = rev32_mask }, // REV32 X
+        .{ .d = 1, .e = 0, .mask = rev16_mask }, // REV16 X
+        .{ .d = 2, .e = 32, .mask = rev32_mask }, // REV W
+        .{ .d = 1, .e = 32, .mask = rev16_mask }, // REV16 W
+    };
+    for (rev_cases) |case| {
+        var es: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+        jit.emitOp(&es, .{ .h = .rev1, .a = 2, .b = 1, .d = case.d, .e = case.e }, 0, 0, &block, false);
+        const simd_len = es.pos;
+        var shuf: [18]u8 = undefined;
+        shuf[0] = 0xfd;
+        shuf[1] = cm.S.i8x16_shuffle;
+        @memcpy(shuf[2..18], &case.mask);
+        try t.expect(hasSub(buf[0..simd_len], &shuf));
+
+        var en: Emit = .{ .buf = buf, .mem32 = false, .simd = false };
+        jit.emitOp(&en, .{ .h = .rev1, .a = 2, .b = 1, .d = case.d, .e = case.e }, 0, 0, &block, false);
+        try t.expect(!hasSub(buf[0..en.pos], &.{0xfd}));
+        if (case.d >= 2 and case.e == 0) try t.expect(simd_len < en.pos);
+    }
+
+    // RBIT X / RBIT W: SIMD uses i8x16.swizzle (0xfd 0x0e) + i8x16.shuffle (0xfd 0x0d) and shrinks bytecode.
+    for ([_]u8{ 0, 32 }) |wflag| {
+        var es: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+        jit.emitOp(&es, .{ .h = .rev1, .a = 2, .b = 1, .d = 0, .e = wflag }, 0, 0, &block, false);
+        const simd_len = es.pos;
+        try t.expect(hasSub(buf[0..simd_len], &.{ 0xfd, cm.S.i8x16_swizzle }));
+        try t.expect(hasSub(buf[0..simd_len], &.{ 0xfd, cm.S.i8x16_shuffle }));
+
+        var en: Emit = .{ .buf = buf, .mem32 = false, .simd = false };
+        jit.emitOp(&en, .{ .h = .rev1, .a = 2, .b = 1, .d = 0, .e = wflag }, 0, 0, &block, false);
+        try t.expect(!hasSub(buf[0..en.pos], &.{0xfd}));
+        try t.expect(simd_len < en.pos);
+    }
+
+    // SDIV X / SDIV W: single unlikely (d + 1) <=_u 1 cold branch (one W.@"if", no nested if!).
+    for ([_]u8{ 0, 32 }) |dflag| {
+        var e: Emit = .{ .buf = buf, .mem32 = false, .body = 1, .pos = 1 };
+        jit.emitOp(&e, .{ .h = .sdiv, .a = 2, .b = 0, .c = 1, .d = dflag }, 0, 0, &block, false);
+        const code = buf[1..e.pos];
+        try t.expect(hasSub(code, &.{ W.i64_const, 1, W.i64_add, W.i64_const, 1, W.i64_le_u, W.@"if" }));
+        var n_if: usize = 0;
+        for (code) |b| {
+            if (b == W.@"if") n_if += 1;
+        }
+        try t.expectEqual(@as(usize, 1), n_if);
+        try t.expectEqual(@as(u16, 1), e.nhints);
+        // Bit 15 == 0 means unlikely (0x00).
+        const packed_h = std.mem.readInt(u16, buf[jc.buf_size - 2 ..][0..2], .little);
+        try t.expectEqual(@as(u16, 0), packed_h >> 15);
+    }
+
+    // UDIV X / UDIV W: emits an unlikely branch hint on the zero-divisor guard.
+    for ([_]u8{ 0, 32 }) |dflag| {
+        var e: Emit = .{ .buf = buf, .mem32 = false, .body = 1, .pos = 1 };
+        jit.emitOp(&e, .{ .h = .udiv, .a = 2, .b = 0, .c = 1, .d = dflag }, 0, 0, &block, false);
+        try t.expectEqual(@as(u16, 1), e.nhints);
+        const packed_h = std.mem.readInt(u16, buf[jc.buf_size - 2 ..][0..2], .little);
+        try t.expectEqual(@as(u16, 0), packed_h >> 15);
+    }
+}
+
+test "a64 jit bits: REV/RBIT SIMD+nosimd and SDIV/UDIV edge-case execution" {
+    const t = std.testing;
+    const mach = @import("../machine.zig");
+    var m = try mach.Machine.init(t.allocator);
+    defer m.deinit();
+
+    // Build a block that exercises all 7 REV/RBIT ops + SDIV/UDIV X/W, plus 17
+    // simultaneously live multi-use i32 values (i32 values cannot coalesce into
+    // i64 X locals, overflowing the 16-slot IR i32 temp pool) so emitBody falls
+    // back to bits.zig (emitOp) and executes our SIMD/single-branch Wasm live!
+    var prog: [64]u32 = undefined;
+    var n: usize = 0;
+    // 17 independent i32 values in w10..w26 derived from w0.
+    for (0..17) |i| {
+        const rd: u32 = 10 + @as(u32, @intCast(i));
+        prog[n] = 0x1100_0000 | ((@as(u32, @intCast(i)) + 1) << 10) | (0 << 5) | rd; // add w_rd, w0, #(i+1)
+        n += 1;
+    }
+    // Use each w10..w26 twice (eor + add into w27) so none treeify and all 17 stay live at once.
+    for (0..17) |i| {
+        const rm: u32 = 10 + @as(u32, @intCast(i));
+        prog[n] = 0x4a00_037b | (rm << 16); // eor w27, w27, w_rm
+        n += 1;
+    }
+    for (0..17) |i| {
+        const rm: u32 = 10 + @as(u32, @intCast(i));
+        prog[n] = 0x0b00_037b | (rm << 16); // add w27, w27, w_rm
+        n += 1;
+    }
+    // Now the actual bits.zig ops under test (inputs x0, x1 -> outputs x2..x9, x28, x29, x30):
+    prog[n] = 0xdac0_0c02; // rev   x2, x0
+    n += 1;
+    prog[n] = 0xdac0_0803; // rev32 x3, x0
+    n += 1;
+    prog[n] = 0xdac0_0404; // rev16 x4, x0
+    n += 1;
+    prog[n] = 0x5ac0_0805; // rev   w5, w0
+    n += 1;
+    prog[n] = 0x5ac0_0406; // rev16 w6, w0
+    n += 1;
+    prog[n] = 0xdac0_0007; // rbit  x7, x0
+    n += 1;
+    prog[n] = 0x5ac0_0008; // rbit  w8, w0
+    n += 1;
+    prog[n] = 0x9ac1_0c09; // sdiv  x9, x0, x1
+    n += 1;
+    prog[n] = 0x1ac1_0c1c; // sdiv  w28, w0, w1
+    n += 1;
+    prog[n] = 0x9ac1_081d; // udiv  x29, x0, x1
+    n += 1;
+    prog[n] = 0x1ac1_081e; // udiv  w30, w0, w1
+    n += 1;
+    prog[n] = 0xd400_0001; // svc #0
+    n += 1;
+    m.code(kt.code_va, prog[0..n]);
+
+    const Case = struct { a: u64, b: u64 };
+    const cases = [_]Case{
+        .{ .a = 0x0123_4567_89ab_cdef, .b = 0 }, // div by 0
+        .{ .a = 0x8000_0000_0000_0000, .b = ones }, // INT64_MIN / -1
+        .{ .a = 0xdead_beef_8000_0000, .b = 0x1234_5678_ffff_ffff }, // INT32_MIN / -1 (dirty upper 32!)
+        .{ .a = 0x8000_0000_0000_0001, .b = ones }, // (INT64_MIN + 1) / -1
+        .{ .a = 0x0000_0000_0000_0000, .b = ones }, // 0 / -1
+        .{ .a = ones, .b = ones }, // -1 / -1
+        .{ .a = 0xf0e1_d2c3_b4a5_9687, .b = 7 }, // neg / pos
+        .{ .a = 0x7fff_ffff_7fff_ffff, .b = @bitCast(@as(i64, -7)) }, // pos / neg
+        .{ .a = 0x0000_0001_8000_0001, .b = 0x0000_0002_0000_0003 }, // normal +/+ with upper bits
+        .{ .a = 0xffff_ffff_ffff_ff9c, .b = 0xffff_ffff_ffff_fff9 }, // -100 / -7
+    };
+
+    const runCases = struct {
+        fn check(mach_ptr: *mach.Machine, list: []const Case, count: usize) !void {
+            for (list) |c| {
+                mach_ptr.regs.pc = kt.code_va;
+                mach_ptr.regs.x[0] = c.a;
+                mach_ptr.regs.x[1] = c.b;
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), mach_ptr.run(count + 16));
+
+                const a = c.a;
+                const b = c.b;
+                const a32: u32 = @truncate(a);
+                const b32: u32 = @truncate(b);
+                const rev32_64: u64 = (@as(u64, @byteSwap(@as(u32, @truncate(a >> 32)))) << 32) | @byteSwap(a32);
+                const rev16_64: u64 = ((a & 0x00ff_00ff_00ff_00ff) << 8) | ((a >> 8) & 0x00ff_00ff_00ff_00ff);
+                const rev16_32: u32 = ((a32 & 0x00ff_00ff) << 8) | ((a32 >> 8) & 0x00ff_00ff);
+
+                const sa: i64 = @bitCast(a);
+                const sb: i64 = @bitCast(b);
+                const exp_sdiv64: u64 = if (sb == 0) 0 else if (sb == -1) @bitCast(@as(i64, 0) -% sa) else @bitCast(@divTrunc(sa, sb));
+                const sa32: i32 = @bitCast(a32);
+                const sb32: i32 = @bitCast(b32);
+                const exp_sdiv32: u64 = @as(u32, @bitCast(if (sb32 == 0) @as(i32, 0) else if (sb32 == -1) @as(i32, 0) -% sa32 else @divTrunc(sa32, sb32)));
+                const exp_udiv64: u64 = if (b == 0) 0 else a / b;
+                const exp_udiv32: u64 = if (b32 == 0) 0 else a32 / b32;
+
+                try t.expectEqual(@byteSwap(a), mach_ptr.regs.x[2]);
+                try t.expectEqual(rev32_64, mach_ptr.regs.x[3]);
+                try t.expectEqual(rev16_64, mach_ptr.regs.x[4]);
+                try t.expectEqual(@as(u64, @byteSwap(a32)), mach_ptr.regs.x[5]);
+                try t.expectEqual(@as(u64, rev16_32), mach_ptr.regs.x[6]);
+                try t.expectEqual(@bitReverse(a), mach_ptr.regs.x[7]);
+                try t.expectEqual(@as(u64, @bitReverse(a32)), mach_ptr.regs.x[8]);
+                try t.expectEqual(exp_sdiv64, mach_ptr.regs.x[9]);
+                try t.expectEqual(exp_sdiv32, mach_ptr.regs.x[28]);
+                try t.expectEqual(exp_udiv64, mach_ptr.regs.x[29]);
+                try t.expectEqual(exp_udiv32, mach_ptr.regs.x[30]);
+            }
+        }
+    }.check;
+
+    if (!jc.enabled) {
+        try runCases(&m, &cases, n);
+        return;
+    }
+
+    const st = &m.cpu.priv.jit;
+    const host_caps = st.caps;
+    const modes: []const bool = if (host_caps & jc.cap_simd != 0) &.{ true, false } else &.{false};
+    for (modes) |use_simd| {
+        m.cpu.resetCache();
+        st.caps = if (use_simd) host_caps else host_caps & ~jc.cap_simd;
+        st.max_bytes = 0;
+        const compiles = st.compiles;
+        try runCases(&m, &cases, n);
+        try t.expect(st.compiles > compiles);
+        const wasm = st.buf[0..st.max_bytes];
+        const has_shuf = std.mem.indexOf(u8, wasm, &.{ 0xfd, cm.S.i8x16_shuffle }) != null;
+        try t.expectEqual(use_simd, has_shuf);
+        // Verify single-branch SDIV pattern is in the compiled module too.
+        try t.expect(std.mem.indexOf(u8, wasm, &.{ W.i64_const, 1, W.i64_add, W.i64_const, 1, W.i64_le_u, W.@"if" }) != null);
+    }
 }

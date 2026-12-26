@@ -52,6 +52,7 @@ pub const kinds = [_]ops.H{
 const max_plan_ops = 64;
 const max_clusters = 16;
 const n_cache_slots = cm.n_mem - 1; // l_mem + 1 .. l_mem + 5
+const no_cache_slot: u3 = 7; // hw_mmu direct VA reuse without a cached base local
 const n_hoist_slots = cm.n_hoist; // l_hoist + 0 .. l_hoist + 3
 const max_span_seg: i64 = 512;
 const max_span_xseg: i64 = 256;
@@ -68,7 +69,8 @@ const Plan = packed struct(u32) {
     slot: u3 = 0,
     is_write: bool = false,
     is_const: bool = false,
-    _pad: u4 = 0,
+    use_imm: bool = false,
+    _pad: u3 = 0,
     cluster: u4 = 0,
     delta: u16 = 0,
 };
@@ -112,6 +114,7 @@ const RgHoist = struct {
     is_write: bool = false,
     reg: u8 = 0, // 0..31 when !is_const
     span: u16 = 0,
+    member_mask: u32 = 0, // bit m = member m may use this hoist slot
     min_off: i64 = 0, // or const_page << 12 when is_const
 };
 
@@ -127,8 +130,8 @@ pub const Ext = struct {
     n_rg_hoist: u8 = 0,
     /// Bit m: member m (0: a module's only block) shares no TLB check over
     /// more than one access's bytes (`jc.spanHandBack`).
-    narrow: u16 = 0,
-    rg_in_loop: u16 = 0, // bit m = member m is in a region CFG loop
+    narrow: u32 = 0,
+    rg_in_loop: u32 = 0, // bit m = member m is in a region CFG loop
     // Self-loop page windows (set by loopPreheader, read by loopHead)
     iv: [max_iv]IvGroup = @splat(.{}),
     n_iv: u8 = 0,
@@ -372,7 +375,7 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             const span = e.x.mem.head_span[p.cluster];
             const chk_off: u64 = if (p.is_write) jc.tlb_w_off else jc.tlb_r_off;
             const is_narrow = narrow(e, if (e.rg) |rg| rg.cur else 0) or @as(u64, span) + 1 == size;
-            if (is_reg) {
+            if (is_reg and !p.use_imm) {
                 normalVa(e, o, p, true, false, 0);
                 if (e.hw_mmu) {
                     if (is_narrow)
@@ -402,6 +405,9 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
                     e.tlbCheckSpan(at.k, at.pc, chk_off, @as(u64, span) + 1);
                 }
             }
+            if (p.slot == no_cache_slot) {
+                return .{ .off = p.delta, .base = lHost(e) };
+            }
             const l_base = lCache(e, p.slot);
             if (e.hasPtrs()) {
                 e.tee(l_base);
@@ -413,22 +419,38 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             return .{ .off = p.delta, .base = l_base };
         },
         .use => {
+            if (p.slot == no_cache_slot) {
+                if (p.is_const) {
+                    const va: u64 = @as(u64, @bitCast(e.x.mem.head_lo[p.cluster])) +% p.delta;
+                    e.k32(@bitCast(@as(u32, @truncate(va))));
+                } else {
+                    normalVaPush(e, o, .{ .mode = .normal }, is_reg, wb, pre);
+                    e.op(W.i32_wrap);
+                }
+                return .{ .off = 0, .base = lHost(e) };
+            }
             const l_base = lCache(e, p.slot);
             hostOf(e, l_base);
             return .{ .off = p.delta, .base = l_base };
         },
         .hoist_use, .rg_hoist_use => {
+            if (p.mode == .hoist_use and p.slot == no_cache_slot) {
+                normalVaPush(e, o, .{ .mode = .normal }, is_reg, wb, pre);
+                e.op(W.i32_wrap);
+                return .{ .off = 0, .base = lHost(e) };
+            }
             const l_base = lHoist(e, p.slot);
             hostOf(e, l_base);
             return .{ .off = p.delta, .base = l_base };
         },
         .rg_hoist_head => {
-            // Check l_g bit (16 + slot): on the first iteration of the region loop,
+            // Check l_g bit (32 + slot): on the first iteration of the region loop,
             // run hwPermCheck/tlbCheck once and cache base in lHoist(slot); all
             // subsequent iterations skip the check via a predicted-not-taken branch.
+            // Using bits 32..35 avoids colliding with checked-member bits 0..31.
             const h = e.x.mem.rg_hoist[p.slot];
             const l_base = lHoist(e, p.slot);
-            const bit: u64 = @as(u64, 1) << @intCast(16 + @as(u32, p.slot));
+            const bit: u64 = @as(u64, 1) << @intCast(32 + @as(u32, p.slot));
             const l_g: u32 = cm.l_region + 3;
             e.get(l_g);
             e.k64(bit);
@@ -802,6 +824,35 @@ fn inSymRange(x: i64) bool {
     return x >= -max_sym_off and x <= max_sym_off;
 }
 
+fn symOf(syms: *const [32]SymVal, slot: u8) ?SymVal {
+    if (slot == ops.zr) return .{ .kind = .constant, .val = 0 };
+    if (slot < 32) return syms[slot];
+    return null;
+}
+
+fn evalOp2Const(val: u64, s1: u8, s2: u8, mask: u64) u64 {
+    const sh1: u6 = @truncate(s1);
+    const sh2: u6 = @truncate(s2);
+    const shifted: u64 = @bitCast(@as(i64, @bitCast(val << sh1)) >> sh2);
+    return shifted & mask;
+}
+
+fn stepSymAddConst(syms: *[32]SymVal, dst: u8, sb: SymVal, delta_u: u64, next_id: *u16) void {
+    const delta: i64 = @bitCast(delta_u);
+    if (sb.kind == .constant) {
+        syms[dst] = .{ .kind = .constant, .val = sb.val +% delta_u };
+        return;
+    } else if (sb.kind == .reg_off and inSymRange(delta)) {
+        const noff = sb.off + delta;
+        if (inSymRange(noff)) {
+            syms[dst] = .{ .kind = .reg_off, .root = sb.root, .off = noff };
+            return;
+        }
+    }
+    syms[dst] = .{ .kind = .reg_off, .root = next_id.*, .off = 0 };
+    next_id.* += 1;
+}
+
 fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16) void {
     switch (o.h) {
         .nop, .b_f => return,
@@ -875,6 +926,41 @@ fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16) void {
             }
             return;
         },
+        .add_rr => {
+            if (o.a < 32) {
+                if (o.g == 0 or o.g == 1) {
+                    if (symOf(syms, o.b)) |sb| if (symOf(syms, o.c)) |sc| {
+                        const sub = (o.g & 1) != 0;
+                        if (sc.kind == .constant) {
+                            stepSymAddConst(syms, o.a, sb, if (sub) 0 -% sc.val else sc.val, next_id);
+                            return;
+                        } else if (!sub and sb.kind == .constant) {
+                            stepSymAddConst(syms, o.a, sc, sb.val, next_id);
+                            return;
+                        }
+                    };
+                }
+                syms[o.a] = .{ .kind = .reg_off, .root = next_id.*, .off = 0 };
+                next_id.* += 1;
+            }
+            return;
+        },
+        .addsub_r => {
+            if (o.a < 32) {
+                if (o.g == 0 or o.g == 1) {
+                    if (symOf(syms, o.b)) |sb| if (symOf(syms, o.c)) |sc| {
+                        if (sc.kind == .constant) {
+                            const op2_u = evalOp2Const(sc.val, o.d, o.e, o.imm);
+                            stepSymAddConst(syms, o.a, sb, if ((o.g & 1) != 0) 0 -% op2_u else op2_u, next_id);
+                            return;
+                        }
+                    };
+                }
+                syms[o.a] = .{ .kind = .reg_off, .root = next_id.*, .off = 0 };
+                next_id.* += 1;
+            }
+            return;
+        },
         else => {},
     }
     if (memDesc(o)) |mi| {
@@ -917,6 +1003,7 @@ const Node = struct {
     is_write: bool = false,
     is_const: bool = false,
     is_reg: bool = false,
+    use_imm: bool = false, // is_reg op folded to constant-offset reg_off/const via sym[idx]
     from_reg_const: bool = false, // base != zr and sym[base] was constant
     size: u8 = 0,
     seg: u8 = 0,
@@ -964,6 +1051,7 @@ const Cand = struct {
     const_page: u64 = 0,
     min_off: i64 = 0,
     max_off: i64 = 0,
+    member_mask: u32 = 0,
     hits: u16 = 0,
 };
 
@@ -972,6 +1060,7 @@ const HoistCand = struct {
     valid: bool = false,
     is_const: bool = false,
     is_write: bool = false,
+    from_seg0: bool = false,
     reg: u8 = 0,
     const_page: u64 = 0,
     min_off: i64 = 0,
@@ -1015,7 +1104,7 @@ pub fn beginModule(e: *Emit, cpu: *kwemu.Cpu, b: *const kwemu.Block, rg: ?*const
     e.x.mem.rg_in_loop = 0;
     for (0..if (rg) |r| r.n else 1) |m| {
         const pc = if (rg) |r| r.block(m).pc else b.pc;
-        if (jc.narrowChecks(cpu, pc)) e.x.mem.narrow |= @as(u16, 1) << @intCast(m);
+        if (jc.narrowChecks(cpu, pc)) e.x.mem.narrow |= @as(u32, 1) << @intCast(m);
     }
 }
 
@@ -1023,11 +1112,40 @@ fn narrow(e: *const Emit, m: usize) bool {
     return e.x.mem.narrow >> @intCast(m) & 1 != 0;
 }
 
-/// Region-level (or v2 cluster-level) loop-invariant TLB hoisting planner
+fn betweenMask(member_mask: u32, reach: *const [jc.max_members]u32, cluster_mask: u32, n_m: usize) u32 {
+    var from_m: u32 = 0;
+    var to_m: u32 = 0;
+    for (0..n_m) |i| {
+        const ib = @as(u32, 1) << @intCast(i);
+        if ((cluster_mask & ib) == 0) continue;
+        if ((member_mask & ib) != 0) from_m |= reach[i];
+        if ((reach[i] & member_mask) != 0) to_m |= ib;
+    }
+    return member_mask | (from_m & to_m);
+}
+
+fn hasReachableReuse(member_mask: u32, reach: *const [jc.max_members]u32, n_m: usize) bool {
+    for (0..n_m) |i| {
+        if ((member_mask & (@as(u32, 1) << @intCast(i))) != 0 and (reach[i] & member_mask) != 0) return true;
+    }
+    return false;
+}
+
+fn candSubsumedBy(cr: Cand, cw: Cand) bool {
+    if (cr.is_write or !cw.is_write or cr.is_const != cw.is_const) return false;
+    if ((cr.member_mask & ~cw.member_mask) != 0) return false;
+    if (cw.is_const) return cr.const_page == cw.const_page;
+    return cr.reg == cw.reg and cr.min_off >= cw.min_off and cr.max_off <= cw.max_off;
+}
+
+/// Region-level (or v2 cluster-level) invariant TLB/hw_perm hoisting planner
 /// (called before `locals` for v1 regions and each v2 cluster). Finds up to 4
-/// invariant base registers (never written in the region/cluster, with no generic
-/// calls) accessed inside CFG loops, and allocates `l_hoist + 0..3` slots for them.
+/// base registers or constant pages invariant across all members reachable
+/// between their uses (never clobbered by prologue/epilogue writes outside the
+/// hoisted subgraph, and supporting both CFG loops and acyclic multi-member
+/// `hw_mmu` reuse), and allocates `l_hoist + 0..3` slots for them.
 pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: Use) void {
+    _ = region_use;
     e.x.mem.n_rg_hoist = 0;
     e.x.mem.rg_in_loop = 0;
     const n_m = rg.n;
@@ -1040,11 +1158,13 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
         }
         if (@popCount(cluster_mask) < 2) return;
     } else {
-        cluster_mask = (@as(u32, 1) << @intCast(n_m)) - 1;
+        cluster_mask = if (n_m == 32) std.math.maxInt(u32) else (@as(u32, 1) << @intCast(n_m)) - 1;
     }
 
-    // Step 1: Build region/cluster CFG reachability & verify no generic call exists.
+    // Step 1: Build exact region/cluster CFG reachability and per-member writes / generic-call flags.
     var succ: [jc.max_members]u32 = @splat(0);
+    var m_write: [jc.max_members]u32 = @splat(0);
+    var m_generic: [jc.max_members]bool = @splat(false);
     for (0..n_m) |m| {
         if ((cluster_mask & (@as(u32, 1) << @intCast(m))) == 0) continue;
         const blk = rg.block(m);
@@ -1052,7 +1172,12 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
         var u: usize = 0;
         while (u < all.len and jit.supported(all[u])) u += 1;
         for (all[0..u]) |op| {
-            if (isGenericCall(e, op)) return; // conservative: skip region hoisting if any generic call
+            if (isGenericCall(e, op)) {
+                m_generic[m] = true;
+                m_write[m] = std.math.maxInt(u32);
+                continue;
+            }
+            m_write[m] |= jit.usage(op).write;
             switch (op.h) {
                 .bcond_x, .cbz_x, .tbz_x, .b, .bl, .goto => {
                     if (rg.memberAt(op.imm)) |t| succ[m] |= (@as(u32, 1) << @intCast(t)) & cluster_mask;
@@ -1062,7 +1187,20 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
                         if (rg.memberAt(pt)) |t| succ[m] |= (@as(u32, 1) << @intCast(t)) & cluster_mask;
                     }
                 },
-                .br, .blr => {
+                .br => {
+                    // RET (`op.d != 0`) only dispatches to call return sites (branch.memberTail).
+                    if (op.d != 0) {
+                        for (0..n_m) |t| {
+                            const tb = @as(u32, 1) << @intCast(t);
+                            if ((cluster_mask & tb) != 0 and jit.branch.isCallReturnSite(rg.block(t))) {
+                                succ[m] |= tb;
+                            }
+                        }
+                    } else {
+                        succ[m] |= cluster_mask;
+                    }
+                },
+                .blr => {
                     succ[m] |= cluster_mask;
                 },
                 else => {},
@@ -1076,23 +1214,25 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
             if (reach[i] & kb != 0) reach[i] |= reach[k];
         }
     }
-    var in_loop_mask: u16 = 0;
+    var in_loop_mask: u32 = 0;
     for (0..n_m) |m| {
-        if (reach[m] & (@as(u32, 1) << @intCast(m)) != 0) {
-            in_loop_mask |= @as(u16, 1) << @intCast(m);
+        const mb = @as(u32, 1) << @intCast(m);
+        if ((cluster_mask & mb) != 0 and (reach[m] & mb) != 0) {
+            in_loop_mask |= mb;
         }
     }
-    if (in_loop_mask == 0) return;
     e.x.mem.rg_in_loop = in_loop_mask;
+    if (in_loop_mask == 0) return;
 
-    // Step 2: Scan loop members for accesses via region-invariant registers (never written in region).
-    // Keep R and W separate so a read never suffers a spurious write-TLB miss.
+    // Step 2: Scan loop members for accesses via base registers invariant in
+    // each accessing member (and constant pages).
     const cands = &e.x.mem.tmp.region.cands;
     cands.* = @splat(.{});
     var n_cand: usize = 0;
 
     for (0..n_m) |m| {
-        if (in_loop_mask & (@as(u16, 1) << @intCast(m)) == 0 or narrow(e, m)) continue;
+        const mb = @as(u32, 1) << @intCast(m);
+        if ((in_loop_mask & mb) == 0 or narrow(e, m) or m_generic[m]) continue;
         const blk = rg.block(m);
         const all = jit.ops(cpu, blk);
         var u: usize = 0;
@@ -1112,7 +1252,8 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
                         for (0..n_cand) |ci| {
                             const c = &cands[ci];
                             if (c.is_const and c.const_page == pg and c.is_write == mi.is_write) {
-                                c.hits += 1;
+                                c.member_mask |= mb;
+                                c.hits +|= 1;
                                 found = true;
                                 break;
                             }
@@ -1123,6 +1264,7 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
                                 .is_const = true,
                                 .is_write = mi.is_write,
                                 .const_page = pg,
+                                .member_mask = mb,
                                 .hits = 1,
                             };
                             n_cand += 1;
@@ -1130,22 +1272,25 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
                     }
                 } else if (!mi.is_reg and mi.base < 32 and (e.hw_mmu or !e.table or !isVLoad(op.h))) {
                     const sv = syms[mi.base];
-                    if (sv.kind == .reg_off and sv.root < 32 and (region_use.write & (@as(u32, 1) << @intCast(sv.root))) == 0 and inSymRange(mi.off)) {
+                    if (sv.kind == .reg_off and sv.root < 32 and (m_write[m] & (@as(u32, 1) << @intCast(sv.root))) == 0 and inSymRange(mi.off)) {
                         const eff = sv.off + mi.off;
                         if (inSymRange(eff)) {
                             const end_off = eff + @as(i64, mi.size) - 1;
                             const reg: u8 = @intCast(sv.root);
                             const hoist_lim: i64 = if (e.hw_mmu) hw_max_span_hoist else max_span_hoist;
+                            const sp_rw_merge = e.hw_mmu and reg == 31;
                             var found = false;
                             for (0..n_cand) |ci| {
                                 const c = &cands[ci];
-                                if (!c.is_const and c.reg == reg and c.is_write == mi.is_write) {
+                                if (!c.is_const and c.reg == reg and (c.is_write == mi.is_write or sp_rw_merge)) {
                                     const lo = @min(c.min_off, eff);
                                     const hi = @max(c.max_off, end_off);
                                     if (hi - lo <= hoist_lim) {
                                         c.min_off = lo;
                                         c.max_off = hi;
-                                        c.hits += 1;
+                                        if (mi.is_write) c.is_write = true;
+                                        c.member_mask |= mb;
+                                        c.hits +|= 1;
                                         found = true;
                                         break;
                                     }
@@ -1158,6 +1303,7 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
                                     .reg = reg,
                                     .min_off = eff,
                                     .max_off = end_off,
+                                    .member_mask = mb,
                                     .hits = 1,
                                 };
                                 n_cand += 1;
@@ -1170,28 +1316,85 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
         }
     }
 
-    // Pick up to n_hoist_slots candidates with highest hit count
+    // Step 3: Verify invariance across every member reachable between uses (`betweenMask`).
+    // Skip single-member self-loops so `invHoist` hoists them into the preheader with zero
+    // per-iteration `l_g` branch inside the loop body.
+    for (0..n_cand) |ci| {
+        const c = &cands[ci];
+        if (!c.valid) continue;
+        const mask = c.member_mask;
+        if (mask == 0 or !hasReachableReuse(mask, &reach, n_m)) {
+            c.valid = false;
+            continue;
+        }
+        if (@popCount(mask) == 1) {
+            const m_only: usize = @ctz(mask);
+            const blk = rg.block(m_only);
+            const all = jit.ops(cpu, blk);
+            var u: usize = 0;
+            while (u < all.len and jit.supported(all[u])) u += 1;
+            if (u == all.len and all.len > 0 and jit.selfLoop(all[all.len - 1], blk)) {
+                c.valid = false;
+                continue;
+            }
+        }
+        const btw = betweenMask(mask, &reach, cluster_mask, n_m);
+        var safe = true;
+        for (0..n_m) |w| {
+            if ((btw & (@as(u32, 1) << @intCast(w))) == 0) continue;
+            if (m_generic[w] or (!c.is_const and (m_write[w] & (@as(u32, 1) << @intCast(c.reg))) != 0)) {
+                safe = false;
+                break;
+            }
+        }
+        if (!safe) c.valid = false;
+    }
+
+    // Credit W candidates with hits of any R candidate they completely subsume so
+    // a single W hoist slot replaces redundant (R + W) slot pairs.
+    var score: [16]u16 = @splat(0);
+    for (0..n_cand) |ci| {
+        score[ci] = cands[ci].hits;
+        if (cands[ci].valid and cands[ci].is_write) {
+            for (0..n_cand) |rj| {
+                if (rj != ci and cands[rj].valid and candSubsumedBy(cands[rj], cands[ci])) {
+                    score[ci] +|= cands[rj].hits;
+                }
+            }
+        }
+    }
+
+    // Pick up to n_hoist_slots candidates with highest effective score.
     var picked: usize = 0;
     while (picked < n_hoist_slots) {
         var best: ?usize = null;
         for (0..n_cand) |ci| {
             if (!cands[ci].valid) continue;
-            if (best == null or cands[ci].hits > cands[best.?].hits) best = ci;
+            if (best == null or score[ci] > score[best.?]) best = ci;
         }
         const bi = best orelse break;
         const c = cands[bi];
         cands[bi].valid = false;
+        if (c.is_write) {
+            for (0..n_cand) |rj| {
+                if (cands[rj].valid and candSubsumedBy(cands[rj], c)) {
+                    cands[rj].valid = false;
+                }
+            }
+        }
         e.x.mem.rg_hoist[picked] = if (c.is_const) .{
             .is_const = true,
             .is_write = c.is_write,
             .reg = 0,
             .span = 0,
+            .member_mask = c.member_mask,
             .min_off = @bitCast(c.const_page << 12),
         } else .{
             .is_const = false,
             .is_write = c.is_write,
             .reg = c.reg,
             .span = @intCast(c.max_off - c.min_off),
+            .member_mask = c.member_mask,
             .min_off = c.min_off,
         };
         picked += 1;
@@ -1213,7 +1416,7 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     const n = @min(o.len, max_plan_ops);
     if (n == 0 or narrow(e, if (e.rg) |rg| rg.cur else 0)) return;
     const base_slot: usize = e.x.mem.n_rg_hoist;
-    if (base_slot >= n_hoist_slots) return;
+    if (!e.hw_mmu and base_slot >= n_hoist_slots) return;
 
     // Compute written registers and check for generic calls across the whole self-loop
     var written: u32 = 0;
@@ -1241,16 +1444,20 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     op_const_off.* = @splat(0);
 
     for (o[0..n], 0..) |op, k| {
-        if (memDesc(op)) |mi| {
-            if (!mi.is_reg and seg <= 1) {
-                if (mi.base == ops.zr or (mi.base < 32 and syms[mi.base].kind == .constant)) {
+        const already_rg = e.x.mem.plan[k].mode == .rg_hoist_head or e.x.mem.plan[k].mode == .rg_hoist_use;
+        if (!already_rg) if (memDesc(op)) |mi| {
+            if (!mi.is_reg) {
+                if (seg <= 1 and (mi.base == ops.zr or (mi.base < 32 and syms[mi.base].kind == .constant))) {
                     const addr: u64 = if (mi.base == ops.zr) @bitCast(mi.off) else syms[mi.base].val +% @as(u64, @bitCast(mi.off));
                     if ((addr & 0xfff) + mi.size <= 4096) {
                         const pg = addr >> 12;
                         var matched: ?usize = null;
                         for (0..n_cand) |ci| {
                             const c = &cands[ci];
-                            if (c.is_const and c.const_page == pg and (c.is_write == mi.is_write or (c.is_write and !mi.is_write))) {
+                            const rw_ok = c.is_write == mi.is_write or (c.is_write and !mi.is_write) or (!c.is_write and mi.is_write and seg == 0);
+                            if (c.is_const and c.const_page == pg and rw_ok) {
+                                if (mi.is_write) c.is_write = true;
+                                if (seg == 0) c.from_seg0 = true;
                                 c.count += 1;
                                 matched = ci;
                                 break;
@@ -1262,7 +1469,7 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
                         } else if (n_cand < cands.len) {
                             const ci = n_cand;
                             n_cand += 1;
-                            cands[ci] = .{ .valid = true, .is_const = true, .is_write = mi.is_write, .const_page = pg, .count = 1 };
+                            cands[ci] = .{ .valid = true, .is_const = true, .is_write = mi.is_write, .from_seg0 = seg == 0, .const_page = pg, .count = 1 };
                             op_cand[k] = @intCast(ci);
                             op_const_off[k] = @intCast(addr & 0xfff);
                         }
@@ -1278,12 +1485,18 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
                             var matched: ?usize = null;
                             for (0..n_cand) |ci| {
                                 const c = &cands[ci];
-                                if (!c.is_const and c.reg == reg and (c.is_write == mi.is_write or (c.is_write and !mi.is_write))) {
+                                if (!c.is_const and c.reg == reg) {
+                                    // For seg >= 2, only join an already-unconditional seg-0 base (or SP).
+                                    if (seg > 1 and reg != 31 and !c.from_seg0) continue;
+                                    const rw_ok = c.is_write == mi.is_write or (c.is_write and !mi.is_write) or (!c.is_write and mi.is_write and (seg == 0 or (e.hw_mmu and reg == 31)));
+                                    if (!rw_ok) continue;
                                     const lo = @min(c.min_off, eff);
                                     const hi = @max(c.max_off, end_off);
                                     if (hi - lo <= hoist_lim) {
                                         c.min_off = lo;
                                         c.max_off = hi;
+                                        if (mi.is_write) c.is_write = true;
+                                        if (seg == 0) c.from_seg0 = true;
                                         c.count += 1;
                                         matched = ci;
                                         break;
@@ -1293,10 +1506,10 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
                             if (matched) |ci| {
                                 op_cand[k] = @intCast(ci);
                                 op_off[k] = eff;
-                            } else if (n_cand < cands.len) {
+                            } else if ((seg <= 1 or (e.hw_mmu and reg == 31)) and n_cand < cands.len) {
                                 const ci = n_cand;
                                 n_cand += 1;
-                                cands[ci] = .{ .valid = true, .is_const = false, .is_write = mi.is_write, .reg = reg, .min_off = eff, .max_off = end_off, .count = 1 };
+                                cands[ci] = .{ .valid = true, .is_const = false, .is_write = mi.is_write, .from_seg0 = seg == 0, .reg = reg, .min_off = eff, .max_off = end_off, .count = 1 };
                                 op_cand[k] = @intCast(ci);
                                 op_off[k] = eff;
                             }
@@ -1304,20 +1517,29 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
                     }
                 }
             }
-        }
+        };
         stepSym(syms, op, &next_id);
         if (op.h == .bcond_x or op.h == .cbz_x or op.h == .tbz_x) seg +|= 1;
     }
     if (n_cand == 0) return;
 
-    // Emit preheader hwPermCheck / tlbChecks into l_hoist[base_slot .. n_hoist_slots)
+    // Emit preheader hwPermCheck / tlbChecks in descending hit-count order:
+    // top candidates get l_hoist[base_slot .. n_hoist_slots); under hw_mmu,
+    // any remaining invariant candidates still check once in the preheader and
+    // use slot-free direct VA (`no_cache_slot`) inside the loop body.
     var slot = base_slot;
     var hoisted_mask: u64 = 0;
-    for (0..n_cand) |ci| {
-        if (slot >= n_hoist_slots) break;
+    for (0..n_cand) |_| {
+        var best: ?usize = null;
+        for (0..n_cand) |ci| {
+            if (!cands[ci].valid) continue;
+            if (best == null or cands[ci].count > cands[best.?].count) best = ci;
+        }
+        const ci = best orelse break;
         const c = &cands[ci];
-        c.slot = @intCast(slot);
-        const l_base = lHoist(e, @intCast(slot));
+        c.valid = false;
+        const use_slot = slot < n_hoist_slots;
+        if (!use_slot and !e.hw_mmu) break;
         if (e.hw_mmu) {
             if (c.is_const) {
                 e.hwPermCheckConst(0, b.pc, c.is_write, c.const_page << 12, 1);
@@ -1333,9 +1555,15 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
             const span: u64 = @intCast(c.max_off - c.min_off);
             e.tlbCheckSpan(0, b.pc, if (c.is_write) jc.tlb_w_off else jc.tlb_r_off, span + 1);
         }
-        if (!e.hasPtrs() and e.mem32) e.op(W.i64_ext_u);
-        e.set(l_base);
-        slot += 1;
+        if (use_slot) {
+            c.slot = @intCast(slot);
+            if (!e.hasPtrs() and e.mem32) e.op(W.i64_ext_u);
+            e.set(lHoist(e, @intCast(slot)));
+            slot += 1;
+        } else {
+            c.slot = no_cache_slot;
+            e.op(W.drop);
+        }
     }
 
     for (0..n) |k| {
@@ -1349,12 +1577,12 @@ fn invHoist(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     // Re-plan intra-block clustering skipping the hoisted ops (no orphaned .use locals!)
     planMember(e, o, hoisted_mask);
 
-    // Stamp hoisted ops as .hoist_use (ZERO tlbCheck inside loop!)
+    // Stamp hoisted ops as .hoist_use (ZERO tlbCheck/hwPermCheck inside loop!)
     for (0..n) |k| {
         const ci = op_cand[k];
         if (ci != 0xff and cands[ci].slot != 0xff) {
             const c = cands[ci];
-            const delta: u16 = if (c.is_const) op_const_off[k] else @intCast(op_off[k] - c.min_off);
+            const delta: u16 = if (c.slot == no_cache_slot) 0 else if (c.is_const) op_const_off[k] else @intCast(op_off[k] - c.min_off);
             e.x.mem.plan[k] = .{
                 .mode = .hoist_use,
                 .slot = @intCast(c.slot),
@@ -1792,6 +2020,38 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
     planMember(e, o, 0);
 }
 
+const SymLoad = struct {
+    is_const: bool = false,
+    root: u16 = 0,
+    off: i64 = 0,
+    val_root: u16 = 0,
+};
+
+fn memoSymLoad(loads: *[8]SymLoad, n_loads: *usize, next_slot: *usize, syms: *[32]SymVal, dst: u8, is_const: bool, root: u16, off: i64) void {
+    if (dst >= 32) return;
+    for (loads[0..n_loads.*]) |ld| {
+        if (ld.is_const == is_const and ld.root == root and ld.off == off) {
+            syms[dst] = .{ .kind = .reg_off, .root = ld.val_root, .off = 0 };
+            return;
+        }
+    }
+    const idx = if (n_loads.* < loads.len) blk: {
+        const i = n_loads.*;
+        n_loads.* += 1;
+        break :blk i;
+    } else blk: {
+        const i = next_slot.*;
+        next_slot.* = (i + 1) % loads.len;
+        break :blk i;
+    };
+    loads[idx] = .{
+        .is_const = is_const,
+        .root = root,
+        .off = off,
+        .val_root = syms[dst].root,
+    };
+}
+
 fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
     const ext = &e.x.mem;
     ext.plan = @splat(.{});
@@ -1800,13 +2060,10 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
     const n = @min(o.len, max_plan_ops);
     if (n == 0) return;
 
-    const own = narrow(e, if (e.rg) |rg| rg.cur else 0);
-    // Check if this member is in a region loop with region-hoisted bases
-    const use_rg_hoist = blk: {
-        if (ext.n_rg_hoist == 0 or own) break :blk false;
-        const rg = e.rg orelse break :blk false;
-        break :blk (ext.rg_in_loop & (@as(u16, 1) << @intCast(rg.cur))) != 0;
-    };
+    const cur_m: usize = if (e.rg) |rg| rg.cur else 0;
+    const own = narrow(e, cur_m);
+    const cur_mbit: u32 = @as(u32, 1) << @intCast(cur_m);
+    const use_rg_hoist = ext.n_rg_hoist > 0 and !own and e.rg != null;
     var rg_hoist_seen: u8 = 0; // bit s = slot s already emitted rg_hoist_head in this member
     var eff_skip: u64 = skip_mask;
 
@@ -1816,6 +2073,9 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
     var next_id: u16 = 32;
     var seg: u8 = 0;
     var epoch: u8 = 0;
+    var loads: [8]SymLoad = undefined;
+    var n_loads: usize = 0;
+    var load_ring: usize = 0;
 
     const nodes = &t.nodes;
     nodes.* = @splat(.{});
@@ -1824,15 +2084,44 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
     for (o[0..n], 0..) |op, k| {
         if (isGenericCall(e, op)) {
             epoch +|= 1;
+            n_loads = 0;
             for (0..32) |r| {
                 syms[r] = .{ .kind = .reg_off, .root = next_id, .off = 0 };
                 next_id += 1;
             }
             continue;
         }
+        const op_mi = memDesc(op);
+        // Capture pre-op symbolic address for 64-bit load forwarding CSE (single-threaded only).
+        var ld_track = false;
+        var ld_is_const = false;
+        var ld_root: u16 = 0;
+        var ld_off: i64 = 0;
+        if (!e.shared) if (op_mi) |mi| {
+            if (!mi.is_write and !mi.is_reg and (op.h == .ldr64_i or op.h == .ldr64_w or op.h == .ldp64 or op.h == .ldp64_w)) {
+                if (mi.base == ops.zr) {
+                    ld_track = true;
+                    ld_is_const = true;
+                    ld_off = mi.off;
+                } else if (mi.base < 32) {
+                    const bsv = syms[mi.base];
+                    if (bsv.kind == .constant) {
+                        ld_track = true;
+                        ld_is_const = true;
+                        ld_off = @bitCast(bsv.val +% @as(u64, @bitCast(mi.off)));
+                    } else if (inSymRange(mi.off) and inSymRange(bsv.off + mi.off)) {
+                        ld_track = true;
+                        ld_is_const = false;
+                        ld_root = bsv.root;
+                        ld_off = bsv.off + mi.off;
+                    }
+                }
+            }
+        };
+
         if ((eff_skip & (@as(u64, 1) << @intCast(k))) == 0) {
-            if (memDesc(op)) |mi| {
-                // First check if claimed by a region-level loop-invariant hoist slot
+            if (op_mi) |mi| {
+                // First check if claimed by a region-level invariant hoist slot
                 var claimed_rg = false;
                 if (use_rg_hoist and !mi.is_reg) {
                     if (mi.base == ops.zr or (mi.base < 32 and syms[mi.base].kind == .constant)) {
@@ -1841,6 +2130,7 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                             const pg_va: i64 = @bitCast(addr & ~@as(u64, 0xfff));
                             for (0..ext.n_rg_hoist) |s| {
                                 const h = ext.rg_hoist[s];
+                                if ((h.member_mask & cur_mbit) == 0) continue;
                                 if (h.is_const and h.min_off == pg_va and (h.is_write == mi.is_write or (h.is_write and !mi.is_write))) {
                                     const sbit = @as(u8, 1) << @intCast(s);
                                     const is_first = (rg_hoist_seen & sbit) == 0;
@@ -1864,6 +2154,7 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                                 const end_off = eff + @as(i64, mi.size) - 1;
                                 for (0..ext.n_rg_hoist) |s| {
                                     const h = ext.rg_hoist[s];
+                                    if ((h.member_mask & cur_mbit) == 0) continue;
                                     if (!h.is_const and h.reg == sv.root and (h.is_write == mi.is_write or (h.is_write and !mi.is_write))) {
                                         if (eff >= h.min_off and end_off <= h.min_off + @as(i64, h.span)) {
                                             const sbit = @as(u8, 1) << @intCast(s);
@@ -1887,9 +2178,41 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                 if (!claimed_rg and mi.is_reg and mi.base < 32 and op.c < 32 and (e.hw_mmu or !e.table or !isVLoad(op.h))) {
                     const sb = syms[mi.base];
                     const si = syms[op.c];
-                    if (si.kind == .reg_off) {
-                        const s1: u8 = if (op.h == .ldr_v) op.f else op.e;
-                        const s2: u8 = if (op.h == .ldr_v) op.g else op.f;
+                    const s1: u8 = if (op.h == .ldr_v) op.f else op.e;
+                    const s2: u8 = if (op.h == .ldr_v) op.g else op.f;
+                    if (si.kind == .constant) {
+                        const op2_u = evalOp2Const(si.val, s1, s2, op.imm);
+                        const op2_s: i64 = @bitCast(op2_u);
+                        if (sb.kind == .constant) {
+                            const addr = sb.val +% op2_u;
+                            nodes[k] = .{
+                                .eligible = (addr & 0xfff) + mi.size <= 4096,
+                                .is_write = mi.is_write,
+                                .is_const = true,
+                                .use_imm = true,
+                                .from_reg_const = true,
+                                .size = mi.size,
+                                .seg = seg,
+                                .epoch = epoch,
+                                .const_addr = addr,
+                            };
+                            mem_count += 1;
+                        } else if (inSymRange(op2_s) and inSymRange(sb.off + op2_s)) {
+                            nodes[k] = .{
+                                .eligible = true,
+                                .is_write = mi.is_write,
+                                .is_const = false,
+                                .use_imm = true,
+                                .size = mi.size,
+                                .seg = seg,
+                                .epoch = epoch,
+                                .root = sb.root,
+                                .sym_off = sb.off,
+                                .eff_off = sb.off + op2_s,
+                            };
+                            mem_count += 1;
+                        }
+                    } else if (si.kind == .reg_off) {
                         nodes[k] = .{
                             .eligible = true,
                             .is_write = mi.is_write,
@@ -1961,6 +2284,21 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
             }
         }
         stepSym(syms, op, &next_id);
+        if (!e.shared) {
+            if (op_mi) |mi| {
+                if (mi.is_write) {
+                    n_loads = 0;
+                } else if (ld_track) {
+                    memoSymLoad(&loads, &n_loads, &load_ring, syms, op.a, ld_is_const, ld_root, ld_off);
+                    if (op.h == .ldp64 or op.h == .ldp64_w) {
+                        memoSymLoad(&loads, &n_loads, &load_ring, syms, op.c, ld_is_const, ld_root, ld_off +% 8);
+                    }
+                }
+            } else if (jit.family(op.h) == .none and gen_ops.decode(op.aux()) == null and crc.decode(op.aux()) == null) {
+                // Any atomic, vector memory op (ST1/STPV), or generic call may modify memory.
+                n_loads = 0;
+            }
+        }
         if (op.h == .bcond_x or op.h == .cbz_x or op.h == .tbz_x) seg +|= 1;
     }
     if (mem_count == 0 or n < 2) return;
@@ -1977,9 +2315,13 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
             const c = &clusters[ci];
             if (c.epoch != nd.epoch or c.is_reg != nd.is_reg or c.is_const != nd.is_const) continue;
             // R/W compatibility: same RW, W->R anywhere (ARMv8 EL0 write implies read,
-            // kwemu.zig translate rejects pte_w without pte_r), or R->W in same segment.
+            // kwemu.zig translate rejects pte_w without pte_r), R->W in same segment,
+            // or under hw_mmu (!own) R->W across segments on SP or on any register
+            // whose write stays within the already-checked span (zero extra guard-page risk).
             const need_rw_upgrade = (!c.is_write and nd.is_write);
-            if (need_rw_upgrade and nd.seg != c.seg) continue;
+            const allow_xseg_rw = e.hw_mmu and !own and !nd.is_const and !nd.is_reg and
+                (nd.root == 31 or (nd.eff_off >= c.min_off and nd.eff_off + @as(i64, nd.size) - 1 <= c.max_off));
+            if (need_rw_upgrade and nd.seg != c.seg and !allow_xseg_rw) continue;
 
             if (nd.is_reg) {
                 if (nd.is_const) {
@@ -2061,33 +2403,40 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
         }
     }
 
-    // Linear-scan assign the 5 cache locals to multi-op clusters (ordered by first_k!)
+    // Linear-scan assign the 5 cache locals to multi-op clusters (ordered by first_k!);
+    // under hw_mmu, any additional multi-op cluster still coalesces its hw_perm check
+    // via `no_cache_slot` without needing a cached base local.
     var slot_until: [n_cache_slots]i16 = @splat(-1);
     var head_used: usize = 0;
     var cl_head_idx: [max_clusters]u8 = @splat(0xff);
 
     for (0..n_cl) |ci| {
         const c = &clusters[ci];
-        if (c.count < 2) continue;
+        if (c.count < 2 or head_used >= max_clusters) continue;
+        var assigned: ?u8 = null;
         for (0..n_cache_slots) |s| {
             if (slot_until[s] < @as(i16, c.first_k)) {
-                c.slot = @intCast(s);
+                assigned = @intCast(s);
                 slot_until[s] = @intCast(c.last_k);
-                const hi = head_used;
-                head_used += 1;
-                cl_head_idx[ci] = @intCast(hi);
-                if (c.is_reg) {
-                    ext.head_lo[hi] = 0;
-                    ext.head_span[hi] = @intCast(c.max_off);
-                } else if (c.is_const) {
-                    ext.head_lo[hi] = @bitCast(c.const_page << 12);
-                    ext.head_span[hi] = 0;
-                } else {
-                    const fk = c.first_k;
-                    ext.head_lo[hi] = c.min_off - nodes[fk].sym_off;
-                    ext.head_span[hi] = @intCast(c.max_off - c.min_off);
-                }
                 break;
+            }
+        }
+        if (assigned == null and e.hw_mmu) assigned = no_cache_slot;
+        if (assigned) |s| {
+            c.slot = s;
+            const hi = head_used;
+            head_used += 1;
+            cl_head_idx[ci] = @intCast(hi);
+            if (c.is_reg) {
+                ext.head_lo[hi] = 0;
+                ext.head_span[hi] = @intCast(c.max_off);
+            } else if (c.is_const) {
+                ext.head_lo[hi] = @bitCast(c.const_page << 12);
+                ext.head_span[hi] = 0;
+            } else {
+                const fk = c.first_k;
+                ext.head_lo[hi] = c.min_off - nodes[fk].sym_off;
+                ext.head_span[hi] = @intCast(c.max_off - c.min_off);
             }
         }
     }
@@ -2106,6 +2455,7 @@ fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
                     .slot = @intCast(c.slot),
                     .is_write = c.is_write,
                     .is_const = c.is_const and !c.is_reg,
+                    .use_imm = nd.use_imm,
                     .cluster = @intCast(hi),
                     .delta = delta,
                 };

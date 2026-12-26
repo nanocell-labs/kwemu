@@ -68,55 +68,60 @@ compilation strategies:
    FastJIT (`~92%` of solo Winch throughput) while a bounded hybrid-QoS LPT
    background thread pool (with mid-compile P-core QoS promotion on `drain()`)
    compiles Cranelift `.cwasm` artifacts to disk for subsequent warm runs.
-5. **`--hw-mmu` (`CAP_HW_MMU`, default ON on `mem32`), `--super-aot`, & `--fast-fp`**:
+5. **`--hw-mmu` (`CAP_HW_MMU`, default ON on `mem32`), `--super-aot`, `--fast-fp`, & Whole-ELF AOT (`tools/elf-aot/`)**:
    Zero-software-D-TLB safe hardware MMU built 100% on stock `wasmtime = "52.0.1"`
    Wasm Multi-Memory (`memory 0` = harness RAM, `memory 1` = 4 GiB `env.guest_va`
-   hardware-protected aperture via `mach_vm_remap` / `memfd_create+mmap` /
-   `VirtualAlloc2+MapViewOfFile3` with per-4 KiB `hw_perm[]` write/dirty/SMC
-   enforcement, `CAP_RO_ZERO_SMC`, fine-grained `IC IVAU`, PGO trace splitting,
-   and `v128` SIMD `strlen`/`memchr`/`memcmp`/`strcmp` + `memory.fill`/`copy`
-   intrinsics), plus Super-Module AOT v2 (`--super-aot`, native `BL`/`RET` Wasm
-   calls + `-64%..-93%` `.cwasm` shrink) and opt-in `--fast-fp` (`+26%..+29%` on FP).
+   fixed static reservation with 32 MiB hardware guard and zero bounds checks via
+   `mach_vm_remap` / `memfd_create+mmap` / `VirtualAlloc2+MapViewOfFile3`, per-4 KiB
+   `hw_perm[]` enforcement, `CAP_RO_ZERO_SMC`, fine-grained `IC IVAU`, Mem-SSA IR,
+   PGO trace splitting, and `v128` SIMD `strlen`/`memchr`/`memcmp`/`strcmp` +
+   `memory.fill`/`copy` intrinsics), plus Super-Module AOT v3 (`--super-aot`,
+   `K=3` Reg-ABI + function fragment stitching + `-56%..-69%` `.cwasm` shrink),
+   opt-in `--fast-fp` (`+26%..+40%` on FP), and Layer 1 offline Whole-ELF AOT
+   (`tools/elf-aot/`, 100% lifted ELFs reaching **19.9% of bare-metal M5** on
+   `e2e_chess` and **10.4%** on `e2e_sqlite`).
 
-### Verified Performance Highlights (Stock Wasmtime 52.0.1, Apple M5, v9 — 2026-12-26)
+### Verified Performance Highlights (Stock Wasmtime 52.0.1, Apple M5, v9–v10 — 2026-12-26)
 
 Measured across **45 benchmarks** (9 real-world E2E + 30 diverse corpus + 6 core
 guests; 1 warmup + 5 interleaved randomized rounds; **520 / 520** bit-exact
 differential parity across all 52 ELFs — **260 / 260** with `--hw-mmu` +
-**260 / 260** with `--no-hw-mmu`). See
-[`bench/OPTIMIZATION_LOG.md`](bench/OPTIMIZATION_LOG.md) for the full v0 → v9
-longitudinal report, bare-metal Apple M5 comparison, `--fast-fp`, and
-`--super-aot` v2 results:
+**260 / 260** with `--no-hw-mmu`, `zig build test` 100% PASS, `cargo test` 29/29 PASS).
+See [`bench/OPTIMIZATION_LOG.md`](bench/OPTIMIZATION_LOG.md) for the full
+v0 → v10 longitudinal report, bare-metal Apple M5 comparison, `--fast-fp`,
+`--super-aot`, and Whole-ELF AOT results:
 
-| Backend | 45-Bench Geomean MIPS | 9-E2E Geomean | 30-Corpus Geomean | Speedup vs v0 | Total Compile (45 benches) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `native` (decoded-op tier) | **657.7** | 653.7 | 631.2 | **1.47× (+47.1%)** | 0 ms |
-| `wasmtime-winch` (FastJIT) | **768.8** | 604.1 | 757.4 | **2.25× (+124.5%)** | 595.7 ms (`-27.2%`) |
-| `wasmtime-cranelift` (JIT) | **1,486.2** | 1,140.2 | 1,421.8 | **2.61× (+160.8%)** | 2,329.8 ms (`-61.2%`) |
-| `wasmtime-aot-cold` (AOT cold) | **1,482.7** | 1,142.9 | 1,414.8 | **2.68× (+168.4%)** | 2,311.7 ms (`-61.7%`) |
-| `wasmtime-aot-warm` (AOT warm) | **2,593.0** | **2,090.2** | **2,540.5** | **2.46× (+146.3%)** | **0 ms** (`deser 0.01–0.05 ms`) |
+| Backend | v9 Cool-Idle Geomean | **v10 Geomean** (3.93× nat) | Speedup vs v0 | Key Highlights |
+| --- | ---: | ---: | ---: | --- |
+| `native` (decoded-op tier) | **657.7** | **586.9*** | **1.31–1.47×** | `*` v10 ran under -10.8% M5 thermal soak |
+| `wasmtime-winch` (FastJIT) | **768.8** | **673.9*** | **1.97–2.25×** | JIT bytes `-1.98%` vs v9 |
+| `wasmtime-cranelift` (JIT) | **1,486.2** | **1,218.3*** | **2.14–2.61×** | `bytecode_vm` **1,742 MIPS (+83.8% vs v9!)** |
+| `wasmtime-aot-cold` (AOT cold) | **1,482.7** | **1,211.5*** | **2.19–2.68×** | compile `-46%..-62%` vs v0 |
+| `wasmtime-aot-warm` (AOT warm) | **2,593.0** | **2,306.3*** (`2,585` norm) | **2.19–2.46×** | `bytecode_vm` **2,505 (+63%)**, `chacha_poly` **4,992 (+17%)** |
+| `aot-warm` (`--fast-fp`, 7 FP) | **2,976.9** | **2,479.3** (**+26.5%**) | **7/7 EXACT** | CL **`+38.3%`**, AOT-C **`+39.6%`**, bytes **`-19.3%`** |
+| **Whole-ELF AOT** (`elf-aot`, 5) | — | **1,167–3,718 MIPS** | **1.04–2.28× v9** | `e2e_chess` **19.9%**, `e2e_sqlite` **10.4% M5** |
 
 **Bare-Metal Apple M5 Reference** (`tools/bare-metal-m5.mjs`, 35 identical-source
-C benchmarks compiled natively with `zig cc` at identical `-O2`/`-O3`): `aot-warm`
-achieves **12.6% of bare-metal Apple M5** geomean (**14.1%** across 26 corpus,
-**9.0%** across 9 real-world E2E — up to **38.8%** on `blake2_sip`, **30.8%** on
-`utf8_base64`, **30.1%** on `rbtree_hash`, **25.8%** on `huffman`, **24.9%** on
-`chacha_poly`/`img_conv_simd`, and **22.1%** on `e2e_graphics_png`).
+C benchmarks compiled natively with `zig cc` at identical `-O2`/`-O3`): dynamic
+JIT `aot-warm` reaches **11.6%–12.6% of bare-metal Apple M5** geomean (**13.0%–14.1%**
+across 26 corpus, up to **38.8%** on `blake2_sip`, **31.2%** on `utf8_base64`,
+**28.8%** on `chacha_poly`, **27.3%–30.1%** on `rbtree_hash`, **22.1%** on
+`e2e_graphics_png`), while Layer 1 offline Whole-ELF AOT lifts real applications
+to **19.9%** (`e2e_chess`, **3,718 MIPS**), **10.4%** (`e2e_sqlite`, **1,798 MIPS**),
+and **10.1%** (`e2e_zstd`, **2,187 MIPS**) of bare-metal M5.
 
-Selected warm AOT (`wasmtime-aot-warm`) guest throughput: `regex_nfa`
-**10,456 MIPS**, `mem_scan_simd` **8,519 MIPS** (`+115%` via `v128` SIMD
-intrinsics!), `core/kbench-sha` **7,880 MIPS**, `page_straddle` **7,025 MIPS**,
-`blake2_sip` **4,605 MIPS**, `bignum_rsa` **4,415 MIPS**, `core/kbench-interp`
-**4,384 MIPS**, `chacha_poly` **4,283 MIPS**, `img_conv_simd` **3,635 MIPS**,
-`lz77_codec` **3,548 MIPS**, `e2e_http_crypto_pipeline` **3,498 MIPS**,
-`utf8_base64` **3,485 MIPS**, `e2e_graphics_png` **3,407 MIPS** (`3,912` w/ `--fast-fp`),
-`q8_matmul` **3,375 MIPS**, `fft_radix2` **2,965 MIPS** (`4,028` w/ `--fast-fp`),
-`huffman` **2,873 MIPS**, `e2e_compiler_vm` **2,629 MIPS**, `e2e_transformer`
-**2,516 MIPS** (`2,771` w/ `--fast-fp`), `e2e_kv_engine` **2,324 MIPS**,
-`e2e_zstd` **2,116 MIPS** (`2,397` w/ `--super-aot`), `e2e_chess` **2,059 MIPS**
-(`2,341` w/ `--super-aot`), `rbtree_hash` **2,037 MIPS**, `bytecode_vm`
-**1,536 MIPS** (`1,754` w/ `--super-aot`), `e2e_quickjs` **1,032 MIPS**
-(`1,151` w/ `--super-aot`), `e2e_sqlite` **925 MIPS** (`1,016` w/ `--super-aot`).
+Selected warm AOT (`wasmtime-aot-warm`, v10) guest throughput: `regex_nfa`
+**9,571 MIPS** (`10,456` cool), `core/kbench-sha` **6,589 MIPS** (`7,880` cool),
+`mem_scan_simd` **6,175 MIPS** (`8,519` cool), `page_straddle` **5,176 MIPS**
+(`7,025` cool), `chacha_poly` **4,992 MIPS** (`+16.5%` vs v9!), `bignum_rsa`
+**4,589 MIPS**, `blake2_sip` **4,030 MIPS**, `utf8_base64` **3,552 MIPS**,
+`e2e_http_crypto_pipeline` **3,531 MIPS**, `lz77_codec` **3,361 MIPS**,
+`e2e_graphics_png` **2,993 MIPS** (`3,440` w/ `--fast-fp`), `e2e_compiler_vm`
+**2,672 MIPS**, `bytecode_vm` **2,505 MIPS** (`+63.0%` vs v9!), `e2e_kv_engine`
+**2,279 MIPS**, `e2e_chess` **1,856 MIPS** (`2,173` w/ `--super-aot`, **3,718**
+Whole-ELF AOT), `json_parse` **1,311 MIPS** (**2,817** Whole-ELF AOT),
+`e2e_quickjs` **979 MIPS** (**1,167** Whole-ELF AOT), `e2e_sqlite` **856 MIPS**
+(**1,798** Whole-ELF AOT).
 
 ```sh
 cd host/wasmtime && cargo build --release

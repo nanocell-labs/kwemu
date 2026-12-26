@@ -379,12 +379,15 @@ fn dispatchRangeDelta32(e: *Emit, rg: *Region, min_pc: u64, shift: u2, cands: []
 }
 
 /// Dispatch an indirect jump (`BR`/`BLR`/`RET`) to any matching candidate
-/// member: for 3+ candidates, guard with a single unsigned range check
-/// `(l_npc - min_pc) <= (max_pc - min_pc)` so leaving jumps (`BLR`/`RET`
-/// outside the region) skip all comparisons in one branch, then binary-search
-/// using the already-computed 32-bit delta (eliminating per-target 64-bit PC
-/// constants and `MOVZ+MOVK` loads; using `rotr64(delta, 2)` when `span` is
-/// 4–16 KiB so word offsets still fit in ARM64 12-bit immediates).
+/// member:
+/// - For 1–2 candidates: direct equality checks (`targetIf`).
+/// - For 4+ aligned candidates within a compact stride-shifted span: a single
+///   `rotr64(l_npc - min_pc, shift)` unsigned bounds+alignment check followed by
+///   a native Wasm `br_table` jump table (1 indirect branch instead of a chain
+///   of unpredictable binary-search branches in switch/bytecode interpreters).
+/// - Otherwise (3 candidates, sparse/wide span, or tight emit buffer): a single
+///   unsigned range check `(l_npc - min_pc) <= span` followed by balanced
+///   binary search on the 32-bit delta (`rotr64(delta, 2)` for 4–16 KiB spans).
 fn dispatchIndirect(e: *Emit, rg: *Region, ret_only: bool) void {
     var cands: [jc.max_members]u8 = undefined;
     var nc: usize = 0;
@@ -398,7 +401,7 @@ fn dispatchIndirect(e: *Emit, rg: *Region, ret_only: bool) void {
         for (cands[0..nc]) |t| e.targetIf(rg, t);
         return;
     }
-    // Insertion sort by ascending block pc (nc <= max_members = 16).
+    // Insertion sort by ascending block pc (nc <= max_members).
     var i: usize = 1;
     while (i < nc) : (i += 1) {
         const key = cands[i];
@@ -412,6 +415,81 @@ fn dispatchIndirect(e: *Emit, rg: *Region, ret_only: bool) void {
     const min_pc = rg.block(cands[0]).pc;
     const max_pc = rg.block(cands[nc - 1]).pc;
     const span = max_pc - min_pc;
+
+    // Dense intra-region jump-table dispatch (`br_table`) for >= 4 aligned
+    // candidates: `rotr64(l_npc - min_pc, shift)` checks BOTH range and
+    // `(1 << shift)` alignment in a single unsigned compare (misaligned or
+    // off-stride PCs rotate nonzero low bits into bits 64-shift..63 and fail
+    // `<= table_len - 1`).
+    if (nc >= 4 and span > 0 and (min_pc & 3) == 0) {
+        var diff_or: u64 = 0;
+        var all_aligned = true;
+        for (cands[1..nc]) |t| {
+            const d = rg.block(t).pc - min_pc;
+            if ((d & 3) != 0) {
+                all_aligned = false;
+                break;
+            }
+            diff_or |= d;
+        }
+        if (all_aligned and diff_or != 0) {
+            const shift: u6 = @min(@as(u6, 6), @as(u6, @intCast(@ctz(diff_or))));
+            const table_len: u64 = (span >> shift) + 1;
+            const max_table: u64 = if (ret_only)
+                (if (e.fast_jit) 64 else 256)
+            else if (rg.cur >= rg.n)
+                (if (e.fast_jit) 512 else 4096)
+            else blk_cap: {
+                var br_sites: usize = 0;
+                for (0..rg.n) |m| {
+                    if (e.v2 and rg.cl[m] != rg.cl[rg.cur]) continue;
+                    const mb = rg.block(m);
+                    const mops = jit.ops(rg.cpu, mb);
+                    if (mops.len > 0 and (mops[mops.len - 1].h == .br or mops[mops.len - 1].h == .blr)) {
+                        br_sites += 1;
+                    }
+                }
+                const budget: u64 = if (e.fast_jit) 512 else 4096;
+                break :blk_cap @max(@as(u64, 64), budget / @max(@as(usize, 1), br_sites));
+            };
+            if (table_len <= max_table and e.pos + table_len + nc * 16 + 1024 < jc.buf_size) {
+                e.get(cm.l_npc);
+                e.k64(min_pc);
+                e.op(W.i64_sub);
+                e.k64(shift);
+                e.op(W.i64_rotr);
+                e.tee(cm.l_e);
+                e.k64(table_len - 1);
+                e.op(W.i64_le_u);
+                e.open(W.@"if", W.void_t);
+                // nc + 1 nested blocks: depth 0..nc-1 = cands[0..nc-1], depth nc = miss.
+                for (0..nc + 1) |_| e.open(W.block, W.void_t);
+                e.get(cm.l_e);
+                e.op(W.i32_wrap);
+                e.op(W.br_table);
+                e.uleb(table_len);
+                var ci: usize = 0;
+                var slot: u64 = 0;
+                while (slot < table_len) : (slot += 1) {
+                    if (ci < nc and ((rg.block(cands[ci]).pc - min_pc) >> shift) == slot) {
+                        e.uleb(ci);
+                        ci += 1;
+                    } else {
+                        e.uleb(nc);
+                    }
+                }
+                e.uleb(nc);
+                for (cands[0..nc]) |t| {
+                    e.close();
+                    e.toMember(rg, t);
+                }
+                e.close(); // miss -> falls through out of `if`
+                e.close(); // if (delta <= table_len - 1)
+                return;
+            }
+        }
+    }
+
     const use_delta32 = e.hasPtrs() and span <= 0xffff_ffff;
     var use_rotr = false;
     if (use_delta32 and span > 4095 and span <= 16380 and (min_pc & 3) == 0 and (max_pc & 3) == 0) {
@@ -445,6 +523,13 @@ fn dispatchIndirect(e: *Emit, rg: *Region, ret_only: bool) void {
     e.close();
 }
 
+/// Shared indirect-branch (`BR`/`BLR`) dispatcher emitted once per region/cluster
+/// when >= 2 non-RET indirect branch sites exist (`emitMembersOf`'s `$shared_br`),
+/// collapsing `O(B * N)` CFG edges and duplicate `br_table`s down to `O(B + N)`.
+pub fn dispatchSharedBr(e: *Emit, rg: *Region) void {
+    dispatchIndirect(e, rg, false);
+}
+
 /// After member b's terminator `last`: handle indirect jumps (comparing l_npc
 /// with every member; RET only compares with call return sites) and report
 /// whether `branch.emit` already left on every path (so `emitMember` can omit
@@ -457,10 +542,20 @@ pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) bool {
             return rg.memberAt(last.imm) != null and rg.memberAt(b.end_pc) != null;
         },
         .br => {
+            if (last.d == 0 and rg.br_block != 0) {
+                e.op(W.br);
+                e.uleb(e.nest - rg.br_block);
+                return true;
+            }
             dispatchIndirect(e, rg, last.d != 0);
             return false;
         },
         .blr => {
+            if (rg.br_block != 0) {
+                e.op(W.br);
+                e.uleb(e.nest - rg.br_block);
+                return true;
+            }
             dispatchIndirect(e, rg, false);
             return false;
         },
@@ -1200,5 +1295,146 @@ test "a64 jit branch: indirect dispatch delta32 (<=4KiB) and rotr64 word-delta (
             regs.x[20] = tpc;
             _ = try p.go(regs, 1000);
         }
+    }
+}
+
+test "a64 jit branch: dense intra-region BR br_table dispatch with >16 members (max_members=32)" {
+    var p = try Pair.init();
+    defer p.deinit();
+    // 20-member region on 0x10000 (1 dispatcher + 19 64-byte-aligned switch
+    // handlers at 0x10100..0x10580), exercising both `max_members = 32`
+    // (> 16 members) AND dense stride-shifted `br_table` dispatch (`shift = 6`).
+    var page0: [0x180]u32 = @splat(svc);
+    page0[0] = 0xf100_0421; // 0x10000: subs x1, x1, #1
+    page0[1] = encBcond(0, 0x10004, 0x10010); // b.eq 0x10010 (svc)
+    page0[2] = encBr(20); // br x20
+    const n_handlers = 19;
+    var handler_pcs: [n_handlers]u64 = undefined;
+    for (0..n_handlers) |idx| {
+        const tpc: u64 = 0x10100 + @as(u64, idx) * 0x40;
+        handler_pcs[idx] = tpc;
+        const wi: usize = @intCast((tpc - 0x10000) >> 2);
+        page0[wi] = movz(0, @intCast(idx + 10));
+        page0[wi + 1] = encB(tpc + 4, 0x10000);
+    }
+    p.load(&page0, &.{});
+    // Use a modest threshold so all 19 handlers decode and warm up before the
+    // dispatcher at 0x10000 compiles, exercising `pageWarm` switch-handler
+    // coalescing + `max_members = 32` + `br_table` identically in all JIT modes.
+    const saved_thresh = if (jc.enabled) p.m[0].cpu.priv.jit.threshold else 0;
+    if (jc.enabled) p.m[0].cpu.priv.jit.threshold = 400;
+    defer if (jc.enabled) {
+        p.m[0].cpu.priv.jit.threshold = saved_thresh;
+    };
+    for (handler_pcs, 0..) |tpc, idx| {
+        var regs: Regs = .{ .pc = 0x10000 };
+        regs.x[1] = 8;
+        regs.x[20] = tpc;
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(regs, 10_000));
+        try tt.expectEqual(@as(u64, idx + 10), p.m[0].regs.x[0]);
+    }
+    // Re-run once more so 0x10000 is guaranteed compiled with all 19 handlers.
+    for (handler_pcs, 0..) |tpc, idx| {
+        var regs: Regs = .{ .pc = 0x10000 };
+        regs.x[1] = 8;
+        regs.x[20] = tpc;
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(regs, 10_000));
+        try tt.expectEqual(@as(u64, idx + 10), p.m[0].regs.x[0]);
+    }
+    if (jc.enabled) {
+        var max_rg: usize = 0;
+        for (jc.pool(p.m[0].cpu)) |e| {
+            if (e.owner == 0) continue;
+            var cnt: usize = 0;
+            for (e.members) |m| if (m != 0) {
+                cnt += 1;
+            };
+            if (cnt > max_rg) max_rg = cnt;
+        }
+        try tt.expect(max_rg > 16);
+    }
+    // Verify in-range hits, aligned holes, off-stride aligned holes, misaligned
+    // targets (must fault identically to reference!), and out-of-range targets.
+    const probes = [_]u64{
+        handler_pcs[0], handler_pcs[9], handler_pcs[18],
+        0x10104, 0x10120, 0x10320, // in-range aligned holes (off-stride & on-stride)
+        0x10101, 0x10102, 0x10103, 0x10302, // misaligned in-range
+        0x10080, 0x20000, // out-of-range
+    };
+    for (probes) |tpc| {
+        var regs: Regs = .{ .pc = 0x10000 };
+        regs.x[1] = 3;
+        regs.x[20] = tpc;
+        _ = try p.go(regs, 1000);
+    }
+}
+
+test "a64 jit branch: RO-sealed small leaf BL callee guest inlining and SMC invalidation" {
+    if (!jc.enabled) return error.SkipZigTest;
+    var p = try Pair.init();
+    defer p.deinit();
+    const T = &p.m[0];
+    const orig_caps = T.cpu.priv.jit.caps;
+    jc.applyCaps(T.cpu, (orig_caps | jc.cap_ro_zero_smc) & ~jc.cap_fast_jit);
+    defer jc.applyCaps(T.cpu, orig_caps);
+
+    // Page 0 (0x10000, R|X): caller loop: subs x1, x1, #1; b.eq done; bl 0x20000; b 0x10000; done: svc
+    // Page 1 (0x20000, R|X): small RO leaf callee: add x0, x0, #7; ret
+    const caller = [_]u32{
+        0xf100_0421, // 0x10000: subs x1, x1, #1
+        encBcond(0, 0x10004, 0x10010), // 0x10004: b.eq 0x10010
+        encBl(0x10008, 0x20000), // 0x10008: bl 0x20000
+        encB(0x1000c, 0x10000), // 0x1000c: b 0x10000
+        svc, // 0x10010: svc #0
+    };
+    const callee_v1 = [_]u32{
+        0x9100_1c00, // 0x20000: add x0, x0, #7
+        encRet(30), // 0x20004: ret
+    };
+    p.load(&caller, &callee_v1);
+    // Keep grow_threshold high so guest inclusion MUST come from `expandRegion`
+    // (hot RO leaf callee inlining), NOT from `noteHot` exit growth!
+    T.cpu.priv.jit.grow_threshold = 1_000_000;
+
+    // 1) Pre-compile the small RO leaf callee into its own home slot first.
+    {
+        var r: Regs = .{ .pc = 0x20000 };
+        r.x[0] = 0;
+        r.x[30] = 0x10010; // returns straight to svc
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r, 1000));
+        try tt.expectEqual(@as(u64, 7), T.regs.x[0]);
+    }
+
+    // 2) Now run caller: `expandRegion` pulls already-compiled RO leaf callee
+    //    (0x20000) in as a guest member (`ro_guest_slots > 0`).
+    {
+        var r: Regs = .{ .pc = 0x10000 };
+        r.x[0] = 0;
+        r.x[1] = 11; // 10 calls * 7 = 70
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r, 100_000));
+        try tt.expectEqual(@as(u64, 70), T.regs.x[0]);
+        try tt.expect(guestAt(T, 0x20000));
+        try tt.expect(T.cpu.priv.jit.ro_guest_slots > 0);
+    }
+
+    // 3) SMC invalidation: patch callee to `add x0, x0, #99; ret` and invalidate
+    //    RO-sealed slots (as mprotect(PROT_WRITE) / IC IVAU does). Must produce
+    //    exact new result (10 * 99 = 990) with zero stale guest execution!
+    const callee_v2 = [_]u32{
+        0x9101_8c00, // 0x20000: add x0, x0, #99
+        encRet(30),
+    };
+    for (&p.m) |*m| {
+        const words: []align(1) u32 = std.mem.bytesAsSlice(u32, m.at(0x20000)[0..4096]);
+        @memcpy(words[0..callee_v2.len], &callee_v2);
+        m.cpu.flushRange(0x20000, 0x21000);
+    }
+    try tt.expectEqual(@as(u32, 0), T.cpu.priv.jit.ro_guest_slots);
+    {
+        var r: Regs = .{ .pc = 0x10000 };
+        r.x[0] = 0;
+        r.x[1] = 11; // 10 calls * 99 = 990
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r, 100_000));
+        try tt.expectEqual(@as(u64, 990), T.regs.x[0]);
     }
 }

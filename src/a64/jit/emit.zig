@@ -667,7 +667,7 @@ pub fn beginRegion(e: *Emit, cpu: *Cpu, rg: *const jc.Region, use: Use) void {
 /// or leaving (`memberKills.flags`), has exactly 1 incoming static edge across the
 /// entire region (from a strictly earlier member `p` in the same cluster `cl`),
 /// and cannot be reached by indirect branches (`BR`/`BLR`/`RET`) or `genericCall`.
-fn computeV2SingleDead(e: *Emit, cpu: *Cpu, rg: *const jc.Region, cl: u8) u16 {
+fn computeV2SingleDead(e: *Emit, cpu: *Cpu, rg: *const jc.Region, cl: u8) u32 {
     if (rg.n < 2 or rg.n > jc.max_members) return 0;
     var k: usize = 0;
     for (0..rg.n) |m| if (rg.cl[m] == cl) {
@@ -724,7 +724,7 @@ fn computeV2SingleDead(e: *Emit, cpu: *Cpu, rg: *const jc.Region, cl: u8) u16 {
         }
     }
 
-    var mask: u16 = 0;
+    var mask: u32 = 0;
     for (0..rg.n) |t| {
         if (rg.cl[t] != cl or in_cnt[t] != 1 or external[t]) continue;
         const p = src_m[t];
@@ -734,7 +734,7 @@ fn computeV2SingleDead(e: *Emit, cpu: *Cpu, rg: *const jc.Region, cl: u8) u16 {
         var u: usize = 0;
         while (u < all.len and supported(all[u])) u += 1;
         if (memberKills(all[0..u]).flags) {
-            mask |= @as(u16, 1) << @intCast(t);
+            mask |= @as(u32, 1) << @intCast(t);
         }
     }
     return mask;
@@ -744,7 +744,7 @@ pub fn beginCheckedEntry(e: *Emit, m: usize) void {
     e.x.stale = false;
     e.x.dw_written = 0;
     vec.beginMember(e);
-    if (m < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(m))) != 0) {
+    if (m < jc.max_members and (e.x.alu_rg.single_dead & (@as(u32, 1) << @intCast(m))) != 0) {
         alu.restoreState(e, e.x.alu_rg.saved[m]);
     } else {
         alu.exactNow(e);
@@ -755,7 +755,7 @@ pub fn syncToMember(e: *Emit, t: usize) void {
     syncDw(e);
     vec.sync(e);
     if (e.x.stale) reload(e);
-    if (t < jc.max_members and (e.x.alu_rg.single_dead & (@as(u16, 1) << @intCast(t))) != 0) {
+    if (t < jc.max_members and (e.x.alu_rg.single_dead & (@as(u32, 1) << @intCast(t))) != 0) {
         e.x.alu_rg.saved[t] = alu.saveState(e);
     } else {
         alu.sync(e);

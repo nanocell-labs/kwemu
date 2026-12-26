@@ -308,6 +308,14 @@ struct CommonJitArgs {
     #[arg(long, default_value_t = 4)]
     super_aot_max_targets: usize,
 
+    /// Disable Register-Passing ABI promotion in Super-Modules (equivalent to --super-reg-k 0)
+    #[arg(long)]
+    no_super_reg_abi: bool,
+
+    /// Number of hot AArch64 GPRs promoted to Wasm register parameters in Super-Modules (0..=4; 0 disables)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=4))]
+    super_reg_k: Option<u8>,
+
     /// Emit a single JSON object to stdout (suppresses guest output on stdout)
     #[arg(long)]
     json: bool,
@@ -436,6 +444,14 @@ struct SuperLinkArgs {
     /// Maximum direct `return_call` guards per `chainOut` site
     #[arg(long, default_value_t = 4)]
     max_direct_targets: usize,
+
+    /// Disable Register-Passing ABI promotion in Super-Modules (equivalent to --super-reg-k 0)
+    #[arg(long)]
+    no_super_reg_abi: bool,
+
+    /// Number of hot AArch64 GPRs promoted to Wasm register parameters in Super-Modules (0..=4; 0 disables)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=4))]
+    super_reg_k: Option<u8>,
 
     /// Recorded capability mask stored in the manifest (0 = wildcard for `--super-aot-dir`)
     #[arg(long, default_value_t = 0)]
@@ -780,7 +796,14 @@ fn cmd_super_link(args: SuperLinkArgs) -> Result<()> {
         pgo_layout: !args.no_pgo,
         direct_calls: !args.no_direct_calls,
     };
-    let linked = super_aot::link_super_module(&inputs, &link_opts)?;
+    let reg_k = if args.no_super_reg_abi {
+        0
+    } else {
+        args.super_reg_k
+            .map(usize::from)
+            .unwrap_or(super_aot::DEFAULT_SUPER_REG_ABI_K)
+    };
+    let linked = super_aot::link_super_module_with_reg_abi(&inputs, &link_opts, reg_k)?;
 
     std::fs::create_dir_all(&args.out_dir)?;
     let wasm_path = args.out_dir.join(format!("{}.wasm", args.name));
@@ -876,6 +899,23 @@ fn cmd_super_link(args: SuperLinkArgs) -> Result<()> {
             s.naive_adjacent_edges,
             s.pgo_adjacent_edges,
         );
+        if s.reg_abi_k > 0 {
+            let names: Vec<String> = s
+                .reg_abi_slots
+                .iter()
+                .map(|&r| if r == 31 { "sp".to_string() } else { format!("x{r}") })
+                .collect();
+            eprintln!(
+                "  reg-abi: K={} [{}], pro_ld_elim={}, epi_st_elim={}, direct_rc={}, bl_calls={}, ind_tramps={}",
+                s.reg_abi_k,
+                names.join(","),
+                s.reg_abi_pro_loads_elim,
+                s.reg_abi_epi_stores_elim,
+                s.reg_abi_direct_calls_promoted,
+                s.reg_abi_bl_calls_promoted,
+                s.reg_abi_indirect_tramps,
+            );
+        }
         eprintln!(
             "  artifacts: raw {:.1} KiB -> super.wasm {:.1} KiB (link {:.1} ms) -> super.cwasm {:.1} KiB (compile {:.1} ms)",
             s.raw_wasm_bytes as f64 / 1024.0,
@@ -889,6 +929,15 @@ fn cmd_super_link(args: SuperLinkArgs) -> Result<()> {
 }
 
 fn cmd_run(args: RunArgs) -> Result<()> {
+    let reg_k = if args.common.no_super_reg_abi {
+        0
+    } else {
+        args.common
+            .super_reg_k
+            .map(usize::from)
+            .unwrap_or(super_aot::DEFAULT_SUPER_REG_ABI_K)
+    };
+    super_aot::set_reg_abi_k(reg_k);
     let wasm_path = match args.common.wasm_or_default(args.wasm) {
         Ok(p) => p,
         Err(e) => return Err(e),
@@ -924,6 +973,15 @@ impl CommonJitArgs {
 }
 
 fn cmd_unit(args: UnitArgs) -> Result<()> {
+    let reg_k = if args.common.no_super_reg_abi {
+        0
+    } else {
+        args.common
+            .super_reg_k
+            .map(usize::from)
+            .unwrap_or(super_aot::DEFAULT_SUPER_REG_ABI_K)
+    };
+    super_aot::set_reg_abi_k(reg_k);
     let opts = common_to_run_options(
         &args.common,
         args.unit_wasm,

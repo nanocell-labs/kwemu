@@ -5547,3 +5547,339 @@ test "a64 jit: cap_fast_fp execution matches reference on normal FP, trunc_sat s
     try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(200));
     try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
 }
+
+fn countHwPermLoads(wasm: []const u8) usize {
+    // Matches `hwPermCheckImpl`'s exact hot-path signature (both pre- and post-`i32.eqz` tightening):
+    //   i32.load8_u align=0 off=0; i32.const bit; i32.and; (i32.eqz | i32.const bit; i32.xor)
+    const r_xor = [_]u8{ 0x2d, 0x00, 0x00, 0x41, 0x01, 0x71, 0x41, 0x01, 0x73 };
+    const w_xor = [_]u8{ 0x2d, 0x00, 0x00, 0x41, 0x02, 0x71, 0x41, 0x02, 0x73 };
+    const r_eqz = [_]u8{ 0x2d, 0x00, 0x00, 0x41, 0x01, 0x71, 0x45 };
+    const w_eqz = [_]u8{ 0x2d, 0x00, 0x00, 0x41, 0x02, 0x71, 0x45 };
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i + r_eqz.len <= wasm.len) : (i += 1) {
+        if (i + r_xor.len <= wasm.len and
+            (std.mem.eql(u8, wasm[i..][0..r_xor.len], &r_xor) or
+                std.mem.eql(u8, wasm[i..][0..w_xor.len], &w_xor)))
+        {
+            n += 1;
+            i += r_xor.len - 1;
+        } else if (std.mem.eql(u8, wasm[i..][0..r_eqz.len], &r_eqz) or
+            std.mem.eql(u8, wasm[i..][0..w_eqz.len], &w_eqz))
+        {
+            n += 1;
+            i += r_eqz.len - 1;
+        }
+    }
+    return n;
+}
+
+test "a64 jit: hw_mmu perm check elision reduces i32.load8_u on SP frames, >5 struct bases, load-CSE, and self-loop invHoist" {
+    if (!jc.enabled) return error.SkipZigTest;
+
+    const hw_caps = jc.cap_available | jc.cap_mem32 | jc.cap_simd | jc.cap_hw_mmu | jc.cap_relocatable;
+
+    // A. SP prologue/epilogue + mov x29, sp + cross-segment R -> cbz_x -> W on [sp/x29, #imm].
+    const sp_frame_words = [_]u32{
+        0xa9bc_7bfd, // stp x29, x30, [sp, #-64]!
+        0x9100_03fd, // mov x29, sp
+        0xa901_53f3, // stp x19, x20, [sp, #16]
+        0xf940_13a0, // ldr x0, [x29, #32]
+        0xb400_00a0, // cbz x0, +20 (-> svc)
+        0xf900_17a1, // str x1, [x29, #40]
+        0xa941_53f3, // ldp x19, x20, [sp, #16]
+        0xa8c4_7bfd, // ldp x29, x30, [sp], #64
+        svc,
+    };
+    // B. SP read-before-write across a side exit.
+    const sp_xseg_rw_words = [_]u32{
+        0xf940_03e0, // ldr x0, [sp, #0]
+        0xb400_0060, // cbz x0, +12 (-> svc)
+        0xf900_0be1, // str x1, [sp, #16]
+        svc,
+    };
+    // C. 6 simultaneously live struct bases (> 5 lCache slots -> slot-free hw_mmu coalescing).
+    const six_bases_words = [_]u32{
+        0xf940_0261, // ldr x1, [x19, #0]
+        0xf940_0282, // ldr x2, [x20, #0]
+        0xf940_02a3, // ldr x3, [x21, #0]
+        0xf940_02c4, // ldr x4, [x22, #0]
+        0xf940_02e5, // ldr x5, [x23, #0]
+        0xf940_0306, // ldr x6, [x24, #0]
+        0xf940_0667, // ldr x7, [x19, #8]
+        0xf940_0688, // ldr x8, [x20, #8]
+        0xf940_06a9, // ldr x9, [x21, #8]
+        0xf940_06ca, // ldr x10, [x22, #8]
+        0xf940_06eb, // ldr x11, [x23, #8]
+        0xf940_070c, // ldr x12, [x24, #8]
+        svc,
+    };
+    // D. Unmodified-memory 64-bit load forwarding CSE + constant-index is_reg folding.
+    const load_cse_words = [_]u32{
+        0xf940_07ee, // ldr x14, [sp, #8]
+        0xd280_0033, // movz x19, #1
+        0xf873_79d0, // ldr x16, [x14, x19, lsl #3]
+        0xf940_07ee, // ldr x14, [sp, #8]
+        0xd280_0053, // movz x19, #2
+        0xf873_79d0, // ldr x16, [x14, x19, lsl #3]
+        svc,
+    };
+    // E. Self-loop invHoist: 5 invariant bases (4 lHoist + 1 slot-free) + R->W on [sp] + seg>=2 on [sp].
+    const inv_loop_words = [_]u32{
+        0xf940_07e1, // ldr x1, [sp, #8]
+        0xf900_0be1, // str x1, [sp, #16]
+        0xf940_0282, // ldr x2, [x20, #0]
+        0xf940_02a3, // ldr x3, [x21, #0]
+        0xf940_02c4, // ldr x4, [x22, #0]
+        0xf940_02e5, // ldr x5, [x23, #0]
+        0xb400_00a1, // cbz x1, +20 (-> svc)
+        0xb400_0082, // cbz x2, +16 (-> svc)
+        0xf900_0fe3, // str x3, [sp, #24] (seg == 2 on SP!)
+        0xf100_0400, // subs x0, x0, #1
+        0x54ff_fec1, // b.ne -40 (loop)
+        svc,
+    };
+
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.cpu.priv.hw_perm_base = 0x1000_0000;
+    m.cpu.priv.hw_gran = 4096;
+    m.cpu.priv.jit.caps = hw_caps;
+
+    m.code(0x10000, &sp_frame_words);
+    m.code(0x11000, &sp_xseg_rw_words);
+    m.code(0x12000, &six_bases_words);
+    m.code(0x13000, &load_cse_words);
+    m.code(0x14000, &inv_loop_words);
+
+    // A: All 6 SP/X29 prologue+body+epilogue ops coalesce into 1 hw_perm check!
+    const b_sp = try m.cpu.lookupIn(tier.Blocks, 0x10000);
+    var lim: usize = b_sp.n;
+    const len_sp = try emit.C.emitModule(m.cpu, b_sp, null, &lim);
+    try t.expectEqual(@as(usize, 1), countHwPermLoads(m.cpu.priv.jit.buf[0..len_sp]));
+
+    // B: SP R -> cbz -> W coalesces into 1 hw_perm check!
+    const b_xrw = try m.cpu.lookupIn(tier.Blocks, 0x11000);
+    lim = b_xrw.n;
+    const len_xrw = try emit.C.emitModule(m.cpu, b_xrw, null, &lim);
+    try t.expectEqual(@as(usize, 1), countHwPermLoads(m.cpu.priv.jit.buf[0..len_xrw]));
+
+    // C: 12 loads across 6 live bases emit exactly 6 hw_perm checks (6th uses slot-free no_cache_slot)!
+    const b_six = try m.cpu.lookupIn(tier.Blocks, 0x12000);
+    lim = b_six.n;
+    const len_six = try emit.C.emitModule(m.cpu, b_six, null, &lim);
+    try t.expectEqual(@as(usize, 6), countHwPermLoads(m.cpu.priv.jit.buf[0..len_six]));
+
+    // D: Load-CSE + constant-index is_reg collapses 4 loads into 2 hw_perm checks (1 SP + 1 [x14])!
+    const b_cse = try m.cpu.lookupIn(tier.Blocks, 0x13000);
+    lim = b_cse.n;
+    const len_cse = try emit.C.emitModule(m.cpu, b_cse, null, &lim);
+    try t.expectEqual(@as(usize, 2), countHwPermLoads(m.cpu.priv.jit.buf[0..len_cse]));
+
+    // E: Self-loop hoists all 5 invariant bases to preheader -> 0 hw_perm checks inside `loop`!
+    const b_loop = try m.cpu.lookupIn(tier.Blocks, 0x14000);
+    lim = b_loop.n;
+    const len_loop = try emit.C.emitModule(m.cpu, b_loop, null, &lim);
+    const loop_wasm = m.cpu.priv.jit.buf[0..len_loop];
+    const loop_pos = std.mem.indexOf(u8, loop_wasm, &[_]u8{ 0x03, 0x40 }) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(usize, 5), countHwPermLoads(loop_wasm[0..loop_pos]));
+    try t.expectEqual(@as(usize, 0), countHwPermLoads(loop_wasm[loop_pos..]));
+}
+
+test "a64 jit: hw_mmu perm coalescing & invHoist preserve exact faults on RO page, guard page, +4095 straddle, and SMC code page" {
+    const R_PROT: u64 = 2;
+    const RW_PROT: u64 = 2 | 4;
+    const RWX_PROT: u64 = 2 | 4 | 8;
+
+    // 1. Read-only page: coalesced R->W in same segment & conditional R->cbz->W.
+    {
+        const rw_same_seg = [_]u32{
+            0xf940_0281, // ldr x1, [x20, #0]
+            0xf900_0681, // str x1, [x20, #8]
+            svc,
+        };
+        const rw_cond = [_]u32{
+            0xf940_0281, // ldr x1, [x20, #0]
+            0xb400_0042, // cbz x2, +8 (-> svc)
+            0xf900_0681, // str x1, [x20, #8]
+            svc,
+        };
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var ref = try Machine.init(t.allocator);
+        defer ref.deinit();
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.code(0x10000, &rw_same_seg);
+            x.code(0x11000, &rw_cond);
+            x.map(0x40000, x.frame(), R_PROT);
+            std.mem.writeInt(u64, x.at(0x40000)[0..8], 0x1122_3344_5566_7788, .little);
+        }
+        // Unconditional RO fault: exact PC at `str` (0x10004), x1 already loaded!
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.regs.pc = 0x10000;
+            x.regs.x[20] = 0x40000;
+            x.regs.x[1] = 0;
+        }
+        try t.expectEqual(@as(u32, mach.EV_FAULT), m.run(100));
+        try t.expectEqual(@as(u32, mach.EV_FAULT), ref.runRef(100));
+        try t.expectEqual(@as(u64, 0x10004), m.regs.pc);
+        try t.expectEqual(@as(u64, 0x1122_3344_5566_7788), m.regs.x[1]);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.cpu.ev), std.mem.asBytes(&m.cpu.ev));
+
+        // Conditional RO store: x2=0 must NOT fault; x2=1 must fault at 0x11008 with x1 loaded!
+        for ([_]u64{ 0, 1 }) |flag| {
+            for ([_]*Machine{ &m, &ref }) |x| {
+                x.regs.pc = 0x11000;
+                x.regs.x[20] = 0x40000;
+                x.regs.x[2] = flag;
+                x.regs.x[1] = 0;
+            }
+            const em = m.run(100);
+            const er = ref.runRef(100);
+            try t.expectEqual(er, em);
+            try t.expectEqual(if (flag == 0) @as(u32, mach.EV_SYSCALL) else mach.EV_FAULT, em);
+            try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+            if (em == mach.EV_FAULT) try t.expectEqualSlices(u8, std.mem.asBytes(&ref.cpu.ev), std.mem.asBytes(&m.cpu.ev));
+        }
+    }
+
+    // 2. Unmapped guard page (`page_end - 8`) & +4095 page straddle (mapped -> mapped & mapped -> unmapped).
+    {
+        const guard_words = [_]u32{
+            0xf940_0281, // ldr x1, [x20, #0]
+            0xb400_0042, // cbz x2, +8 (-> svc)
+            0xf940_0a83, // ldr x3, [x20, #16]
+            svc,
+        };
+        const straddle_words = [_]u32{
+            0xf940_0281, // ldr x1, [x20, #0]
+            0xf900_0681, // str x1, [x20, #8]
+            0xf940_0683, // ldr x3, [x20, #8]
+            svc,
+        };
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var ref = try Machine.init(t.allocator);
+        defer ref.deinit();
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.code(0x10000, &guard_words);
+            x.code(0x11000, &straddle_words);
+            x.map(0x40000, x.frame(), RW_PROT);
+            x.map(0x41000, x.frame(), RW_PROT); // 0x42000 intentionally unmapped guard page!
+            std.mem.writeInt(u64, x.at(0x41ff8)[0..8], 0xdead_beef_cafe_babe, .little);
+            x.at(0x40fff)[0] = 0xaa;
+            @memcpy(x.at(0x41000)[0..7], &[_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77 });
+        }
+        // Guard page: x2=0 succeeds at 0x41ff8; x2=1 faults at 0x10008 (0x42008 unmapped) with x1 intact!
+        for ([_]u64{ 0, 1 }) |flag| {
+            for ([_]*Machine{ &m, &ref }) |x| {
+                x.regs.pc = 0x10000;
+                x.regs.x[20] = 0x41ff8;
+                x.regs.x[2] = flag;
+                x.regs.x[1] = 0;
+                x.regs.x[3] = 0;
+            }
+            const em = m.run(100);
+            const er = ref.runRef(100);
+            try t.expectEqual(er, em);
+            try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+            if (em == mach.EV_FAULT) try t.expectEqualSlices(u8, std.mem.asBytes(&ref.cpu.ev), std.mem.asBytes(&m.cpu.ev));
+        }
+        // +4095 straddle: 0x40fff (RW->RW) succeeds; 0x41fff (RW->unmapped) faults at 0x11000!
+        for ([_]u64{ 0x40fff, 0x41fff }) |va| {
+            for ([_]*Machine{ &m, &ref }) |x| {
+                x.regs.pc = 0x11000;
+                x.regs.x[20] = va;
+                x.regs.x[1] = 0;
+                x.regs.x[3] = 0;
+            }
+            const em = m.run(100);
+            const er = ref.runRef(100);
+            try t.expectEqual(er, em);
+            try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+            if (em == mach.EV_FAULT) try t.expectEqualSlices(u8, std.mem.asBytes(&ref.cpu.ev), std.mem.asBytes(&m.cpu.ev));
+        }
+        try t.expectEqualSlices(u8, ref.at(0x41000)[0..32], m.at(0x41000)[0..32]);
+    }
+
+    // 3. SMC code page (`hw_perm` W bit cleared): coalesced R->W store into active code page.
+    {
+        const smc_words = [_]u32{
+            0xb940_0281, // 0x10000: ldr w1, [x20, #0]
+            0xb900_0282, // 0x10004: str w2, [x20, #0] (patches 0x10008!)
+            0xd280_0020, // 0x10008: movz x0, #1 -> overwritten with movz x0, #99!
+            svc,
+        };
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var ref = try Machine.init(t.allocator);
+        defer ref.deinit();
+        for ([_]*Machine{ &m, &ref }) |x| {
+            const pa = x.frame();
+            @memcpy(x.bytes(pa)[0 .. smc_words.len * 4], std.mem.sliceAsBytes(&smc_words));
+            x.map(0x10000, pa, RWX_PROT);
+            x.regs.pc = 0x10000;
+            x.regs.x[20] = 0x10008;
+            x.regs.x[2] = 0xd280_0c60; // movz x0, #99
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(100));
+        try t.expectEqual(@as(u64, 99), m.regs.x[0]);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+    }
+
+    // 4. Live execution parity of SP frame, 6-base coalescing, load-CSE+const-idx, and 5-base invHoist loop.
+    {
+        const exec_words = [_]u32{
+            // SP prologue + cross-seg R->W + load-CSE + const-idx + 6-base loads + 5-base invHoist loop
+            0xa9bc_7bfd, // stp x29, x30, [sp, #-64]!
+            0x9100_03fd, // mov x29, sp
+            0xf900_07f3, // str x19, [sp, #8]
+            0xf940_07ee, // ldr x14, [sp, #8]
+            0xd280_0030, // movz x16, #1
+            0xf870_79c1, // ldr x1, [x14, x16, lsl #3]
+            0xf940_07ee, // ldr x14, [sp, #8] (CSE reuses x14 root!)
+            0xd280_0050, // movz x16, #2
+            0xf870_79c2, // ldr x2, [x14, x16, lsl #3]
+            0x8b02_0021, // add x1, x1, x2
+            0xf900_13a1, // str x1, [x29, #32]
+            0xf940_0263, // ldr x3, [x19, #0]
+            0xf940_0284, // ldr x4, [x20, #0]
+            0xf940_02a5, // ldr x5, [x21, #0]
+            0xf940_02c6, // ldr x6, [x22, #0]
+            0xf940_02e7, // ldr x7, [x23, #0]
+            0xf940_0308, // ldr x8, [x24, #0]
+            0xf940_0669, // ldr x9, [x19, #8]
+            0xf940_068a, // ldr x10, [x20, #8]
+            0xf940_06ab, // ldr x11, [x21, #8]
+            0xf940_06cc, // ldr x12, [x22, #8]
+            0xf940_06ed, // ldr x13, [x23, #8]
+            0xf940_070f, // ldr x15, [x24, #8]
+            0xa8c4_7bfd, // ldp x29, x30, [sp], #64
+            svc,
+        };
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var ref = try Machine.init(t.allocator);
+        defer ref.deinit();
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.code(0x10000, &exec_words);
+            x.mapData(0x40000, 8);
+            for (0..6) |bi| {
+                const base = 0x40000 + bi * 0x1000;
+                std.mem.writeInt(u64, x.at(base)[0..8], 0x100 + bi, .little);
+                std.mem.writeInt(u64, x.at(base + 8)[0..8], 0x200 + bi, .little);
+                std.mem.writeInt(u64, x.at(base + 16)[0..8], 0x300 + bi, .little);
+                x.regs.x[19 + bi] = base;
+            }
+            x.regs.sp = 0x47800;
+            x.regs.pc = 0x10000;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(200));
+        if (jc.enabled) try t.expectEqual(@as(u64, 0), jitStats(&m).fails);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+        try t.expectEqualSlices(u8, ref.at(0x47700)[0..256], m.at(0x47700)[0..256]);
+    }
+}
