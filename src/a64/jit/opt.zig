@@ -3535,6 +3535,66 @@ fn backward(buf: *IrBuf, cfg: OptConfig) void {
         }
         if (!ok) continue;
 
+        // 4. For a cold-arm deferred `set_x(s, v, fl.sub = true)`, coalescing writes
+        //    `cm.local(s)` unconditionally on the hot path before the following `side_exit`.
+        //    This is ONLY sound if `s` is unconditionally overwritten on the hot path
+        //    after that `side_exit` before any read of `s`, any subsequent exit/fault,
+        //    or block end (note: `forward()` may have folded away a hot-path restore
+        //    `set_x(s, old_v)`!).
+        if (si.fl.sub) {
+            var exit_idx: usize = set_idx + 1;
+            while (exit_idx < n) : (exit_idx += 1) {
+                const m = buf.insts[exit_idx];
+                if (m.fl.dead or m.op == .nop) continue;
+                if (m.op == .set_x and m.fl.sub) continue;
+                break;
+            }
+            if (exit_idx >= n or buf.insts[exit_idx].op != .side_exit) {
+                ok = false;
+            } else {
+                var overwritten = false;
+                for (exit_idx + 1 .. n) |j| {
+                    const m = buf.insts[j];
+                    if (m.fl.dead or m.op == .nop) continue;
+                    if (m.op == .get_x and m.aux == s) {
+                        ok = false;
+                        break;
+                    }
+                    if (!m.fl.side_fx) continue;
+                    if (m.op == .set_x) {
+                        if (m.aux == s and !m.fl.sub) {
+                            overwritten = true;
+                            break;
+                        }
+                    } else if (m.op == .mem_load or m.op == .mem_store) {
+                        if (!m.fl.sub) {
+                            ok = false;
+                            break;
+                        }
+                    } else if (m.op == .legacy_op) {
+                        if (!m.fl.w32 or m.fl.clobber_all or s >= 32) {
+                            ok = false;
+                            break;
+                        }
+                        const bit = @as(u32, 1) << @intCast(s);
+                        if ((buf.op_rmask[m.aux] & bit) != 0) {
+                            ok = false;
+                            break;
+                        }
+                        if ((buf.op_wmask[m.aux] & bit) != 0) {
+                            overwritten = true;
+                            break;
+                        }
+                    } else if (m.op != .set_nzcv and m.op != .refund_jl) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!overwritten) ok = false;
+            }
+        }
+        if (!ok) continue;
+
         buf.loc[v] = @intCast(cm.local(s));
         slot_busy_until[s] = @max(end_v, @as(Val, @intCast(set_idx)));
     }
@@ -4205,10 +4265,12 @@ test "a64 jit ir opt: v7 cold set_x coalescing, wrap32 multi-use flags, div fold
     const fl = buf.append(.{ .op = .flags_sub, .ty = .flags, .fl = .{ .w32 = true }, .a = w0, .b = buf.k32(3) });
     const tc = buf.append(.{ .op = .test_cond, .ty = .i32, .a = fl, .aux16 = 0x000f });
     const sum = buf.bin(.add64, .i64, x0, buf.k64(7));
-    // Cold deferred set_x(fl.sub = true) for multi-use `sum` coalesces directly into X1!
+    // Cold deferred set_x(fl.sub = true) for multi-use `sum` coalesces directly into X1
+    // ONLY when X1 is unconditionally overwritten on the hot path after `side_exit`!
     _ = buf.append(.{ .op = .set_x, .ty = .void, .fl = .{ .side_fx = true, .sub = true }, .aux = 1, .a = sum });
     _ = buf.append(.{ .op = .side_exit, .ty = .void, .fl = .{ .side_fx = true }, .aux = 0, .aux16 = buf.addImm(0x10040), .a = tc, .b = fl });
     _ = buf.setX(2, buf.bin(.xor64, .i64, sum, buf.k64(1)));
+    _ = buf.setX(1, buf.k64(99));
 
     // 2. udiv32(w, 8) -> shr_u32(w, 3); sdiv32(-100, 7) -> -14; udiv64(x, 0) -> 0
     const w3 = buf.un(.wrap32, .i32, buf.getX(3));
@@ -4529,12 +4591,12 @@ test "a64 jit ir opt: mem_load/mem_store zmask, sext drop, i32 narrowing, coales
     try std.testing.expectEqual(Op.nop, buf.insts[sx32].op);
     try std.testing.expectEqual(ldsw, buf.insts[set3].a);
 
-    // (3) Dead set4 eliminated across no_fault store; ld32 narrowed to .i32 AND treeifies into st32_nf (read-modify-write with 0 temp local!); st32 narrowed to .i32!
+    // (3) Dead set4 eliminated across no_fault store; ld32 narrowed to .i32 (kept out of tree into st32_nf so its address/host scratch cannot clobber the store's cached host pointer!); st32 narrowed to .i32!
     try std.testing.expect(buf.insts[set4_dead].fl.dead);
     try std.testing.expect(!buf.insts[set4_live].fl.dead);
     try std.testing.expectEqual(Ty.i32, buf.insts[ld32_scratch].ty);
     try std.testing.expect(buf.insts[ld32_scratch].fl.w32);
-    try std.testing.expect(buf.insts[ld32_scratch].fl.tree);
+    try std.testing.expect(!buf.insts[ld32_scratch].fl.tree);
     try std.testing.expect(buf.insts[w4].fl.dead);
     try std.testing.expect(buf.insts[st32_nf].fl.w32);
     try std.testing.expect(buf.insts[zx4].fl.dead);
@@ -4973,4 +5035,28 @@ test "a64 jit w18: LocalMap v128 Reg-ABI layout, gemm_lu FMLA+LDP loop_lazy, and
     try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
     try t.expectEqual((@as(u128, exp_v2_hi) << 64) | exp_v2_lo, m.regs.v[2]);
     try t.expectEqual((@as(u128, exp_v3_hi) << 64) | exp_v3_lo, m.regs.v[3]);
+}
+
+test "a64 jit ir opt: cold deferred set_x must not coalesce when hot-path overwrite folds away" {
+    var buf: IrBuf = .{};
+    buf.reset();
+
+    // Hot path reads X1 (`old_x1`), computes multi-use `sum`, defers `set_x(1, sum, fl.sub = true)`
+    // before `side_exit`, then restores `set_x(1, old_x1)` on the hot path.
+    // `forward()` folds `set_x(1, old_x1)` away as redundant (since cold `fl.sub = true` does not
+    // run on the hot path). `backward()` MUST NOT coalesce `sum` into `cm.local(1)`, or the hot
+    // path would clobber X1 with `sum` instead of preserving `old_x1`!
+    const x0 = buf.getX(0);
+    const old_x1 = buf.getX(1);
+    const w0 = buf.un(.wrap32, .i32, x0);
+    const fl = buf.append(.{ .op = .flags_sub, .ty = .flags, .fl = .{ .w32 = true }, .a = w0, .b = buf.k32(3) });
+    const tc = buf.append(.{ .op = .test_cond, .ty = .i32, .a = fl, .aux16 = 0x000f });
+    const sum = buf.bin(.add64, .i64, x0, buf.k64(7));
+    _ = buf.append(.{ .op = .set_x, .ty = .void, .fl = .{ .side_fx = true, .sub = true }, .aux = 1, .a = sum });
+    _ = buf.append(.{ .op = .side_exit, .ty = .void, .fl = .{ .side_fx = true }, .aux = 0, .aux16 = buf.addImm(0x10040), .a = tc, .b = fl });
+    _ = buf.setX(2, buf.bin(.xor64, .i64, sum, buf.k64(1)));
+    _ = buf.setX(1, old_x1);
+
+    run(&buf);
+    try std.testing.expect(buf.loc[sum] != @as(u16, @intCast(cm.local(1))));
 }
