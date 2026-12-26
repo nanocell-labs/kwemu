@@ -438,11 +438,51 @@ impl BgAotPool {
                     cvar.notify_all();
                 }
             }
+            // On macOS Apple Silicon, immediately elevate any still-running
+            // E-core (`QOS_CLASS_BACKGROUND`) worker threads to P-cores
+            // (`QOS_CLASS_USER_INTERACTIVE`) mid-compile now that foreground
+            // guest execution has finished.
+            #[cfg(target_os = "macos")]
+            let overrides: Vec<*mut std::ffi::c_void> = {
+                use std::os::unix::thread::{JoinHandleExt, RawPthread};
+                unsafe extern "C" {
+                    fn pthread_override_qos_class_start_np(
+                        pthread: RawPthread,
+                        qos_class: u32,
+                        relative_priority: i32,
+                    ) -> *mut std::ffi::c_void;
+                }
+                let mut ovs = Vec::with_capacity(self.handles.len());
+                for h in &self.handles {
+                    if !h.is_finished() {
+                        let ov = unsafe {
+                            pthread_override_qos_class_start_np(h.as_pthread_t(), 0x21, 0)
+                        };
+                        if !ov.is_null() {
+                            ovs.push(ov);
+                        }
+                    }
+                }
+                ovs
+            };
             if let Some(h) = self.harness_handle.take() {
                 let _ = h.join();
             }
             for h in self.handles.drain(..) {
                 let _ = h.join();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                unsafe extern "C" {
+                    fn pthread_override_qos_class_end_np(
+                        ov: *mut std::ffi::c_void,
+                    ) -> i32;
+                }
+                for ov in overrides {
+                    unsafe {
+                        let _ = pthread_override_qos_class_end_np(ov);
+                    }
+                }
             }
             self.drain_wait_ns = t0.elapsed().as_nanos() as u64;
         }

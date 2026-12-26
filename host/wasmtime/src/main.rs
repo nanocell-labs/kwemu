@@ -92,6 +92,18 @@ struct CommonJitArgs {
     #[arg(long)]
     no_guard_before: bool,
 
+    /// Disable copy-on-write memory initialization (`memory_init_cow=false`)
+    #[arg(long)]
+    no_cow: bool,
+
+    /// Disable Cranelift alias analysis (`enable_alias_analysis=false`)
+    #[arg(long)]
+    no_alias_analysis: bool,
+
+    /// Disable Cranelift LICM (`enable_licm=false`)
+    #[arg(long)]
+    no_licm: bool,
+
     /// Minimum Cranelift function alignment log2 (`log2_min_function_alignment`, 0=default)
     #[arg(long, default_value_t = 0)]
     func_align: u8,
@@ -424,6 +436,9 @@ fn common_to_run_options(
         // (+2.5% AOT-warm & +2.8% Cranelift JIT geomean, -3.8% compile time). Winch always stays lazy.
         table_lazy_init: c.table_lazy_init,
         guard_before_memory: !c.no_guard_before,
+        memory_init_cow: !c.no_cow,
+        alias_analysis: !c.no_alias_analysis,
+        licm: !c.no_licm,
         func_align_log2: c.func_align,
         spectre_mitigations: c.spectre,
         pauth: !c.no_pauth,
@@ -487,6 +502,9 @@ fn cmd_probe(args: ProbeArgs) -> Result<()> {
         address_map: true,
         table_lazy_init: false,
         guard_before_memory: true,
+        memory_init_cow: true,
+        alias_analysis: true,
+        licm: true,
         func_align_log2: 0,
         spectre_mitigations: false,
         pauth: true,
@@ -566,8 +584,11 @@ fn cmd_precompile(args: PrecompileArgs) -> Result<()> {
             enable_branch_hinting: args.backend == CompilerKind::Cranelift && !args.no_branch_hint,
             unwind_info: false,
             address_map: true,
-            table_lazy_init: true,
+            table_lazy_init: false,
             guard_before_memory: true,
+            memory_init_cow: true,
+            alias_analysis: true,
+            licm: true,
             func_align_log2: 0,
             spectre_mitigations: false,
             pauth: true,

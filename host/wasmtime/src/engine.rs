@@ -12,7 +12,7 @@ use std::process::Command;
 use wasmtime::error::Context;
 use wasmtime::{
     Config, Engine, Inlining, InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig,
-    RegallocAlgorithm, Result, Strategy, bail,
+    RegallocAlgorithm, Result, Strategy, WasmBacktraceDetails, bail,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
@@ -141,6 +141,9 @@ pub struct EngineTuning {
     pub address_map: bool,
     pub table_lazy_init: bool,
     pub guard_before_memory: bool,
+    pub memory_init_cow: bool,
+    pub alias_analysis: bool,
+    pub licm: bool,
     pub func_align_log2: u8,
     pub spectre_mitigations: bool,
     pub pauth: bool,
@@ -165,9 +168,11 @@ pub fn build_engine(compiler: CompilerKind, tuning: EngineTuning) -> Result<Engi
     config.native_unwind_info(tuning.unwind_info);
     if !tuning.unwind_info {
         config.wasm_backtrace_max_frames(None);
+        config.wasm_backtrace_details(WasmBacktraceDetails::Disable);
     }
     config.generate_address_map(tuning.address_map);
     config.guard_before_linear_memory(tuning.guard_before_memory);
+    config.memory_init_cow(tuning.memory_init_cow);
     config.parallel_compilation(tuning.parallel_compilation);
     if tuning.pooling {
         let mut pool = PoolingAllocationConfig::new();
@@ -206,6 +211,18 @@ pub fn build_engine(compiler: CompilerKind, tuning: EngineTuning) -> Result<Engi
             config.wasm_tail_call(true);
             config.wasm_wide_arithmetic(true);
             config.wasm_branch_hinting(tuning.enable_branch_hinting);
+            if !tuning.alias_analysis {
+                // SAFETY: Valid Cranelift boolean setting.
+                unsafe {
+                    config.cranelift_flag_set("enable_alias_analysis", "false");
+                }
+            }
+            if !tuning.licm {
+                // SAFETY: Valid Cranelift boolean setting.
+                unsafe {
+                    config.cranelift_flag_set("enable_licm", "false");
+                }
+            }
             if tuning.func_align_log2 > 0 {
                 // SAFETY: Valid Cranelift numeric setting (`log2_min_function_alignment`).
                 unsafe {

@@ -3514,13 +3514,13 @@ fn pushHalfF64(e: *Emit, l: u32, hi: bool) void {
 /// demote to r_loc (upper 64 bits zeroed), and push the i64x2 "bit-exact" mask.
 /// If `exact_out` is non-null, store the i64x2 "exact in f32 (no rounding error)"
 /// mask there. Uses lq + 5 as scratch.
-fn emitMlaPair(e: *Emit, l_a: u32, l_b: u32, l_d: u32, hi: bool, sub: bool, s_loc: u32, r_loc: u32, exact_out: ?u32) void {
+fn emitMlaPair(e: *Emit, l_a: u32, l_b: u32, l_d: u32, hi: bool, sub: bool, m_is_f64: bool, s_loc: u32, r_loc: u32, exact_out: ?u32) void {
     const p_loc = lq + 5;
     pushHalfF64(e, l_a, hi);
     if (sub) e.vop(cm.S.f64x2_neg);
-    pushHalfF64(e, l_b, hi);
+    if (m_is_f64) e.get(l_b) else pushHalfF64(e, l_b, hi);
     e.vop(cm.S.f64x2_mul);
-    e.tee(p_loc);
+    if (exact_out != null) e.tee(p_loc);
     pushHalfF64(e, l_d, hi);
     e.vop(cm.S.f64x2_add);
     e.tee(s_loc);
@@ -4029,12 +4029,20 @@ fn emitFpMla(e: *Emit, v: V, at: At) void {
     // Free locals for exact_f32 mask: when !isSc, lq+6 and lq+7 are free; when isSc, r1_loc (lq+3) is free!
     const ex0_loc: ?u32 = if (!need_exact) null else if (isSc(v)) lq + 3 else lq + 6;
     const ex1_loc: ?u32 = if (!need_exact or !v.q) null else lq + 7;
-    getM(e, v);
+    if (v.bc) {
+        // Broadcast element promoted to f64x2 once (eliminates shuffle + 2x promote).
+        get(e, v.m);
+        e.vlane(cm.S.f32x4_extract_lane, v.bidx[0] >> 2);
+        e.op(0xbb); // f64.promote_f32
+        e.vop(0x14); // f64x2.splat
+    } else {
+        getM(e, v);
+    }
     e.set(m_loc);
-    emitMlaPair(e, a_loc, m_loc, d_loc, false, sub, s_loc, r0_loc, ex0_loc);
+    emitMlaPair(e, a_loc, m_loc, d_loc, false, sub, v.bc, s_loc, r0_loc, ex0_loc);
     if (v.q) {
         e.set(ok_loc);
-        emitMlaPair(e, a_loc, m_loc, d_loc, true, sub, s_loc, r1_loc, ex1_loc);
+        emitMlaPair(e, a_loc, m_loc, d_loc, true, sub, v.bc, s_loc, r1_loc, ex1_loc);
         e.get(ok_loc);
         e.vop(v128_and);
     }
@@ -4938,95 +4946,173 @@ pub fn beginMember(e: *Emit) void {
 
 pub const Seg = struct {
     on: bool = false,
+    scalar: bool = false,
     dbl: bool = false,
+    saves_flags: bool = false,
     start: usize = 0,
     end: usize = 0,
     pc: u64 = 0,
     /// Registers to put back, in the order of their locals.
     vsave: u32 = 0,
     xsave: u32 = 0,
-    /// Factors tested since they were written, whole or by lane.
+    /// Factors tested since they were written, whole or by lane (vector segments).
     tested: [32]u8 = @splat(0),
     /// Cached by-element broadcast in `l_seg_bc` (when `vsave` leaves a spare slot).
     bc_on: bool = false,
     bc_reg: u8 = 0xff,
     bc_bidx: [16]u8 = @splat(0),
+    /// Scalar segment tracking (`scalar == true`).
+    sc_have_max: bool = false,
+    sc_have_min: bool = false,
+    sc_needs_min: bool = false,
+    sc_has_fma: bool = false,
+    sc_q_reg: u8 = 0xff,
+    sc_q_k: usize = std.math.maxInt(usize),
+    sc_checked_fac: u32 = 0,
+    dw_saved: u32 = 0,
+    dw_seg: u32 = 0,
 };
 const l_seg_bc: u32 = cm.l_seg + cm.n_seg - 1;
 
 fn segCheckable(v: V) bool {
+    if (v.k == .fp_mla and !jc.fma_ok) return false;
     return fpCheckable(v) and (v.size == 2 or v.size == 3) and (v.k == .fp_mla or v.x <= 2);
 }
 
 /// What a segment may hold: ops that write V and X registers only, so that
 /// running them again from the registers put back gives the same. A load may:
 /// memory is read again, and no other access depends on the first read.
-const SegOp = struct { ok: bool, fp: ?V = null, use: Use = .{} };
-fn segClass(o: anytype) SegOp {
+const SegOp = struct {
+    ok: bool,
+    fp: ?V = null,
+    gen_fp: ?@import("generic.zig").Fast = null,
+    use: Use = .{},
+    is_mem: bool = false,
+    is_pure: bool = false,
+    writes_flags: bool = false,
+};
+fn segClass(e: *const Emit, o: anytype) SegOp {
+    const gen = @import("generic.zig");
     switch (jit.family(o.h)) {
         .alu => {
             const u = jit.usage(o);
-            return .{ .ok = !u.flags_read and !u.flags_write and !u.tpidr_read and !u.tpidr_write, .use = u };
+            if (u.flags_read or u.tpidr_read or u.tpidr_write) return .{ .ok = false };
+            return .{ .ok = true, .use = u, .writes_flags = u.flags_write };
+        },
+        .bits => {
+            const u = jit.usage(o);
+            if (u.flags_read or u.flags_write or u.tpidr_read or u.tpidr_write) return .{ .ok = false };
+            return .{ .ok = true, .use = u };
         },
         .mem => switch (o.h) {
-            .ldr_q_i, .ldr_q_w, .ldr_q_r, .ldp_q, .ldp_q_w, .ldr_v, .ldr64_i, .ldr32_i => return .{ .ok = true, .use = jit.usage(o) },
+            .ldr_q_i, .ldr_q_w, .ldr_q_r, .ldp_q, .ldp_q_w, .ldr_v, .ldr64_i, .ldr32_i => return .{ .ok = true, .use = jit.usage(o), .is_mem = true },
             else => return .{ .ok = false },
         },
         .none => {
-            if (@import("generic.zig").decode(o.aux()) != null) return .{ .ok = false };
+            if (gen.decode(o.aux())) |gf| {
+                if (gf.kind == .movi or gf.kind == .logic or gf.kind == .fmov1 or gf.kind == .fimm) {
+                    return .{ .ok = true, .use = gen.usage(gf), .is_pure = true };
+                }
+                const is_chk = (gf.kind == .farith and gf.op != 1) or gf.kind == .fsqrt or (gf.kind == .fmadd and jc.fma_ok);
+                if (is_chk and !cm.isDOnly(e, gf.d) and !cm.isSOnly(e, gf.d)) {
+                    return .{ .ok = true, .gen_fp = gf, .use = gen.usage(gf) };
+                }
+                return .{ .ok = false };
+            }
             const v = decode(@truncate(o.aux())) orelse return .{ .ok = false };
             if (segCheckable(v)) return .{ .ok = true, .fp = v, .use = usage(v) };
-            return .{ .ok = (v.k == .ld1 or v.k == .ldrep) and v.q, .use = usage(v) };
+            if (((v.k == .ld1 or v.k == .ldrep) and v.q) or v.k == .ldpv) {
+                return .{ .ok = true, .use = usage(v), .is_mem = true };
+            }
+            return .{ .ok = false };
         },
         else => return .{ .ok = false },
     }
 }
 
-/// Fewest checked ops of a segment: its own test costs about as much as two.
+/// Fewest checked ops of a segment: its own test costs about as much as two
+/// for .4s, or less than two for .2d / shared by-element broadcasts.
 const seg_min = 3;
 
-/// Before op `at` (locals current, no AESE pending): start a segment here if
-/// enough checked ops follow in one run.
+/// Before op `at` (locals current, no AESE pending): start a vector or scalar
+/// FP check segment here if enough checked ops follow in one run.
 pub fn segBefore(e: *Emit, at: At) void {
     const s = &e.x.vec.seg;
     if (s.on or !e.x.fp_checked or e.x.fp_calls or at.k < s.end or at.k < e.x.vec.fp_end) return;
+    if (e.x.fp_has_vec and segBeforeVec(e, at)) return;
+    if (at.k >= e.x.scalar_end) segBeforeScalar(e, at);
+}
+
+fn segBeforeVec(e: *Emit, at: At) bool {
+    const s = &e.x.vec.seg;
     const m = e.x.member;
-    if (!segClass(m[at.k]).ok) return;
+    const c0 = segClass(e, m[at.k]);
+    if (!c0.ok or c0.is_pure or c0.writes_flags) return false;
+    const can_flags = !c0.is_mem and e.x.lm.active and e.x.lm.map[cm.l_nzcv] != 0xffff;
     var fps: usize = 0;
+    var vec_fps: usize = 0;
+    var gen_fmas: usize = 0;
+    var bc_cnt: usize = 0;
     var seg_size: ?u2 = null;
     var end = at.k;
     var read: u32 = 0;
     var written: u32 = 0;
     var vsave: u32 = 0;
     var xsave: u32 = 0;
+    var saves_flags = false;
     var vs: u32 = 0;
     var xs_: u32 = 0;
+    var seen_flags = false;
+    var stopped_on_flags = false;
     for (m[at.k..], at.k..) |o, k| {
-        const c1 = segClass(o);
+        const c1 = segClass(e, o);
         if (!c1.ok) break;
         if ((c1.use.vwrite & (e.x.d_only | e.x.s_only)) != 0) break;
-        if (c1.fp) |fv| {
+        if (c1.writes_flags) {
+            if (!can_flags) {
+                stopped_on_flags = true;
+                break;
+            }
+            seen_flags = true;
+        }
+        if (seen_flags and c1.is_mem) break;
+        const op_sz: ?u2 = if (c1.fp) |fv| fv.size else if (c1.gen_fp) |gf| (if (gf.h == 1) @as(u2, 3) else @as(u2, 2)) else null;
+        if (op_sz) |osz| {
             if (seg_size) |sz| {
-                if (fv.size != sz) break;
+                if (osz != sz) break;
             } else {
-                seg_size = fv.size;
+                seg_size = osz;
             }
         }
         read |= c1.use.vread & ~written;
         vs |= c1.use.vwrite & read;
         written |= c1.use.vwrite;
         xs_ |= c1.use.write;
-        if (@popCount(vs) > cm.n_seg - 2 or @popCount(xs_) > cm.n_segx) break;
-        if (c1.fp != null) {
+        if (@popCount(vs) > cm.n_seg - 2 or @popCount(xs_) + @intFromBool(seen_flags) > cm.n_segx) break;
+        if (op_sz != null) {
             fps += 1;
+            if (c1.fp) |fv| {
+                vec_fps += 1;
+                if (fv.bc) bc_cnt += 1;
+            } else if (c1.gen_fp) |gf| {
+                if (gf.kind == .fmadd) gen_fmas += 1;
+            }
             end = k + 1;
             vsave = vs;
             xsave = xs_;
+            saves_flags = seen_flags;
         }
     }
+    const allow_two = (vec_fps >= 1 and (seg_size == @as(?u2, 3) or bc_cnt >= 2)) or gen_fmas >= 2;
+    const min_ops: usize = if (allow_two) 2 else seg_min;
+    if (fps < min_ops) {
+        if (!stopped_on_flags and fps > 0) s.end = end;
+        return false;
+    }
     s.end = end;
-    if (fps < seg_min) return;
+    s.scalar = false;
     s.dbl = seg_size.? == 3;
+    s.saves_flags = saves_flags;
     s.start = at.k;
     s.pc = at.pc;
     s.vsave = vsave;
@@ -5035,6 +5121,10 @@ pub fn segBefore(e: *Emit, at: At) void {
     s.bc_on = @popCount(vsave) < cm.n_seg - 2;
     s.bc_reg = 0xff;
     s.on = true;
+    if (saves_flags) {
+        jit.alu.sync(e);
+        jit.alu.exactNow(e);
+    }
     segCopy(e, false);
     if (e.x.fp_level == 1) {
         k32x4(e, 0xffff_ffff);
@@ -5042,12 +5132,171 @@ pub fn segBefore(e: *Emit, at: At) void {
     }
     k128(e, 0, 0);
     e.set(cm.l_seg + 1);
+    return true;
+}
+
+const ScSegOp = struct {
+    ok: bool,
+    fp_checked: bool = false,
+    fp_h: u8 = 0,
+    is_mul: bool = false,
+    is_fma: bool = false,
+    is_mem: bool = false,
+    is_pure: bool = false,
+    writes_flags: bool = false,
+    use: Use = .{},
+};
+
+fn scSegClass(e: *const Emit, o: anytype) ScSegOp {
+    const gen = @import("generic.zig");
+    switch (jit.family(o.h)) {
+        .alu => {
+            const u = jit.usage(o);
+            if (u.flags_read or u.tpidr_read or u.tpidr_write) return .{ .ok = false };
+            return .{ .ok = true, .use = u, .writes_flags = u.flags_write };
+        },
+        .bits => {
+            const u = jit.usage(o);
+            if (u.flags_read or u.flags_write or u.tpidr_read or u.tpidr_write) return .{ .ok = false };
+            return .{ .ok = true, .use = u };
+        },
+        .mem => switch (o.h) {
+            .ldr_v, .ldr64_i, .ldr32_i => return .{ .ok = true, .use = jit.usage(o), .is_mem = true },
+            else => return .{ .ok = false },
+        },
+        .none => {
+            const f = gen.decode(o.aux()) orelse return .{ .ok = false };
+            const u = gen.usage(f);
+            switch (f.kind) {
+                .farith => {
+                    if (f.op == 1) return .{ .ok = false }; // leave FDIV per-op
+                    const unboxed_d = if (f.h == 1) cm.isDOnly(e, f.d) else cm.isSOnly(e, f.d);
+                    if (!unboxed_d) return .{ .ok = false };
+                    return .{ .ok = true, .fp_checked = true, .fp_h = f.h, .is_mul = f.op == 0, .use = u };
+                },
+                .fsqrt => {
+                    const unboxed_d = if (f.h == 1) cm.isDOnly(e, f.d) else cm.isSOnly(e, f.d);
+                    if (!unboxed_d) return .{ .ok = false };
+                    return .{ .ok = true, .fp_checked = true, .fp_h = f.h, .use = u };
+                },
+                .fmadd => {
+                    if (!jc.fma_ok) return .{ .ok = false };
+                    const unboxed_d = if (f.h == 1) cm.isDOnly(e, f.d) else cm.isSOnly(e, f.d);
+                    if (!unboxed_d) return .{ .ok = false };
+                    return .{ .ok = true, .fp_checked = true, .fp_h = f.h, .is_mul = true, .is_fma = true, .use = u };
+                },
+                .fmov1, .fimm => {
+                    const unboxed_d = if (f.h == 1) cm.isDOnly(e, f.d) else cm.isSOnly(e, f.d);
+                    if (!unboxed_d) return .{ .ok = false };
+                    return .{ .ok = true, .fp_h = f.h, .is_pure = true, .use = u };
+                },
+                else => return .{ .ok = false },
+            }
+        },
+        else => return .{ .ok = false },
+    }
+}
+
+/// Start a scalar FP check segment (`s.scalar = true`) bridging interleaved
+/// `ldr_v`/`ldr64_i`/`ldr32_i`/ALU/BITS ops and scalar `f64`/`f32` FP ops,
+/// using `l_irf64`/`l_irf32 + 0..7` and `l_u + 0..7` for rollback.
+fn segBeforeScalar(e: *Emit, at: At) void {
+    if (!e.simd or !e.x.lm.active) return;
+    const s = &e.x.vec.seg;
+    const m = e.x.member;
+    const c0 = scSegClass(e, m[at.k]);
+    if (!c0.ok or c0.is_pure or c0.writes_flags) return;
+    const has_u = e.x.lm.map[cm.l_u + cm.n_u - 1] != 0xffff;
+    const can_flags = !c0.is_mem and has_u and e.x.lm.map[cm.l_nzcv] != 0xffff;
+    const max_xsave: u32 = if (has_u) cm.n_u else 0;
+    const unboxed_any = e.x.d_only | e.x.s_only;
+    var seg_h: ?u8 = null;
+    var fps: usize = 0;
+    var end = at.k;
+    var vs: u32 = 0;
+    var xs_: u32 = 0;
+    var vsave: u32 = 0;
+    var xsave: u32 = 0;
+    var saves_flags = false;
+    var needs_min = false;
+    var has_fma = false;
+    var seen_mul = false;
+    var seen_fma = false;
+    var seen_flags = false;
+    var vw_d: u32 = 0;
+    var vw_s: u32 = 0;
+    for (m[at.k..], at.k..) |o, k| {
+        const c1 = scSegClass(e, o);
+        if (!c1.ok) break;
+        if ((c1.use.vwrite & ~unboxed_any) != 0) break;
+        vw_d |= c1.use.vwrite & e.x.d_only;
+        vw_s |= c1.use.vwrite & e.x.s_only;
+        if (vw_d != 0 and vw_s != 0) break;
+        if (c1.writes_flags) {
+            if (!can_flags) break;
+            seen_flags = true;
+        }
+        if (seen_flags and c1.is_mem) break;
+        if (c1.fp_checked) {
+            if (seg_h) |sh| {
+                if (c1.fp_h != sh) break;
+            } else {
+                seg_h = c1.fp_h;
+            }
+            if (c1.is_mul) seen_mul = true;
+            if (c1.is_fma) seen_fma = true;
+        }
+        if (seg_h) |sh| {
+            if (sh == 1 and vw_s != 0) break;
+            if (sh == 0 and vw_d != 0) break;
+        }
+        vs |= c1.use.vwrite;
+        xs_ |= c1.use.write;
+        if (@popCount(vs) > 5 or @popCount(xs_) + @intFromBool(seen_flags) > max_xsave) break;
+        if (c1.fp_checked) {
+            fps += 1;
+            end = k + 1;
+            vsave = vs;
+            xsave = xs_;
+            saves_flags = seen_flags;
+            needs_min = seen_mul;
+            has_fma = seen_fma;
+        }
+    }
+    const min_ops: usize = if (e.x.fp_level == 1 and needs_min and !has_fma) 3 else 2;
+    if (fps < min_ops) return;
+    const dbl = seg_h.? == 1;
+    const fl_base: u32 = if (dbl) cm.l_irf64 else cm.l_irf32;
+    if (e.x.lm.map[fl_base + 7] == 0xffff) return;
+    s.end = end;
+    s.scalar = true;
+    s.dbl = dbl;
+    s.saves_flags = saves_flags;
+    s.start = at.k;
+    s.pc = at.pc;
+    s.vsave = vsave;
+    s.xsave = xsave;
+    s.sc_have_max = false;
+    s.sc_have_min = false;
+    s.sc_needs_min = needs_min;
+    s.sc_has_fma = has_fma;
+    s.sc_q_reg = 0xff;
+    s.sc_q_k = std.math.maxInt(usize);
+    s.sc_checked_fac = 0;
+    s.dw_saved = e.x.dw_written;
+    s.dw_seg = 0;
+    s.on = true;
+    if (saves_flags) {
+        jit.alu.sync(e);
+        jit.alu.exactNow(e);
+    }
+    segCopy(e, false);
 }
 
 /// Keep the registers a failure puts back, or (`back`) put them back.
 fn segCopy(e: *Emit, back: bool) void {
     const s = &e.x.vec.seg;
-    var l = cm.l_seg + 2;
+    var l: u32 = if (s.scalar) ((if (s.dbl) cm.l_irf64 else cm.l_irf32) + 3) else (cm.l_seg + 2);
     var b = s.vsave;
     while (b != 0) : (b &= b - 1) {
         const r = cm.vloc(@intCast(@ctz(b)));
@@ -5055,13 +5304,17 @@ fn segCopy(e: *Emit, back: bool) void {
         e.set(if (back) r else l);
         l += 1;
     }
-    l = cm.l_segx;
+    l = if (s.scalar) cm.l_u else cm.l_segx;
     b = s.xsave;
     while (b != 0) : (b &= b - 1) {
         const r = cm.local(@intCast(@ctz(b)));
         e.get(if (back) l else r);
         e.set(if (back) r else l);
         l += 1;
+    }
+    if (s.saves_flags) {
+        e.get(if (back) l else cm.l_nzcv);
+        e.set(if (back) cm.l_nzcv else l);
     }
 }
 
@@ -5077,7 +5330,30 @@ pub fn segHandBack(e: *Emit) ?struct { k: usize, pc: u64 } {
 pub fn segAfter(e: *Emit, at: At) void {
     const s = &e.x.vec.seg;
     if (!s.on) return;
-    const o = segClass(e.x.member[at.k]);
+    if (s.scalar) {
+        const u = jit.usage(e.x.member[at.k]);
+        s.sc_checked_fac &= ~u.vwrite;
+        if (s.sc_q_reg < 32 and s.sc_q_k != at.k and (u.vwrite & (@as(u32, 1) << @intCast(s.sc_q_reg))) != 0) s.sc_q_reg = 0xff;
+        // Keep e.x.dw_written at pre-segment state during interior ops so any
+        // mid-segment TLB miss rollback never clobbers upper bits in guest memory.
+        s.dw_seg |= e.x.dw_written & ~s.dw_saved;
+        e.x.dw_written = s.dw_saved;
+        if (at.k + 1 < s.end) return;
+        s.sc_q_reg = 0xff;
+        @import("generic.zig").emitScalarSegCheck(e, s.dbl, s.sc_needs_min, s.sc_has_fma);
+        e.hintUnlikely();
+        e.open(W.@"if", W.void_t);
+        const saved_alu = if (s.saves_flags) jit.alu.saveState(e) else undefined;
+        if (s.saves_flags) jit.alu.exactNow(e);
+        segCopy(e, true);
+        s.on = false;
+        e.handBackFpFail(s.start, s.pc);
+        if (s.saves_flags) jit.alu.restoreState(e, saved_alu);
+        e.close();
+        e.x.dw_written = s.dw_saved | s.dw_seg;
+        return;
+    }
+    const o = segClass(e, e.x.member[at.k]);
     var w = o.use.vwrite;
     if (s.bc_reg < 32 and (w & (@as(u32, 1) << @intCast(s.bc_reg))) != 0) s.bc_reg = 0xff;
     while (w != 0) : (w &= w - 1) s.tested[@ctz(w)] = 0;
@@ -5130,9 +5406,12 @@ pub fn segAfter(e: *Emit, at: At) void {
     }
     e.hintUnlikely();
     e.open(W.@"if", W.void_t);
+    const saved_alu = if (s.saves_flags) jit.alu.saveState(e) else undefined;
+    if (s.saves_flags) jit.alu.exactNow(e);
     segCopy(e, true);
     s.on = false;
     e.handBackFpFail(s.start, s.pc);
+    if (s.saves_flags) jit.alu.restoreState(e, saved_alu);
     e.close();
 }
 
@@ -5142,12 +5421,35 @@ fn segFactor(e: *Emit, r: u8, k: usize, now: u8) void {
     const s = &e.x.vec.seg;
     if (s.tested[r] & now == now) return;
     const full: u8 = if (s.dbl) 3 else 15;
+    if ((s.dbl and cm.isDOnly(e, r)) or (!s.dbl and cm.isSOnly(e, r))) {
+        s.tested[r] = full;
+        e.get(cm.l_seg);
+        e.get(cm.vloc(r));
+        e.vop(if (s.dbl) 0x14 else 0x13); // f64x2/f32x4.splat
+        e.tee(lq);
+        e.get(lq);
+        if (s.dbl) {
+            e.vop(cm.S.i64x2_add);
+            k64x2(e, ~@as(u64, 0));
+            e.vop(cm.S.i64x2_add);
+        } else {
+            e.vop(cm.S.i32x4_add);
+            k32x4(e, 0xffff_ffff);
+            e.vop(cm.S.i32x4_add);
+        }
+        e.vop(op_min_u[2]);
+        e.set(cm.l_seg);
+        return;
+    }
     var lanes: u8 = now;
     for (e.x.member[k..s.end]) |o| {
-        const c1 = segClass(o);
+        const c1 = segClass(e, o);
         if (c1.fp) |v| if (v.k == .fp_mla or v.x == 2) {
             if (v.n == r) lanes = full;
             if (v.m == r) lanes |= if (v.bc) laneOf(v) else full;
+        };
+        if (c1.gen_fp) |gf| if (gf.kind == .fmadd or (gf.kind == .farith and gf.op == 0)) {
+            if (gf.n == r or gf.m == r) lanes |= 1;
         };
         if (c1.use.vwrite & (@as(u32, 1) << @intCast(r)) != 0) break;
     }
@@ -5243,9 +5545,103 @@ fn segOp(e: *Emit, v: V, at: At) void {
     cm.setV(e, d);
     const dbit = @as(u32, 1) << @intCast(d);
     for (e.x.member[at.k + 1 .. s.end]) |o| {
-        const c1 = segClass(o);
+        const c1 = segClass(e, o);
         if (c1.fp) |x| {
             if (x.n == d or (!x.bc and x.m == d) or (x.k == .fp_mla and x.d == d)) return;
+        }
+        if (c1.use.vwrite & dbit != 0) break;
+    }
+    e.get(cm.l_seg + 1);
+    cm.getV(e, d);
+    if (s.dbl and e.x.fp_level == 2) {
+        e.vop(cm.S.f64x2_abs);
+        e.vop(cm.S.f64x2_max);
+    } else if (s.dbl) {
+        cm.getV(e, d);
+        e.vop(cm.S.i64x2_add);
+        e.vop(op_max_u[2]);
+    } else {
+        cm.getV(e, d);
+        e.vop(cm.S.i32x4_add);
+        e.vop(op_max_u[2]);
+    }
+    e.set(cm.l_seg + 1);
+}
+
+fn pushVecOp(e: *Emit, r: u8, dbl: bool) void {
+    if (dbl and cm.isDOnly(e, r)) {
+        e.get(cm.vloc(r));
+        e.vop(0x14); // f64x2.splat
+    } else if (!dbl and cm.isSOnly(e, r)) {
+        e.get(cm.vloc(r));
+        e.vop(0x13); // f32x4.splat
+    } else {
+        cm.getV(e, r);
+    }
+}
+
+/// Emit a scalar FP op writing a `v128` register inside an active vector FP
+/// segment (`s.on and !s.scalar`), fusing mixed `.2d` + scalar `D` 3D loops
+/// (`raytrace`, `nbody_mandel`).
+pub fn emitGenInVecSeg(e: *Emit, f: @import("generic.zig").Fast, at: At) void {
+    const s = &e.x.vec.seg;
+    const dbl = s.dbl;
+    const d = f.d & 31;
+    if (e.x.fp_level == 1 and (f.kind == .fmadd or (f.kind == .farith and f.op == 0))) {
+        segFactor(e, f.n & 31, at.k, 1);
+        if (f.m != f.n) segFactor(e, f.m & 31, at.k, 1);
+    }
+    switch (f.kind) {
+        .farith => {
+            pushVecOp(e, f.n, dbl);
+            pushVecOp(e, f.m, dbl);
+            e.vop(if (dbl) switch (f.op) {
+                0 => cm.S.f64x2_mul,
+                2 => cm.S.f64x2_add,
+                else => cm.S.f64x2_sub,
+            } else switch (f.op) {
+                0 => cm.S.f32x4_mul,
+                2 => cm.S.f32x4_add,
+                else => cm.S.f32x4_sub,
+            });
+            if (f.neg) e.vop(if (dbl) cm.S.f64x2_neg else cm.S.f32x4_neg);
+            k128(e, if (dbl) ~@as(u64, 0) else 0xffff_ffff, 0);
+            e.vop(v128_and);
+            cm.setV(e, d);
+        },
+        .fsqrt => {
+            k128(e, 0, 0);
+            if (dbl) cm.getF64(e, f.n) else cm.getF32(e, f.n);
+            e.op(if (dbl) 0x9f else 0x91); // f64.sqrt / f32.sqrt
+            e.vlane(if (dbl) cm.S.f64x2_replace_lane else cm.S.f32x4_replace_lane, 0);
+            cm.setV(e, d);
+        },
+        .fmadd => {
+            const neg_a = (f.op & 2) != 0;
+            const neg_p = ((f.op >> 1) ^ (f.op & 1)) != 0;
+            pushVecOp(e, f.n, dbl);
+            pushVecOp(e, f.m, dbl);
+            pushVecOp(e, f.a, dbl);
+            if (neg_a) e.vop(if (dbl) cm.S.f64x2_neg else cm.S.f32x4_neg);
+            e.vop(if (dbl)
+                (if (neg_p) cm.S.f64x2_relaxed_nmadd else cm.S.f64x2_relaxed_madd)
+            else if (neg_p) cm.S.f32x4_relaxed_nmadd else cm.S.f32x4_relaxed_madd);
+            k128(e, if (dbl) ~@as(u64, 0) else 0xffff_ffff, 0);
+            e.vop(v128_and);
+            cm.setV(e, d);
+        },
+        else => unreachable,
+    }
+    // Scalar op only wrote lane 0 (upper lanes are 0): any later vector OR scalar
+    // checked op reading `d` consumes lane 0 and propagates Inf/NaN.
+    const dbit = @as(u32, 1) << @intCast(d);
+    for (e.x.member[at.k + 1 .. s.end]) |o| {
+        const c1 = segClass(e, o);
+        if (c1.fp) |x| {
+            if (x.n == d or (!x.bc and x.m == d) or (x.k == .fp_mla and x.d == d)) return;
+        }
+        if (c1.gen_fp) |gf| {
+            if (gf.n == d or (gf.kind != .fsqrt and gf.m == d) or (gf.kind == .fmadd and gf.a == d)) return;
         }
         if (c1.use.vwrite & dbit != 0) break;
     }

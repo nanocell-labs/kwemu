@@ -277,10 +277,9 @@ fn generic(e: *Emit, o: Op, at: At) void {
     // FP and AdvSIMD arithmetic: straight into their group file (jitFp)
     const g = @import("../decode.zig").route(@truncate(o.aux()));
     e.callTable(if (g == .fp or g == .simd_arith) @intFromPtr(&opexec.jitFp) else @intFromPtr(&opexec.jitGeneric));
-    e.set(cm.l_t);
     e.x.stale = true;
     alu.exactNow(e);
-    e.get(cm.l_t);
+    e.tee(cm.l_t);
     e.op(W.i64_eqz);
     e.op(W.i32_eqz);
     e.hintUnlikely();

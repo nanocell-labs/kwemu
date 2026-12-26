@@ -5159,3 +5159,52 @@ test "a64 jit: v6 CSET/CINC folding and deferred cold-arm side_exit register flu
         try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
     }
 }
+
+test "a64 jit: v7 W32 BFM/EXTR/SBFIZ/CLS/REV, safe UDIV/SDIV, and tee-into-test_cond match reference" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const words = [_]u32{
+        0x3315_2020, // bfi   w0, w1, #11, #9
+        0x1382_3423, // extr  w3, w1, w2, #13
+        0x1319_2c24, // sbfiz w4, w1, #7, #12
+        0x5ac0_1425, // cls   w5, w1
+        0xdac0_1426, // cls   x6, x1
+        0x5ac0_0827, // rev   w7, w1
+        0x5ac0_0428, // rev16 w8, w1
+        0x5ac0_0029, // rbit  w9, w1
+        0x1200_142a, // and   w10, w1, #0x3f
+        0x1100_0d4a, // add   w10, w10, #3           (provably in [3, 66] -> branchless sdiv/udiv!)
+        0x1aca_0c4b, // sdiv  w11, w2, w10
+        0x1aca_084c, // udiv  w12, w2, w10
+        0x7100_0c6f, // cmp   w3, #3                 (tests tee-into-test_cond + wrap32 treeification)
+        0x5400_0040, // b.eq  +8 -> skip
+        0x0b0b_018c, // add   w12, w12, w11
+        svc, //         skip: svc
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    var ref = try Machine.init(t.allocator);
+    defer ref.deinit();
+    for ([_]*Machine{ &m, &ref }) |x| {
+        x.code(0x10000, &words);
+        if (jc.enabled) x.cpu.priv.jit.grow_threshold = 1;
+    }
+    const cases = [_]struct { x0: u64, x1: u64, x2: u64 }{
+        .{ .x0 = 0xdead_beef_1234_5678, .x1 = 0x8000_0000_f0f0_a5a5, .x2 = 0xffff_ffff_8000_0000 },
+        .{ .x0 = 0x0000_0000_ffff_ffff, .x1 = 0x0000_0000_0000_0000, .x2 = 0x0000_0000_0000_6000 },
+        .{ .x0 = 0x1122_3344_5566_7788, .x1 = 0xffff_ffff_ffff_ffff, .x2 = 0x0000_0001_7fff_ffff },
+        .{ .x0 = 0x0102_0304_0506_0708, .x1 = 0x7fff_ffff_0000_0001, .x2 = 0x0000_0000_0000_0003 },
+    };
+    for (cases) |tc| {
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.regs.pc = 0x10000;
+            x.regs.x[0] = tc.x0;
+            x.regs.x[1] = tc.x1;
+            x.regs.x[2] = tc.x2;
+            x.regs.nzcv = 0;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(200));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(200));
+        try t.expectEqual(@as(u64, 0), jitStats(&m).fails);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+    }
+}

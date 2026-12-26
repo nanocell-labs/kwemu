@@ -744,6 +744,10 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             if (at.k >= e.x.scalar_end and !emitRangeRun(e, f, at)) fpFast(e, f, at);
         },
         .farith, .fsqrt, .fmadd => {
+            if (e.x.vec.seg.on) {
+                if (e.x.vec.seg.scalar) return emitScalarSegOp(e, f, at);
+                return @import("vec.zig").emitGenInVecSeg(e, f, at);
+            }
             if (at.k >= e.x.scalar_end and !emitFpScalarRun(e, f, at)) fpFast(e, f, at);
         },
         .cvtf, .cvtz, .cvta, .cvtr => fpFast(e, f, at),
@@ -1064,13 +1068,11 @@ fn inRangeOrZero(e: *Emit, l: u32, dbl: bool) void {
 /// Push the i32 "double l has biased exponent in 580..1460" (safe for Dekker TwoProd + Knuth TwoSum).
 fn fmaRangeD(e: *Emit, l: u32) void {
     e.get(l);
-    e.k64(52);
-    e.op(W.i64_shr_u);
-    e.k64(0x7ff);
-    e.op(W.i64_and);
-    e.k64(580);
+    e.k64(1);
+    e.op(W.i64_shl);
+    e.k64(@as(u64, 580) << 53);
     e.op(W.i64_sub);
-    e.k64(881);
+    e.k64(@as(u64, 881) << 53);
     e.op(W.i64_lt_u);
 }
 
@@ -1291,6 +1293,188 @@ const RangeValue = union(enum) {
     }
 };
 
+/// True if scalar FP register `d` written at `k` is consumed by a later checked
+/// scalar FP op in `member[k + 1 .. end]` before any overwrite of `d`. Any Inf or
+/// NaN in `d` is guaranteed to propagate into that consumer's result.
+fn scalarResultConsumed(member: []const ops.Op, k: usize, end: usize, d: u8, seg_h: u8) bool {
+    const dbit = @as(u32, 1) << @intCast(d);
+    for (member[k + 1 .. end]) |o| {
+        if (o.h == .generic) {
+            if (decode(o.aux())) |f| {
+                if (f.h == seg_h) {
+                    const is_checked = (f.kind == .farith and f.op != 1) or f.kind == .fsqrt or (f.kind == .fmadd and jc.fma_ok);
+                    if (is_checked) {
+                        if (f.n == d or (f.kind != .fsqrt and f.m == d) or (f.kind == .fmadd and f.a == d)) return true;
+                    }
+                }
+            }
+        }
+        if (jit.usage(o).vwrite & dbit != 0) return false;
+    }
+    return false;
+}
+
+/// True if `d` written by an `.fmadd` at `k` is read by the next `.fmadd`
+/// in `member[k + 1 .. end]` before any overwrite of `d`.
+fn scalarFmaNextReads(member: []const ops.Op, k: usize, end: usize, d: u8, seg_h: u8) bool {
+    const dbit = @as(u32, 1) << @intCast(d);
+    for (member[k + 1 .. end]) |o| {
+        if (o.h == .generic) {
+            if (decode(o.aux())) |f| {
+                if (f.kind == .fmadd and f.h == seg_h) {
+                    return f.n == d or f.m == d or f.a == d;
+                }
+            }
+        }
+        if (jit.usage(o).vwrite & dbit != 0) return false;
+    }
+    return false;
+}
+
+/// Emit one checked scalar FP op inside an active `vec.zig` scalar FP segment
+/// (`e.x.vec.seg.on and e.x.vec.seg.scalar`). Updates deduplicated zero-safe factor
+/// `min` and sink-only result `max` in `l_irf64`/`l_irf32 + 0..1`.
+fn emitScalarSegOp(e: *Emit, f: Fast, at: At) void {
+    const s = &e.x.vec.seg;
+    const dbl = s.dbl;
+    const fl_base: u32 = if (dbl) cm.l_irf64 else cm.l_irf32;
+    const max_loc = fl_base;
+    const min_loc = fl_base + 1;
+    const abs_loc = fl_base + 2;
+    const lvl2 = e.x.fp_level == 2;
+    if (!lvl2 and (f.kind == .fmadd or (f.kind == .farith and f.op == 0))) {
+        const factors: []const u8 = if (f.n == f.m) &.{f.n} else &.{ f.n, f.m };
+        for (factors) |r| {
+            const rbit = @as(u32, 1) << @intCast(r);
+            if ((s.sc_checked_fac & rbit) != 0) continue;
+            s.sc_checked_fac |= rbit;
+            const unboxed_r = if (dbl) cm.isDOnly(e, r) else cm.isSOnly(e, r);
+            if (dbl) e.kf(1.0) else kf32(e, 0x3f80_0000);
+            if (unboxed_r) {
+                e.get(cm.vloc(r));
+                e.op(if (dbl) Fo.f64_abs else Fo.f32_abs);
+                e.get(cm.vloc(r));
+            } else {
+                if (dbl) cm.getF64(e, r) else cm.getF32(e, r);
+                e.tee(abs_loc);
+                e.op(if (dbl) Fo.f64_abs else Fo.f32_abs);
+                e.get(abs_loc);
+            }
+            fzero(e, dbl);
+            e.op(if (dbl) Fo.f64_eq else Fo.f32_eq);
+            e.op(W.select);
+            if (s.sc_have_min) {
+                e.get(min_loc);
+                e.op(if (dbl) Fo.f64_min else Fo.f32_min);
+            }
+            e.set(min_loc);
+            s.sc_have_min = true;
+        }
+    }
+    switch (f.kind) {
+        .farith => {
+            if (dbl) cm.getF64(e, f.n) else cm.getF32(e, f.n);
+            if (dbl) cm.getF64(e, f.m) else cm.getF32(e, f.m);
+            farithOp(e, f.op, dbl);
+            if (f.neg) e.op(if (dbl) Fo.f64_neg else Fo.f32_neg);
+        },
+        .fsqrt => {
+            if (dbl) cm.getF64(e, f.n) else cm.getF32(e, f.n);
+            e.op(if (dbl) Fo.f64_sqrt else Fo.f32_sqrt);
+        },
+        .fmadd => {
+            const neg_a = (f.op & 2) != 0;
+            const neg_p = ((f.op >> 1) ^ (f.op & 1)) != 0;
+            const sq = f.n == f.m and ((dbl and cm.isDOnly(e, f.n)) or (!dbl and cm.isSOnly(e, f.n)));
+            if (sq) {
+                if (s.sc_q_reg == f.n) {
+                    e.get(cm.l_q);
+                    e.get(cm.l_q);
+                } else {
+                    e.get(cm.vloc(f.n));
+                    e.vop(if (dbl) 0x14 else 0x13);
+                    e.tee(cm.l_q);
+                    e.get(cm.l_q);
+                    s.sc_q_reg = f.n;
+                }
+            } else {
+                for ([_]u8{ f.n, f.m }) |r| {
+                    if (s.sc_q_reg == r) {
+                        e.get(cm.l_q);
+                    } else if (dbl and cm.isDOnly(e, r)) {
+                        e.get(cm.vloc(r));
+                        e.vop(0x14);
+                    } else if (!dbl and cm.isSOnly(e, r)) {
+                        e.get(cm.vloc(r));
+                        e.vop(0x13);
+                    } else cm.getV(e, r);
+                }
+            }
+            if (s.sc_q_reg == f.a) {
+                e.get(cm.l_q);
+            } else if (dbl and cm.isDOnly(e, f.a)) {
+                e.get(cm.vloc(f.a));
+                e.vop(0x14);
+            } else if (!dbl and cm.isSOnly(e, f.a)) {
+                e.get(cm.vloc(f.a));
+                e.vop(0x13);
+            } else cm.getV(e, f.a);
+            if (neg_a) e.vop(if (dbl) cm.S.f64x2_neg else cm.S.f32x4_neg);
+            e.vop(if (dbl)
+                (if (neg_p) cm.S.f64x2_relaxed_nmadd else cm.S.f64x2_relaxed_madd)
+            else if (neg_p) cm.S.f32x4_relaxed_nmadd else cm.S.f32x4_relaxed_madd);
+            s.sc_q_reg = 0xff;
+            if (scalarFmaNextReads(e.x.member, at.k, s.end, f.d, f.h)) {
+                e.tee(cm.l_q);
+                s.sc_q_reg = f.d;
+                s.sc_q_k = at.k;
+            }
+            e.vlane(if (dbl) cm.S.f64x2_extract_lane else cm.S.f32x4_extract_lane, 0);
+        },
+        else => unreachable,
+    }
+    s.sc_checked_fac &= ~(@as(u32, 1) << @intCast(f.d));
+    if (scalarResultConsumed(e.x.member, at.k, s.end, f.d, f.h)) {
+        e.set(cm.vloc(f.d));
+        return;
+    }
+    e.tee(cm.vloc(f.d));
+    if (!lvl2) e.op(if (dbl) Fo.f64_abs else Fo.f32_abs);
+    if (s.sc_have_max) {
+        e.get(max_loc);
+        e.op(if (dbl) Fo.f64_max else Fo.f32_max);
+    }
+    e.set(max_loc);
+    s.sc_have_max = true;
+}
+
+/// Emit the end-of-segment check condition (leaves i32 "failed" on stack) for a
+/// `vec.zig` scalar FP segment.
+pub fn emitScalarSegCheck(e: *Emit, dbl: bool, needs_min: bool, has_fma: bool) void {
+    const fl_base: u32 = if (dbl) cm.l_irf64 else cm.l_irf32;
+    const max_loc = fl_base;
+    const min_loc = fl_base + 1;
+    if (e.x.fp_level == 2) {
+        e.get(max_loc);
+        e.get(max_loc);
+        e.op(if (dbl) Fo.f64_ne else Fo.f32_ne);
+        return;
+    }
+    e.get(max_loc);
+    if (dbl) e.kf(@bitCast(@as(u64, 0x7ff0_0000_0000_0000))) else kf32(e, 0x7f80_0000);
+    e.op(if (dbl) Fo.f64_lt else Fo.f32_lt);
+    if (needs_min) {
+        e.get(min_loc);
+        if (dbl)
+            e.kf(if (has_fma) 0x1p-450 else 0x1p-510)
+        else
+            kf32(e, if (has_fma) 0x2b80_0000 else 0x2080_0000);
+        e.op(if (dbl) Fo.f64_ge else Fo.f32_ge);
+        e.op(W.i32_and);
+    }
+    e.op(W.i32_eqz);
+}
+
 /// Batch a contiguous run of >= 2 scalar FP arithmetic / FMADD ops (all same
 /// precision `f64` or `f32`, writing unboxed `d_only`/`s_only` regs) behind an
 /// FP entry check (`fp_checked and !fp_calls`) with ONE end-of-run check and
@@ -1378,7 +1562,7 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
     var have_min = false;
     var checked_factors: u32 = 0;
     const lvl2 = e.x.fp_level == 2;
-    for (run[0..count]) |f| {
+    for (run[0..count], 0..) |f, ri| {
         // At level 1, check each distinct factor of FMUL/FNMUL/FMADD once (before any overwrite of f.d):
         // nz_abs(x) = (x == 0.0) ? 1.0 : |x|. Exact zeros (0 * x = 0, 0 * x + c = c) pass with 0 handbacks!
         if (!lvl2 and (f.kind == .fmadd or (f.kind == .farith and f.op == 0))) {
@@ -1473,8 +1657,12 @@ fn emitFpScalarRun(e: *Emit, first: Fast, at: At) bool {
             },
             else => unreachable,
         }
-        e.tee(cm.vloc(f.d));
         checked_factors &= ~(@as(u32, 1) << @intCast(f.d));
+        if (scalarResultConsumed(e.x.member, at.k + ri, at.k + count, f.d, f.h)) {
+            e.set(cm.vloc(f.d));
+            continue;
+        }
+        e.tee(cm.vloc(f.d));
         if (!lvl2) e.op(if (dbl) Fo.f64_abs else Fo.f32_abs);
         if (have_max) {
             e.get(max_loc);
@@ -2582,32 +2770,58 @@ fn fmaSoft(e: *Emit, f: Fast, at: At) void {
         e.set(fl + 2);
         // Check upper bound on all 3 (< 2^127, rejects NaN/Inf) and single lower bound
         // or zero on min(|n|, |m|) (if either factor is 0, exact product is +-0.0).
-        e.get(fl);
-        e.op(Fo.f64_abs);
-        e.get(fl + 1);
-        e.op(Fo.f64_abs);
-        e.op(Fo.f64_max);
-        e.get(fl + 2);
-        e.op(Fo.f64_abs);
-        e.op(Fo.f64_max);
-        e.kf(0x1p+127);
-        e.op(Fo.f64_lt);
-        e.get(fl);
-        e.op(Fo.f64_abs);
-        e.get(fl + 1);
-        e.op(Fo.f64_abs);
-        e.op(Fo.f64_min);
-        e.kf(0x1p-125);
-        e.op(Fo.f64_ge);
-        e.get(fl);
-        e.op(Fo.f64_abs);
-        e.get(fl + 1);
-        e.op(Fo.f64_abs);
-        e.op(Fo.f64_min);
-        e.kf(0.0);
-        e.op(Fo.f64_eq);
-        e.op(W.i32_or);
-        e.op(W.i32_and);
+        if (e.x.lm.active and e.x.lm.map[fl + 4] != 0xffff) {
+            e.get(fl);
+            e.op(Fo.f64_abs);
+            e.tee(fl + 3);
+            e.get(fl + 1);
+            e.op(Fo.f64_abs);
+            e.tee(fl + 4);
+            e.op(Fo.f64_max);
+            e.get(fl + 2);
+            e.op(Fo.f64_abs);
+            e.op(Fo.f64_max);
+            e.kf(0x1p+127);
+            e.op(Fo.f64_lt);
+            e.get(fl + 3);
+            e.get(fl + 4);
+            e.op(Fo.f64_min);
+            e.tee(fl + 3);
+            e.kf(0x1p-125);
+            e.op(Fo.f64_ge);
+            e.get(fl + 3);
+            e.kf(0.0);
+            e.op(Fo.f64_eq);
+            e.op(W.i32_or);
+            e.op(W.i32_and);
+        } else {
+            e.get(fl);
+            e.op(Fo.f64_abs);
+            e.get(fl + 1);
+            e.op(Fo.f64_abs);
+            e.op(Fo.f64_max);
+            e.get(fl + 2);
+            e.op(Fo.f64_abs);
+            e.op(Fo.f64_max);
+            e.kf(0x1p+127);
+            e.op(Fo.f64_lt);
+            e.get(fl);
+            e.op(Fo.f64_abs);
+            e.get(fl + 1);
+            e.op(Fo.f64_abs);
+            e.op(Fo.f64_min);
+            e.kf(0x1p-125);
+            e.op(Fo.f64_ge);
+            e.get(fl);
+            e.op(Fo.f64_abs);
+            e.get(fl + 1);
+            e.op(Fo.f64_abs);
+            e.op(Fo.f64_min);
+            e.kf(0.0);
+            e.op(Fo.f64_eq);
+            e.op(W.i32_or);
+            e.op(W.i32_and);
+        }
         if (!checked) e.op(W.i32_and);
         e.open(W.@"if", W.i32_t);
         // fl+0 = p (exact in f64), fl+1 = s = fl_f64(p + a'), fl+2 = a'

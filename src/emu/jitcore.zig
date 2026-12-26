@@ -3868,11 +3868,27 @@ pub fn Jit(comptime I: type) type {
                 // when `checkedEntry` stops immediately after `transferV2`);
                 // l_g = checked members mask (from `f`: 1 << pos, else 0);
                 // l_next = 2 * pos + unchecked (only needed when k > 1).
+                const has_back = k > 1 and clusterHasBackEdge(cpu, rg, list[0..k], true);
                 if (k == 1) {
                     e.get(l_jl);
                     e.k64(63);
                     e.op(W.i64_shr_u);
                     e.set(l_g);
+                } else if (!has_back) {
+                    // Acyclic cluster: every member executes at most once, so `l_g`
+                    // is unused; only unpack `l_next = 2 * pos + unchecked`.
+                    e.get(l_jl);
+                    e.k64(v2_pos_shift);
+                    e.op(W.i64_shr_u);
+                    e.k64(0xff);
+                    e.op(W.i64_and);
+                    e.k64(1);
+                    e.op(W.i64_shl);
+                    e.get(l_jl);
+                    e.k64(63);
+                    e.op(W.i64_shr_u);
+                    e.op(W.i64_or);
+                    e.set(l_next);
                 } else {
                     e.get(l_jl);
                     e.k64(v2_pos_shift);
@@ -3904,7 +3920,7 @@ pub fn Jit(comptime I: type) type {
                     e.open(W.block, W.void_t); // shared fp_fail_value trampoline (nest == 2)
                     e.fp_tramp = true;
                 }
-                emitMembersOf(e, cpu, rg, list[0..k]);
+                emitMembersOf(e, cpu, rg, list[0..k], has_back);
                 if (has_fp_tramp) {
                     e.brExit();
                     e.close();
@@ -4180,6 +4196,39 @@ pub fn Jit(comptime I: type) type {
             }
         }
 
+        /// Whether any member in `list` can branch backwards to an earlier member
+        /// of the same cluster (targeting `rg.top` via `toMember`). When false,
+        /// the cluster is a pure DAG: no dispatch `loop` is needed and every
+        /// `checkedEntry` executes at most once (making `l_g` unnecessary).
+        fn clusterHasBackEdge(cpu: *Cpu, rg: *const Region, list: []const u8, v2: bool) bool {
+            for (list, 0..) |m, pi| {
+                const b = rg.block(m);
+                const all = I.ops(cpu, b);
+                var u: usize = 0;
+                while (u < all.len and I.supported(all[u])) u += 1;
+                var pc = b.pc;
+                for (all[0..u]) |o| {
+                    if (I.indirect(o) or I.clusterEdges(o, b).all) return true;
+                    for (I.targets(o, b)) |t_opt| if (t_opt) |tpc| {
+                        if (rg.memberAt(tpc)) |t| {
+                            if (v2 and rg.cl[t] != rg.cl[m]) continue;
+                            const pt: usize = if (v2) rg.pos[t] else t;
+                            if (pt < pi) return true;
+                        }
+                    };
+                    // A generic op's side-exit (`regionSide(rg, pc +% 4)`) may target an earlier member.
+                    if (rg.memberAt(pc +% 4)) |t| {
+                        if (!v2 or rg.cl[t] == rg.cl[m]) {
+                            const pt: usize = if (v2) rg.pos[t] else t;
+                            if (pt < pi) return true;
+                        }
+                    }
+                    pc = I.nextPc(o, pc);
+                }
+            }
+            return false;
+        }
+
         /// The body of a region (inside the exit block): dispatch to the entered
         /// member, then every member, each after its checked entry. The `br_table`
         /// targets are, in order, checked entry 0, member 0, checked entry 1, ...:
@@ -4207,12 +4256,12 @@ pub fn Jit(comptime I: type) type {
             e.set(l_next);
             var all: [max_members]u8 = undefined;
             for (0..rg.n) |m| all[m] = @intCast(m);
-            emitMembersOf(e, cpu, rg, all[0..rg.n]);
+            emitMembersOf(e, cpu, rg, all[0..rg.n], true);
         }
 
         /// The dispatch loop over the members in `list` (all of a v1 region, or
         /// one v2 cluster, where member list[i] has position i), from l_next.
-        fn emitMembersOf(e: *Emit, cpu: *Cpu, rg: *Region, list: []const u8) void {
+        fn emitMembersOf(e: *Emit, cpu: *Cpu, rg: *Region, list: []const u8, has_back: bool) void {
             const k = list.len;
             rg.k = k;
             if (k == 1) {
@@ -4229,18 +4278,18 @@ pub fn Jit(comptime I: type) type {
                 emitMember(e, cpu, rg, m);
                 return;
             }
-            e.open(W.loop, W.void_t);
+            if (has_back) e.open(W.loop, W.void_t);
             rg.top = e.nest;
             if (k == 2) {
                 // 2-member cluster: member 0's checked entry (l_next == 0) is the
                 // sole back-edge target. Replace br_table with a fast fallthrough
-                // + cold 3-way first-entry dispatch so Cranelift threads back-edges
-                // directly without emitting a jump table.
+                // + 3-way dispatch so Cranelift threads back-edges directly without
+                // emitting a jump table.
                 for (0..3) |_| e.open(W.block, W.void_t);
                 e.get(l_next);
                 e.k64(0);
                 e.op(W.i64_ne);
-                e.hintUnlikely();
+                if (has_back) e.hintUnlikely();
                 e.open(W.@"if", W.void_t);
                 e.get(l_next);
                 e.k64(1);
@@ -4257,7 +4306,8 @@ pub fn Jit(comptime I: type) type {
                 e.close();
                 for (list, 0..) |m, pi| {
                     if (pi > 0) e.close();
-                    checkedEntry(e, rg, m, false);
+                    if (@hasDecl(I, "beginCheckedEntry")) I.beginCheckedEntry(e, m);
+                    checkedEntry(e, rg, m, !has_back);
                     e.close();
                     emitMember(e, cpu, rg, m);
                 }
@@ -4271,12 +4321,13 @@ pub fn Jit(comptime I: type) type {
                 e.uleb(2 * k - 1);
                 for (list) |m| {
                     e.close();
-                    checkedEntry(e, rg, m, false);
+                    if (@hasDecl(I, "beginCheckedEntry")) I.beginCheckedEntry(e, m);
+                    checkedEntry(e, rg, m, !has_back);
                     e.close();
                     emitMember(e, cpu, rg, m);
                 }
             }
-            e.close();
+            if (has_back) e.close();
         }
 
         fn emitMember(e: *Emit, cpu: *Cpu, rg: *Region, m: usize) void {
@@ -4327,12 +4378,10 @@ pub fn Jit(comptime I: type) type {
 
         /// Member m's checked entry (see above): checks, charge, then fall through
         /// into m; or return to `run` with pc = m's start. When `skip_g_check` is
-        /// true (1-member v2 cluster already inside `if (l_g == 0)`), omit the
-        /// redundant `l_g & bit == 0` guard and `l_g |= bit` update.
+        /// true (1-member v2 cluster or acyclic cluster where a member executes
+        /// at most once), omit the redundant `l_g & bit == 0` guard and `l_g |= bit`
+        /// update. Caller invokes `I.beginCheckedEntry` beforehand.
         fn checkedEntry(e: *Emit, rg: *Region, m: usize, skip_g_check: bool) void {
-            if (!skip_g_check) {
-                if (@hasDecl(I, "beginCheckedEntry")) I.beginCheckedEntry(e, m);
-            }
             const b = rg.block(m);
             const at = blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block);
             const bit = @as(u64, 1) << @intCast(if (e.v2) rg.pos[m] else m);

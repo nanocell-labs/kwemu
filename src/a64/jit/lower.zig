@@ -102,8 +102,20 @@ fn simReleaseVal(ir: *const IrBuf, rem_uses: *[ir_mod.max_inst]u16, sim_loc: *[i
     if (rem_uses[v] != 0) return;
     const inst = ir.insts[v];
     if (inst.ty == .flags) {
-        if (IrBuf.hasA(inst.op) and inst.a != no_val) simReleaseVal(ir, rem_uses, sim_loc, free_i64, free_i32, inst.a);
-        if (IrBuf.hasB(inst.op) and inst.b != no_val) simReleaseVal(ir, rem_uses, sim_loc, free_i64, free_i32, inst.b);
+        if (IrBuf.hasA(inst.op) and inst.a != no_val) {
+            const oa = ir.insts[inst.a];
+            if (oa.fl.tree and oa.op == .wrap32 and rem_uses[inst.a] == 1) {
+                simReleaseVal(ir, rem_uses, sim_loc, free_i64, free_i32, oa.a);
+            }
+            simReleaseVal(ir, rem_uses, sim_loc, free_i64, free_i32, inst.a);
+        }
+        if (IrBuf.hasB(inst.op) and inst.b != no_val) {
+            const ob = ir.insts[inst.b];
+            if (ob.fl.tree and ob.op == .wrap32 and rem_uses[inst.b] == 1) {
+                simReleaseVal(ir, rem_uses, sim_loc, free_i64, free_i32, ob.a);
+            }
+            simReleaseVal(ir, rem_uses, sim_loc, free_i64, free_i32, inst.b);
+        }
         return;
     }
     const l = sim_loc[v];
@@ -188,7 +200,11 @@ fn simulateIrLocals(ir: *const IrBuf, cap64: u8, cap32: u8) IrDemand {
                     for (first_sub..i) |j| {
                         const si = ir.insts[j];
                         if (si.fl.dead or si.op == .nop) continue;
-                        simPushVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, si.a);
+                        if (!ir.insts[si.a].fl.tree and sim_loc[si.a] == cm.local(si.aux)) {
+                            simReleaseVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, si.a);
+                        } else {
+                            simPushVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, si.a);
+                        }
                     }
                     simReleaseVal(ir, &rem_uses, &sim_loc, &free_i64, &free_i32, inst.b);
                 },
@@ -229,8 +245,8 @@ fn simulateIrLocals(ir: *const IrBuf, cap64: u8, cap32: u8) IrDemand {
 /// Pre-plan exact IR temp demand for a single-block module and cache `e.x.ir`
 /// so `emitBody` lowers it directly without re-lifting or re-optimizing.
 pub fn planSingle(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool) IrDemand {
-    const cap64: u8 = if (e.fast_jit) 8 else cm.n_ir64;
-    const cap32: u8 = if (e.fast_jit) 8 else cm.n_ir32;
+    const cap64: u8 = cm.n_ir64;
+    const cap32: u8 = cm.n_ir32;
     var fw: u16 = ir_mod.no_val;
     if (!buildIr(e, b, ops, self_loop, full, &fw)) {
         e.x.ir_cached = false;
@@ -250,8 +266,8 @@ pub fn planSingle(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, f
 /// Pre-plan maximum IR temp demand across all members of region `rg`
 /// (or only cluster `cluster_filter` when emitting v2 per-cluster functions).
 pub fn planRegion(e: *Emit, rg: *const jc.Region, cluster_filter: ?u8) IrDemand {
-    const cap64: u8 = if (e.fast_jit) 8 else cm.n_ir64;
-    const cap32: u8 = if (e.fast_jit) 8 else cm.n_ir32;
+    const cap64: u8 = cm.n_ir64;
+    const cap32: u8 = cm.n_ir32;
     var out: IrDemand = .{};
     for (0..rg.n) |m| {
         if (cluster_filter) |cl| if (rg.cl[m] != cl) continue;
@@ -946,11 +962,12 @@ const LiftState = struct {
                 self.setX(o.a, v);
             },
             .sbfm => { // (((b << d) >>a e) << f) & (~0 >> g)
-                // W-mode SBFM (`ASR W`, `SBFX W`, `SXTB W`, `SXTH W`): native i32!
-                if (o.g == 32 and o.f == 0 and o.d >= 32 and o.e >= 32 and o.d < 64 and o.e < 64) {
+                // W-mode SBFM (`ASR W`, `SBFX W`, `SBFIZ W`, `SXTB W`, `SXTH W`): native i32!
+                if (o.g == 32 and o.d >= 32 and o.e >= 32 and o.d < 64 and o.e < 64 and o.f < 32) {
                     var v = self.getW(o.b);
                     if (o.d > 32) v = self.ir.bin(.shl32, .i32, v, self.ir.k32(o.d - 32));
                     if (o.e > 32) v = self.ir.bin(.shr_s32, .i32, v, self.ir.k32(o.e - 32));
+                    if (o.f > 0) v = self.ir.bin(.shl32, .i32, v, self.ir.k32(o.f));
                     self.setW(o.a, v);
                     return;
                 }
@@ -970,11 +987,36 @@ const LiftState = struct {
                 self.setX(o.a, v);
             },
             .bfm => { // ((a & ~imm) | ((b << d) >> e) << f) & (~0 >> g)
+                // W-mode BFM (`BFI W`, `BFXIL W`): native i32!
+                if (o.g == 32 and o.d >= 32 and o.e >= 32 and o.d < 64 and o.e < 64 and o.f < 32) {
+                    var dst = self.getW(o.a);
+                    const keep: u32 = ~@as(u32, @truncate(o.imm));
+                    if (keep != 0xffff_ffff) dst = self.ir.bin(.and32, .i32, dst, self.ir.k32(@bitCast(keep)));
+                    var src = self.getW(o.b);
+                    if (o.d == o.e and o.d > 32) {
+                        const mask: u32 = @as(u32, 0xffff_ffff) >> @intCast(o.d - 32);
+                        src = self.ir.bin(.and32, .i32, src, self.ir.k32(@bitCast(mask)));
+                    } else if (o.e > o.d and o.d > 32) {
+                        const mask: u32 = @as(u32, 0xffff_ffff) >> @intCast(o.e - 32);
+                        src = self.ir.bin(.shr_u32, .i32, src, self.ir.k32(o.e - o.d));
+                        src = self.ir.bin(.and32, .i32, src, self.ir.k32(@bitCast(mask)));
+                    } else {
+                        if (o.d > 32) src = self.ir.bin(.shl32, .i32, src, self.ir.k32(o.d - 32));
+                        if (o.e > 32) src = self.ir.bin(.shr_u32, .i32, src, self.ir.k32(o.e - 32));
+                    }
+                    if (o.f > 0) src = self.ir.bin(.shl32, .i32, src, self.ir.k32(o.f));
+                    self.setW(o.a, self.ir.bin(.or32, .i32, dst, src));
+                    return;
+                }
                 var dst = self.getX(o.a);
                 if (~o.imm != u64_all) dst = self.ir.bin(.and64, .i64, dst, self.ir.k64(~o.imm));
                 var src = self.getX(o.b);
-                if (o.d != 0) src = self.ir.bin(.shl64, .i64, src, self.ir.k64(o.d));
-                if (o.e != 0) src = self.ir.bin(.shr_u64, .i64, src, self.ir.k64(o.e));
+                if (o.d == o.e and o.d > 0) {
+                    src = self.ir.bin(.and64, .i64, src, self.ir.k64(u64_all >> @intCast(o.d)));
+                } else {
+                    if (o.d != 0) src = self.ir.bin(.shl64, .i64, src, self.ir.k64(o.d));
+                    if (o.e != 0) src = self.ir.bin(.shr_u64, .i64, src, self.ir.k64(o.e));
+                }
                 if (o.f != 0) src = self.ir.bin(.shl64, .i64, src, self.ir.k64(o.f));
                 var r = self.ir.bin(.or64, .i64, dst, src);
                 if (o.g != 0) r = self.ir.bin(.and64, .i64, r, self.ir.k64(u64_all >> @intCast(o.g)));
@@ -995,12 +1037,13 @@ const LiftState = struct {
                     const lo = self.ir.bin(.shr_u64, .i64, self.getX(o.c), self.ir.k64(lsb));
                     const hi = self.ir.bin(.shl64, .i64, self.getX(o.b), self.ir.k64(64 - lsb));
                     self.setX(o.a, self.ir.bin(.or64, .i64, lo, hi));
+                } else if (lsb == 0) {
+                    self.setW(o.a, self.getW(o.c));
                 } else {
-                    // ((c & u32) | (b << 32)) >> lsb, & u32
-                    const c_lo = self.ir.bin(.and64, .i64, self.getX(o.c), self.ir.k64(u32_mask));
-                    const b_hi = self.ir.bin(.shl64, .i64, self.getX(o.b), self.ir.k64(32));
-                    const comb = self.ir.bin(.shr_u64, .i64, self.ir.bin(.or64, .i64, c_lo, b_hi), self.ir.k64(lsb));
-                    self.setW(o.a, self.ir.un(.wrap32, .i32, comb));
+                    // Native 32-bit EXTR W: (w_c >> lsb) | (w_b << (32 - lsb))!
+                    const lo = self.ir.bin(.shr_u32, .i32, self.getW(o.c), self.ir.k32(@intCast(lsb)));
+                    const hi = self.ir.bin(.shl32, .i32, self.getW(o.b), self.ir.k32(@intCast(32 - lsb)));
+                    self.setW(o.a, self.ir.bin(.or32, .i32, lo, hi));
                 }
             },
             .lslv, .lsrv, .asrv, .rorv => {
@@ -1087,6 +1130,20 @@ const LiftState = struct {
                         } else {
                             self.setX(o.a, self.ir.un(.clz64, .i64, xsrc));
                         }
+                    }
+                } else if (o.d == 5) { // CLS: clz((v ^ (v << 1)) | 1) in native i32/i64 IR!
+                    if (o.e != 0) {
+                        const w = self.getW(o.b);
+                        const sh = self.ir.bin(.shl32, .i32, w, self.ir.k32(1));
+                        const x = self.ir.bin(.xor32, .i32, w, sh);
+                        const o1 = self.ir.bin(.or32, .i32, x, self.ir.k32(1));
+                        self.setW(o.a, self.ir.un(.clz32, .i32, o1));
+                    } else {
+                        const x0 = self.getX(o.b);
+                        const sh = self.ir.bin(.shl64, .i64, x0, self.ir.k64(1));
+                        const x = self.ir.bin(.xor64, .i64, x0, sh);
+                        const o1 = self.ir.bin(.or64, .i64, x, self.ir.k64(1));
+                        self.setX(o.a, self.ir.un(.clz64, .i64, o1));
                     }
                 } else {
                     const r = self.ir.append(.{
@@ -1383,8 +1440,8 @@ const LowerState = struct {
     failed: bool = false,
 
     fn init(e: *Emit, ir: *IrBuf, b: *const Block, ops: []const Op, pcs: *const [66]u64, self_loop: bool, first_write_ir: u16) LowerState {
-        const cap64: u8 = if (e.fast_jit) 8 else cm.n_ir64;
-        const cap32: u8 = if (e.fast_jit) 8 else cm.n_ir32;
+        const cap64: u8 = cm.n_ir64;
+        const cap32: u8 = cm.n_ir32;
         const n64: u5 = @intCast(if (e.x.lm.active) @min(cap64, e.x.lm.n_ir64) else cap64);
         const n32: u5 = @intCast(if (e.x.lm.active) @min(cap32, e.x.lm.n_ir32) else cap32);
         var s: LowerState = .{
@@ -1437,8 +1494,20 @@ const LowerState = struct {
         if (self.rem_uses[v] != 0) return;
         const inst = self.ir.insts[v];
         if (inst.ty == .flags) {
-            if (IrBuf.hasA(inst.op) and inst.a != no_val) self.releaseVal(inst.a);
-            if (IrBuf.hasB(inst.op) and inst.b != no_val) self.releaseVal(inst.b);
+            if (IrBuf.hasA(inst.op) and inst.a != no_val) {
+                const oa = self.ir.insts[inst.a];
+                if (oa.fl.tree and oa.op == .wrap32 and self.rem_uses[inst.a] == 1) {
+                    self.releaseVal(oa.a);
+                }
+                self.releaseVal(inst.a);
+            }
+            if (IrBuf.hasB(inst.op) and inst.b != no_val) {
+                const ob = self.ir.insts[inst.b];
+                if (ob.fl.tree and ob.op == .wrap32 and self.rem_uses[inst.b] == 1) {
+                    self.releaseVal(ob.a);
+                }
+                self.releaseVal(inst.b);
+            }
             return;
         }
         const l = self.ir.loc[v];
@@ -1471,14 +1540,113 @@ const LowerState = struct {
         self.releaseVal(v);
     }
 
-    fn leftmostIs(ir: *const IrBuf, root: Val, target: Val) bool {
+    fn divSafe32(ir: *const IrBuf, bv: Val, signed: bool) bool {
+        if (ir.constVal(bv)) |kv| {
+            const k: u32 = @truncate(kv);
+            return k != 0 and (!signed or k != 0xffff_ffff);
+        }
+        const bi = ir.insts[bv];
+        if (bi.op == .add32) {
+            if (ir.constVal(bi.b)) |kv| {
+                const k: u32 = @truncate(kv);
+                const max_x: u64 = ir.zmask[bi.a] & u32_mask;
+                const lim: u64 = if (signed) 0x7fff_ffff else 0xffff_ffff;
+                if (k > 0 and max_x + k <= lim) return true;
+            }
+        } else if (bi.op == .or32) {
+            if (ir.constVal(bi.b)) |kv| {
+                const k: u32 = @truncate(kv);
+                if (k != 0 and (!signed or (ir.zmask[bv] & 0x8000_0000) == 0)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn divSafe64(ir: *const IrBuf, bv: Val, signed: bool) bool {
+        if (ir.constVal(bv)) |k| {
+            return k != 0 and (!signed or k != u64_all);
+        }
+        const bi = ir.insts[bv];
+        if (bi.op == .add64) {
+            if (ir.constVal(bi.b)) |k| {
+                const max_x: u128 = ir.zmask[bi.a];
+                const lim: u128 = if (signed) 0x7fff_ffff_ffff_ffff else u64_all;
+                if (k > 0 and max_x + k <= lim) return true;
+            }
+        } else if (bi.op == .or64) {
+            if (ir.constVal(bi.b)) |k| {
+                if (k != 0 and (!signed or (ir.zmask[bv] >> 63) == 0)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn testCondFirstVal(ir: *const IrBuf, fv: Val, mask: u16) Val {
+        if (mask == 0xffff or mask == 0) return no_val;
+        const f = ir.insts[fv];
+        if (f.op == .flags_ccmp) return testCondFirstVal(ir, f.b, mask);
+        const cc = condOf(mask) orelse return no_val;
+        if (f.op == .flags_exact) return no_val;
+        if ((cc >> 1) == 3) return no_val; // VS/VC
+        const kb = if (f.op != .flags_logic) ir.constVal(f.b) else null;
+        if (f.fl.w32) {
+            const b_zero = kb != null and @as(u32, @truncate(kb.?)) == 0;
+            const a_inst = ir.insts[f.a];
+            if (a_inst.fl.tree and a_inst.op == .wrap32 and ir.zmask[a_inst.a] <= u32_mask) {
+                if (f.op == .flags_logic and (cc == 0 or cc == 1)) return a_inst.a;
+                if (f.op == .flags_sub) {
+                    const is_uns_eq = cc <= 3 or cc == 8 or cc == 9;
+                    const is_signed = cc >= 10 and cc <= 13;
+                    if (is_uns_eq or (is_signed and ir.zmask[a_inst.a] <= 0x7fff_ffff)) {
+                        if (kb) |kv| {
+                            const kv32: u32 = @truncate(kv);
+                            if (is_uns_eq or kv32 <= 0x7fff_ffff) {
+                                if (kv32 == 0 and (cc == 2 or cc == 3)) return no_val;
+                                return a_inst.a;
+                            }
+                        } else {
+                            const b_inst = ir.insts[f.b];
+                            if (b_inst.fl.tree and b_inst.op == .wrap32) {
+                                const b_lim: u64 = if (is_uns_eq) u32_mask else 0x7fff_ffff;
+                                if (ir.zmask[b_inst.a] <= b_lim) return a_inst.a;
+                            }
+                        }
+                    }
+                }
+            }
+            return switch (f.op) {
+                .flags_sub => if ((cc >> 1) == 1 and b_zero) no_val else f.a,
+                .flags_add => if (((cc >> 1) == 1 or (cc >> 1) == 4) and b_zero) no_val else f.a,
+                .flags_logic => if ((cc >> 1) == 1 or (cc >> 1) == 4) no_val else f.a,
+                else => no_val,
+            };
+        }
+        const b_zero = kb != null and kb.? == 0;
+        return switch (f.op) {
+            .flags_sub => if ((cc >> 1) == 1 and b_zero) no_val else f.a,
+            .flags_add => if (((cc >> 1) == 1 or (cc >> 1) == 4) and b_zero) no_val else f.a,
+            .flags_logic => if ((cc >> 1) == 1 or (cc >> 1) == 4) no_val else f.a,
+            else => no_val,
+        };
+    }
+
+    fn leftmostIs(ir: *const IrBuf, root: Val, target: Val, inv: bool) bool {
         var cur = root;
+        var cur_inv = inv;
         while (cur != no_val) {
             if (cur == target) return true;
             const inst = ir.insts[cur];
             if (!inst.fl.tree) return false;
             switch (inst.op) {
-                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .ctz32, .eqz32, .cmp32, .sel32, .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .ctz64, .eqz64, .cmp64, .sel64, .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64 => cur = inst.a,
+                .test_cond => {
+                    const m: u16 = if (cur_inv) ~inst.aux16 else inst.aux16;
+                    cur = testCondFirstVal(ir, inst.a, m);
+                    cur_inv = false;
+                },
+                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .ctz32, .eqz32, .cmp32, .sel32, .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .ctz64, .eqz64, .cmp64, .sel64, .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64 => {
+                    cur = inst.a;
+                    cur_inv = false;
+                },
                 else => return false,
             }
         }
@@ -1494,31 +1662,43 @@ const LowerState = struct {
             if (ni.fl.dead or ni.op == .nop or ni.fl.tree) continue;
             if (ni.ty == .void) {
                 if (ni.op == .set_x) {
-                    if (ni.fl.sub) return false;
+                    if (ni.fl.sub) continue;
                     // Coalesced `set_x` emits 0 Wasm bytes: skip past it to the real next consumer!
                     if (ni.a == target and loc_i == cm.local(ni.aux)) continue;
                     if (ni.a != no_val and !self.ir.insts[ni.a].fl.tree and self.ir.loc[ni.a] == cm.local(ni.aux)) continue;
-                    return leftmostIs(self.ir, ni.a, target);
+                    return leftmostIs(self.ir, ni.a, target, false);
                 }
                 return switch (ni.op) {
-                    .set_nzcv => leftmostIs(self.ir, ni.a, target),
+                    .set_nzcv => leftmostIs(self.ir, ni.a, target, false),
                     .side_exit => blk: {
                         const always = if (self.ir.constVal(ni.a)) |kc| @as(u32, @truncate(kc)) != 0 else false;
-                        break :blk !always and leftmostIs(self.ir, ni.a, target);
+                        break :blk !always and leftmostIs(self.ir, ni.a, target, false);
                     },
                     .term_cond => blk: {
-                        if (ni.fl.sub) break :blk leftmostIs(self.ir, ni.a, target);
+                        if (ni.fl.sub) break :blk leftmostIs(self.ir, ni.a, target, false);
                         const rg = self.e.rg orelse break :blk false;
                         const target_pc = self.ir.immOf(ni);
-                        const has_internal = rg.memberAt(target_pc) != null or rg.memberAt(self.b.end_pc) != null;
-                        break :blk has_internal and leftmostIs(self.ir, ni.a, target);
+                        const t_taken = rg.memberAt(target_pc);
+                        const t_fall = rg.memberAt(self.b.end_pc);
+                        if (t_taken == null and t_fall == null) break :blk false;
+                        const inv = if (t_taken != null and t_fall != null) inv_blk: {
+                            const pos_cur: usize = if (self.e.v2) rg.pos[rg.cur] else rg.cur;
+                            const pos_tk: usize = if (self.e.v2) rg.pos[t_taken.?] else t_taken.?;
+                            const same_cl_tk = !self.e.v2 or rg.cl[t_taken.?] == rg.cl[rg.cur];
+                            break :inv_blk same_cl_tk and pos_tk == pos_cur + 1;
+                        } else (t_taken == null and t_fall != null);
+                        break :blk leftmostIs(self.ir, ni.a, target, inv);
                     },
                     else => false,
                 };
             }
             return switch (ni.op) {
-                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .ctz32, .eqz32, .cmp32, .sel32, .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .ctz64, .eqz64, .cmp64, .sel64, .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64 => leftmostIs(self.ir, ni.a, target),
-                .udiv32, .sdiv32, .udiv64, .sdiv64 => leftmostIs(self.ir, ni.b, target),
+                .test_cond => leftmostIs(self.ir, testCondFirstVal(self.ir, ni.a, ni.aux16), target, false),
+                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .ctz32, .eqz32, .cmp32, .sel32, .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .ctz64, .eqz64, .cmp64, .sel64, .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64 => leftmostIs(self.ir, ni.a, target, false),
+                .udiv32 => leftmostIs(self.ir, if (divSafe32(self.ir, ni.b, false)) ni.a else ni.b, target, false),
+                .sdiv32 => leftmostIs(self.ir, if (divSafe32(self.ir, ni.b, true)) ni.a else ni.b, target, false),
+                .udiv64 => leftmostIs(self.ir, if (divSafe64(self.ir, ni.b, false)) ni.a else ni.b, target, false),
+                .sdiv64 => leftmostIs(self.ir, if (divSafe64(self.ir, ni.b, true)) ni.a else ni.b, target, false),
                 else => false,
             };
         }
@@ -1528,6 +1708,10 @@ const LowerState = struct {
     /// Push value `v` WITHOUT decrementing `rem_uses` (used when lazy flags
     /// or `div`/`rev1` read the same operand more than once in one lowering).
     fn peekVal(self: *LowerState, v: Val) void {
+        if (v == self.top_val) {
+            self.top_val = no_val;
+            return;
+        }
         const inst = self.ir.insts[v];
         if (inst.fl.tree) {
             self.emitExprNoRelease(v);
@@ -1697,6 +1881,10 @@ const LowerState = struct {
                     const si = self.ir.insts[j];
                     if (si.fl.dead or si.op == .nop) continue;
                     std.debug.assert(si.op == .set_x and si.fl.sub);
+                    if (!self.ir.insts[si.a].fl.tree and self.ir.loc[si.a] == cm.local(si.aux)) {
+                        self.releaseVal(si.a);
+                        continue;
+                    }
                     self.pushVal(si.a);
                     cm.set(e, si.aux);
                 }
@@ -1863,15 +2051,25 @@ const LowerState = struct {
     }
 
     /// Push condition `v` for Wasm `if` / `select` (only tests `i32 != 0`, so
-    /// 32-bit `NE`/`HI(0)` `test_cond` drops redundant `i32.const 0; i32.ne`!).
+    /// 32-bit `NE`/`HI(0)` `test_cond` and `cmp32(.ne, x, 0)` drop redundant `i32.const 0; i32.ne`!).
     fn pushCond(self: *LowerState, v: Val) void {
         if (v != self.top_val) {
             const inst = self.ir.insts[v];
-            if (inst.fl.tree and inst.op == .test_cond) {
-                self.emitTestCond(inst.a, inst.aux16, true);
-                self.releaseVal(inst.a);
-                self.releaseVal(v);
-                return;
+            if (inst.fl.tree) {
+                if (inst.op == .test_cond) {
+                    self.emitTestCond(inst.a, inst.aux16, true);
+                    self.releaseVal(inst.a);
+                    self.releaseVal(v);
+                    return;
+                }
+                if (inst.op == .cmp32 and inst.aux == @intFromEnum(Cmp.ne)) {
+                    if (self.ir.constVal(inst.b)) |kb| if (@as(u32, @truncate(kb)) == 0) {
+                        self.pushVal(inst.a);
+                        self.releaseVal(inst.b);
+                        self.releaseVal(v);
+                        return;
+                    };
+                }
             }
         }
         self.pushVal(v);
@@ -2198,6 +2396,12 @@ const LowerState = struct {
                 e.op(0x68); // i32.ctz
             },
             .udiv32 => {
+                if (divSafe32(self.ir, inst.b, false)) {
+                    self.pushVal(inst.a);
+                    self.pushVal(inst.b);
+                    e.op(0x6e); // i32.div_u
+                    return;
+                }
                 self.pushVal(inst.b);
                 if (self.hasTmp32()) {
                     e.tee(cm.l_e32);
@@ -2227,6 +2431,12 @@ const LowerState = struct {
                 }
             },
             .sdiv32 => {
+                if (divSafe32(self.ir, inst.b, true)) {
+                    self.pushVal(inst.a);
+                    self.pushVal(inst.b);
+                    e.op(W.i32_div_s);
+                    return;
+                }
                 self.pushVal(inst.b);
                 if (self.hasTmp32()) {
                     e.tee(cm.l_e32);
@@ -2364,6 +2574,12 @@ const LowerState = struct {
                 e.op(0x7a); // i64.ctz
             },
             .udiv64 => {
+                if (divSafe64(self.ir, inst.b, false)) {
+                    self.pushVal(inst.a);
+                    self.pushVal(inst.b);
+                    e.op(W.i64_div_u);
+                    return;
+                }
                 const t = cm.l_t;
                 self.pushVal(inst.b);
                 e.tee(t);
@@ -2378,6 +2594,12 @@ const LowerState = struct {
                 e.close();
             },
             .sdiv64 => {
+                if (divSafe64(self.ir, inst.b, true)) {
+                    self.pushVal(inst.a);
+                    self.pushVal(inst.b);
+                    e.op(W.i64_div_s);
+                    return;
+                }
                 const t = cm.l_t;
                 self.pushVal(inst.b);
                 e.tee(t);
@@ -2529,6 +2751,20 @@ const LowerState = struct {
         }
     }
 
+    fn swap32Top(e: *Emit, l: u32, s: i32, m: u32) void {
+        e.tee(l);
+        e.k32(s);
+        e.op(W.i32_shr_u);
+        e.k32(@bitCast(m));
+        e.op(W.i32_and);
+        e.get(l);
+        e.k32(@bitCast(m));
+        e.op(W.i32_and);
+        e.k32(s);
+        e.op(W.i32_shl);
+        e.op(W.i32_or);
+    }
+
     fn swap64Top(e: *Emit, l: u32, s: u64, m: u64) void {
         e.tee(l);
         e.k64(s);
@@ -2549,6 +2785,23 @@ const LowerState = struct {
         const t = cm.l_t;
         switch (inst.aux) {
             0, 1, 2, 3 => {
+                if (w and self.hasTmp32()) {
+                    const t32 = cm.l_e32;
+                    self.pushVal(inst.a);
+                    e.op(W.i32_wrap);
+                    if (inst.aux == 0) {
+                        swap32Top(e, t32, 1, 0x5555_5555);
+                        swap32Top(e, t32, 2, 0x3333_3333);
+                        swap32Top(e, t32, 4, 0x0f0f_0f0f);
+                    }
+                    swap32Top(e, t32, 8, 0x00ff_00ff);
+                    if (inst.aux != 1) {
+                        e.k32(16);
+                        e.op(W.i32_rotr);
+                    }
+                    e.op(W.i64_ext_u);
+                    return;
+                }
                 self.pushVal(inst.a);
                 if (inst.aux == 0) {
                     swap64Top(e, t, 1, 0x5555_5555_5555_5555);
@@ -3229,13 +3482,24 @@ const LowerState = struct {
                     e.op(W.i64_ext_u);
                 } else {
                     // Pack N and Z in native i32, with a single trailing i64.extend_i32_u.
-                    self.peekVal(f.a);
-                    e.tee(cm.l_t);
-                    e.k64(0);
-                    e.op(W.i64_lt_s);
-                    e.k32(31);
-                    e.op(W.i32_shl);
-                    e.get(cm.l_t);
+                    const ai = self.ir.insts[f.a];
+                    const direct = !ai.fl.tree or ai.op == .get_x;
+                    if (direct) {
+                        self.peekVal(f.a);
+                        e.k64(0);
+                        e.op(W.i64_lt_s);
+                        e.k32(31);
+                        e.op(W.i32_shl);
+                        self.peekVal(f.a);
+                    } else {
+                        self.peekVal(f.a);
+                        e.tee(cm.l_t);
+                        e.k64(0);
+                        e.op(W.i64_lt_s);
+                        e.k32(31);
+                        e.op(W.i32_shl);
+                        e.get(cm.l_t);
+                    }
                     e.op(W.i64_eqz);
                     e.k32(30);
                     e.op(W.i32_shl);
@@ -3314,12 +3578,17 @@ const LowerState = struct {
                     e.k32(29);
                     e.op(W.i32_shl);
                     e.op(W.i32_or);
-                    // V (bit 28) in i32: 1 compare when b is constant, else (ovf >> 3) & (1 << 28)
+                    // V (bit 28) in i32: provably 0 for non-negative sub operands,
+                    // 1 compare when b is constant, else (ovf >> 3) & (1 << 28).
                     if (kb) |kv| {
-                        self.emitConstOverflow32Bool(f.a, sub, @truncate(kv));
-                        e.k32(28);
-                        e.op(W.i32_shl);
-                        e.op(W.i32_or);
+                        const kv32: u32 = @truncate(kv);
+                        const no_ovf = sub and kv32 <= 0x7fff_ffff and (self.ir.zmask[f.a] & 0x8000_0000) == 0;
+                        if (!no_ovf) {
+                            self.emitConstOverflow32Bool(f.a, sub, kv32);
+                            e.k32(28);
+                            e.op(W.i32_shl);
+                            e.op(W.i32_or);
+                        }
                     } else {
                         self.emitOverflow32WithTmp(f, sub);
                         e.k32(3);
