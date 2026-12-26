@@ -211,6 +211,10 @@ pub fn build_engine_with_options(
         config.signals_based_traps(true);
         config.memory_reservation(MEM1_STATIC_RESERVATION_BYTES);
         config.memory_guard_size(MEM1_POST_GUARD_BYTES);
+        // Pin fixed base pointers on 64-bit: `memory 0` grows strictly in-place
+        // within its 4 GiB reservation and `memory 1` is fixed 4 GiB, so Cranelift
+        // can cache both base pointers in registers across function calls!
+        config.memory_may_move(false);
     }
     // Disable native `.eh_frame` registration & Wasm backtrace tables unless
     // explicitly requested: avoids per-module macOS libunwind registration
@@ -256,6 +260,8 @@ pub fn build_engine_with_options(
             config.wasm_tail_call(false);
             config.wasm_wide_arithmetic(false);
             config.wasm_branch_hinting(false);
+            config.wasm_function_references(false);
+            config.wasm_exceptions(false);
         }
         CompilerKind::Cranelift => {
             config.strategy(Strategy::Cranelift);
@@ -266,8 +272,14 @@ pub fn build_engine_with_options(
             config.wasm_memory64(true);
             config.wasm_simd(true);
             config.wasm_relaxed_simd(true);
+            // Explicitly pin hardware-native non-deterministic Relaxed-SIMD
+            // lowering (`fmla`/`fmls`, `sdot`, `tbl`, `fmin`/`fmax`, `bsl`);
+            // strict IEEE mode only emits live-probed bit-exact ops.
+            config.relaxed_simd_deterministic(false);
             config.wasm_tail_call(true);
             config.wasm_wide_arithmetic(true);
+            config.wasm_function_references(true);
+            config.wasm_exceptions(true);
             config.wasm_branch_hinting(tuning.enable_branch_hinting);
             if !tuning.alias_analysis {
                 // SAFETY: Valid Cranelift boolean setting.
@@ -910,5 +922,553 @@ mod tests {
             Some(&Trap::MemoryOutOfBounds),
             "post-4GiB guard region access must trap cleanly via hardware guard page, got {guard_err:?}"
         );
+    }
+
+    #[test]
+    fn wasm3_wide_mul_and_relaxed_simd_compile_to_native_aarch64_insns() {
+        use wasm_encoder::ValType;
+        use wasmparser::{Validator, WasmFeatures};
+
+        let mut types = TypeSection::new();
+        // 0: (i64, i64) -> i64
+        types
+            .ty()
+            .function([ValType::I64, ValType::I64], [ValType::I64]);
+        // 1: (i64, i64) -> (i64, i64)
+        types
+            .ty()
+            .function([ValType::I64, ValType::I64], [ValType::I64, ValType::I64]);
+        // 2: (f32, f32, f32) -> f32
+        types
+            .ty()
+            .function([ValType::F32, ValType::F32, ValType::F32], [ValType::F32]);
+        // 3: (f64, f64, f64) -> f64
+        types
+            .ty()
+            .function([ValType::F64, ValType::F64, ValType::F64], [ValType::F64]);
+        // 4: (i64, i64, i32) -> i32
+        types
+            .ty()
+            .function([ValType::I64, ValType::I64, ValType::I32], [ValType::I32]);
+        // 5: (i64, i64) -> i64 (v128 swizzle/laneselect probe)
+        types
+            .ty()
+            .function([ValType::F32, ValType::F32], [ValType::F32]);
+        // 6: (f64, f64) -> f64
+        types
+            .ty()
+            .function([ValType::F64, ValType::F64], [ValType::F64]);
+
+        // 7: (i64, i64, i64) -> i64 (v128 relaxed_laneselect probe)
+        types
+            .ty()
+            .function([ValType::I64, ValType::I64, ValType::I64], [ValType::I64]);
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(0); // 0: umulh
+        funcs.function(0); // 1: smulh
+        funcs.function(1); // 2: mul_umulh_pair
+        funcs.function(2); // 3: fmla_f32
+        funcs.function(2); // 4: fmls_f32
+        funcs.function(3); // 5: fmla_f64
+        funcs.function(3); // 6: fmls_f64
+        funcs.function(4); // 7: sdot_i32
+        funcs.function(0); // 8: rswizzle
+        funcs.function(5); // 9: rmin_f32
+        funcs.function(5); // 10: rmax_f32
+        funcs.function(6); // 11: rmin_f64
+        funcs.function(6); // 12: rmax_f64
+        funcs.function(7); // 13: rlaneselect
+
+        let mut exports = ExportSection::new();
+        for (i, name) in [
+            "umulh",
+            "smulh",
+            "mul_umulh_pair",
+            "fmla_f32",
+            "fmls_f32",
+            "fmla_f64",
+            "fmls_f64",
+            "sdot_i32",
+            "rswizzle",
+            "rmin_f32",
+            "rmax_f32",
+            "rmin_f64",
+            "rmax_f64",
+            "rlaneselect",
+        ]
+        .iter()
+        .enumerate()
+        {
+            exports.export(name, ExportKind::Func, i as u32);
+        }
+
+        let mut codes = CodeSection::new();
+        // 0: umulh (i64.mul_wide_u + drop low)
+        {
+            let mut f = Function::new([(1, ValType::I64)]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::I64MulWideU);
+            f.instruction(&Instruction::LocalSet(2));
+            f.instruction(&Instruction::Drop);
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+        // 1: smulh (i64.mul_wide_s + drop low)
+        {
+            let mut f = Function::new([(1, ValType::I64)]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::I64MulWideS);
+            f.instruction(&Instruction::LocalSet(2));
+            f.instruction(&Instruction::Drop);
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+        // 2: mul_umulh_pair (keeps both lo & hi)
+        {
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::I64MulWideU);
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+        // 3..4: f32x4.relaxed_madd / relaxed_nmadd
+        for op in [Instruction::F32x4RelaxedMadd, Instruction::F32x4RelaxedNmadd] {
+            let mut f = Function::new([]);
+            for idx in 0..3 {
+                f.instruction(&Instruction::LocalGet(idx));
+                f.instruction(&Instruction::F32x4Splat);
+            }
+            f.instruction(&op);
+            f.instruction(&Instruction::F32x4ExtractLane(0));
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+        // 5..6: f64x2.relaxed_madd / relaxed_nmadd
+        for op in [Instruction::F64x2RelaxedMadd, Instruction::F64x2RelaxedNmadd] {
+            let mut f = Function::new([]);
+            for idx in 0..3 {
+                f.instruction(&Instruction::LocalGet(idx));
+                f.instruction(&Instruction::F64x2Splat);
+            }
+            f.instruction(&op);
+            f.instruction(&Instruction::F64x2ExtractLane(0));
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+        // 7: i32x4.relaxed_dot_i8x16_i7x16_add_s
+        {
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I64x2Splat);
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::I64x2Splat);
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32x4Splat);
+            f.instruction(&Instruction::I32x4RelaxedDotI8x16I7x16AddS);
+            f.instruction(&Instruction::I32x4ExtractLane(0));
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+        // 8: i8x16.relaxed_swizzle
+        {
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I64x2Splat);
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::I64x2Splat);
+            f.instruction(&Instruction::I8x16RelaxedSwizzle);
+            f.instruction(&Instruction::I64x2ExtractLane(0));
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+        // 9..10: f32x4.relaxed_min / relaxed_max
+        for op in [Instruction::F32x4RelaxedMin, Instruction::F32x4RelaxedMax] {
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::F32x4Splat);
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::F32x4Splat);
+            f.instruction(&op);
+            f.instruction(&Instruction::F32x4ExtractLane(0));
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+        // 11..12: f64x2.relaxed_min / relaxed_max
+        for op in [Instruction::F64x2RelaxedMin, Instruction::F64x2RelaxedMax] {
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::F64x2Splat);
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::F64x2Splat);
+            f.instruction(&op);
+            f.instruction(&Instruction::F64x2ExtractLane(0));
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+        // 13: i8x16.relaxed_laneselect(a, b, cmp_mask)
+        {
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I64x2Splat);
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::I64x2Splat);
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I64x2Splat);
+            f.instruction(&Instruction::I8x16RelaxedLaneselect);
+            f.instruction(&Instruction::I64x2ExtractLane(0));
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+
+        let mut m = EncModule::new();
+        m.section(&types);
+        m.section(&funcs);
+        m.section(&exports);
+        m.section(&codes);
+        let wasm = m.finish();
+
+        // Validate against full Wasm3 feature set (`wasm-tools validate --features all`).
+        Validator::new_with_features(WasmFeatures::all())
+            .validate_all(&wasm)
+            .expect("Wasm3 wide-mul + relaxed-SIMD probe must validate");
+
+        let engine = build_engine(CompilerKind::Cranelift, default_cranelift_tuning(false)).unwrap();
+        let cwasm = engine.precompile_module(&wasm).unwrap();
+        let module = wasmtime::Module::new(&engine, &wasm).unwrap();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let inst = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+
+        let umulh = inst.get_typed_func::<(i64, i64), i64>(&mut store, "umulh").unwrap();
+        let smulh = inst.get_typed_func::<(i64, i64), i64>(&mut store, "smulh").unwrap();
+        let pair = inst
+            .get_typed_func::<(i64, i64), (i64, i64)>(&mut store, "mul_umulh_pair")
+            .unwrap();
+        assert_eq!(umulh.call(&mut store, (-1, -1)).unwrap() as u64, u64::MAX - 1);
+        assert_eq!(
+            smulh.call(&mut store, (i64::MIN, i64::MIN)).unwrap(),
+            1i64 << 62
+        );
+        let (lo, hi) = pair.call(&mut store, (-1, -1)).unwrap();
+        assert_eq!((lo as u64, hi as u64), (1, u64::MAX - 1));
+
+        let rmin32 = inst.get_typed_func::<(f32, f32), f32>(&mut store, "rmin_f32").unwrap();
+        let rmax32 = inst.get_typed_func::<(f32, f32), f32>(&mut store, "rmax_f32").unwrap();
+        assert_eq!(rmin32.call(&mut store, (3.5, -2.0)).unwrap(), -2.0);
+        assert_eq!(rmax32.call(&mut store, (3.5, -2.0)).unwrap(), 3.5);
+
+        let rswiz = inst.get_typed_func::<(i64, i64), i64>(&mut store, "rswizzle").unwrap();
+        assert_eq!(
+            rswiz
+                .call(&mut store, (0x0706_0504_0302_0100, 0x0001_0203_0405_0607))
+                .unwrap(),
+            0x0001_0203_0405_0607
+        );
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            let has_insn = |fn_idx: usize, mask: u32, pat: u32| -> bool {
+                let sym = format!("wasm[0]::function[{fn_idx}]");
+                let code = extract_cwasm_func_code(&cwasm, &sym)
+                    .unwrap_or_else(|| panic!("missing {sym} in .cwasm"));
+                code.chunks_exact(4).any(|ch| {
+                    let insn = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    (insn & mask) == pat
+                })
+            };
+            // `umulh`: 1001_1011_110x_xxxx_0111_11xx_xxxx_xxxx
+            assert!(has_insn(0, 0xFFE0_FC00, 0x9BC0_7C00), "umulh must emit native aarch64 UMULH");
+            // `smulh`: 1001_1011_010x_xxxx_0111_11xx_xxxx_xxxx
+            assert!(has_insn(1, 0xFFE0_FC00, 0x9B40_7C00), "smulh must emit native aarch64 SMULH");
+            // `mul_umulh_pair`: emits both `mul` (madd Rd, Rn, Rm, XZR) and `umulh`
+            assert!(has_insn(2, 0xFFE0_FC00, 0x9B00_7C00), "mul_umulh_pair must emit native MUL");
+            assert!(has_insn(2, 0xFFE0_FC00, 0x9BC0_7C00), "mul_umulh_pair must emit native UMULH");
+            // `fmla` (4S/2D): 3-same (0x4e20_cc00/0x4e60_cc00) OR by-element (0x4f80_1000/0x4fc0_1000)
+            let is_fmla = |fn_idx: usize| -> bool {
+                has_insn(fn_idx, 0xFF80_FC00, 0x4E20_CC00)
+                    || has_insn(fn_idx, 0xFF80_F400, 0x4F80_1000)
+            };
+            // `fmls` (4S/2D): 3-same (0x4ea0_cc00/0x4ee0_cc00) OR by-element (0x4f80_5000/0x4fc0_5000)
+            let is_fmls = |fn_idx: usize| -> bool {
+                has_insn(fn_idx, 0xFF80_FC00, 0x4EA0_CC00)
+                    || has_insn(fn_idx, 0xFF80_F400, 0x4F80_5000)
+            };
+            assert!(is_fmla(3), "f32x4.relaxed_madd must emit native FMLA");
+            assert!(is_fmla(5), "f64x2.relaxed_madd must emit native FMLA");
+            assert!(is_fmls(4), "f32x4.relaxed_nmadd must emit native FMLS");
+            assert!(is_fmls(6), "f64x2.relaxed_nmadd must emit native FMLS");
+            // `tbl` (1-reg): 0100_1110_000x_xxxx_0000_00xx_xxxx_xxxx
+            assert!(has_insn(8, 0xFFE0_FC00, 0x4E00_0000), "i8x16.relaxed_swizzle must emit native TBL");
+            // `fmin` / `fmax` (4S/2D): bit 22 = sz (0=S, 1=D), bit 23 = 1 (FMIN) / 0 (FMAX), bit 21 = 1
+            assert!(has_insn(9, 0xFFB0_FC00, 0x4EA0_F400), "f32x4.relaxed_min must emit native FMIN");
+            assert!(has_insn(10, 0xFFB0_FC00, 0x4E20_F400), "f32x4.relaxed_max must emit native FMAX");
+            assert!(has_insn(11, 0xFFB0_FC00, 0x4EA0_F400), "f64x2.relaxed_min must emit native FMIN");
+            assert!(has_insn(12, 0xFFB0_FC00, 0x4E20_F400), "f64x2.relaxed_max must emit native FMAX");
+            // `bsl`/`bit`/`bif`: 0110_1110_xx1x_xxxx_0001_11xx_xxxx_xxxx
+            assert!(has_insn(13, 0xFF20_FC00, 0x6E20_1C00), "i8x16.relaxed_laneselect must emit native BSL/BIT/BIF");
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                // `sdot` (4S): 0100_1110_100x_xxxx_1001_01xx_xxxx_xxxx
+                assert!(has_insn(7, 0xFFE0_FC00, 0x4E80_9400), "relaxed_dot must emit native SDOT");
+            }
+        }
+    }
+
+    #[test]
+    fn mem1_base_pointer_cached_across_calls_with_memory_may_move_false() {
+        // Build a multi-memory module with:
+        //   - import env.memory (mem0, min=16, max=4096)
+        //   - import env.guest_va (mem1, fixed 4 GiB min=max=65536)
+        //   - import env.barrier: () -> () (opaque call that could grow memory if memory_may_move=true)
+        //   - export load_call_load(a: i32, b: i32) -> i64:
+        //       mem1.load(a) + (call barrier) + mem1.load(b)
+        let mut types = TypeSection::new();
+        types.ty().function([], []); // type 0: barrier
+        types
+            .ty()
+            .function([ValType::I32, ValType::I32], [ValType::I64]); // type 1: load_call_load
+
+        let mut imports = ImportSection::new();
+        imports.import(
+            "env",
+            "memory",
+            EntityType::Memory(EncMemoryType {
+                minimum: 16,
+                maximum: Some(4096),
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            }),
+        );
+        imports.import(
+            "env",
+            "guest_va",
+            EntityType::Memory(EncMemoryType {
+                minimum: 65_536,
+                maximum: Some(65_536),
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            }),
+        );
+        imports.import("env", "barrier", EntityType::Function(0));
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(1); // 1: load_call_load_mem1
+        funcs.function(1); // 2: load_call_load_mem0
+
+        let mut exports = ExportSection::new();
+        exports.export("load_call_load_mem1", ExportKind::Func, 1);
+        exports.export("load_call_load_mem0", ExportKind::Func, 2);
+
+        let mut codes = CodeSection::new();
+        // func 1: load_call_load_mem1 (memory 1, fixed 4 GiB)
+        {
+            let mut f = Function::new([(1, ValType::I64)]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I64Load(mem1_arg(0)));
+            f.instruction(&Instruction::LocalSet(2));
+            f.instruction(&Instruction::Call(0));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::I64Load(mem1_arg(0)));
+            f.instruction(&Instruction::I64Add);
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+        // func 2: load_call_load_mem0 (memory 0, growable min=16 max=4096)
+        {
+            let mem0_arg = MemArg {
+                offset: 0,
+                align: 3,
+                target: MemArgTarget::Memory(0),
+                ordering: None,
+            };
+            let mut f = Function::new([(1, ValType::I64)]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I64Load(mem0_arg));
+            f.instruction(&Instruction::LocalSet(2));
+            f.instruction(&Instruction::Call(0));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::I64Load(mem0_arg));
+            f.instruction(&Instruction::I64Add);
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+
+        let mut m = EncModule::new();
+        m.section(&types);
+        m.section(&imports);
+        m.section(&funcs);
+        m.section(&exports);
+        m.section(&codes);
+        let wasm = m.finish();
+
+        // 1. Our production Cranelift engine (`memory_may_move(false)`):
+        let engine_fixed =
+            build_engine(CompilerKind::Cranelift, default_cranelift_tuning(false)).unwrap();
+        let cwasm_fixed = engine_fixed.precompile_module(&wasm).unwrap();
+
+        // 2. Control engine with `memory_may_move(true)` + `memory_reservation(0)` (dynamic
+        //    movable memory positive control: Cranelift MUST reload memory base after every call).
+        let mut cfg_movable = Config::new();
+        cfg_movable.strategy(Strategy::Cranelift);
+        cfg_movable.wasm_multi_memory(true);
+        cfg_movable.cranelift_opt_level(OptLevel::Speed);
+        #[cfg(target_pointer_width = "64")]
+        {
+            cfg_movable.signals_based_traps(true);
+            cfg_movable.memory_reservation(0);
+            cfg_movable.memory_guard_size(MEM1_POST_GUARD_BYTES);
+            cfg_movable.memory_may_move(true);
+        }
+        let engine_movable = Engine::new(&cfg_movable).unwrap();
+        let cwasm_movable = engine_movable.precompile_module(&wasm).unwrap();
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::env::var_os("KWEMU_DUMP_OBJDUMP").is_some() {
+                for (label, bytes) in [("fixed", &cwasm_fixed), ("movable", &cwasm_movable)] {
+                    let tmp = std::env::temp_dir().join(format!("kwemu_maymove_{label}.cwasm"));
+                    std::fs::write(&tmp, bytes).unwrap();
+                    if let Ok(out) = Command::new("objdump")
+                        .args(["-d", tmp.to_str().unwrap()])
+                        .output()
+                    {
+                        eprintln!(
+                            "=== objdump -d ({label}) ===\n{}",
+                            String::from_utf8_lossy(&out.stdout)
+                        );
+                    }
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+
+            let code_m1_fixed = extract_cwasm_func_code(&cwasm_fixed, "wasm[0]::function[1]")
+                .expect("missing function[1] in fixed .cwasm");
+            let code_m0_fixed = extract_cwasm_func_code(&cwasm_fixed, "wasm[0]::function[2]")
+                .expect("missing function[2] in fixed .cwasm");
+            let code_m0_movable = extract_cwasm_func_code(&cwasm_movable, "wasm[0]::function[2]")
+                .expect("missing function[2] in movable .cwasm");
+
+            // Count 64-bit unsigned-offset loads (`LDR Xt, [Xn, #uimm]`: `1111_1001_01xx_...`)
+            // AFTER the call (`BLR` or `BL`) excluding stack restores (`Rn == 31/sp`, `Rn == 29/fp`).
+            // Also note: the second guest `i64.load` uses `LDR Xt, [base, idx, uxtw]` (register-offset
+            // encoding `1111_1000_011x`), NOT unsigned-offset, so any post-call non-stack `LDR Xt, [Xn, #uimm]`
+            // is a `vmctx` base/length reload!
+            let count_post_call_vmctx_reloads = |code: &[u8]| -> usize {
+                let mut seen_call = false;
+                let mut loads = 0usize;
+                for ch in code.chunks_exact(4) {
+                    let insn = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    if (insn & 0xFC00_0000) == 0x9400_0000
+                        || (insn & 0xFFFF_FC1F) == 0xD63F_0000
+                    {
+                        seen_call = true;
+                        continue;
+                    }
+                    if !seen_call {
+                        continue;
+                    }
+                    if (insn & 0xFFC0_0000) == 0xF940_0000 {
+                        let rn = (insn >> 5) & 31;
+                        if rn != 31 && rn != 29 {
+                            loads += 1;
+                        }
+                    }
+                }
+                loads
+            };
+
+            // Fixed 4 GiB `memory 1`: 0 post-call vmctx base reloads (cached in callee-saved reg!).
+            assert_eq!(
+                count_post_call_vmctx_reloads(code_m1_fixed),
+                0,
+                "memory_may_move(false) must emit 0 post-call vmctx base reloads for memory 1"
+            );
+            // Growable `memory 0`: `memory_may_move(false)` ALSO eliminates vmctx base reload
+            // across calls compared to `memory_may_move(true)` (positive control)!
+            let m0_fixed_reloads = count_post_call_vmctx_reloads(code_m0_fixed);
+            let m0_movable_reloads = count_post_call_vmctx_reloads(code_m0_movable);
+            assert!(
+                m0_fixed_reloads < m0_movable_reloads,
+                "memory_may_move(false) must cache memory 0 base across calls (fixed={m0_fixed_reloads}, movable={m0_movable_reloads})"
+            );
+        }
+
+        // Verify Winch engine still initializes cleanly alongside Cranelift knobs.
+        let _winch = build_engine(CompilerKind::Winch, default_cranelift_tuning(false)).unwrap();
+    }
+
+    #[test]
+    fn wasm_function_references_and_exceptions_enabled_on_cranelift() {
+        use wasm_encoder::{ConstExpr, HeapType, RefType, TableSection, TableType};
+
+        // Module using non-null typed table `(table 2 2 (ref 0) (ref.func 0))` + `table.get` + `return_call_ref 0`
+        let mut types = TypeSection::new();
+        types.ty().function([ValType::I64], [ValType::I64]); // type 0
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(0); // 0: add10
+        funcs.function(0); // 1: dispatch(x) -> return_call_ref table[0](x)
+
+        let mut tables = TableSection::new();
+        tables.table_with_init(
+            TableType {
+                element_type: RefType {
+                    nullable: false,
+                    heap_type: HeapType::Concrete(0),
+                },
+                minimum: 2,
+                maximum: Some(2),
+                table64: false,
+                shared: false,
+            },
+            &ConstExpr::ref_func(0),
+        );
+
+        let mut exports = ExportSection::new();
+        exports.export("dispatch", ExportKind::Func, 1);
+
+        let mut codes = CodeSection::new();
+        {
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I64Const(10));
+            f.instruction(&Instruction::I64Add);
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+        {
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::TableGet(0));
+            f.instruction(&Instruction::ReturnCallRef(0));
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+
+        let mut m = EncModule::new();
+        m.section(&types);
+        m.section(&funcs);
+        m.section(&tables);
+        m.section(&exports);
+        m.section(&codes);
+        let wasm = m.finish();
+
+        let engine = build_engine(CompilerKind::Cranelift, default_cranelift_tuning(false)).unwrap();
+        let module = wasmtime::Module::new(&engine, &wasm).unwrap();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let inst = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        let f = inst
+            .get_typed_func::<i64, i64>(&mut store, "dispatch")
+            .unwrap();
+        assert_eq!(f.call(&mut store, 32).unwrap(), 42);
     }
 }

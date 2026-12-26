@@ -26,6 +26,8 @@ wasmtime = { version = "52.0.1", default-features = false, features = [
     "runtime",
     "cranelift",
     "winch",
+    "gc",
+    "gc-null",
     "cache",
     "parallel-compilation",
     "pooling-allocator",

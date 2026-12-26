@@ -184,6 +184,10 @@ struct CommonJitArgs {
     #[arg(long)]
     no_hw_mmu: bool,
 
+    /// Speculative zero-`hw_perm` fast-path with host `Trap::MemoryOutOfBounds` catch & resume (opt-in; also `KWEMU_SPEC_ZERO_HWPERM=1`)
+    #[arg(long)]
+    spec_zero_hwperm: bool,
+
     /// Drop software `l_jl` instruction counting in compiled loops (`CAP_NO_BUDGET`)
     #[arg(long)]
     no_budget: bool,
@@ -308,13 +312,21 @@ struct CommonJitArgs {
     #[arg(long, default_value_t = 4)]
     super_aot_max_targets: usize,
 
-    /// Disable Register-Passing ABI promotion in Super-Modules (equivalent to --super-reg-k 0)
+    /// Disable Register-Passing ABI promotion in Super-Modules (equivalent to --super-aot-k 0)
     #[arg(long)]
     no_super_reg_abi: bool,
 
-    /// Number of hot AArch64 GPRs promoted to Wasm register parameters in Super-Modules (0..=4; 0 disables)
-    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=4))]
-    super_reg_k: Option<u8>,
+    /// Number of hot AArch64 GPRs promoted to Wasm register parameters in Super-Modules (`0..=8` or `auto` for adaptive profitability-gated K; overrides `KWEMU_SUPER_AOT_K`)
+    #[arg(long, alias = "super-aot-k", value_name = "0..8|auto")]
+    super_reg_k: Option<String>,
+
+    /// Enable 2-pass exact runtime counter PGO harvesting and automatic Super-Module recompilation (also enabled via `KWEMU_SUPER_AOT_PGO=1`)
+    #[arg(long)]
+    super_aot_pgo_recompile: bool,
+
+    /// Explicit JSON PGO profile path (`SuperPgoProfile`) to feed into Super-Module linking
+    #[arg(long)]
+    super_aot_pgo_profile: Option<PathBuf>,
 
     /// Emit a single JSON object to stdout (suppresses guest output on stdout)
     #[arg(long)]
@@ -445,13 +457,17 @@ struct SuperLinkArgs {
     #[arg(long, default_value_t = 4)]
     max_direct_targets: usize,
 
-    /// Disable Register-Passing ABI promotion in Super-Modules (equivalent to --super-reg-k 0)
+    /// Disable Register-Passing ABI promotion in Super-Modules (equivalent to --super-aot-k 0)
     #[arg(long)]
     no_super_reg_abi: bool,
 
-    /// Number of hot AArch64 GPRs promoted to Wasm register parameters in Super-Modules (0..=4; 0 disables)
-    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=4))]
-    super_reg_k: Option<u8>,
+    /// Number of hot AArch64 GPRs promoted to Wasm register parameters in Super-Modules (`0..=8` or `auto` for adaptive profitability-gated K; overrides `KWEMU_SUPER_AOT_K`)
+    #[arg(long, alias = "super-aot-k", value_name = "0..8|auto")]
+    super_reg_k: Option<String>,
+
+    /// Optional JSON PGO profile (`SuperPgoProfile`) to guide layout, target ordering, Reg-ABI, and branch hints
+    #[arg(long)]
+    pgo_profile: Option<PathBuf>,
 
     /// Recorded capability mask stored in the manifest (0 = wildcard for `--super-aot-dir`)
     #[arg(long, default_value_t = 0)]
@@ -590,6 +606,8 @@ fn common_to_run_options(
         wasm_path,
         mem32: (c.mem32 || default_mem32) && !c.no_mem32,
         hw_mmu: (c.hw_mmu || default_hw_mmu) && !c.no_hw_mmu,
+        spec_zero_hwperm: !is_unit
+            && (c.spec_zero_hwperm || runner::spec_zero_hwperm_env_enabled()),
         no_budget: c.no_budget || c.fast_profile,
         fast_fp: c.fast_fp || c.fast_profile,
         ro_zero_smc: (c.ro_zero_smc || c.fast_profile) && !c.no_ro_zero_smc,
@@ -620,6 +638,8 @@ fn common_to_run_options(
         super_aot_pgo: !c.super_aot_no_pgo,
         super_aot_direct_calls: !c.super_aot_no_direct,
         super_aot_max_targets: c.super_aot_max_targets,
+        super_aot_pgo_recompile: c.super_aot_pgo_recompile,
+        super_aot_pgo_profile: c.super_aot_pgo_profile.clone(),
         quiet_guest: c.quiet_guest || c.json,
         strict,
     }
@@ -785,23 +805,63 @@ struct SuperLinkReport {
     stats: super_aot::SuperLinkStats,
 }
 
+/// Resolve `(reg_abi_k, adaptive)` from `--no-super-reg-abi`, `--super-reg-k`/`--super-aot-k`,
+/// or env `KWEMU_SUPER_AOT_K` (`0..=8` or `auto`/`adaptive`). Defaults to Adaptive (`8`, `true`).
+fn resolve_super_reg_k(no_super_reg_abi: bool, cli_val: Option<&str>) -> Result<(usize, bool)> {
+    if no_super_reg_abi {
+        return Ok((0, false));
+    }
+    let raw_owned: Option<String> = match cli_val {
+        Some(s) => Some(s.to_string()),
+        None => std::env::var("KWEMU_SUPER_AOT_K").ok().filter(|s| !s.trim().is_empty()),
+    };
+    let Some(raw) = raw_owned else {
+        return Ok((super_aot::MAX_SUPER_REG_ABI_K, true));
+    };
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("adaptive") {
+        return Ok((super_aot::MAX_SUPER_REG_ABI_K, true));
+    }
+    let parsed: usize = s.parse().map_err(|_| {
+        wasmtime::format_err!(
+            "invalid --super-aot-k / KWEMU_SUPER_AOT_K value '{s}' (expected 0..={} or 'auto')",
+            super_aot::MAX_SUPER_REG_ABI_K
+        )
+    })?;
+    if parsed > super_aot::MAX_SUPER_REG_ABI_K {
+        bail!(
+            "invalid --super-aot-k / KWEMU_SUPER_AOT_K value {parsed} (must be in 0..={})",
+            super_aot::MAX_SUPER_REG_ABI_K
+        );
+    }
+    Ok((parsed, false))
+}
+
 fn cmd_super_link(args: SuperLinkArgs) -> Result<()> {
     let inputs = super_aot::load_wasm_dir(&args.in_dir)?;
     if inputs.is_empty() {
         bail!("no .wasm modules found in {}", args.in_dir.display());
     }
 
+    let (reg_k, adaptive) = resolve_super_reg_k(args.no_super_reg_abi, args.super_reg_k.as_deref())?;
+    let pgo_profile = if let Some(ref p) = args.pgo_profile {
+        let text = std::fs::read_to_string(p)
+            .with_context(|| format!("failed to read PGO profile {}", p.display()))?;
+        let prof: super_aot::SuperPgoProfile = serde_json::from_str(&text)
+            .with_context(|| format!("invalid PGO profile JSON {}", p.display()))?;
+        Some(prof)
+    } else {
+        None
+    };
+
     let link_opts = super_aot::SuperLinkOptions {
         max_direct_targets: args.max_direct_targets,
         pgo_layout: !args.no_pgo,
         direct_calls: !args.no_direct_calls,
-    };
-    let reg_k = if args.no_super_reg_abi {
-        0
-    } else {
-        args.super_reg_k
-            .map(usize::from)
-            .unwrap_or(super_aot::DEFAULT_SUPER_REG_ABI_K)
+        adaptive_reg_abi: adaptive,
+        synthesize_branch_hints: !args.no_branch_hint,
+        pgo_profile,
+        instrument_pgo_counters: false,
     };
     let linked = super_aot::link_super_module_with_reg_abi(&inputs, &link_opts, reg_k)?;
 
@@ -854,6 +914,9 @@ fn cmd_super_link(args: SuperLinkArgs) -> Result<()> {
         has_table: linked.has_table,
         engine_fingerprint: fp.clone(),
         hashes: linked.ordered_hashes,
+        pgo_instrumented: linked.pgo_instrumented,
+        pgo_edge_map: linked.pgo_edge_map,
+        pgo_module_map: linked.pgo_module_map,
         stats: linked.stats.clone(),
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -906,7 +969,7 @@ fn cmd_super_link(args: SuperLinkArgs) -> Result<()> {
                 .map(|&r| if r == 31 { "sp".to_string() } else { format!("x{r}") })
                 .collect();
             eprintln!(
-                "  reg-abi: K={} [{}], pro_ld_elim={}, epi_st_elim={}, direct_rc={}, bl_calls={}, ind_tramps={}",
+                "  reg-abi: K={} [{}], pro_ld_elim={}, epi_st_elim={}, direct_rc={}, bl_calls={}, ind_tramps={}, call_refs={}",
                 s.reg_abi_k,
                 names.join(","),
                 s.reg_abi_pro_loads_elim,
@@ -914,6 +977,7 @@ fn cmd_super_link(args: SuperLinkArgs) -> Result<()> {
                 s.reg_abi_direct_calls_promoted,
                 s.reg_abi_bl_calls_promoted,
                 s.reg_abi_indirect_tramps,
+                s.reg_abi_call_refs,
             );
         }
         eprintln!(
@@ -929,15 +993,12 @@ fn cmd_super_link(args: SuperLinkArgs) -> Result<()> {
 }
 
 fn cmd_run(args: RunArgs) -> Result<()> {
-    let reg_k = if args.common.no_super_reg_abi {
-        0
-    } else {
-        args.common
-            .super_reg_k
-            .map(usize::from)
-            .unwrap_or(super_aot::DEFAULT_SUPER_REG_ABI_K)
-    };
+    let (reg_k, adaptive) = resolve_super_reg_k(
+        args.common.no_super_reg_abi,
+        args.common.super_reg_k.as_deref(),
+    )?;
     super_aot::set_reg_abi_k(reg_k);
+    super_aot::set_reg_abi_adaptive(adaptive);
     let wasm_path = match args.common.wasm_or_default(args.wasm) {
         Ok(p) => p,
         Err(e) => return Err(e),
@@ -973,15 +1034,12 @@ impl CommonJitArgs {
 }
 
 fn cmd_unit(args: UnitArgs) -> Result<()> {
-    let reg_k = if args.common.no_super_reg_abi {
-        0
-    } else {
-        args.common
-            .super_reg_k
-            .map(usize::from)
-            .unwrap_or(super_aot::DEFAULT_SUPER_REG_ABI_K)
-    };
+    let (reg_k, adaptive) = resolve_super_reg_k(
+        args.common.no_super_reg_abi,
+        args.common.super_reg_k.as_deref(),
+    )?;
     super_aot::set_reg_abi_k(reg_k);
+    super_aot::set_reg_abi_adaptive(adaptive);
     let opts = common_to_run_options(
         &args.common,
         args.unit_wasm,

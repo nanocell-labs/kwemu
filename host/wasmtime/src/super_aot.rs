@@ -34,13 +34,13 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 use wasm_encoder::reencode::{self, Reencode};
 use wasm_encoder::{
     BlockType, BranchHint as EncBranchHint, BranchHints, CodeSection, ConstExpr, CustomSection,
     ElementSection, Elements, EntityType, ExportKind, ExportSection, Function, FunctionSection,
-    GlobalSection, GlobalType, ImportSection, Instruction, MemArg,
+    GlobalSection, GlobalType, HeapType, ImportSection, Instruction, MemArg,
     MemArgTarget as EncMemArgTarget, MemoryType, Module as EncModule, RefType, Section,
     TableSection, TableType, TypeSection, ValType,
 };
@@ -354,16 +354,105 @@ pub struct AotExportEntry {
 /// Cranelift AArch64 `tail` CC, zero stack spills).
 pub const DEFAULT_SUPER_REG_ABI_K: usize = 3;
 
-static GLOBAL_REG_ABI_K: AtomicUsize = AtomicUsize::new(DEFAULT_SUPER_REG_ABI_K);
+/// Maximum number of hot AArch64 GPRs promoted to Wasm register parameters in
+/// Super-Modules (`K = 0..=8`).
+pub const MAX_SUPER_REG_ABI_K: usize = 8;
 
-/// Configure the process-wide Super-Module Reg-ABI register count `K` (`0..=4`; `0` disables).
+static GLOBAL_REG_ABI_K: AtomicUsize = AtomicUsize::new(DEFAULT_SUPER_REG_ABI_K);
+static GLOBAL_REG_ABI_ADAPTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Configure the process-wide Super-Module Reg-ABI register count `K` (`0..=8`; `0` disables).
 pub fn set_reg_abi_k(k: usize) {
-    GLOBAL_REG_ABI_K.store(k.min(4), Ordering::Relaxed);
+    GLOBAL_REG_ABI_K.store(k.min(MAX_SUPER_REG_ABI_K), Ordering::Relaxed);
 }
 
 /// Read the currently configured Super-Module Reg-ABI register count `K`.
 pub fn get_reg_abi_k() -> usize {
     GLOBAL_REG_ABI_K.load(Ordering::Relaxed)
+}
+
+/// Enable or disable process-wide adaptive profitability-gated Reg-ABI `K` selection (`0..=8`).
+pub fn set_reg_abi_adaptive(enabled: bool) {
+    GLOBAL_REG_ABI_ADAPTIVE.store(enabled, Ordering::Relaxed);
+}
+
+/// Read whether process-wide adaptive Reg-ABI `K` selection is enabled.
+pub fn get_reg_abi_adaptive() -> bool {
+    GLOBAL_REG_ABI_ADAPTIVE.load(Ordering::Relaxed)
+}
+
+/// Runtime PGO feedback profile fed from `runner.rs` (either derived from live cold-run
+/// compilation/slot-residency traces or harvested from exact instrumented Super-Module counters).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SuperPgoProfile {
+    /// Observed or trace-weighted execution counts per module SHA-256 hex.
+    #[serde(default)]
+    pub module_hits: HashMap<String, u64>,
+    /// Observed or trace-weighted directed edge counts keyed by `"{src_pc:x}->{dst_pc:x}"`.
+    #[serde(default)]
+    pub edge_counts: HashMap<String, u64>,
+    /// Observed or trace-weighted fragment entry counts keyed by fragment `entry_pc`.
+    #[serde(default)]
+    pub frag_hits: HashMap<u64, u64>,
+    /// `true` when populated from exact runtime counter globals in an instrumented Super-Module.
+    #[serde(default)]
+    pub exact_counters: bool,
+}
+
+impl SuperPgoProfile {
+    #[inline]
+    pub fn edge_key(src_pc: u64, dst_pc: u64) -> String {
+        format!("{src_pc:x}->{dst_pc:x}")
+    }
+
+    #[inline]
+    pub fn edge_count(&self, src_pc: u64, dst_pc: u64) -> u64 {
+        self.edge_counts
+            .get(&Self::edge_key(src_pc, dst_pc))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn module_weight(&self, sha256: &str) -> u64 {
+        self.module_hits.get(sha256).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn frag_weight(&self, entry_pc: u64) -> u64 {
+        self.frag_hits.get(&entry_pc).copied().unwrap_or(0)
+    }
+
+    /// Build a runtime trace PGO profile from `runner.rs` cold-run collection order and
+    /// slot residency (early `compile_idx` = crossed kwemu's hotness threshold earliest!).
+    pub fn from_collection_trace(
+        inputs: &[InputModule],
+        resident_hashes: &HashSet<String>,
+        total_compiles: u64,
+    ) -> Self {
+        let mut prof = Self::default();
+        if inputs.is_empty() {
+            return prof;
+        }
+        let max_idx = inputs
+            .iter()
+            .map(|m| m.compile_idx)
+            .max()
+            .unwrap_or(1)
+            .max(1) as f64;
+        let scale = (total_compiles.max(inputs.len() as u64) as f64).clamp(16.0, 4096.0);
+        for inp in inputs {
+            let earliness = 1.0 - (inp.compile_idx as f64) / (max_idx + 1.0);
+            // Exponentially weight earliest-compiled modules (which crossed kwemu's hot counter first)
+            // and boost modules that remained resident in the JIT table at exit.
+            let mut w = ((1.0 + 7.0 * earliness * earliness) * scale / 16.0).round() as u64;
+            if resident_hashes.contains(&inp.sha256) {
+                w = w.saturating_mul(2);
+            }
+            prof.module_hits.insert(inp.sha256.clone(), w.max(1));
+        }
+        prof
+    }
 }
 
 /// Input relocatable Wasm module to be linked into a Super-Module.
@@ -418,6 +507,17 @@ pub struct SuperLinkOptions {
     pub pgo_layout: bool,
     /// Rewrite resolved constant-PC `return_call_indirect` into guarded direct `return_call` (default: true).
     pub direct_calls: bool,
+    /// Enable adaptive profitability-gated `K` selection up to `reg_abi_k` (default: false
+    /// for fixed-K callers; enabled automatically via CLI default / `set_reg_abi_adaptive(true)`).
+    pub adaptive_reg_abi: bool,
+    /// Synthesize and refine Wasm 3.0 `metadata.code.branch_hint` annotations across stitched,
+    /// direct-call, wrapper, and cold-exit branches (default: true).
+    pub synthesize_branch_hints: bool,
+    /// Optional runtime PGO profile feeding real observed module/edge/fragment counts.
+    pub pgo_profile: Option<SuperPgoProfile>,
+    /// Emit lightweight exported `pgo_m*` / `pgo_e*` `i64` runtime transition counters for
+    /// 2-pass exact PGO harvesting (default: false; never enabled in final optimized `.cwasm`).
+    pub instrument_pgo_counters: bool,
 }
 
 impl Default for SuperLinkOptions {
@@ -426,6 +526,10 @@ impl Default for SuperLinkOptions {
             max_direct_targets: 4,
             pgo_layout: true,
             direct_calls: true,
+            adaptive_reg_abi: false,
+            synthesize_branch_hints: true,
+            pgo_profile: None,
+            instrument_pgo_counters: false,
         }
     }
 }
@@ -442,6 +546,14 @@ pub struct SuperLinkStats {
     pub types_dedup: usize,
     pub branch_hints_in: usize,
     pub branch_hints_out: usize,
+    #[serde(default)]
+    pub branch_hints_synthesized: usize,
+    #[serde(default)]
+    pub reg_abi_adaptive: bool,
+    #[serde(default)]
+    pub pgo_profile_edges: usize,
+    #[serde(default)]
+    pub pgo_exact_counters: bool,
     pub scc_count: usize,
     pub multi_node_sccs: usize,
     pub const_exit_sites: usize,
@@ -472,6 +584,8 @@ pub struct SuperLinkStats {
     pub reg_abi_bl_calls_promoted: usize,
     #[serde(default)]
     pub reg_abi_indirect_tramps: usize,
+    #[serde(default)]
+    pub reg_abi_call_refs: usize,
     pub naive_mean_span_bytes: f64,
     pub pgo_mean_span_bytes: f64,
     pub naive_within_64k_pct: f64,
@@ -510,6 +624,13 @@ pub struct SuperLinkOutput {
     /// Preserved named global exports from any merged offline Whole-ELF AOT modules.
     #[allow(dead_code)]
     pub aot_global_exports: Vec<AotExportEntry>,
+    /// Exported PGO counter globals `(global_name, src_pc, dst_pc)` when `instrument_pgo_counters` is true.
+    #[allow(dead_code)]
+    pub pgo_edge_map: Vec<(String, u64, u64)>,
+    /// Exported module-entry PGO counter globals `(global_name, sha256, entry_pc)`.
+    #[allow(dead_code)]
+    pub pgo_module_map: Vec<(String, String, u64)>,
+    pub pgo_instrumented: bool,
     pub stats: SuperLinkStats,
 }
 
@@ -523,6 +644,12 @@ pub struct SuperAotManifest {
     pub has_table: bool,
     pub engine_fingerprint: String,
     pub hashes: Vec<String>,
+    #[serde(default)]
+    pub pgo_instrumented: bool,
+    #[serde(default)]
+    pub pgo_edge_map: Vec<(String, u64, u64)>,
+    #[serde(default)]
+    pub pgo_module_map: Vec<(String, String, u64)>,
     pub stats: SuperLinkStats,
 }
 
@@ -633,6 +760,45 @@ impl SuperModuleRuntime {
     #[allow(dead_code)]
     pub fn lookup_aot_global(&self, name: &str) -> Option<Global> {
         self.aot_globals.get(name).copied()
+    }
+
+    /// Harvest exact runtime module & directed-edge execution counters from an
+    /// instrumented Super-Module right after guest execution finishes.
+    #[allow(dead_code)]
+    pub fn harvest_pgo_profile<T>(
+        &self,
+        mut store: impl wasmtime::AsContextMut<Data = T>,
+        manifest: &SuperAotManifest,
+    ) -> SuperPgoProfile {
+        let mut prof = SuperPgoProfile {
+            exact_counters: true,
+            ..Default::default()
+        };
+        for (g_name, sha, entry_pc) in &manifest.pgo_module_map {
+            if let Some(g) = self.aot_globals.get(g_name)
+                && let wasmtime::Val::I64(v) = g.get(&mut store)
+                && v > 0
+            {
+                let cnt = v as u64;
+                *prof.module_hits.entry(sha.clone()).or_insert(0) += cnt;
+                if *entry_pc != 0 {
+                    *prof.frag_hits.entry(*entry_pc).or_insert(0) += cnt;
+                }
+            }
+        }
+        for (g_name, src_pc, dst_pc) in &manifest.pgo_edge_map {
+            if let Some(g) = self.aot_globals.get(g_name)
+                && let wasmtime::Val::I64(v) = g.get(&mut store)
+                && v > 0
+            {
+                let cnt = v as u64;
+                *prof
+                    .edge_counts
+                    .entry(SuperPgoProfile::edge_key(*src_pc, *dst_pc))
+                    .or_insert(0) += cnt;
+            }
+        }
+        prof
     }
 
     /// Clear any previous Super-Module witness global associated with `slot`.
@@ -1165,7 +1331,9 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
             continue;
         }
         let fn_ty_idx = func_type_indices[fi] as usize;
+        let fn_params = types.get(fn_ty_idx).map_or(0, |t| t.params.len() as u32);
         let fn_results = types.get(fn_ty_idx).map_or(0, |t| t.results.len());
+        let max_valid_local = fn_params.saturating_add(fb.total_locals);
         let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(
             &bytes[fb.body_range.clone()],
             fb.body_start,
@@ -1174,6 +1342,20 @@ fn parse_single_module(input: &InputModule) -> Result<ParsedModule> {
             .get_operators_reader()?
             .into_iter()
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        for op in &ops_vec {
+            match *op {
+                Operator::LocalGet { local_index }
+                | Operator::LocalSet { local_index }
+                | Operator::LocalTee { local_index }
+                    if local_index >= max_valid_local =>
+                {
+                    bail!(
+                        "invalid local index {local_index} >= {max_valid_local} in input module func {fi}"
+                    );
+                }
+                _ => {}
+            }
+        }
 
         // Pre-scan function body for `l_x32`, `x30` locals (offset 240 on mem 0),
         // and `RET` (`br x30` untag sequence).
@@ -1964,6 +2146,8 @@ fn eval_layout_metrics(
 
 struct PgoPlan {
     order: Vec<usize>,
+    /// Per-module PGO heat score indexed by `orig_idx`.
+    heat: Vec<f64>,
     /// Maps guest PC -> latest owning module index in `modules` (pre-reordering).
     latest_pc_owner: HashMap<u64, usize>,
     scc_count: usize,
@@ -1974,7 +2158,11 @@ struct PgoPlan {
     pgo_metrics: LayoutMetrics,
 }
 
-fn compute_pgo_layout(modules: &[ParsedModule], enable_pgo: bool) -> PgoPlan {
+fn compute_pgo_layout(
+    modules: &[ParsedModule],
+    enable_pgo: bool,
+    pgo_profile: Option<&SuperPgoProfile>,
+) -> PgoPlan {
     let n = modules.len();
 
     // Map each PC to its latest chronological owning module (highest compile_idx),
@@ -2019,6 +2207,7 @@ fn compute_pgo_layout(modules: &[ParsedModule], enable_pgo: bool) -> PgoPlan {
     let mut resolved_edges = 0usize;
 
     for (u, m) in modules.iter().enumerate() {
+        let src_pc = m.fn_meta.entry_pc;
         for edge in &m.raw_edges {
             const_exit_sites += 1;
             if let Some(&v) = latest_pc_owner.get(&edge.target_pc) {
@@ -2026,7 +2215,14 @@ fn compute_pgo_layout(modules: &[ParsedModule], enable_pgo: bool) -> PgoPlan {
                     resolved_edges += 1;
                     let ent = adj_map[u].entry(v).or_insert((0, 0.0));
                     ent.0 += 1;
-                    ent.1 += edge.kind.weight();
+                    let mut ew = edge.kind.weight();
+                    if let Some(prof) = pgo_profile {
+                        let obs = prof.edge_count(src_pc, edge.target_pc);
+                        if obs > 0 {
+                            ew *= 1.0 + (1.0 + obs as f64).log2() * if prof.exact_counters { 4.0 } else { 1.5 };
+                        }
+                    }
+                    ent.1 += ew;
                 }
             }
         }
@@ -2067,6 +2263,18 @@ fn compute_pgo_layout(modules: &[ParsedModule], enable_pgo: bool) -> PgoPlan {
         if superseded[u] {
             score *= 0.1;
         }
+        if let Some(prof) = pgo_profile {
+            let mw = prof.module_weight(&m.sha256);
+            let fw = prof.frag_weight(m.fn_meta.entry_pc);
+            let obs = mw.max(fw);
+            if obs > 0 {
+                let boost = 1.0 + (1.0 + obs as f64).log2() * if prof.exact_counters { 3.0 } else { 1.0 };
+                score *= boost;
+            } else if prof.exact_counters && !prof.module_hits.is_empty() {
+                // Observed 0 executions in exact runtime profile: keep cold!
+                score *= 0.25;
+            }
+        }
         heat[u] = score;
     }
 
@@ -2100,6 +2308,7 @@ fn compute_pgo_layout(modules: &[ParsedModule], enable_pgo: bool) -> PgoPlan {
         let pgo_metrics = eval_layout_metrics(modules, &adj, &naive_order);
         return PgoPlan {
             order: naive_order,
+            heat,
             latest_pc_owner,
             scc_count,
             multi_node_sccs,
@@ -2218,6 +2427,7 @@ fn compute_pgo_layout(modules: &[ParsedModule], enable_pgo: bool) -> PgoPlan {
     let pgo_metrics = eval_layout_metrics(modules, &adj, &final_order);
     PgoPlan {
         order: final_order,
+        heat,
         latest_pc_owner,
         scc_count,
         multi_node_sccs,
@@ -2552,8 +2762,11 @@ struct StitchedFnGroup {
 
 struct FnReassemblyPlan {
     groups: Vec<StitchedFnGroup>,
-    /// Maps `ord_j -> (group_idx, frag_idx_within_hot_core)` for every stitched fragment.
+    /// Maps `ord_j -> (group_idx, frag_idx_within_hot_core)` for every stitched non-dispatcher fragment.
     ord_to_stitched: HashMap<usize, (usize, u32)>,
+    /// Ordered module indices (`ord_j`) that are `RegionV2` dispatchers belonging to a stitched
+    /// group — kept as standalone 0-local leaf dispatchers (never sucked into a giant stitched frame!).
+    v2_disp_ords: HashSet<usize>,
     fn_groups_detected: usize,
     fragments_reassembled: usize,
     functions_stitched: usize,
@@ -2601,6 +2814,8 @@ struct RegAbiLinkContext {
     stitched_shims: HashSet<u32>,
     shim_to_stitched: HashMap<u32, u32>,
     aot_funcs: HashSet<u32>,
+    /// Per-function PGO execution heat indexed by global function index in the base Super-Module.
+    fn_heat: Vec<f64>,
 }
 
 fn can_stitch_fragment(pm: &ParsedModule) -> bool {
@@ -2628,6 +2843,38 @@ fn can_stitch_fragment(pm: &ParsedModule) -> bool {
     true
 }
 
+fn is_module_v2_dispatcher(pm: &ParsedModule) -> bool {
+    let fi = pm.entry_func_idx as usize;
+    let Some(fb) = pm.bodies.get(fi) else {
+        return false;
+    };
+    if fb.total_locals != 0 || pm.kind != ModKind::RegionV2 {
+        return false;
+    }
+    let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(
+        &pm.wasm_bytes[fb.body_range.clone()],
+        fb.body_start,
+    ));
+    let Ok(reader) = body.get_operators_reader() else {
+        return false;
+    };
+    let mut has_br_table = false;
+    let mut has_return_call = false;
+    for op in reader {
+        if let Ok(op) = op {
+            match op {
+                Operator::BrTable { .. } => has_br_table = true,
+                Operator::ReturnCall { .. } => has_return_call = true,
+                _ => {}
+            }
+            if has_br_table && has_return_call {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Group input `FN_FLAG_FRAGMENT` modules sharing the same `fn_entry_pc` (`>= 2` fragments),
 /// enforce `budget`, and partition over-budget giant functions into Hot-Core (stitched) +
 /// Cold-Outlined helper functions.
@@ -2636,10 +2883,12 @@ fn reassemble_fn_groups(
     plan: &PgoPlan,
     orig_to_ordered: &[usize],
     budget: SuperMergeBudget,
+    pgo_profile: Option<&SuperPgoProfile>,
 ) -> FnReassemblyPlan {
     let mut result = FnReassemblyPlan {
         groups: Vec::new(),
         ord_to_stitched: HashMap::new(),
+        v2_disp_ords: HashSet::new(),
         fn_groups_detected: 0,
         fragments_reassembled: 0,
         functions_stitched: 0,
@@ -2674,16 +2923,25 @@ fn reassemble_fn_groups(
             }
         }
 
-        // Prioritize entry fragment first, then non-cold fragments by intra-group hotness
-        // (incoming edges), earliest compile_idx, and entry_pc for deterministic layout.
+        // Prioritize entry fragment first, then non-cold fragments by PGO runtime heat,
+        // intra-group incoming edges, earliest compile_idx, and entry_pc for deterministic layout.
         members.sort_by(|&a, &b| {
-            let pa = &parsed_all[plan.order[a]];
-            let pb = &parsed_all[plan.order[b]];
+            let orig_a = plan.order[a];
+            let orig_b = plan.order[b];
+            let pa = &parsed_all[orig_a];
+            let pb = &parsed_all[orig_b];
             let a_is_entry = pa.fn_meta.entry_pc == fn_entry_pc && !pa.fn_meta.is_cold_outline();
             let b_is_entry = pb.fn_meta.entry_pc == fn_entry_pc && !pb.fn_meta.is_cold_outline();
+            let a_pgo = pgo_profile.map_or(0, |p| {
+                p.frag_weight(pa.fn_meta.entry_pc).max(p.module_weight(&pa.sha256))
+            });
+            let b_pgo = pgo_profile.map_or(0, |p| {
+                p.frag_weight(pb.fn_meta.entry_pc).max(p.module_weight(&pb.sha256))
+            });
             b_is_entry
                 .cmp(&a_is_entry)
                 .then_with(|| pa.fn_meta.is_cold_outline().cmp(&pb.fn_meta.is_cold_outline()))
+                .then_with(|| b_pgo.cmp(&a_pgo))
                 .then_with(|| {
                     intra_in_deg
                         .get(&b)
@@ -2691,11 +2949,12 @@ fn reassemble_fn_groups(
                         .unwrap_or(0)
                         .cmp(&intra_in_deg.get(&a).copied().unwrap_or(0))
                 })
+                .then_with(|| plan.heat[orig_b].total_cmp(&plan.heat[orig_a]))
                 .then_with(|| pa.compile_idx.cmp(&pb.compile_idx))
                 .then_with(|| pa.fn_meta.entry_pc.cmp(&pb.fn_meta.entry_pc))
         });
 
-        let mut hot_core_ord = Vec::new();
+        let mut hot_core_all = Vec::new();
         let mut cold_outlined_ord = Vec::new();
         let mut used_bytes = 0usize;
         let mut used_insns = 0u32;
@@ -2705,13 +2964,13 @@ fn reassemble_fn_groups(
             let frag_bytes = pm.bodies[pm.entry_func_idx as usize].body_bytes_len.max(1);
             let frag_insns = pm.fn_meta.insn_count;
             let fits_budget = !pm.fn_meta.is_cold_outline()
-                && hot_core_ord.len() < budget.max_fragments_per_fn
+                && hot_core_all.len() < budget.max_fragments_per_fn
                 && used_bytes.saturating_add(frag_bytes) <= budget.max_merged_fn_bytes
                 && used_insns.saturating_add(frag_insns) <= budget.max_merged_fn_insns;
             if fits_budget {
                 used_bytes = used_bytes.saturating_add(frag_bytes);
                 used_insns = used_insns.saturating_add(frag_insns);
-                hot_core_ord.push(ord_j);
+                hot_core_all.push(ord_j);
             } else {
                 cold_outlined_ord.push(ord_j);
             }
@@ -2719,19 +2978,36 @@ fn reassemble_fn_groups(
 
         result.hot_cold_outlined_fns += cold_outlined_ord.len();
 
-        if hot_core_ord.len() >= 2 {
+        if hot_core_all.len() >= 2 {
+            // Keep `RegionV2` 0-local dispatchers as standalone leaf functions so hot region
+            // entries never pay a giant stitched-function frame + double `br_table` overhead!
+            let mut non_disp_ord = Vec::with_capacity(hot_core_all.len());
+            let mut group_v2_disps = Vec::new();
+            for &ord_j in &hot_core_all {
+                if is_module_v2_dispatcher(&parsed_all[plan.order[ord_j]]) {
+                    group_v2_disps.push(ord_j);
+                } else {
+                    non_disp_ord.push(ord_j);
+                }
+            }
+            if non_disp_ord.is_empty() {
+                continue;
+            }
+            for ord_j in group_v2_disps {
+                result.v2_disp_ords.insert(ord_j);
+            }
             let group_id = result.groups.len();
-            for (frag_k, &ord_j) in hot_core_ord.iter().enumerate() {
+            for (frag_k, &ord_j) in non_disp_ord.iter().enumerate() {
                 result
                     .ord_to_stitched
                     .insert(ord_j, (group_id, frag_k as u32));
             }
             result.functions_stitched += 1;
-            result.fragments_reassembled += hot_core_ord.len();
+            result.fragments_reassembled += hot_core_all.len();
             result.groups.push(StitchedFnGroup {
                 group_id,
                 fn_entry_pc,
-                hot_core_ord,
+                hot_core_ord: non_disp_ord,
                 cold_outlined_ord,
             });
         }
@@ -3597,30 +3873,59 @@ fn analyze_fn_group_reg_cache(
 
     reg_abi_disqualified_mask |= unsafe_mask;
 
+    // Only enable the `$rvalid`/`$rdirty` shadow cache if there are >= 2 fragments AND
+    // at least 1 intra-group edge between them; otherwise `$rvalid` is always 0 at entry
+    // and `$rdirty` is always flushed on exit (zero hits, pure branch bloat).
+    let group_set: HashSet<usize> = hot_core_ord.iter().copied().collect();
+    let has_intra_edge = hot_core_ord.len() >= 2
+        && hot_core_ord.iter().any(|&src_ord| {
+            let src_orig = plan.order[src_ord];
+            parsed_all[src_orig].raw_edges.iter().any(|e| {
+                plan.latest_pc_owner
+                    .get(&e.target_pc)
+                    .is_some_and(|&dst_orig| {
+                        dst_orig != src_orig
+                            && plan
+                                .order
+                                .iter()
+                                .position(|&o| o == dst_orig)
+                                .is_some_and(|dst_ord| group_set.contains(&dst_ord))
+                    })
+            })
+        });
+
     // Cache only clean registers accessed across >= 2 distinct fragments (and capped to
     // MAX_STITCHED_SHADOW_REGS) so Cranelift register pressure stays tight and flush code
-    // stays minimal. (Promoted K=3 Reg-ABI registers are fused directly in promote_super_module_reg_abi
+    // stays minimal. (Promoted K=1..8 Reg-ABI registers are fused directly in promote_super_module_reg_abi
     // regardless of whether they were in r_shared!)
-    let mut cands: Vec<(u32, bool, usize, usize)> = Vec::new();
-    for r in 0..32u32 {
-        let bit = 1u32 << r;
-        if (unsafe_mask & bit) != 0 {
-            continue;
+    let mut r_shared: Vec<u32> = Vec::new();
+    if has_intra_edge {
+        let mut cands: Vec<(u32, bool, usize, usize)> = Vec::new();
+        for r in 0..32u32 {
+            let bit = 1u32 << r;
+            if (unsafe_mask & bit) != 0 {
+                continue;
+            }
+            if frag_touch_count[r as usize] >= 2 {
+                let rw = (read_mask & bit) != 0 && (write_mask & bit) != 0;
+                cands.push((
+                    r,
+                    rw,
+                    frag_touch_count[r as usize],
+                    total_access_count[r as usize],
+                ));
+            }
         }
-        if frag_touch_count[r as usize] >= 2 {
-            let rw = (read_mask & bit) != 0 && (write_mask & bit) != 0;
-            cands.push((r, rw, frag_touch_count[r as usize], total_access_count[r as usize]));
-        }
+        cands.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        cands.truncate(MAX_STITCHED_SHADOW_REGS);
+        r_shared = cands.into_iter().map(|(r, _, _, _)| r).collect();
+        r_shared.sort_unstable();
     }
-    cands.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| b.3.cmp(&a.3))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    cands.truncate(MAX_STITCHED_SHADOW_REGS);
-    let mut r_shared: Vec<u32> = cands.into_iter().map(|(r, _, _, _)| r).collect();
-    r_shared.sort_unstable();
 
     Ok(FnGroupRegCacheAnalysis {
         r_shared,
@@ -3636,7 +3941,22 @@ fn find_live_in_declared_locals(ops: &[(Operator<'_>, u32)], param_count: u32) -
     let mut live_in: HashSet<u32> = HashSet::new();
     let mut in_straight_line = true;
 
-    for (op, _) in ops {
+    // Skip past any leading `if (cpu == 0) { ... return 0; }` warmup guard: its taken arm
+    // returns immediately and never mutates fragment locals on the fallthrough path.
+    let start_idx = if let Some(guard_end) = detect_leading_cpu_zero_guard(ops) {
+        for (op, _) in &ops[..=guard_end] {
+            if let Operator::LocalGet { local_index } = *op
+                && local_index >= param_count
+            {
+                live_in.insert(local_index);
+            }
+        }
+        guard_end + 1
+    } else {
+        0
+    };
+
+    for (op, _) in &ops[start_idx..] {
         match *op {
             Operator::LocalGet { local_index } => {
                 if local_index >= param_count && !definitely_written.contains(&local_index) {
@@ -3728,13 +4048,19 @@ fn emit_zero_local(func: &mut CountingFunc, local_idx: u32, vt: ValType) {
     func.push(&Instruction::LocalSet(local_idx));
 }
 
-fn remap_local_inst<'a>(inst: Instruction<'a>, local_map: &[u32]) -> Instruction<'a> {
-    match inst {
-        Instruction::LocalGet(l) => Instruction::LocalGet(local_map[l as usize]),
-        Instruction::LocalSet(l) => Instruction::LocalSet(local_map[l as usize]),
-        Instruction::LocalTee(l) => Instruction::LocalTee(local_map[l as usize]),
+fn remap_local_inst<'a>(inst: Instruction<'a>, local_map: &[u32]) -> Result<Instruction<'a>> {
+    let map = |l: u32| -> Result<u32> {
+        local_map
+            .get(l as usize)
+            .copied()
+            .ok_or_else(|| wasmtime::format_err!("stitched local index {l} out of range {}", local_map.len()))
+    };
+    Ok(match inst {
+        Instruction::LocalGet(l) => Instruction::LocalGet(map(l)?),
+        Instruction::LocalSet(l) => Instruction::LocalSet(map(l)?),
+        Instruction::LocalTee(l) => Instruction::LocalTee(map(l)?),
         other => other,
-    }
+    })
 }
 
 fn emit_flush_dirty_regs(
@@ -3744,11 +4070,21 @@ fn emit_flush_dirty_regs(
     r_shared_writable: &[(u32, u32)],
     cached_flush_arms: &mut Vec<(u8, usize, usize)>,
     flush_blocks: &mut Vec<(usize, usize)>,
+    hints: Option<&mut Vec<EncBranchHint>>,
+    synthesized_count: &mut usize,
+    unlikely_outer: bool,
 ) {
     if r_shared_writable.is_empty() {
         return;
     }
     let blk_start = func.push(&Instruction::LocalGet(rdirty_local));
+    if unlikely_outer && let Some(h) = hints {
+        h.push(EncBranchHint {
+            branch_func_offset: func.byte_len() as u32,
+            branch_hint_value: 0,
+        });
+        *synthesized_count += 1;
+    }
     func.push(&Instruction::If(BlockType::Empty));
     for &(reg, rx_local) in r_shared_writable {
         let mask = (1u32 << reg) as i32;
@@ -3797,6 +4133,7 @@ struct StitchedEmitContext<'a> {
 struct StitchedEmitResult {
     func: Function,
     hints: Vec<EncBranchHint>,
+    branch_hints_synthesized: usize,
     rewritten_chain_sites: usize,
     direct_call_guards: usize,
     intra_fn_hops_eliminated: usize,
@@ -3907,6 +4244,7 @@ fn emit_stitched_fn_group(
 
     let mut func = CountingFunc::new(declared_locals);
     let mut new_hints: Vec<EncBranchHint> = Vec::new();
+    let mut branch_hints_synthesized = 0usize;
     let mut rewritten_chain_sites = 0usize;
     let mut direct_call_guards = 0usize;
     let mut intra_fn_hops_eliminated = 0usize;
@@ -3917,15 +4255,21 @@ fn emit_stitched_fn_group(
     let mut direct_load_sites: Vec<(u8, usize)> = Vec::new();
     let mut direct_store_sites: Vec<(u8, usize)> = Vec::new();
     let mut cpu_zero_guard_ranges: Vec<(usize, usize)> = Vec::new();
+    let use_dispatch_loop = m_count >= 2;
+    let synth_hints = ctx.opts.synthesize_branch_hints
+        && (ctx.any_input_branch_hints || ctx.opts.pgo_profile.is_some());
 
-    // Emit outer `loop $dispatch` + nested `block $case_{M-1} .. block $case_0` + `br_table`.
-    func.push(&Instruction::Loop(BlockType::Empty));
-    for _ in 0..m_count {
-        func.push(&Instruction::Block(BlockType::Empty));
+    // Emit outer `loop $dispatch` + nested `block $case_{M-1} .. block $case_0` + `br_table`
+    // only when >= 2 non-dispatcher fragments are stitched into this function.
+    if use_dispatch_loop {
+        func.push(&Instruction::Loop(BlockType::Empty));
+        for _ in 0..m_count {
+            func.push(&Instruction::Block(BlockType::Empty));
+        }
+        func.push(&Instruction::LocalGet(4)); // $frag_idx
+        let br_targets: Vec<u32> = (0..m_count as u32).collect();
+        func.push(&Instruction::BrTable(br_targets.into(), 0));
     }
-    func.push(&Instruction::LocalGet(4)); // $frag_idx
-    let br_targets: Vec<u32> = (0..m_count as u32).collect();
-    func.push(&Instruction::BrTable(br_targets.into(), 0));
 
     for (frag_k, &ord_j) in group.hot_core_ord.iter().enumerate() {
         let orig_idx = ctx.plan.order[ord_j];
@@ -3945,7 +4289,9 @@ fn emit_stitched_fn_group(
         };
 
         // Close `$case_{frag_k}` so execution lands at Fragment `frag_k`.
-        func.push(&Instruction::End);
+        if use_dispatch_loop {
+            func.push(&Instruction::End);
+        }
 
         // Parse fragment operators with relative offsets.
         let body = wasmparser::FunctionBody::new(wasmparser::BinaryReader::new(
@@ -3961,16 +4307,21 @@ fn emit_stitched_fn_group(
         let guard_end = detect_leading_cpu_zero_guard(&ops);
         let frag_is_v2_disp = is_v2_dispatcher_fragment(&ops, fb.total_locals);
 
-        // Zero-initialize any declared locals that may be read before written in this fragment.
-        for live_l in find_live_in_declared_locals(&ops, 4) {
-            let decl_idx = (live_l - 4) as usize;
-            if let Some(&vt) = frag_local_types[frag_k].get(decl_idx) {
-                emit_zero_local(&mut func, lmap[live_l as usize], vt);
+        // Zero-initialize any declared locals that may be read before written across the
+        // intra-function dispatch loop (unnecessary when `use_dispatch_loop == false` since
+        // Wasm already zero-initializes all locals on function entry!).
+        if use_dispatch_loop {
+            for live_l in find_live_in_declared_locals(&ops, 4) {
+                let decl_idx = (live_l - 4) as usize;
+                if let Some(&vt) = frag_local_types[frag_k].get(decl_idx) {
+                    emit_zero_local(&mut func, lmap[live_l as usize], vt);
+                }
             }
         }
 
-        // Rank target modules for this fragment, prioritizing same-group intra-function targets
-        // first so intra-function hops are never truncated out by external edges.
+        // Rank target modules for this fragment using PGO edge weights, prioritizing same-group
+        // intra-function targets first so intra-function hops are never truncated out.
+        let src_pc = pm.fn_meta.entry_pc;
         let mut target_map: BTreeMap<usize, (bool, usize, f64)> = BTreeMap::new();
         if ctx.opts.direct_calls && ctx.has_table && ctx.opts.max_direct_targets > 0 {
             for edge in &pm.raw_edges {
@@ -3979,13 +4330,21 @@ fn emit_stitched_fn_group(
                     && target_orig != orig_idx
                 {
                     let target_ord = ctx.orig_to_ordered[target_orig];
-                    let same_group = ctx
-                        .ord_to_stitched
-                        .get(&target_ord)
-                        .is_some_and(|&(gid, _)| gid == group.group_id);
+                    let same_group = use_dispatch_loop
+                        && ctx
+                            .ord_to_stitched
+                            .get(&target_ord)
+                            .is_some_and(|&(gid, _)| gid == group.group_id);
                     let ent = target_map.entry(target_ord).or_insert((same_group, 0, 0.0));
                     ent.1 += 1;
-                    ent.2 += edge.kind.weight();
+                    let mut ew = edge.kind.weight() * ctx.plan.heat[target_orig].sqrt().max(1.0);
+                    if let Some(ref prof) = ctx.opts.pgo_profile {
+                        let obs = prof.edge_count(src_pc, edge.target_pc);
+                        if obs > 0 {
+                            ew *= 1.0 + (1.0 + obs as f64).log2() * if prof.exact_counters { 4.0 } else { 1.5 };
+                        }
+                    }
+                    ent.2 += ew;
                 }
             }
         }
@@ -4000,19 +4359,21 @@ fn emit_stitched_fn_group(
                 .then_with(|| a.0.cmp(&b.0))
         });
         let max_intra = ctx.opts.max_direct_targets.max(m_count);
-        let mut intra_targets: Vec<(usize, u32)> = Vec::new();
-        let mut ext_targets: Vec<usize> = Vec::new();
-        for (tm, same_g, _, _) in ranked_targets {
+        let mut intra_targets: Vec<(usize, u32, f64)> = Vec::new();
+        let mut ext_targets: Vec<(usize, f64)> = Vec::new();
+        for (tm, same_g, _, w) in ranked_targets {
             if same_g {
                 if intra_targets.len() < max_intra
                     && let Some(&(_, dst_frag_idx)) = ctx.ord_to_stitched.get(&tm)
                 {
-                    intra_targets.push((tm, dst_frag_idx));
+                    intra_targets.push((tm, dst_frag_idx, w));
                 }
             } else if ext_targets.len() < ctx.opts.max_direct_targets {
-                ext_targets.push(tm);
+                ext_targets.push((tm, w));
             }
         }
+        let total_target_w: f64 = intra_targets.iter().map(|t| t.2).sum::<f64>()
+            + ext_targets.iter().map(|t| t.1).sum::<f64>();
         let has_targets = !intra_targets.is_empty() || !ext_targets.is_empty();
 
         // For non-dispatcher fragments with raw `ReturnCall`/`ReturnCallIndirect` (not rewritten
@@ -4078,6 +4439,9 @@ fn emit_stitched_fn_group(
                 &r_shared_writable,
                 &mut cached_flush_arms,
                 &mut flush_blocks,
+                if synth_hints { Some(&mut new_hints) } else { None },
+                &mut branch_hints_synthesized,
+                true,
             );
         }
 
@@ -4108,6 +4472,9 @@ fn emit_stitched_fn_group(
                     &r_shared_writable,
                     &mut cached_flush_arms,
                     &mut flush_blocks,
+                    None,
+                    &mut branch_hints_synthesized,
+                    false,
                 );
             }
 
@@ -4132,19 +4499,28 @@ fn emit_stitched_fn_group(
                     //    Protected by SMC witness global `$g_tidx_{tm_ord}` so `clear_slot()` cleanly
                     //    flushes dirty cached registers and falls back to `env.table`!
                     let dispatch_depth = ((inner_d + 1) + (m_count - frag_k)) as u32;
-                    for &(tm_ord, dst_frag_idx) in &intra_targets {
+                    for (t_pos, &(tm_ord, dst_frag_idx, tw)) in intra_targets.iter().enumerate() {
                         func.push(&Instruction::LocalGet(tidx_local));
                         func.push(&Instruction::GlobalGet(tm_ord as u32));
                         func.push(&Instruction::I32Eq);
                         let if_off = func.byte_len() as u32;
-                        if intra_targets.len() == 1
-                            && ext_targets.is_empty()
-                            && ctx.any_input_branch_hints
-                        {
-                            new_hints.push(EncBranchHint {
-                                branch_func_offset: if_off,
-                                branch_hint_value: 1,
-                            });
+                        if synth_hints {
+                            let is_single = intra_targets.len() == 1 && ext_targets.is_empty();
+                            let is_dom = t_pos == 0 && total_target_w > 0.0 && tw >= 0.65 * total_target_w;
+                            let is_cold = t_pos > 0 && total_target_w > 0.0 && tw <= 0.15 * total_target_w;
+                            if is_single || is_dom {
+                                new_hints.push(EncBranchHint {
+                                    branch_func_offset: if_off,
+                                    branch_hint_value: 1,
+                                });
+                                branch_hints_synthesized += 1;
+                            } else if is_cold {
+                                new_hints.push(EncBranchHint {
+                                    branch_func_offset: if_off,
+                                    branch_hint_value: 0,
+                                });
+                                branch_hints_synthesized += 1;
+                            }
                         }
                         func.push(&Instruction::If(BlockType::Empty));
                         func.push(&Instruction::I32Const(dst_frag_idx as i32));
@@ -4163,22 +4539,43 @@ fn emit_stitched_fn_group(
                         &r_shared_writable,
                         &mut cached_flush_arms,
                         &mut flush_blocks,
+                        if synth_hints && !intra_targets.is_empty() {
+                            Some(&mut new_hints)
+                        } else {
+                            None
+                        },
+                        &mut branch_hints_synthesized,
+                        !intra_targets.is_empty(),
                     );
 
                     // 3. External / Cold-Outlined targets inside the same Super-Module via direct `return_call`.
-                    for &tm_ord in &ext_targets {
+                    for (t_pos, &(tm_ord, tw)) in ext_targets.iter().enumerate() {
                         func.push(&Instruction::LocalGet(tidx_local));
                         func.push(&Instruction::GlobalGet(tm_ord as u32));
                         func.push(&Instruction::I32Eq);
                         let if_off = func.byte_len() as u32;
-                        if intra_targets.is_empty()
-                            && ext_targets.len() == 1
-                            && ctx.any_input_branch_hints
-                        {
-                            new_hints.push(EncBranchHint {
-                                branch_func_offset: if_off,
-                                branch_hint_value: 1,
-                            });
+                        if synth_hints {
+                            let is_single = intra_targets.is_empty() && ext_targets.len() == 1;
+                            let is_dom = intra_targets.is_empty()
+                                && t_pos == 0
+                                && total_target_w > 0.0
+                                && tw >= 0.65 * total_target_w;
+                            let is_cold = (!intra_targets.is_empty() || t_pos > 0)
+                                && total_target_w > 0.0
+                                && tw <= 0.15 * total_target_w;
+                            if is_single || is_dom {
+                                new_hints.push(EncBranchHint {
+                                    branch_func_offset: if_off,
+                                    branch_hint_value: 1,
+                                });
+                                branch_hints_synthesized += 1;
+                            } else if is_cold {
+                                new_hints.push(EncBranchHint {
+                                    branch_func_offset: if_off,
+                                    branch_hint_value: 0,
+                                });
+                                branch_hints_synthesized += 1;
+                            }
                         }
                         func.push(&Instruction::If(BlockType::Empty));
                         func.push(&Instruction::LocalGet(0));
@@ -4229,6 +4626,13 @@ fn emit_stitched_fn_group(
                                 func.push(&Instruction::LocalGet(rvalid_local));
                                 func.push(&Instruction::I32Const(mask));
                                 func.push(&Instruction::I32And);
+                                if synth_hints {
+                                    new_hints.push(EncBranchHint {
+                                        branch_func_offset: func.byte_len() as u32,
+                                        branch_hint_value: 1,
+                                    });
+                                    branch_hints_synthesized += 1;
+                                }
                                 func.push(&Instruction::If(BlockType::Result(ValType::I64)));
                                 func.push(&Instruction::LocalGet(rx_local));
                                 func.push(&Instruction::Else);
@@ -4260,6 +4664,9 @@ fn emit_stitched_fn_group(
                                 &r_shared_writable,
                                 &mut cached_flush_arms,
                                 &mut flush_blocks,
+                                None,
+                                &mut branch_hints_synthesized,
+                                false,
                             );
                         }
                     }
@@ -4293,6 +4700,9 @@ fn emit_stitched_fn_group(
                                 &r_shared_writable,
                                 &mut cached_flush_arms,
                                 &mut flush_blocks,
+                                None,
+                                &mut branch_hints_synthesized,
+                                false,
                             );
                             func.push(&Instruction::I32Const(0));
                             func.push(&Instruction::LocalSet(rvalid_local));
@@ -4306,6 +4716,9 @@ fn emit_stitched_fn_group(
                             &r_shared_writable,
                             &mut cached_flush_arms,
                             &mut flush_blocks,
+                            None,
+                            &mut branch_hints_synthesized,
+                            false,
                         );
                     }
                     Operator::ReturnCall { .. } | Operator::ReturnCallIndirect { .. } => {
@@ -4317,6 +4730,9 @@ fn emit_stitched_fn_group(
                                 &r_shared_writable,
                                 &mut cached_flush_arms,
                                 &mut flush_blocks,
+                                None,
+                                &mut branch_hints_synthesized,
+                                false,
                             );
                         }
                     }
@@ -4329,6 +4745,9 @@ fn emit_stitched_fn_group(
                                 &r_shared_writable,
                                 &mut cached_flush_arms,
                                 &mut flush_blocks,
+                                None,
+                                &mut branch_hints_synthesized,
+                                false,
                             );
                             func.push(&Instruction::I32Const(0));
                             func.push(&Instruction::LocalSet(rvalid_local));
@@ -4343,6 +4762,9 @@ fn emit_stitched_fn_group(
                                 &r_shared_writable,
                                 &mut cached_flush_arms,
                                 &mut flush_blocks,
+                                None,
+                                &mut branch_hints_synthesized,
+                                false,
                             );
                             func.push(&Instruction::I32Const(0));
                             func.push(&Instruction::LocalSet(rvalid_local));
@@ -4357,6 +4779,9 @@ fn emit_stitched_fn_group(
                                 &r_shared_writable,
                                 &mut cached_flush_arms,
                                 &mut flush_blocks,
+                                None,
+                                &mut branch_hints_synthesized,
+                                false,
                             );
                             func.push(&Instruction::I32Const(0));
                             func.push(&Instruction::LocalSet(rvalid_local));
@@ -4386,6 +4811,9 @@ fn emit_stitched_fn_group(
                                     &r_shared_writable,
                                     &mut cached_flush_arms,
                                     &mut flush_blocks,
+                                    None,
+                                    &mut branch_hints_synthesized,
+                                    false,
                                 );
                                 if is_store {
                                     func.push(&Instruction::I32Const(0));
@@ -4399,6 +4827,7 @@ fn emit_stitched_fn_group(
 
             if !emitted_custom {
                 let new_rel_off = func.byte_len() as u32;
+                let mut pushed_hint = false;
                 if let Some(map) = old_fn_hints
                     && let Some(&taken) = map.get(&old_rel_off)
                 {
@@ -4406,11 +4835,19 @@ fn emit_stitched_fn_group(
                         branch_func_offset: new_rel_off,
                         branch_hint_value: if taken { 1 } else { 0 },
                     });
+                    pushed_hint = true;
+                }
+                if !pushed_hint && synth_hints && idx == 2 && guard_end.is_some() {
+                    new_hints.push(EncBranchHint {
+                        branch_func_offset: new_rel_off,
+                        branch_hint_value: 0,
+                    });
+                    branch_hints_synthesized += 1;
                 }
                 let enc_inst = reencoder
                     .instruction(op.clone())
                     .map_err(|e| wasmtime::format_err!("reencode stitched instruction error: {e}"))?;
-                let mapped_inst = remap_local_inst(enc_inst, lmap);
+                let mapped_inst = remap_local_inst(enc_inst, lmap)?;
                 let emitted_op_idx = func.push(&mapped_inst);
                 if let Some(slot) = direct_load_slot {
                     direct_load_sites.push((slot, emitted_op_idx));
@@ -4434,6 +4871,9 @@ fn emit_stitched_fn_group(
                         &r_shared_writable,
                         &mut cached_flush_arms,
                         &mut flush_blocks,
+                        if synth_hints { Some(&mut new_hints) } else { None },
+                        &mut branch_hints_synthesized,
+                        true,
                     );
                 }
             }
@@ -4468,13 +4908,20 @@ fn emit_stitched_fn_group(
             &r_shared_writable,
             &mut cached_flush_arms,
             &mut flush_blocks,
+            None,
+            &mut branch_hints_synthesized,
+            false,
         );
-        func.push(&Instruction::Return);
+        if use_dispatch_loop {
+            func.push(&Instruction::Return);
+        }
     }
 
-    // Close `loop $dispatch`, emit unreachable (result i64), and close `$fn_merged_{group_id}`.
-    func.push(&Instruction::End);
-    func.push(&Instruction::Unreachable);
+    // Close `loop $dispatch` (if used) and close `$fn_merged_{group_id}`.
+    if use_dispatch_loop {
+        func.push(&Instruction::End);
+        func.push(&Instruction::Unreachable);
+    }
     func.push(&Instruction::End);
 
     let cached_regs: Vec<(u8, u32)> = r_shared_locals
@@ -4485,6 +4932,7 @@ fn emit_stitched_fn_group(
     Ok(StitchedEmitResult {
         func: func.into_inner(),
         hints: new_hints,
+        branch_hints_synthesized,
         rewritten_chain_sites,
         direct_call_guards,
         intra_fn_hops_eliminated,
@@ -4623,15 +5071,21 @@ pub fn link_super_module_with_budget(
     let aot_seeded_modules = parsed_all.iter().filter(|m| m.is_aot_module).count();
 
     // Step 1: Compute Tarjan SCC + Pettis-Hansen PGO layout + PC owner multiplicity.
-    let plan = compute_pgo_layout(&parsed_all, opts.pgo_layout);
+    let plan = compute_pgo_layout(&parsed_all, opts.pgo_layout, opts.pgo_profile.as_ref());
     let mut orig_to_ordered = vec![0usize; n];
     for (ord_pos, &orig_idx) in plan.order.iter().enumerate() {
         orig_to_ordered[orig_idx] = ord_pos;
     }
 
     // Step 1b: Group `"kwemu.fn"` fragments by `fn_entry_pc` and partition Hot-Core vs Cold-Outlined
-    // BEFORE BL/RET pairing and K=3 Reg-ABI promotion.
-    let reassembly = reassemble_fn_groups(&parsed_all, &plan, &orig_to_ordered, budget);
+    // BEFORE BL/RET pairing and K=1..8 Reg-ABI promotion.
+    let reassembly = reassemble_fn_groups(
+        &parsed_all,
+        &plan,
+        &orig_to_ordered,
+        budget,
+        opts.pgo_profile.as_ref(),
+    );
 
     // Track ALL owning modules per PC (chronological) so we only emit RO zero-guard
     // direct calls for PCs with a single unique owner (never superseded by warmup growth).
@@ -5056,10 +5510,43 @@ pub fn link_super_module_with_budget(
         }
     }
 
+    // Optional PGO runtime counter globals (`pgo_m0..pgo_m{N-1}` + `pgo_e0..`) when
+    // `opts.instrument_pgo_counters` is enabled for 2-pass exact PGO harvesting.
+    let mut pgo_module_globals: Vec<u32> = Vec::new();
+    let mut pgo_module_map: Vec<(String, String, u64)> = Vec::new();
+    let mut pgo_edge_map: Vec<(String, u64, u64)> = Vec::new();
+    let mut next_pgo_global = next_global;
+    if opts.instrument_pgo_counters {
+        for (ord_j, &orig_idx) in plan.order.iter().enumerate() {
+            let g_idx = next_pgo_global;
+            next_pgo_global += 1;
+            global_sec.global(
+                GlobalType {
+                    val_type: ValType::I64,
+                    mutable: true,
+                    shared: false,
+                },
+                &ConstExpr::i64_const(0),
+            );
+            let g_name = format!("pgo_m{ord_j}");
+            used_export_names.insert(g_name.clone());
+            export_sec.export(&g_name, ExportKind::Global, g_idx);
+            pgo_module_globals.push(g_idx);
+            pgo_module_map.push((
+                g_name,
+                parsed_all[orig_idx].sha256.clone(),
+                parsed_all[orig_idx].fn_meta.entry_pc,
+            ));
+        }
+    }
+
     // Step 5: Emit CodeSection + remapped `metadata.code.branch_hint` section.
     let any_input_branch_hints = parsed_all.iter().any(|m| m.total_branch_hints > 0);
+    let synth_hints =
+        opts.synthesize_branch_hints && (any_input_branch_hints || opts.pgo_profile.is_some());
     let branch_hints_in: usize = parsed_all.iter().map(|m| m.total_branch_hints).sum();
     let mut branch_hints_out = 0usize;
+    let mut branch_hints_synthesized = 0usize;
     let mut rewritten_chain_sites = 0usize;
     let mut direct_call_guards = 0usize;
     let mut intra_fn_hops_eliminated = 0usize;
@@ -5068,7 +5555,30 @@ pub fn link_super_module_with_budget(
     let mut bl_native_call_sites = 0usize;
     let mut ret_fast_return_funcs = 0usize;
 
-    let mut reg_ctx = RegAbiLinkContext::default();
+    let mut reg_ctx = RegAbiLinkContext {
+        fn_heat: vec![1.0; total_functions as usize],
+        ..Default::default()
+    };
+    for (ord_j, &orig_idx) in plan.order.iter().enumerate() {
+        let h = plan.heat[orig_idx];
+        let base = func_base[ord_j] as usize;
+        for fi in 0..parsed_all[orig_idx].bodies.len() {
+            if base + fi < reg_ctx.fn_heat.len() {
+                reg_ctx.fn_heat[base + fi] = h;
+            }
+        }
+    }
+    for group in &reassembly.groups {
+        let g_idx = (stitched_fn_base + group.group_id as u32) as usize;
+        if g_idx < reg_ctx.fn_heat.len() {
+            let max_h = group
+                .hot_core_ord
+                .iter()
+                .map(|&ord_j| plan.heat[plan.order[ord_j]])
+                .fold(1.0f64, f64::max);
+            reg_ctx.fn_heat[g_idx] = max_h;
+        }
+    }
     let mut code_sec = CodeSection::new();
     let mut branch_hints_sec = BranchHints::new();
 
@@ -5083,7 +5593,9 @@ pub fn link_super_module_with_budget(
             type_map: tmap,
         };
 
-        // Aggregate resolved target modules and distinct exit PCs per function in this module.
+        // Aggregate resolved target modules and distinct exit PCs per function in this module,
+        // weighted by PGO edge counts & target heat so the hottest target is always tested FIRST!
+        let src_pc = pm.fn_meta.entry_pc;
         let mut per_fn_targets: Vec<BTreeMap<usize, (usize, f64)>> =
             vec![BTreeMap::new(); pm.bodies.len()];
         let mut per_fn_target_pcs: Vec<HashMap<usize, HashSet<u64>>> =
@@ -5097,7 +5609,14 @@ pub fn link_super_module_with_budget(
                             .entry(target_ord)
                             .or_insert((0, 0.0));
                         ent.0 += 1;
-                        ent.1 += edge.kind.weight();
+                        let mut ew = edge.kind.weight() * plan.heat[target_orig].sqrt().max(1.0);
+                        if let Some(ref prof) = opts.pgo_profile {
+                            let obs = prof.edge_count(src_pc, edge.target_pc);
+                            if obs > 0 {
+                                ew *= 1.0 + (1.0 + obs as f64).log2() * if prof.exact_counters { 4.0 } else { 1.5 };
+                            }
+                        }
+                        ent.1 += ew;
                         per_fn_target_pcs[edge.fn_idx]
                             .entry(target_ord)
                             .or_default()
@@ -5201,7 +5720,10 @@ pub fn link_super_module_with_budget(
             // Keep at least `max_direct_targets`, expanding slightly if needed for `BL` continuations.
             let cap_targets = opts.max_direct_targets.max(bl_list.len() * 2);
             ranked_targets.truncate(cap_targets);
-            let target_mods: Vec<usize> = ranked_targets.into_iter().map(|(tm, _, _)| tm).collect();
+            let total_target_w: f64 = ranked_targets.iter().map(|(_, _, w)| *w).sum();
+            let target_mods_weighted: Vec<(usize, f64)> =
+                ranked_targets.into_iter().map(|(tm, _, w)| (tm, w)).collect();
+            let target_mods: Vec<usize> = target_mods_weighted.iter().map(|(tm, _)| *tm).collect();
 
             // Identify RO-sealed targets reached from `fi` via a single unique-owner constant PC `P`.
             // Every direct `return_call $f_{tm}` ALWAYS checks `$tidx_local == $g_tidx_{tm}` (and
@@ -5311,8 +5833,34 @@ pub fn link_super_module_with_budget(
                 ret_fast_return_funcs += 1;
             }
 
+            let guard_end_fn = detect_leading_cpu_zero_guard(&ops);
+            let pgo_mod_cnt_global = if opts.instrument_pgo_counters
+                && fi == pm.entry_func_idx as usize
+                && !pm.is_aot_module
+                && ord_j < pgo_module_globals.len()
+            {
+                Some(pgo_module_globals[ord_j])
+            } else {
+                None
+            };
+            let pgo_mod_inc_at = if pgo_mod_cnt_global.is_some() {
+                Some(guard_end_fn.map_or(0, |ge| ge + 1))
+            } else {
+                None
+            };
+
             let mut idx = 0usize;
             while idx < ops.len() {
+                // Optional exact PGO module-entry counter increment (zero overhead when disabled).
+                if Some(idx) == pgo_mod_inc_at
+                    && let Some(g_cnt) = pgo_mod_cnt_global
+                {
+                    func.instruction(&Instruction::GlobalGet(g_cnt));
+                    func.instruction(&Instruction::I64Const(1));
+                    func.instruction(&Instruction::I64Add);
+                    func.instruction(&Instruction::GlobalSet(g_cnt));
+                }
+
                 // Before `chainOut`'s `block $leave`:
                 // 1. Callee fast-return (`RET` -> native Wasm `return` via Apple M5 Hardware RAS!)
                 // 2. Caller `loop $chain_loop` header (for `BL` post-call continuation!)
@@ -5363,6 +5911,13 @@ pub fn link_super_module_with_budget(
                         func.instruction(&Instruction::LocalGet(L_CUR));
                         func.instruction(&Instruction::I64Const(0));
                         func.instruction(&Instruction::I64Ne);
+                        if synth_hints {
+                            new_hints.push(EncBranchHint {
+                                branch_func_offset: func.byte_len() as u32,
+                                branch_hint_value: 1,
+                            });
+                            branch_hints_synthesized += 1;
+                        }
                         func.instruction(&Instruction::If(BlockType::Empty));
                     }
                 }
@@ -5494,7 +6049,7 @@ pub fn link_super_module_with_budget(
                             // Guarded direct `return_call $f_{tm}` for each matched target module:
                             // ALWAYS verifies `$tidx_local == $g_tidx_{tm}` so `clear_slot()` on
                             // SMC upgrade OR pool clock eviction + recompile falls back cleanly!
-                            for &tm in &target_mods {
+                            for (t_pos, &(tm, tw)) in target_mods_weighted.iter().enumerate() {
                                 func.instruction(&Instruction::LocalGet(tidx_local));
                                 func.instruction(&Instruction::GlobalGet(tm as u32));
                                 func.instruction(&Instruction::I32Eq);
@@ -5503,15 +6058,58 @@ pub fn link_super_module_with_budget(
                                 }
                                 direct_call_guards += 1;
                                 let if_off = func.byte_len() as u32;
-                                // For single-target sites, hint LIKELY (1) — NEVER 0 so
-                                // Cranelift `Inlining::Yes` remains eligible!
-                                if target_mods.len() == 1 && any_input_branch_hints {
+                                // Hint LIKELY (1) on single-target sites OR when PGO shows the
+                                // first target strictly dominates; hint UNLIKELY (0) on cold
+                                // trailing guards so Cranelift keeps hot paths straight-line!
+                                if target_mods_weighted.len() == 1 && any_input_branch_hints {
                                     new_hints.push(EncBranchHint {
                                         branch_func_offset: if_off,
                                         branch_hint_value: 1,
                                     });
+                                } else if synth_hints && target_mods_weighted.len() > 1 {
+                                    if t_pos == 0 && total_target_w > 0.0 && tw >= 0.65 * total_target_w {
+                                        new_hints.push(EncBranchHint {
+                                            branch_func_offset: if_off,
+                                            branch_hint_value: 1,
+                                        });
+                                        branch_hints_synthesized += 1;
+                                    } else if t_pos > 0 && total_target_w > 0.0 && tw <= 0.15 * total_target_w {
+                                        new_hints.push(EncBranchHint {
+                                            branch_func_offset: if_off,
+                                            branch_hint_value: 0,
+                                        });
+                                        branch_hints_synthesized += 1;
+                                    }
                                 }
                                 func.instruction(&Instruction::If(BlockType::Empty));
+                                // Optional exact PGO edge counter increment (when instrumenting).
+                                if opts.instrument_pgo_counters && pgo_edge_map.len() < 2048 {
+                                    let dst_pc = per_fn_target_pcs[fi]
+                                        .get(&tm)
+                                        .and_then(|s| s.iter().copied().min())
+                                        .unwrap_or_else(|| {
+                                            parsed_all[plan.order[tm]].fn_meta.entry_pc
+                                        });
+                                    let eid = pgo_edge_map.len();
+                                    let g_idx = next_pgo_global;
+                                    next_pgo_global += 1;
+                                    global_sec.global(
+                                        GlobalType {
+                                            val_type: ValType::I64,
+                                            mutable: true,
+                                            shared: false,
+                                        },
+                                        &ConstExpr::i64_const(0),
+                                    );
+                                    let g_name = format!("pgo_e{eid}");
+                                    used_export_names.insert(g_name.clone());
+                                    export_sec.export(&g_name, ExportKind::Global, g_idx);
+                                    pgo_edge_map.push((g_name, src_pc, dst_pc));
+                                    func.instruction(&Instruction::GlobalGet(g_idx));
+                                    func.instruction(&Instruction::I64Const(1));
+                                    func.instruction(&Instruction::I64Add);
+                                    func.instruction(&Instruction::GlobalSet(g_idx));
+                                }
                                 func.instruction(&Instruction::LocalGet(0));
                                 func.instruction(&Instruction::LocalGet(1));
                                 func.instruction(&Instruction::LocalGet(2));
@@ -5544,13 +6142,22 @@ pub fn link_super_module_with_budget(
 
                 let (ref op, old_rel_off) = ops[idx];
                 let new_rel_off = func.byte_len() as u32;
+                let mut pushed_hint = false;
                 if let Some(map) = old_fn_hints {
                     if let Some(&taken) = map.get(&old_rel_off) {
                         new_hints.push(EncBranchHint {
                             branch_func_offset: new_rel_off,
                             branch_hint_value: if taken { 1 } else { 0 },
                         });
+                        pushed_hint = true;
                     }
+                }
+                if !pushed_hint && synth_hints && idx == 2 && guard_end_fn.is_some() {
+                    new_hints.push(EncBranchHint {
+                        branch_func_offset: new_rel_off,
+                        branch_hint_value: 0,
+                    });
+                    branch_hints_synthesized += 1;
                 }
                 let enc_inst = reencoder
                     .instruction(op.clone())
@@ -5605,6 +6212,7 @@ pub fn link_super_module_with_budget(
             rewritten_chain_sites += emitted.rewritten_chain_sites;
             direct_call_guards += emitted.direct_call_guards;
             intra_fn_hops_eliminated += emitted.intra_fn_hops_eliminated;
+            branch_hints_synthesized += emitted.branch_hints_synthesized;
             if !emitted.hints.is_empty() {
                 branch_hints_out += emitted.hints.len();
                 branch_hints_sec.function_hints(global_func_idx, emitted.hints);
@@ -5635,8 +6243,17 @@ pub fn link_super_module_with_budget(
 
     let mut super_wasm = module.finish();
     let mut reg_abi_stats = RegAbiPromoStats::default();
-    if reg_abi_k > 0
+    let use_adaptive_reg_abi = opts.adaptive_reg_abi || get_reg_abi_adaptive();
+    let effective_max_k = if reg_abi_k == 0 {
+        0
+    } else if use_adaptive_reg_abi {
+        reg_abi_k.max(MAX_SUPER_REG_ABI_K).min(MAX_SUPER_REG_ABI_K)
+    } else {
+        reg_abi_k.min(MAX_SUPER_REG_ABI_K)
+    };
+    if effective_max_k > 0
         && opts.direct_calls
+        && !opts.instrument_pgo_counters
         && let Some(mem0_ty) = canon_mem0
     {
         if let Some((promoted_wasm, pstats)) = promote_super_module_reg_abi(
@@ -5644,16 +6261,27 @@ pub fn link_super_module_with_budget(
             mem0_ty,
             guest_va_ty,
             table_ty,
-            reg_abi_k.min(4),
+            effective_max_k,
+            use_adaptive_reg_abi,
+            opts.synthesize_branch_hints,
             &reg_ctx,
         )? {
             super_wasm = promoted_wasm;
             branch_hints_out = pstats.branch_hints_out;
+            branch_hints_synthesized += pstats.branch_hints_synthesized;
             total_functions = pstats.total_functions as u32;
             reg_abi_stats = pstats;
         }
     }
     let link_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let pgo_profile_edges = opts
+        .pgo_profile
+        .as_ref()
+        .map_or(0, |p| p.edge_counts.len() + p.module_hits.len());
+    let pgo_exact_counters = opts
+        .pgo_profile
+        .as_ref()
+        .is_some_and(|p| p.exact_counters);
 
     let stats = SuperLinkStats {
         input_modules: inputs.len(),
@@ -5665,6 +6293,10 @@ pub fn link_super_module_with_budget(
         types_dedup: dedup_types.len() + reg_abi_stats.added_types,
         branch_hints_in,
         branch_hints_out,
+        branch_hints_synthesized,
+        reg_abi_adaptive: use_adaptive_reg_abi,
+        pgo_profile_edges,
+        pgo_exact_counters,
         scc_count: plan.scc_count,
         multi_node_sccs: plan.multi_node_sccs,
         const_exit_sites: plan.const_exit_sites,
@@ -5683,6 +6315,7 @@ pub fn link_super_module_with_budget(
         reg_abi_direct_calls_promoted: reg_abi_stats.direct_calls_promoted,
         reg_abi_bl_calls_promoted: reg_abi_stats.bl_calls_promoted,
         reg_abi_indirect_tramps: reg_abi_stats.indirect_tramps,
+        reg_abi_call_refs: reg_abi_stats.call_refs,
         naive_mean_span_bytes: plan.naive_metrics.mean_span_bytes,
         pgo_mean_span_bytes: plan.pgo_metrics.mean_span_bytes,
         naive_within_64k_pct: plan.naive_metrics.within_64k_pct,
@@ -5708,6 +6341,9 @@ pub fn link_super_module_with_budget(
         has_table,
         aot_func_exports,
         aot_global_exports,
+        pgo_edge_map,
+        pgo_module_map,
+        pgo_instrumented: opts.instrument_pgo_counters,
         stats,
     })
 }
@@ -5722,9 +6358,11 @@ struct RegAbiPromoStats {
     direct_calls_promoted: usize,
     bl_calls_promoted: usize,
     indirect_tramps: usize,
+    call_refs: usize,
     added_types: usize,
     total_functions: usize,
     branch_hints_out: usize,
+    branch_hints_synthesized: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5741,6 +6379,9 @@ struct RegAbiFuncInfo {
     cpu_zero_guard_range: Option<(usize, usize)>,
     can_strip_cpu_zero_guard: bool,
     has_cpu_zero_guard: bool,
+    has_loop: bool,
+    call_indirect_count: usize,
+    rci_count: usize,
     prologue_loads: Vec<RegAccessSite>,
     epilogue_stores: Vec<RegAccessSite>,
     /// `slot -> bound_local` (consistent across prologue & epilogue)
@@ -6044,6 +6685,9 @@ fn analyze_reg_abi_func(
         cpu_zero_guard_range: None,
         can_strip_cpu_zero_guard: false,
         has_cpu_zero_guard: false,
+        has_loop: false,
+        call_indirect_count: 0,
+        rci_count: 0,
         prologue_loads: Vec::new(),
         epilogue_stores: Vec::new(),
         bound_locals: [None; 32],
@@ -6139,7 +6783,7 @@ fn analyze_reg_abi_func(
         }
     }
 
-    // Collect direct internal call edges (outside `cpu == 0` guard).
+    // Collect direct internal call edges & boundary cost metrics (outside `cpu == 0` guard).
     let guard_end = info.cpu_zero_guard_range.map_or(0, |(_, e)| e + 1);
     for (i, (o, _)) in ops.iter().enumerate() {
         if i < guard_end {
@@ -6148,6 +6792,15 @@ fn analyze_reg_abi_func(
         match *o {
             Operator::ReturnCall { function_index } | Operator::Call { function_index } => {
                 info.direct_callees.push(function_index);
+            }
+            Operator::CallIndirect { .. } => {
+                info.call_indirect_count += 1;
+            }
+            Operator::ReturnCallIndirect { .. } => {
+                info.rci_count += 1;
+            }
+            Operator::Loop { .. } => {
+                info.has_loop = true;
             }
             _ => {}
         }
@@ -6339,7 +6992,22 @@ fn analyze_reg_abi_func(
         j += 1;
     }
 
-    // Validate bound local uniqueness & non-collision with core/pointer locals.
+    // Collect locals referenced after `epilogue_end` (e.g. `l_npc`, `l_code`, `l_cur`, `lt`,
+    // `l_cpu32`) so compact Wave 16 `locals.zig` GPR allocation (which can place a genuine GPR
+    // in local 9 when `l_cur` is compacted/moved!) is never spuriously disqualified!
+    let mut post_epilogue_locals: HashSet<u32> = HashSet::new();
+    for (op, _) in &ops[epilogue_end..] {
+        match *op {
+            Operator::LocalGet { local_index }
+            | Operator::LocalSet { local_index }
+            | Operator::LocalTee { local_index } => {
+                post_epilogue_locals.insert(local_index);
+            }
+            _ => {}
+        }
+    }
+
+    // Validate bound local uniqueness & non-collision with core/pointer/post-epilogue locals.
     let mut local_to_slot: HashMap<u32, u8> = HashMap::new();
     for slot in 0..32usize {
         if let Some(l) = info.bound_locals[slot] {
@@ -6347,7 +7015,7 @@ fn analyze_reg_abi_func(
             if l <= 3
                 || l == L_NPC
                 || l == L_CODE
-                || l == L_CUR
+                || post_epilogue_locals.contains(&l)
                 || Some(l) == info.x_ptr_local
                 || Some(l) == cpu_ptr_local
                 || Some(l) == irq_ptr_local
@@ -6493,10 +7161,12 @@ fn select_reg_abi_slots(
     analyses: &[RegAbiFuncInfo],
     reg_ctx: &RegAbiLinkContext,
     max_k: usize,
+    adaptive: bool,
 ) -> Vec<u8> {
     if max_k == 0 || analyses.is_empty() {
         return Vec::new();
     }
+    let cap_k = max_k.min(MAX_SUPER_REG_ABI_K);
     let mut disqualified = 0u32;
     for (fi, a) in analyses.iter().enumerate() {
         let f_idx = fi as u32;
@@ -6510,17 +7180,35 @@ fn select_reg_abi_slots(
         }
     }
 
+    let fn_weight = |fi: usize| -> f64 {
+        reg_ctx
+            .fn_heat
+            .get(fi)
+            .copied()
+            .unwrap_or(1.0)
+            .max(0.25)
+    };
+
     let mut load_mask = vec![0u32; analyses.len()];
     let mut store_mask = vec![0u32; analyses.len()];
-    let mut scores = [0.0f64; 32];
+    let mut gain = [0.0f64; 32];
+    let mut touched_heat = [0.0f64; 32];
+    let mut total_hot_heat = 0.0f64;
+    let mut total_loop_heat = 0.0f64;
+    let mut total_ci_heat = 0.0f64;
+    let mut total_edge_heat = 0.0f64;
 
     for (fi, a) in analyses.iter().enumerate() {
         let f_idx = fi as u32;
         if reg_ctx.aot_funcs.contains(&f_idx) || reg_ctx.stitched_shims.contains(&f_idx) {
             continue;
         }
+        let w_f = fn_weight(fi);
         if let Some(smeta) = reg_ctx.stitched_funcs.get(&f_idx) {
             let frag_w = smeta.fragment_count.max(1) as f64;
+            let sw = w_f * frag_w;
+            total_hot_heat += sw;
+            total_edge_heat += sw;
             for slot in 0..32u8 {
                 let bit = 1u32 << slot;
                 if (smeta.disqualified_mask & bit) != 0 {
@@ -6528,30 +7216,59 @@ fn select_reg_abi_slots(
                 }
                 let rd = (smeta.read_mask & bit) != 0;
                 let wr = (smeta.write_mask & bit) != 0;
+                if rd || wr {
+                    touched_heat[slot as usize] += sw;
+                }
                 if rd {
                     load_mask[fi] |= bit;
-                    scores[slot as usize] += 1.0 * frag_w;
+                    gain[slot as usize] += 1.2 * sw;
                 }
                 if wr {
                     store_mask[fi] |= bit;
-                    scores[slot as usize] += 1.0 * frag_w;
+                    gain[slot as usize] += 1.2 * sw;
                 }
                 if rd && wr {
-                    scores[slot as usize] += 0.5 * frag_w;
+                    gain[slot as usize] += 0.6 * sw;
                 }
             }
             continue;
         }
+        if a.is_v2_dispatcher {
+            continue;
+        }
+        total_hot_heat += w_f;
+        if a.has_loop {
+            total_loop_heat += w_f;
+        }
+        if a.call_indirect_count > 0 {
+            total_ci_heat += w_f * (a.call_indirect_count.min(4) as f64);
+        }
+        let mut seen_f = 0u32;
         for pl in &a.prologue_loads {
-            load_mask[fi] |= 1u32 << pl.slot;
-            scores[pl.slot as usize] += 0.1;
+            let bit = 1u32 << pl.slot;
+            load_mask[fi] |= bit;
+            seen_f |= bit;
+            gain[pl.slot as usize] += 0.15 * w_f;
         }
         for es in &a.epilogue_stores {
-            store_mask[fi] |= 1u32 << es.slot;
-            scores[es.slot as usize] += 0.1;
+            let bit = 1u32 << es.slot;
+            store_mask[fi] |= bit;
+            seen_f |= bit;
+            gain[es.slot as usize] += 0.15 * w_f;
+        }
+        if !a.x30_guard_loads.is_empty() {
+            gain[30] += 0.5 * w_f * (a.x30_guard_loads.len() as f64);
+            seen_f |= 1u32 << 30;
+        }
+        for slot in 0..32usize {
+            if (seen_f & (1u32 << slot)) != 0 {
+                touched_heat[slot] += w_f;
+            }
         }
     }
 
+    // Score hot direct inter-function edges (where eliminating caller store + callee load
+    // also removes cross-block store-to-load forwarding stalls!).
     for (fi, a) in analyses.iter().enumerate() {
         let f_idx = fi as u32;
         if a.is_v2_dispatcher
@@ -6560,6 +7277,7 @@ fn select_reg_abi_slots(
         {
             continue;
         }
+        let w_src = fn_weight(fi);
         let s_mask = store_mask[fi];
         for &callee in &a.direct_callees {
             let ci = callee as usize;
@@ -6567,55 +7285,124 @@ fn select_reg_abi_slots(
                 continue;
             }
             if analyses[ci].is_v2_dispatcher && !analyses[ci].dispatch_targets.is_empty() {
-                let w = 1.0 / (analyses[ci].dispatch_targets.len() as f64);
+                let inv_n = 1.0 / (analyses[ci].dispatch_targets.len() as f64);
                 for &dt in &analyses[ci].dispatch_targets {
                     let di = dt as usize;
                     if di >= analyses.len() {
                         continue;
                     }
+                    let w = (w_src * fn_weight(di)).sqrt() * inv_n;
+                    total_edge_heat += w;
                     let d_mask = load_mask[di];
                     for slot in 0..32usize {
                         let bit = 1u32 << slot;
                         let st = (s_mask & bit) != 0;
                         let ld = (d_mask & bit) != 0;
                         if st {
-                            scores[slot] += w;
+                            gain[slot] += w;
                         }
                         if ld {
-                            scores[slot] += w;
+                            gain[slot] += w;
                         }
                         if st && ld {
-                            scores[slot] += 0.5 * w;
+                            gain[slot] += 0.65 * w;
                         }
                     }
                 }
             } else {
+                let w = (w_src * fn_weight(ci)).sqrt();
+                total_edge_heat += w;
                 let d_mask = load_mask[ci];
                 for slot in 0..32usize {
                     let bit = 1u32 << slot;
                     let st = (s_mask & bit) != 0;
                     let ld = (d_mask & bit) != 0;
                     if st {
-                        scores[slot] += 1.0;
+                        gain[slot] += w;
                     }
                     if ld {
-                        scores[slot] += 1.0;
+                        gain[slot] += w;
                     }
                     if st && ld {
-                        scores[slot] += 0.5;
+                        gain[slot] += 0.65 * w;
                     }
                 }
             }
         }
     }
 
-    let mut ranked: Vec<(u8, f64)> = (0..32u8)
-        .filter(|&s| (disqualified & (1u32 << s)) == 0 && scores[s as usize] > 0.0)
-        .map(|s| (s, scores[s as usize]))
+    // Per-slot boundary & register-pressure cost:
+    // - Carrying an unused promoted reg across hot loops steals a Cranelift host register.
+    // - Every `CallIndirect` helper call spills + reloads every promoted reg (2 mem ops/reg).
+    let mut ranked: Vec<(u8, f64, f64)> = (0..32u8)
+        .filter(|&s| (disqualified & (1u32 << s)) == 0 && gain[s as usize] > 0.0)
+        .map(|s| {
+            let g = gain[s as usize];
+            let cov = if total_hot_heat > 0.0 {
+                (touched_heat[s as usize] / total_hot_heat).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            // Unused hot-loop pressure + helper CallIndirect spill/reload overhead per slot.
+            let pressure_cost = (1.0 - cov) * total_loop_heat * 0.12;
+            let helper_cost = total_ci_heat * 0.08;
+            let net = g - pressure_cost - helper_cost;
+            (s, net, g)
+        })
         .collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    ranked.truncate(max_k);
-    ranked.into_iter().map(|(s, _)| s).collect()
+    ranked.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    if !adaptive {
+        ranked.truncate(cap_k);
+        return ranked.into_iter().map(|(s, _, _)| s).collect();
+    }
+
+    // Adaptive profitability-gated K selection (`0..=cap_k`):
+    // - Slots 0..=4 (`K = 1..=5`) fit inside AArch64 Cranelift `tail` CC integer arg registers
+    //   (`x2 = jl`, `x3..x7 = r0..r4`, zero tail-call stack args!).
+    // - Slots 5..=7 (`K = 6..=8`) cross into tail-call stack args (and increase live register
+    //   pressure across non-touching hot loops), so require BOTH high marginal net savings
+    //   relative to the top slot AND high hot-code coverage before promoting `K = 6..=8`!
+    let edge_norm = total_edge_heat.max(total_hot_heat).max(1.0);
+    let top_net = ranked.first().map_or(0.0, |r| r.1).max(1e-9);
+    let mut chosen: Vec<u8> = Vec::with_capacity(cap_k);
+    let mut cum_net = 0.0f64;
+    for (rank, &(slot, net, raw_gain)) in ranked.iter().take(cap_k).enumerate() {
+        let cov = if total_hot_heat > 0.0 {
+            (touched_heat[slot as usize] / total_hot_heat).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (marginal_bar, min_rel_top, min_cov) = match rank {
+            0..=2 => (edge_norm * 0.08, 0.25, 0.18),
+            3..=4 => (edge_norm * 0.16, 0.45, 0.35),
+            5 => (edge_norm * 0.32, 0.72, 0.58),
+            6 => (edge_norm * 0.55, 0.86, 0.80),
+            _ => (edge_norm * 0.70, 0.92, 0.88),
+        };
+        if net > marginal_bar
+            && net >= top_net * min_rel_top
+            && cov >= min_cov
+            && raw_gain > 0.0
+        {
+            chosen.push(slot);
+            cum_net += net;
+        } else {
+            break;
+        }
+    }
+
+    // Global profitability gate: hoisting `(x, cpu, irqp)` to globals costs ~1-2 `vmctx` loads per
+    // function entry; only enable Reg-ABI when cumulative promoted savings exceed that fixed entry cost!
+    let fixed_entry_cost = total_hot_heat * 0.18;
+    if cum_net <= fixed_entry_cost {
+        return Vec::new();
+    }
+    chosen
 }
 
 fn is_control_flow_boundary(op: &Operator<'_>) -> bool {
@@ -6670,6 +7457,8 @@ fn promote_super_module_reg_abi(
     guest_va_ty: Option<MemoryType>,
     table_ty: Option<TableType>,
     max_k: usize,
+    adaptive: bool,
+    synthesize_branch_hints: bool,
     reg_ctx: &RegAbiLinkContext,
 ) -> Result<Option<(Vec<u8>, RegAbiPromoStats)>> {
     let is_mem32 = !mem0_ty.memory64;
@@ -6859,6 +7648,9 @@ fn promote_super_module_reg_abi(
                 cpu_zero_guard_range: None,
                 can_strip_cpu_zero_guard: false,
                 has_cpu_zero_guard: false,
+                has_loop: false,
+                call_indirect_count: 0,
+                rci_count: 0,
                 prologue_loads: Vec::new(),
                 epilogue_stores: Vec::new(),
                 bound_locals: [None; 32],
@@ -6868,7 +7660,7 @@ fn promote_super_module_reg_abi(
             },
         })
         .collect();
-    let selected_regs = select_reg_abi_slots(&analyses, reg_ctx, max_k);
+    let selected_regs = select_reg_abi_slots(&analyses, reg_ctx, max_k, adaptive);
     if selected_regs.is_empty() {
         return Ok(None);
     }
@@ -6890,17 +7682,16 @@ fn promote_super_module_reg_abi(
     let added_types = if any_stitched_func { 2usize } else { 1usize };
 
     let orig_glob_count = globals.len() as u32;
-    let (g_x32, g_x64, g_cpu64, g_irq64, g_rt_tidx, g_rt_init) = if is_mem32 {
+    let (g_x32, g_x64, g_cpu64, g_irq64, g_rt_tidx) = if is_mem32 {
         (
             orig_glob_count,
             orig_glob_count + 3,
             orig_glob_count + 4,
             orig_glob_count + 5,
             orig_glob_count + 6,
-            orig_glob_count + 7,
         )
     } else {
-        (0, orig_glob_count, orig_glob_count + 1, orig_glob_count + 2, 0, 0)
+        (0, orig_glob_count, orig_glob_count + 1, orig_glob_count + 2, 0)
     };
 
     let exported_globals_by_name: HashMap<&str, u32> = exports
@@ -6956,18 +7747,40 @@ fn promote_super_module_reg_abi(
             func.instruction(&Instruction::LocalGet(reg_base + i as u32));
         }
     };
-    let emit_cold_spill_from = |func: &mut Function, reg_base: u32| {
-        for (i, &slot) in selected_regs.iter().enumerate() {
-            emit_x_ptr(func);
-            func.instruction(&Instruction::LocalGet(reg_base + i as u32));
-            func.instruction(&Instruction::I64Store(ma_reg(slot)));
+    // Cache `g_x32` ONCE into `spill_x32_local` (when `k >= 2` in mem32) so K=4..8
+    // spills/reloads don't emit K redundant `vmctx` global loads!
+    let emit_cold_spill_from = |func: &mut Function, reg_base: u32, spill_x32: Option<u32>| {
+        if let Some(lx) = spill_x32 {
+            func.instruction(&Instruction::GlobalGet(g_x32));
+            func.instruction(&Instruction::LocalSet(lx));
+            for (i, &slot) in selected_regs.iter().enumerate() {
+                func.instruction(&Instruction::LocalGet(lx));
+                func.instruction(&Instruction::LocalGet(reg_base + i as u32));
+                func.instruction(&Instruction::I64Store(ma_reg(slot)));
+            }
+        } else {
+            for (i, &slot) in selected_regs.iter().enumerate() {
+                emit_x_ptr(func);
+                func.instruction(&Instruction::LocalGet(reg_base + i as u32));
+                func.instruction(&Instruction::I64Store(ma_reg(slot)));
+            }
         }
     };
-    let emit_cold_reload_into_from = |func: &mut Function, reg_base: u32| {
-        for (i, &slot) in selected_regs.iter().enumerate() {
-            emit_x_ptr(func);
-            func.instruction(&Instruction::I64Load(ma_reg(slot)));
-            func.instruction(&Instruction::LocalSet(reg_base + i as u32));
+    let emit_cold_reload_into_from = |func: &mut Function, reg_base: u32, spill_x32: Option<u32>| {
+        if let Some(lx) = spill_x32 {
+            func.instruction(&Instruction::GlobalGet(g_x32));
+            func.instruction(&Instruction::LocalSet(lx));
+            for (i, &slot) in selected_regs.iter().enumerate() {
+                func.instruction(&Instruction::LocalGet(lx));
+                func.instruction(&Instruction::I64Load(ma_reg(slot)));
+                func.instruction(&Instruction::LocalSet(reg_base + i as u32));
+            }
+        } else {
+            for (i, &slot) in selected_regs.iter().enumerate() {
+                emit_x_ptr(func);
+                func.instruction(&Instruction::I64Load(ma_reg(slot)));
+                func.instruction(&Instruction::LocalSet(reg_base + i as u32));
+            }
         }
     };
 
@@ -7166,7 +7979,25 @@ fn promote_super_module_reg_abi(
                     if *src <= 2 {
                         let mut writes = 0usize;
                         let mut reads = 0usize;
+                        let mut loop_reads = 0usize;
+                        let mut block_stack: Vec<bool> = Vec::new();
+                        let mut in_loops = 0usize;
                         for (q, (qop, _)) in ops.iter().enumerate() {
+                            match *qop {
+                                Operator::Loop { .. } => {
+                                    block_stack.push(true);
+                                    in_loops += 1;
+                                }
+                                Operator::Block { .. } | Operator::If { .. } => {
+                                    block_stack.push(false);
+                                }
+                                Operator::End => {
+                                    if block_stack.pop() == Some(true) {
+                                        in_loops = in_loops.saturating_sub(1);
+                                    }
+                                }
+                                _ => {}
+                            }
                             if skip_ops.contains(&q) {
                                 continue;
                             }
@@ -7179,17 +8010,17 @@ fn promote_super_module_reg_abi(
                                 }
                                 Operator::LocalGet { local_index } if local_index == *dst => {
                                     reads += 1;
+                                    if in_loops > 0 {
+                                        loop_reads += 1;
+                                    }
                                 }
                                 _ => {}
                             }
                         }
-                        let should_sink = writes == 1
-                            && match *src {
-                                2 => true,
-                                1 => true,
-                                0 => reads <= 1,
-                                _ => false,
-                            };
+                        // Only sink into `GlobalGet` when read at most once outside all loops!
+                        // Otherwise load ONCE at prologue into the local so Cranelift keeps
+                        // `l_x32` / `l_cpu32` / `l_irq32` in registers across loops!
+                        let should_sink = writes == 1 && reads <= 1 && loop_reads == 0;
                         if should_sink {
                             skip_ops.insert(i);
                             skip_ops.insert(i + 1);
@@ -7368,14 +8199,33 @@ fn promote_super_module_reg_abi(
         let has_rci = ops
             .iter()
             .any(|(o, _)| matches!(o, Operator::ReturnCallIndirect { .. }));
+        let needs_spill_x32 = is_mem32
+            && k >= 2
+            && (falls_through_to_end
+                || has_rci
+                || ops.iter().any(|(o, _)| {
+                    matches!(
+                        o,
+                        Operator::Return | Operator::CallIndirect { .. } | Operator::Call { .. }
+                    )
+                }));
         let mut new_locals = orig_locals.clone();
-        let next_new_local = reg_base + (k as u32) + total_decl;
+        let mut next_new_local = reg_base + (k as u32) + total_decl;
         let (l_rci_jl, l_rci_tidx) = if has_rci {
             new_locals.push((1, ValType::I64));
             new_locals.push((1, if table64 { ValType::I64 } else { ValType::I32 }));
-            (next_new_local, next_new_local + 1)
+            let pair = (next_new_local, next_new_local + 1);
+            next_new_local += 2;
+            pair
         } else {
             (0, 0)
+        };
+        let spill_x32 = if needs_spill_x32 {
+            new_locals.push((1, ValType::I32));
+            let l = next_new_local;
+            Some(l)
+        } else {
+            None
         };
 
         let mut func = Function::new(new_locals);
@@ -7423,7 +8273,7 @@ fn promote_super_module_reg_abi(
             // Final closing `end` of the function.
             if idx == ops.len() - 1 && matches!(op, Operator::End) {
                 if falls_through_to_end {
-                    emit_cold_spill_from(&mut func, reg_base);
+                    emit_cold_spill_from(&mut func, reg_base, spill_x32);
                 }
                 func.instruction(&Instruction::End);
                 continue;
@@ -7434,7 +8284,7 @@ fn promote_super_module_reg_abi(
             match *op {
                 Operator::Return => {
                     if !in_cpu_guard && !bl_abnormal_returns.contains(&idx) {
-                        emit_cold_spill_from(&mut func, reg_base);
+                        emit_cold_spill_from(&mut func, reg_base, spill_x32);
                     }
                     func.instruction(&Instruction::Return);
                 }
@@ -7443,7 +8293,7 @@ fn promote_super_module_reg_abi(
                         .get(function_index as usize)
                         .is_some_and(|&fk| fk == FuncPromoKind::KeepAsIs)
                     {
-                        emit_cold_spill_from(&mut func, reg_base);
+                        emit_cold_spill_from(&mut func, reg_base, spill_x32);
                         func.instruction(&Instruction::ReturnCall(function_index));
                     } else {
                         emit_push_promoted_from(&mut func, reg_base);
@@ -7456,9 +8306,9 @@ fn promote_super_module_reg_abi(
                         .get(function_index as usize)
                         .is_some_and(|&fk| fk == FuncPromoKind::KeepAsIs)
                     {
-                        emit_cold_spill_from(&mut func, reg_base);
+                        emit_cold_spill_from(&mut func, reg_base, spill_x32);
                         func.instruction(&Instruction::Call(function_index));
-                        emit_cold_reload_into_from(&mut func, reg_base);
+                        emit_cold_reload_into_from(&mut func, reg_base, spill_x32);
                     } else if in_cpu_guard {
                         for _ in 0..k {
                             func.instruction(&Instruction::I64Const(0));
@@ -7496,13 +8346,12 @@ fn promote_super_module_reg_abi(
                         func.instruction(&Instruction::LocalGet(l_rci_jl));
                         emit_push_promoted_from(&mut func, reg_base);
                         func.instruction(&Instruction::LocalGet(l_rci_tidx));
-                        func.instruction(&Instruction::ReturnCallIndirect {
-                            type_index: reg_type_idx,
-                            table_index: reg_table_idx,
-                        });
+                        func.instruction(&Instruction::TableGet(reg_table_idx));
+                        func.instruction(&Instruction::ReturnCallRef(reg_type_idx));
                         func.instruction(&Instruction::End);
+                        stats.call_refs += 1;
                     }
-                    emit_cold_spill_from(&mut func, reg_base);
+                    emit_cold_spill_from(&mut func, reg_base, spill_x32);
                     func.instruction(&Instruction::GlobalGet(g_x64));
                     func.instruction(&Instruction::GlobalGet(g_cpu64));
                     func.instruction(&Instruction::GlobalGet(g_irq64));
@@ -7518,12 +8367,12 @@ fn promote_super_module_reg_abi(
                     type_index,
                     table_index,
                 } => {
-                    emit_cold_spill_from(&mut func, reg_base);
+                    emit_cold_spill_from(&mut func, reg_base, spill_x32);
                     func.instruction(&Instruction::CallIndirect {
                         type_index,
                         table_index,
                     });
-                    emit_cold_reload_into_from(&mut func, reg_base);
+                    emit_cold_reload_into_from(&mut func, reg_base, spill_x32);
                 }
                 Operator::LocalGet { local_index } => {
                     if local_index <= 2 {
@@ -7564,7 +8413,7 @@ fn promote_super_module_reg_abi(
             }
 
             if bl_reload_after_end.contains(&idx) {
-                emit_cold_reload_into_from(&mut func, reg_base);
+                emit_cold_reload_into_from(&mut func, reg_base, spill_x32);
             }
         }
 
@@ -7602,8 +8451,8 @@ fn promote_super_module_reg_abi(
             func.instruction(&Instruction::LocalSet(4));
         }
 
-        // Single cold branch handles `cpu == 0` warmup, syncing the 6 globals, and one-time
-        // initialization of private `$reg_table` (table 1)!
+        // Single cold branch handles `cpu == 0` warmup and syncing the 6 globals
+        // (private `$reg_table` is pre-initialized to non-null `ref.func $rt_miss` at instantiation!).
         func.instruction(&Instruction::LocalGet(0));
         func.instruction(&Instruction::GlobalGet(g_x64));
         func.instruction(&Instruction::I64Xor);
@@ -7638,18 +8487,6 @@ fn promote_super_module_reg_abi(
             func.instruction(&Instruction::Return);
             func.instruction(&Instruction::End);
         }
-        if use_reg_table {
-            func.instruction(&Instruction::GlobalGet(g_rt_init));
-            func.instruction(&Instruction::I32Eqz);
-            func.instruction(&Instruction::If(BlockType::Empty));
-            func.instruction(&Instruction::I32Const(0));
-            func.instruction(&Instruction::RefFunc(rt_miss_idx));
-            func.instruction(&Instruction::I32Const(REG_TABLE_LEN as i32));
-            func.instruction(&Instruction::TableFill(reg_table_idx));
-            func.instruction(&Instruction::I32Const(1));
-            func.instruction(&Instruction::GlobalSet(g_rt_init));
-            func.instruction(&Instruction::End);
-        }
         if is_mem32 {
             func.instruction(&Instruction::LocalGet(4));
             func.instruction(&Instruction::GlobalSet(g_x32));
@@ -7678,6 +8515,13 @@ fn promote_super_module_reg_abi(
                 func.instruction(&Instruction::I32Sub);
                 func.instruction(&Instruction::I32Const((REG_TABLE_LEN - 1) as i32));
                 func.instruction(&Instruction::I32LtU);
+                if any_input_hints && synthesize_branch_hints {
+                    w_hints.push(EncBranchHint {
+                        branch_func_offset: func.byte_len() as u32,
+                        branch_hint_value: 1,
+                    });
+                    stats.branch_hints_synthesized += 1;
+                }
                 func.instruction(&Instruction::If(BlockType::Empty));
                 func.instruction(&Instruction::GlobalGet(gw));
                 func.instruction(&Instruction::RefFunc(rt_j));
@@ -7829,13 +8673,21 @@ fn promote_super_module_reg_abi(
         table_sec.table(lt);
     }
     if use_reg_table {
-        table_sec.table(TableType {
-            element_type: RefType::FUNCREF,
-            minimum: REG_TABLE_LEN as u64,
-            maximum: Some(REG_TABLE_LEN as u64),
-            table64: false,
-            shared: false,
-        });
+        // Non-null typed `(table 4096 4096 (ref $reg_type_idx) (ref.func $rt_miss))`:
+        // eliminates runtime null checks, type-id checks, and lazy `table.fill` warmup!
+        table_sec.table_with_init(
+            TableType {
+                element_type: RefType {
+                    nullable: false,
+                    heap_type: HeapType::Concrete(reg_type_idx),
+                },
+                minimum: REG_TABLE_LEN as u64,
+                maximum: Some(REG_TABLE_LEN as u64),
+                table64: false,
+                shared: false,
+            },
+            &ConstExpr::ref_func(rt_miss_idx),
+        );
     }
 
     let mut global_sec = GlobalSection::new();
@@ -7881,17 +8733,15 @@ fn promote_super_module_reg_abi(
         &ConstExpr::i64_const(0),
     );
     if use_reg_table {
-        // `$g_rt_tidx` and `$g_rt_init`
-        for _ in 0..2 {
-            global_sec.global(
-                GlobalType {
-                    val_type: ValType::I32,
-                    mutable: true,
-                    shared: false,
-                },
-                &ConstExpr::i32_const(0),
-            );
-        }
+        // `$g_rt_tidx`
+        global_sec.global(
+            GlobalType {
+                val_type: ValType::I32,
+                mutable: true,
+                shared: false,
+            },
+            &ConstExpr::i32_const(0),
+        );
     }
 
     let mut export_sec = ExportSection::new();
@@ -8338,6 +9188,9 @@ mod tests {
             has_table: true,
             engine_fingerprint: "test".into(),
             hashes: out.ordered_hashes.clone(),
+            pgo_instrumented: out.pgo_instrumented,
+            pgo_edge_map: out.pgo_edge_map.clone(),
+            pgo_module_map: out.pgo_module_map.clone(),
             stats: out.stats.clone(),
         };
         let mut rt = SuperModuleRuntime::instantiate(
@@ -8604,6 +9457,9 @@ mod tests {
             has_table: true,
             engine_fingerprint: "test".into(),
             hashes: out.ordered_hashes.clone(),
+            pgo_instrumented: out.pgo_instrumented,
+            pgo_edge_map: out.pgo_edge_map.clone(),
+            pgo_module_map: out.pgo_module_map.clone(),
             stats: out.stats.clone(),
         };
         let mut rt = SuperModuleRuntime::instantiate(
@@ -9020,6 +9876,9 @@ mod tests {
             has_table: true,
             engine_fingerprint: "test".into(),
             hashes: out.ordered_hashes.clone(),
+            pgo_instrumented: out.pgo_instrumented,
+            pgo_edge_map: out.pgo_edge_map.clone(),
+            pgo_module_map: out.pgo_module_map.clone(),
             stats: out.stats.clone(),
         };
         let mut rt = SuperModuleRuntime::instantiate(
@@ -9228,6 +10087,9 @@ mod tests {
             has_table: true,
             engine_fingerprint: "test".into(),
             hashes: out.ordered_hashes.clone(),
+            pgo_instrumented: out.pgo_instrumented,
+            pgo_edge_map: out.pgo_edge_map.clone(),
+            pgo_module_map: out.pgo_module_map.clone(),
             stats: out.stats.clone(),
         };
         let mut rt = SuperModuleRuntime::instantiate(
@@ -9303,6 +10165,9 @@ mod tests {
             has_table: true,
             engine_fingerprint: "test".into(),
             hashes: out.ordered_hashes.clone(),
+            pgo_instrumented: out.pgo_instrumented,
+            pgo_edge_map: out.pgo_edge_map.clone(),
+            pgo_module_map: out.pgo_module_map.clone(),
             stats: out.stats.clone(),
         };
         let mut rt = SuperModuleRuntime::instantiate(
@@ -9844,6 +10709,9 @@ mod tests {
                 has_table: true,
                 engine_fingerprint: "test".into(),
                 hashes: out.ordered_hashes.clone(),
+                pgo_instrumented: out.pgo_instrumented,
+                pgo_edge_map: out.pgo_edge_map.clone(),
+                pgo_module_map: out.pgo_module_map.clone(),
                 stats: out.stats.clone(),
             };
             let mut rt = SuperModuleRuntime::instantiate(
@@ -9968,6 +10836,9 @@ mod tests {
                 has_table: true,
                 engine_fingerprint: "test".into(),
                 hashes: out.ordered_hashes.clone(),
+                pgo_instrumented: out.pgo_instrumented,
+                pgo_edge_map: out.pgo_edge_map.clone(),
+                pgo_module_map: out.pgo_module_map.clone(),
                 stats: out.stats.clone(),
             };
             let mut rt = SuperModuleRuntime::instantiate(
@@ -10229,6 +11100,9 @@ mod tests {
                 has_table: true,
                 engine_fingerprint: "test".into(),
                 hashes: out.ordered_hashes.clone(),
+                pgo_instrumented: out.pgo_instrumented,
+                pgo_edge_map: out.pgo_edge_map.clone(),
+                pgo_module_map: out.pgo_module_map.clone(),
                 stats: out.stats.clone(),
             };
             let mut rt = SuperModuleRuntime::instantiate(
@@ -10342,10 +11216,51 @@ mod tests {
         let out = link_super_module_with_reg_abi(&inputs, &SuperLinkOptions::default(), 3).unwrap();
         assert_eq!(out.stats.reg_abi_k, 3);
         assert_eq!(out.stats.reg_abi_indirect_tramps, 1);
+        assert_eq!(out.stats.reg_abi_call_refs, 1);
         assert_eq!(
             count_branch_hints(&out.super_wasm).expect("valid branch hints"),
             out.stats.branch_hints_out as u64
         );
+
+        // Validate against full Wasm3 feature set (`wasm-tools validate --features all`)
+        // and verify private `$reg_table` is non-null typed `(ref $sig)` using `table.get`
+        // + `return_call_ref` with ZERO `table.fill` and ZERO `return_call_indirect` on table 1.
+        wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
+            .validate_all(&out.super_wasm)
+            .expect("typed call_ref super-module must validate with --features all");
+        let mut saw_non_null_reg_table = false;
+        let mut saw_return_call_ref = 0usize;
+        let mut saw_table1_rci = 0usize;
+        let mut saw_table_fill = 0usize;
+        for payload in Parser::new(0).parse_all(&out.super_wasm) {
+            match payload.unwrap() {
+                Payload::TableSection(reader) => {
+                    for tbl in reader {
+                        let t = tbl.unwrap();
+                        if !t.ty.element_type.is_nullable() {
+                            saw_non_null_reg_table = true;
+                        }
+                    }
+                }
+                Payload::CodeSectionEntry(body) => {
+                    for op in body.get_operators_reader().unwrap() {
+                        match op.unwrap() {
+                            Operator::ReturnCallRef { .. } => saw_return_call_ref += 1,
+                            Operator::ReturnCallIndirect { table_index: 1, .. } => {
+                                saw_table1_rci += 1;
+                            }
+                            Operator::TableFill { .. } => saw_table_fill += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_non_null_reg_table, "private $reg_table must be non-null (ref $sig)");
+        assert_eq!(saw_return_call_ref, 1, "indirect reg_table dispatch must use return_call_ref");
+        assert_eq!(saw_table1_rci, 0, "table 1 must not use return_call_indirect");
+        assert_eq!(saw_table_fill, 0, "table_with_init eliminates runtime table.fill");
 
         let engine = test_cranelift_engine(true);
         let module = Module::new(&engine, &out.super_wasm).unwrap();
@@ -10365,6 +11280,9 @@ mod tests {
             has_table: true,
             engine_fingerprint: "test".into(),
             hashes: out.ordered_hashes.clone(),
+            pgo_instrumented: out.pgo_instrumented,
+            pgo_edge_map: out.pgo_edge_map.clone(),
+            pgo_module_map: out.pgo_module_map.clone(),
             stats: out.stats.clone(),
         };
         let mut rt = SuperModuleRuntime::instantiate(
@@ -10912,6 +11830,9 @@ mod tests {
                 has_table: true,
                 engine_fingerprint: "test".into(),
                 hashes: out.ordered_hashes.clone(),
+                pgo_instrumented: out.pgo_instrumented,
+                pgo_edge_map: out.pgo_edge_map.clone(),
+                pgo_module_map: out.pgo_module_map.clone(),
                 stats: out.stats.clone(),
             };
             let mut rt = SuperModuleRuntime::instantiate(
@@ -11107,6 +12028,9 @@ mod tests {
                 has_table: true,
                 engine_fingerprint: "test".into(),
                 hashes: out.ordered_hashes.clone(),
+                pgo_instrumented: out.pgo_instrumented,
+                pgo_edge_map: out.pgo_edge_map.clone(),
+                pgo_module_map: out.pgo_module_map.clone(),
                 stats: out.stats.clone(),
             };
             let mut rt = SuperModuleRuntime::instantiate(
@@ -11432,6 +12356,9 @@ mod tests {
             has_table: true,
             engine_fingerprint: "test".into(),
             hashes: out.ordered_hashes.clone(),
+            pgo_instrumented: out.pgo_instrumented,
+            pgo_edge_map: out.pgo_edge_map.clone(),
+            pgo_module_map: out.pgo_module_map.clone(),
             stats: out.stats.clone(),
         };
         let mut rt = SuperModuleRuntime::instantiate(
@@ -11871,6 +12798,9 @@ mod tests {
                 has_table: true,
                 engine_fingerprint: "test".into(),
                 hashes: out.ordered_hashes.clone(),
+                pgo_instrumented: out.pgo_instrumented,
+                pgo_edge_map: out.pgo_edge_map.clone(),
+                pgo_module_map: out.pgo_module_map.clone(),
                 stats: out.stats.clone(),
             };
             let mut rt = SuperModuleRuntime::instantiate(
@@ -12111,6 +13041,9 @@ mod tests {
             has_table: true,
             engine_fingerprint: "test".into(),
             hashes: out.ordered_hashes.clone(),
+            pgo_instrumented: out.pgo_instrumented,
+            pgo_edge_map: out.pgo_edge_map.clone(),
+            pgo_module_map: out.pgo_module_map.clone(),
             stats: out.stats.clone(),
         };
         let mut rt = SuperModuleRuntime::instantiate(
@@ -12150,5 +13083,550 @@ mod tests {
             .call(&mut store, (0, 0, 0, 1))
             .unwrap();
         assert_eq!(jit_res, 20); // (3 + 7) * 2 = 20
+    }
+
+    /// Build a wide relocatable mem32 worker supporting up to 12 GPR slots, optional multi-target
+    /// exits, optional `CallIndirect` helper calls, and optional `metadata.code.branch_hint`.
+    fn build_wide_reg_abi_worker(
+        own_pc: u64,
+        gpr_slots: &[u8],
+        deltas: &[i64],
+        next_pcs: &[u64],
+        helper_slots: &[i32],
+    ) -> Vec<u8> {
+        assert!(gpr_slots.len() <= 12);
+        assert_eq!(gpr_slots.len(), deltas.len());
+        let mut types = TypeSection::new();
+        types.ty().function(
+            [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+            [ValType::I64],
+        );
+        if !helper_slots.is_empty() {
+            types.ty().function([ValType::I64], []);
+        }
+        let mut imports = ImportSection::new();
+        imports.import(
+            "env",
+            "memory",
+            EntityType::Memory(MemoryType {
+                minimum: 1,
+                maximum: None,
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            }),
+        );
+        imports.import(
+            "env",
+            "table",
+            EntityType::Table(TableType {
+                element_type: RefType::FUNCREF,
+                minimum: 0,
+                maximum: None,
+                table64: false,
+                shared: false,
+            }),
+        );
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        let mut exports = ExportSection::new();
+        exports.export("f", ExportKind::Func, 0);
+
+        // Locals:
+        //   0..3 = params (x, cpu, irqp, jl)
+        //   4..10 = core (4=npc, 5=code, 6..9, 10=lt)
+        //   11..22 = up to 12 GPR locals (i64)
+        //   23 = l_x32 (i32), 24 = l_cpu32 (i32), 25 = l_irq32 (i32)
+        let mut body = Function::new([(19, ValType::I64), (3, ValType::I32)]);
+        let mut hints = Vec::new();
+        let ma = |off: u64| MemArg {
+            offset: off,
+            align: 3,
+            target: EncMemArgTarget::Memory(0),
+            ordering: None,
+        };
+
+        // Warmup guard `if (cpu == 0) return 0;`.
+        body.instruction(&Instruction::LocalGet(1));
+        body.instruction(&Instruction::I64Eqz);
+        hints.push(EncBranchHint {
+            branch_func_offset: body.byte_len() as u32,
+            branch_hint_value: 0,
+        });
+        body.instruction(&Instruction::If(BlockType::Empty));
+        body.instruction(&Instruction::I64Const(0));
+        body.instruction(&Instruction::Return);
+        body.instruction(&Instruction::End);
+
+        // `initPtrs`
+        body.instruction(&Instruction::LocalGet(0));
+        body.instruction(&Instruction::I32WrapI64);
+        body.instruction(&Instruction::LocalSet(23));
+        body.instruction(&Instruction::LocalGet(1));
+        body.instruction(&Instruction::I32WrapI64);
+        body.instruction(&Instruction::LocalSet(24));
+        body.instruction(&Instruction::LocalGet(2));
+        body.instruction(&Instruction::I32WrapI64);
+        body.instruction(&Instruction::LocalSet(25));
+
+        // Depth-0 prologue loads.
+        for (i, &slot) in gpr_slots.iter().enumerate() {
+            body.instruction(&Instruction::LocalGet(23));
+            body.instruction(&Instruction::I64Load(ma((slot as u64) * 8)));
+            body.instruction(&Instruction::LocalSet(11 + i as u32));
+        }
+
+        // Main outer `block` (depth 0 -> 1)
+        body.instruction(&Instruction::Block(BlockType::Empty));
+        body.instruction(&Instruction::LocalGet(3));
+        body.instruction(&Instruction::I64Eqz);
+        hints.push(EncBranchHint {
+            branch_func_offset: body.byte_len() as u32,
+            branch_hint_value: 0,
+        });
+        body.instruction(&Instruction::If(BlockType::Empty));
+        body.instruction(&Instruction::I64Const(own_pc as i64));
+        body.instruction(&Instruction::LocalSet(L_NPC));
+        body.instruction(&Instruction::I64Const(CODE_DONE_STOP as i64));
+        body.instruction(&Instruction::LocalSet(L_CODE));
+        body.instruction(&Instruction::Br(1));
+        body.instruction(&Instruction::End);
+
+        for (i, &delta) in deltas.iter().enumerate() {
+            if delta != 0 {
+                body.instruction(&Instruction::LocalGet(11 + i as u32));
+                body.instruction(&Instruction::I64Const(delta));
+                body.instruction(&Instruction::I64Add);
+                body.instruction(&Instruction::LocalSet(11 + i as u32));
+            }
+        }
+
+        for &hslot in helper_slots {
+            body.instruction(&Instruction::LocalGet(0));
+            body.instruction(&Instruction::I32Const(hslot));
+            body.instruction(&Instruction::CallIndirect {
+                type_index: 1,
+                table_index: 0,
+            });
+        }
+
+        if next_pcs.is_empty() {
+            body.instruction(&Instruction::I64Const(own_pc as i64));
+            body.instruction(&Instruction::LocalSet(L_NPC));
+            body.instruction(&Instruction::I64Const(CODE_DONE_STOP as i64));
+            body.instruction(&Instruction::LocalSet(L_CODE));
+        } else if next_pcs.len() == 1 {
+            body.instruction(&Instruction::I64Const(next_pcs[0] as i64));
+            body.instruction(&Instruction::LocalSet(L_NPC));
+            body.instruction(&Instruction::I64Const(CODE_DONE as i64));
+            body.instruction(&Instruction::LocalSet(L_CODE));
+        } else {
+            // Select target 0 when `jl == 1`, else target 1 (allows driving arbitrary PGO ratios).
+            body.instruction(&Instruction::I64Const(next_pcs[0] as i64));
+            body.instruction(&Instruction::I64Const(next_pcs[1] as i64));
+            body.instruction(&Instruction::LocalGet(3));
+            body.instruction(&Instruction::I64Const(1));
+            body.instruction(&Instruction::I64Eq);
+            body.instruction(&Instruction::Select);
+            body.instruction(&Instruction::LocalSet(L_NPC));
+            body.instruction(&Instruction::I64Const(CODE_DONE as i64));
+            body.instruction(&Instruction::LocalSet(L_CODE));
+        }
+        body.instruction(&Instruction::End);
+
+        // Depth-0 epilogue stores.
+        for (i, &slot) in gpr_slots.iter().enumerate() {
+            body.instruction(&Instruction::LocalGet(23));
+            body.instruction(&Instruction::LocalGet(11 + i as u32));
+            body.instruction(&Instruction::I64Store(ma((slot as u64) * 8)));
+        }
+
+        // `chainOut` block (for next_pcs): read target table slot from `cpu[512 + (l_npc == next_pcs[0] ? 0 : 8)]`.
+        if !next_pcs.is_empty() {
+            body.instruction(&Instruction::Block(BlockType::Empty));
+            body.instruction(&Instruction::LocalGet(L_CODE));
+            body.instruction(&Instruction::I64Const(CODE_DONE as i64));
+            body.instruction(&Instruction::I64Sub);
+            body.instruction(&Instruction::I64Const(2));
+            body.instruction(&Instruction::I64GeU);
+            hints.push(EncBranchHint {
+                branch_func_offset: body.byte_len() as u32,
+                branch_hint_value: 0,
+            });
+            body.instruction(&Instruction::BrIf(0));
+            if next_pcs.len() == 1 {
+                body.instruction(&Instruction::LocalGet(24));
+                body.instruction(&Instruction::I64Load(ma(512)));
+                body.instruction(&Instruction::LocalSet(10));
+            } else {
+                body.instruction(&Instruction::LocalGet(24));
+                body.instruction(&Instruction::I64Load(ma(512)));
+                body.instruction(&Instruction::LocalGet(24));
+                body.instruction(&Instruction::I64Load(ma(520)));
+                body.instruction(&Instruction::LocalGet(3));
+                body.instruction(&Instruction::I64Const(1));
+                body.instruction(&Instruction::I64Eq);
+                body.instruction(&Instruction::Select);
+                body.instruction(&Instruction::LocalSet(10));
+            }
+            body.instruction(&Instruction::LocalGet(0));
+            body.instruction(&Instruction::LocalGet(1));
+            body.instruction(&Instruction::LocalGet(2));
+            body.instruction(&Instruction::LocalGet(3));
+            body.instruction(&Instruction::LocalGet(10));
+            body.instruction(&Instruction::I64Const(48));
+            body.instruction(&Instruction::I64ShrU);
+            body.instruction(&Instruction::I32WrapI64);
+            body.instruction(&Instruction::ReturnCallIndirect {
+                type_index: 0,
+                table_index: 0,
+            });
+            body.instruction(&Instruction::End);
+        }
+
+        body.instruction(&Instruction::LocalGet(23));
+        body.instruction(&Instruction::LocalGet(L_NPC));
+        body.instruction(&Instruction::I64Store(ma(256)));
+        body.instruction(&Instruction::LocalGet(L_CODE));
+        body.instruction(&Instruction::End);
+
+        let mut code = CodeSection::new();
+        code.function(&body);
+        let mut bh = BranchHints::new();
+        bh.function_hints(0, hints);
+        let mut m = EncModule::new();
+        m.section(&types);
+        m.section(&imports);
+        m.section(&funcs);
+        m.section(&exports);
+        m.section(&bh);
+        m.section(&code);
+        m.finish()
+    }
+
+    #[test]
+    fn test_reg_abi_k6_and_k8_parity_and_helper_spill_reload() {
+        let slots = [0u8, 1, 2, 3, 4, 5, 30, 31];
+        let m0 = build_wide_reg_abi_worker(
+            0x20_0000,
+            &slots,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &[0x20_1000],
+            &[10], // `CallIndirect` helper at slot 10 mutates `x[31]` (`sp`) in mem0!
+        );
+        let m1 = build_wide_reg_abi_worker(
+            0x20_1000,
+            &slots,
+            &[10, 20, 30, 40, 50, 60, 70, 80],
+            &[],
+            &[],
+        );
+        let h0 = hex::encode(Sha256::digest(&m0));
+        let h1 = hex::encode(Sha256::digest(&m1));
+        let inputs = vec![InputModule::from_bytes(m0, 0), InputModule::from_bytes(m1, 1)];
+        let engine = test_cranelift_engine(true);
+
+        let mut baseline: Option<[u64; 8]> = None;
+        for &req_k in &[0usize, 3, 6, 8] {
+            let out = link_super_module_with_reg_abi(&inputs, &SuperLinkOptions::default(), req_k)
+                .unwrap();
+            assert_eq!(out.stats.reg_abi_k, req_k);
+            assert_eq!(
+                count_branch_hints(&out.super_wasm).expect("valid branch hints"),
+                out.stats.branch_hints_out as u64
+            );
+            if req_k >= 6 {
+                assert!(out.stats.reg_abi_pro_loads_elim >= req_k * 2);
+                assert!(out.stats.reg_abi_epi_stores_elim >= req_k * 2);
+            }
+
+            let cwasm = engine.precompile_module(&out.super_wasm).unwrap();
+            let module = unsafe { Module::deserialize(&engine, &cwasm) }.unwrap();
+            let mut store = Store::new(&engine, ());
+            let memory = Memory::new(&mut store, WtMemType::new(1, None).unwrap()).unwrap();
+            let table = Table::new(
+                &mut store,
+                WtTableType::new(wasmtime::RefType::FUNCREF, 16, None).unwrap(),
+                wasmtime::Ref::Func(None),
+            )
+            .unwrap();
+            let mem_copy = memory;
+            let helper = Func::wrap(&mut store, move |mut caller: wasmtime::Caller<'_, ()>, x_ptr: i64| {
+                let sp_off = (x_ptr as usize) + 31 * 8;
+                let data = mem_copy.data_mut(&mut caller);
+                let sp = u64::from_le_bytes(data[sp_off..sp_off + 8].try_into().unwrap());
+                // Record observed `sp` from mem0 at scratch offset `0x500` (proves K=8 spilled
+                // live `sp == 808` to mem0 before `CallIndirect`!).
+                data[0x500..0x508].copy_from_slice(&sp.to_le_bytes());
+            });
+            table
+                .set(&mut store, 10, wasmtime::Ref::Func(Some(helper)))
+                .unwrap();
+
+            let manifest = SuperAotManifest {
+                version: SUPER_MANIFEST_VERSION,
+                caps: 0,
+                is_mem32: true,
+                has_guest_va: false,
+                has_table: true,
+                engine_fingerprint: "test".into(),
+                hashes: out.ordered_hashes.clone(),
+                pgo_instrumented: out.pgo_instrumented,
+                pgo_edge_map: out.pgo_edge_map.clone(),
+                pgo_module_map: out.pgo_module_map.clone(),
+                stats: out.stats.clone(),
+            };
+            let mut rt = SuperModuleRuntime::instantiate(
+                &mut store,
+                &module,
+                &manifest,
+                memory,
+                None,
+                Some(table),
+            )
+            .unwrap();
+            let (_, f0, g0) = rt.entries[&h0].clone();
+            let (_, f1, g1) = rt.entries[&h1].clone();
+            table
+                .set(&mut store, 1, wasmtime::Ref::Func(Some(f0)))
+                .unwrap();
+            rt.bind_slot(&mut store, 1, g0);
+            table
+                .set(&mut store, 2, wasmtime::Ref::Func(Some(f1)))
+                .unwrap();
+            rt.bind_slot(&mut store, 2, g1);
+
+            let x_addr = 0x100usize;
+            let cpu_addr = 0x1000usize;
+            {
+                let mem = memory.data_mut(&mut store);
+                for (i, &s) in slots.iter().enumerate() {
+                    let off = x_addr + (s as usize) * 8;
+                    mem[off..off + 8].copy_from_slice(&((i as u64 + 1) * 100).to_le_bytes());
+                }
+                mem[cpu_addr + 512..cpu_addr + 520]
+                    .copy_from_slice(&(2u64 << 48).to_le_bytes());
+            }
+
+            let f0_t = f0.typed::<(i64, i64, i64, i64), i64>(&store).unwrap();
+            let rc = f0_t
+                .call(&mut store, (x_addr as i64, cpu_addr as i64, 0x2000, 1))
+                .unwrap();
+            assert_eq!(rc, CODE_DONE_STOP as i64);
+
+            let mem = memory.data(&store);
+            let mut got = [0u64; 8];
+            for (i, &s) in slots.iter().enumerate() {
+                let off = x_addr + (s as usize) * 8;
+                got[i] = u64::from_le_bytes(mem[off..off + 8].try_into().unwrap());
+            }
+            if let Some(ref exp) = baseline {
+                assert_eq!(&got, exp, "K={req_k} register parity mismatch");
+            } else {
+                baseline = Some(got);
+            }
+            // Verify all 8 GPRs match K=0 baseline exactly (`sp` = 800 + 8 + 80 = 888) AND
+            // for K=8 the helper observed spilled live `sp == 808` in mem0 before `CallIndirect`!
+            assert_eq!(got[7], 888);
+            if req_k == 8 {
+                let helper_saw_sp = u64::from_le_bytes(mem[0x500..0x508].try_into().unwrap());
+                assert_eq!(helper_saw_sp, 808);
+            }
+        }
+    }
+
+    #[test]
+    fn test_reg_abi_adaptive_profitability_gating() {
+        // 1. Hot 8-GPR chained cycle: adaptive mode promotes >= 4 hot registers.
+        let slots = [0u8, 1, 2, 3, 4, 5, 30, 31];
+        let m0 = build_wide_reg_abi_worker(0x30_0000, &slots, &[1; 8], &[0x30_1000], &[]);
+        let m1 = build_wide_reg_abi_worker(0x30_1000, &slots, &[2; 8], &[0x30_0000], &[]);
+        let opts_adapt = SuperLinkOptions {
+            adaptive_reg_abi: true,
+            ..SuperLinkOptions::default()
+        };
+        let out_hot =
+            link_super_module_with_reg_abi(&[InputModule::from_bytes(m0, 0), InputModule::from_bytes(m1, 1)], &opts_adapt, MAX_SUPER_REG_ABI_K)
+                .unwrap();
+        assert!(out_hot.stats.reg_abi_adaptive);
+        assert!(
+            out_hot.stats.reg_abi_k >= 4 && out_hot.stats.reg_abi_k <= MAX_SUPER_REG_ABI_K,
+            "expected adaptive K in 4..=8, got {}",
+            out_hot.stats.reg_abi_k
+        );
+
+        // 2. Helper-dominated single-register cold module with 0 direct edges: profitability
+        //    gating refuses unprofitable promotion (K == 0)!
+        let m_cold = build_wide_reg_abi_worker(0x31_0000, &[0], &[1], &[], &[10, 10, 10, 10]);
+        let out_cold =
+            link_super_module_with_reg_abi(&[InputModule::from_bytes(m_cold, 0)], &opts_adapt, MAX_SUPER_REG_ABI_K)
+                .unwrap();
+        assert!(out_cold.stats.reg_abi_adaptive);
+        assert_eq!(
+            out_cold.stats.reg_abi_k, 0,
+            "unprofitable CallIndirect-heavy 0-edge module should gate to K=0"
+        );
+    }
+
+    #[test]
+    fn test_pgo_counter_harvest_and_branch_hint_synthesis_recompilation() {
+        let slots = [0u8, 8, 30];
+        let m_disp = build_wide_reg_abi_worker(
+            0x40_0000,
+            &slots,
+            &[1, 0, 0],
+            &[0x40_1000, 0x40_2000],
+            &[],
+        );
+        let m_cold = build_wide_reg_abi_worker(0x40_1000, &slots, &[10, 0, 0], &[], &[]);
+        let m_hot = build_wide_reg_abi_worker(0x40_2000, &slots, &[100, 0, 0], &[], &[]);
+        let h_disp = hex::encode(Sha256::digest(&m_disp));
+        let h_cold = hex::encode(Sha256::digest(&m_cold));
+        let h_hot = hex::encode(Sha256::digest(&m_hot));
+        let inputs = vec![
+            InputModule::from_bytes(m_disp, 0),
+            InputModule::from_bytes(m_cold, 1),
+            InputModule::from_bytes(m_hot, 2),
+        ];
+
+        // Pass 1: link with `instrument_pgo_counters = true`, run 20x to `m_hot` and 1x to `m_cold`.
+        let opts_p1 = SuperLinkOptions {
+            instrument_pgo_counters: true,
+            ..SuperLinkOptions::default()
+        };
+        let out_p1 = link_super_module_with_reg_abi(&inputs, &opts_p1, 0).unwrap();
+        assert!(out_p1.pgo_instrumented);
+        assert!(!out_p1.pgo_edge_map.is_empty());
+        assert_eq!(out_p1.pgo_module_map.len(), 3);
+
+        let engine = test_cranelift_engine(true);
+        let harvested = {
+            let cwasm = engine.precompile_module(&out_p1.super_wasm).unwrap();
+            let module = unsafe { Module::deserialize(&engine, &cwasm) }.unwrap();
+            let mut store = Store::new(&engine, ());
+            let memory = Memory::new(&mut store, WtMemType::new(1, None).unwrap()).unwrap();
+            let table = Table::new(
+                &mut store,
+                WtTableType::new(wasmtime::RefType::FUNCREF, 16, None).unwrap(),
+                wasmtime::Ref::Func(None),
+            )
+            .unwrap();
+            let manifest = SuperAotManifest {
+                version: SUPER_MANIFEST_VERSION,
+                caps: 0,
+                is_mem32: true,
+                has_guest_va: false,
+                has_table: true,
+                engine_fingerprint: "test".into(),
+                hashes: out_p1.ordered_hashes.clone(),
+                pgo_instrumented: out_p1.pgo_instrumented,
+                pgo_edge_map: out_p1.pgo_edge_map.clone(),
+                pgo_module_map: out_p1.pgo_module_map.clone(),
+                stats: out_p1.stats.clone(),
+            };
+            let mut rt = SuperModuleRuntime::instantiate(
+                &mut store,
+                &module,
+                &manifest,
+                memory,
+                None,
+                Some(table),
+            )
+            .unwrap();
+            let (_, f_disp, g_disp) = rt.entries[&h_disp].clone();
+            let (_, f_cold, g_cold) = rt.entries[&h_cold].clone();
+            let (_, f_hot, g_hot) = rt.entries[&h_hot].clone();
+            table.set(&mut store, 1, wasmtime::Ref::Func(Some(f_disp))).unwrap();
+            rt.bind_slot(&mut store, 1, g_disp);
+            table.set(&mut store, 2, wasmtime::Ref::Func(Some(f_cold))).unwrap();
+            rt.bind_slot(&mut store, 2, g_cold);
+            table.set(&mut store, 3, wasmtime::Ref::Func(Some(f_hot))).unwrap();
+            rt.bind_slot(&mut store, 3, g_hot);
+
+            let cpu_addr = 0x1000usize;
+            {
+                let mem = memory.data_mut(&mut store);
+                mem[cpu_addr + 512..cpu_addr + 520].copy_from_slice(&(2u64 << 48).to_le_bytes());
+                mem[cpu_addr + 520..cpu_addr + 528].copy_from_slice(&(3u64 << 48).to_le_bytes());
+            }
+            let f_t = f_disp.typed::<(i64, i64, i64, i64), i64>(&store).unwrap();
+            // 1 call with jl=1 -> cold (0x40_1000)
+            assert_eq!(f_t.call(&mut store, (0x100, cpu_addr as i64, 0x2000, 1)).unwrap(), CODE_DONE_STOP as i64);
+            // 20 calls with jl=2 -> hot (0x40_2000)
+            for _ in 0..20 {
+                assert_eq!(f_t.call(&mut store, (0x100, cpu_addr as i64, 0x2000, 2)).unwrap(), CODE_DONE_STOP as i64);
+            }
+            rt.harvest_pgo_profile(&mut store, &manifest)
+        };
+
+        assert!(harvested.exact_counters);
+        assert_eq!(harvested.module_weight(&h_disp), 21);
+        assert_eq!(harvested.module_weight(&h_hot), 20);
+        assert_eq!(harvested.module_weight(&h_cold), 1);
+        assert_eq!(harvested.edge_count(0x40_0000, 0x40_2000), 20);
+        assert_eq!(harvested.edge_count(0x40_0000, 0x40_1000), 1);
+
+        // Pass 2: recompile zero-counter Super-Module with harvested exact PGO profile + K=3 Reg-ABI!
+        let opts_p2 = SuperLinkOptions {
+            pgo_profile: Some(harvested),
+            synthesize_branch_hints: true,
+            instrument_pgo_counters: false,
+            ..SuperLinkOptions::default()
+        };
+        let out_p2 = link_super_module_with_reg_abi(&inputs, &opts_p2, 3).unwrap();
+        assert!(!out_p2.pgo_instrumented);
+        assert!(out_p2.stats.pgo_exact_counters);
+        assert!(out_p2.stats.pgo_profile_edges >= 2);
+        assert!(out_p2.stats.branch_hints_synthesized > 0);
+        assert_eq!(out_p2.stats.reg_abi_k, 3);
+        assert_eq!(
+            count_branch_hints(&out_p2.super_wasm).expect("valid PGO branch hints"),
+            out_p2.stats.branch_hints_out as u64
+        );
+
+        // Verify Wasmtime 52.0.1 compiles & runs the PGO-recompiled module with exact parity!
+        let cwasm2 = engine.precompile_module(&out_p2.super_wasm).unwrap();
+        let mod2 = unsafe { Module::deserialize(&engine, &cwasm2) }.unwrap();
+        let mut store2 = Store::new(&engine, ());
+        let mem2 = Memory::new(&mut store2, WtMemType::new(1, None).unwrap()).unwrap();
+        let tbl2 = Table::new(
+            &mut store2,
+            WtTableType::new(wasmtime::RefType::FUNCREF, 16, None).unwrap(),
+            wasmtime::Ref::Func(None),
+        )
+        .unwrap();
+        let man2 = SuperAotManifest {
+            version: SUPER_MANIFEST_VERSION,
+            caps: 0,
+            is_mem32: true,
+            has_guest_va: false,
+            has_table: true,
+            engine_fingerprint: "test".into(),
+            hashes: out_p2.ordered_hashes.clone(),
+            pgo_instrumented: false,
+            pgo_edge_map: Vec::new(),
+            pgo_module_map: Vec::new(),
+            stats: out_p2.stats.clone(),
+        };
+        let mut rt2 = SuperModuleRuntime::instantiate(&mut store2, &mod2, &man2, mem2, None, Some(tbl2)).unwrap();
+        let (_, f_disp, g_disp) = rt2.entries[&h_disp].clone();
+        let (_, f_cold, g_cold) = rt2.entries[&h_cold].clone();
+        let (_, f_hot, g_hot) = rt2.entries[&h_hot].clone();
+        tbl2.set(&mut store2, 1, wasmtime::Ref::Func(Some(f_disp))).unwrap();
+        rt2.bind_slot(&mut store2, 1, g_disp);
+        tbl2.set(&mut store2, 2, wasmtime::Ref::Func(Some(f_cold))).unwrap();
+        rt2.bind_slot(&mut store2, 2, g_cold);
+        tbl2.set(&mut store2, 3, wasmtime::Ref::Func(Some(f_hot))).unwrap();
+        rt2.bind_slot(&mut store2, 3, g_hot);
+        {
+            let mem = mem2.data_mut(&mut store2);
+            mem[0x100..0x108].copy_from_slice(&5u64.to_le_bytes());
+            mem[0x1000 + 512..0x1000 + 520].copy_from_slice(&(2u64 << 48).to_le_bytes());
+            mem[0x1000 + 520..0x1000 + 528].copy_from_slice(&(3u64 << 48).to_le_bytes());
+        }
+        let f_t2 = f_disp.typed::<(i64, i64, i64, i64), i64>(&store2).unwrap();
+        assert_eq!(f_t2.call(&mut store2, (0x100, 0x1000, 0x2000, 2)).unwrap(), CODE_DONE_STOP as i64);
+        let x0_final = u64::from_le_bytes(mem2.data(&store2)[0x100..0x108].try_into().unwrap());
+        assert_eq!(x0_final, 5 + 1 + 100);
     }
 }

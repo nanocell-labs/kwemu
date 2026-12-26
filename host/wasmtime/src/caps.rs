@@ -32,6 +32,29 @@ pub const CAP_HW_MMU: u32 = 1 << 15; // 32768
 pub const CAP_NO_BUDGET: u32 = 1 << 16; // 65536
 pub const CAP_FAST_FP: u32 = 1 << 17; // 131072
 pub const CAP_RO_ZERO_SMC: u32 = 1 << 18; // 262144
+pub const CAP_HW_MMU_EXACT: u32 = 1 << 19; // 524288
+
+/// Parse an optional boolean environment override (`"0"|"false"|"off"|"no"` -> false,
+/// `"1"|"true"|"on"|"yes"` -> true, unset/empty -> `default`).
+fn parse_env_bool(val: Option<&str>, default: bool) -> bool {
+    let Some(raw) = val else {
+        return default;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => default,
+        "0" | "false" | "off" | "no" => false,
+        "1" | "true" | "on" | "yes" => true,
+        _ => default,
+    }
+}
+
+/// Whether `CAP_HW_MMU_EXACT` (`1 << 19`) is enabled for `memory 1` hardware-MMU
+/// execution. Controlled by `KWEMU_HW_MMU_EXACT` (`0`/`1`; default ON when `hw_mmu`
+/// is active).
+pub fn hw_mmu_exact_enabled() -> bool {
+    let val = std::env::var("KWEMU_HW_MMU_EXACT").ok();
+    parse_env_bool(val.as_deref(), true)
+}
 
 /// Bump whenever `ProbedCaps` fields or probe semantics change so stale cached
 /// probe files under temp dir automatically re-probe.
@@ -155,6 +178,9 @@ impl ProbedCaps {
         }
         if mem32 && hw_mmu && self.multi_memory.supported {
             caps |= CAP_HW_MMU | CAP_RO_ZERO_SMC;
+            if hw_mmu_exact_enabled() {
+                caps |= CAP_HW_MMU_EXACT;
+            }
         }
         if self.simd.supported {
             caps |= CAP_SIMD;
@@ -206,6 +232,7 @@ pub fn cap_names(caps: u32) -> Vec<&'static str> {
         (CAP_NO_BUDGET, "no_budget"),
         (CAP_FAST_FP, "fast_fp"),
         (CAP_RO_ZERO_SMC, "ro_zero_smc"),
+        (CAP_HW_MMU_EXACT, "hw_mmu_exact"),
     ];
     table
         .iter()
@@ -819,5 +846,44 @@ mod tests {
 
         let names = cap_names(CAP_NO_BUDGET | CAP_FAST_FP | CAP_RO_ZERO_SMC);
         assert_eq!(names, vec!["no_budget", "fast_fp", "ro_zero_smc"]);
+    }
+
+    #[test]
+    fn wave16_cap_hw_mmu_exact_bit_and_env_parser() {
+        assert_eq!(CAP_HW_MMU_EXACT, 1 << 19);
+        assert_eq!(CAP_HW_MMU_EXACT, 524288);
+        assert_eq!(cap_names(CAP_HW_MMU_EXACT), vec!["hw_mmu_exact"]);
+
+        assert!(parse_env_bool(None, true));
+        assert!(!parse_env_bool(None, false));
+        assert!(parse_env_bool(Some(""), true));
+        assert!(parse_env_bool(Some("1"), false));
+        assert!(parse_env_bool(Some("true"), false));
+        assert!(parse_env_bool(Some("ON"), false));
+        assert!(parse_env_bool(Some("yes"), false));
+        assert!(!parse_env_bool(Some("0"), true));
+        assert!(!parse_env_bool(Some("false"), true));
+        assert!(!parse_env_bool(Some("OFF"), true));
+        assert!(!parse_env_bool(Some("no"), true));
+
+        let probed = ProbedCaps {
+            memory64: FeatureProbe::ok(),
+            table64: FeatureProbe::ok(),
+            multi_memory: FeatureProbe::ok(),
+            simd: FeatureProbe::ok(),
+            fma: FeatureProbe::ok(),
+            sdot: FeatureProbe::ok(),
+            tail: FeatureProbe::ok(),
+            wide_mul: FeatureProbe::ok(),
+            branch_hint_accepted: FeatureProbe::ok(),
+            branch_hint_used: true,
+        };
+        let without_hw = probed.base_caps(true, false, false, false);
+        assert_eq!(without_hw & CAP_HW_MMU_EXACT, 0);
+        let with_hw = probed.base_caps(true, false, false, true);
+        assert_eq!(
+            (with_hw & CAP_HW_MMU_EXACT) != 0,
+            hw_mmu_exact_enabled()
+        );
     }
 }

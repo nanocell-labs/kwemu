@@ -8,7 +8,9 @@
 //! Supports Cranelift JIT, Winch FastJIT, and content-addressed AOT `.cwasm`
 //! disk caching (`<cache_dir>/<engine_fingerprint>/<sha256>.cwasm`).
 
-use crate::bg_aot::{AotPrefetcher, BgAotPool};
+use crate::bg_aot::{
+    AotPrefetcher, BgAotPool, engine_compat_key, fast_wasm_hash64, global_cwasm_pool,
+};
 use crate::engine::atomic_write;
 use crate::hw_mmu::{HwMmuController, MMU_OP_DISCARD, discard_anonymous_range};
 use crate::super_aot::{InputModule, SuperModuleRuntime};
@@ -99,6 +101,17 @@ pub struct HostState {
     pub recorded_hashes: Vec<String>,
     pub recorded_set: HashSet<String>,
     pub saved_slots: HashMap<u32, Ref>,
+    /// Per-run lock-free content-addressed `Module` cache (SHA-256 -> `Module`)
+    /// eliminating duplicate recompiles and duplicate mmap deserializations.
+    pub local_modules: HashMap<[u8; 32], Module>,
+    /// Per-run fast Winch deduplication cache keyed by 64-bit content hash +
+    /// exact byte slice (`Arc<[u8]>` shared with `BgAotPool` zero-copy), capped
+    /// to stay OOM-safe.
+    pub winch_local_modules: HashMap<u64, Vec<(Arc<[u8]>, Module)>>,
+    pub winch_local_bytes: usize,
+    /// Active installed slot -> Wasm SHA-256 mapping for SMC-safe non-blocking
+    /// background tier-up hot-swapping.
+    pub slot_hashes: HashMap<u32, [u8; 32]>,
     pub jit_stats: JitStats,
     pub timing: TimingStats,
     pub total_branch_hints: u64,
@@ -132,6 +145,10 @@ impl HostState {
             recorded_hashes: Vec::new(),
             recorded_set: HashSet::new(),
             saved_slots: HashMap::new(),
+            local_modules: HashMap::new(),
+            winch_local_modules: HashMap::new(),
+            winch_local_bytes: 0,
+            slot_hashes: HashMap::new(),
             jit_stats: JitStats::default(),
             timing: TimingStats::default(),
             total_branch_hints: 0,
@@ -185,7 +202,11 @@ impl HostState {
             self.jit_stats.bg_aot_compiled = s.compiled;
             self.jit_stats.bg_aot_cpu_ms = s.cpu_ns as f64 / 1e6;
             self.jit_stats.bg_aot_drain_wait_ms = s.drain_wait_ns as f64 / 1e6;
-            self.timing.jit_serialize_ns += s.cpu_ns;
+            // NOTE: Do NOT add background worker `s.cpu_ns` to foreground
+            // `timing.jit_serialize_ns`: foreground serialization time is
+            // strictly 0.0 ms when async background serialization is active.
+            // Background CPU & post-run drain wait are already reported in
+            // `bg_aot_cpu_ms` and `bg_aot_drain_wait_ms`.
             if is_winch_to_aot {
                 let worker_hashes = pool.take_worker_recorded_hashes();
                 if let Some(ref idx_path) = self.jit_cfg.guest_idx_path {
@@ -516,63 +537,28 @@ fn handle_jit_compile(
         }
     }
 
+    // Non-blocking poll for completed background tier-up `.cwasm` modules
+    // (1 relaxed atomic load when empty -> ~0.5 ns overhead; zero stalls).
+    if caller
+        .data()
+        .bg_pool
+        .as_ref()
+        .is_some_and(BgAotPool::has_ready)
+    {
+        poll_ready_tierups(caller, memory, table);
+    }
+
     let engine = caller.engine().clone();
     let cache_dir = caller.data().jit_cfg.aot_cache_dir.clone();
     let winch_to_aot_dir = caller.data().jit_cfg.winch_to_aot_dir.clone();
 
-    let (module, was_cache_hit, compile_ns) = if !need_bytes_upfront {
+    let (module, was_cache_hit, compile_ns, module_sha256) = if !need_bytes_upfront {
         if let Some(w2a_dir) = winch_to_aot_dir {
-            // Winch -> AOT fast path: single copy of Wasm bytes, immediately
-            // handed to background Cranelift pool (ZERO SHA-256, ZERO stat(),
-            // ZERO PathBuf join on the foreground Winch thread!), then compile
-            // directly from Wasm linear memory slice with Winch.
-            let bg_bytes = {
-                let data = memory.data(&*caller);
-                match data.get(start..end) {
-                    Some(slice) => slice.to_vec(),
-                    None => {
-                        caller.data_mut().jit_stats.failures += 1;
-                        caller.data_mut().push_error(format!(
-                            "module slice out of bounds (slot {slot}, ptr={ptr}, len={len})"
-                        ));
-                        return -1;
-                    }
-                }
-            };
-            let is_mem32 = caller.data().jit_cfg.is_mem32;
-            if let Some(ref mut pool) = caller.data_mut().bg_pool {
-                pool.enqueue_compile_raw(bg_bytes, w2a_dir, is_mem32);
-            }
-            let t_comp = Instant::now();
-            let res = {
-                let data = memory.data(&*caller);
-                match data.get(start..end) {
-                    Some(slice) => Module::new(&engine, slice),
-                    None => {
-                        caller.data_mut().jit_stats.failures += 1;
-                        caller.data_mut().push_error(format!(
-                            "module slice out of bounds (slot {slot}, ptr={ptr}, len={len})"
-                        ));
-                        return -1;
-                    }
-                }
-            };
-            let comp_ns = t_comp.elapsed().as_nanos() as u64;
-            match res {
-                Ok(m) => {
-                    caller.data_mut().timing.jit_compile_ns += comp_ns;
-                    (m, false, comp_ns)
-                }
-                Err(e) => {
-                    caller.data_mut().jit_stats.failures += 1;
-                    caller.data_mut().push_error(format!(
-                        "compile failed (slot {slot}, {byte_len} bytes): {e:#}"
-                    ));
-                    return -1;
-                }
-            }
-        } else if let Some(ref dir) = cache_dir {
-            let hash = {
+            // Winch -> AOT fast path: fast 64-bit content hash + exact byte
+            // comparison deduplicates repeated Winch compiles & duplicate
+            // background Cranelift enqueues with ZERO foreground SHA-256 and
+            // ZERO extra byte copies (shared `Arc<[u8]>`).
+            let (fast_h, cached_hit) = {
                 let data = memory.data(&*caller);
                 let Some(slice) = data.get(start..end) else {
                     caller.data_mut().jit_stats.failures += 1;
@@ -581,50 +567,26 @@ fn handle_jit_compile(
                     ));
                     return -1;
                 };
-                hex::encode(Sha256::digest(slice))
+                let fh = fast_wasm_hash64(slice);
+                let hit = caller
+                    .data()
+                    .winch_local_modules
+                    .get(&fh)
+                    .and_then(|bucket| {
+                        bucket
+                            .iter()
+                            .find(|(b, _)| &**b == slice)
+                            .map(|(_, m)| m.clone())
+                    });
+                (fh, hit)
             };
-            let cwasm_path = dir.join(format!("{hash}.cwasm"));
-            let use_mmap = caller.data().jit_cfg.mmap_cache;
-            let t_deser = Instant::now();
-            let prefetched = caller
-                .data()
-                .prefetcher
-                .as_ref()
-                .and_then(|pf| pf.take(&hash));
-            let loaded = if prefetched.is_some() {
-                prefetched
-            } else if use_mmap {
-                // SAFETY: `.cwasm` files in our engine-fingerprinted cache directory
-                // are produced by this exact Wasmtime engine and written atomically.
-                unsafe { Module::deserialize_file(&engine, &cwasm_path) }.ok()
-            } else if cwasm_path.exists() {
-                std::fs::read(&cwasm_path)
-                    .ok()
-                    .and_then(|b| unsafe { Module::deserialize(&engine, &b) }.ok())
+            if let Some(m) = cached_hit {
+                (m, true, 0u64, None)
             } else {
-                None
-            };
-            caller.data_mut().record_hash(&hash);
-            if let Some(m) = loaded {
-                let dt = t_deser.elapsed().as_nanos() as u64;
-                caller.data_mut().timing.jit_deserialize_ns += dt;
-                caller.data_mut().jit_stats.aot_cache_hits += 1;
-                (m, true, 0u64)
-            } else {
-                let t_comp = Instant::now();
-                let need_opt_copy = caller.data().jit_cfg.aot_wasm_opt;
-                let (mod_res, opt_bytes) = {
+                let wasm_arc: Arc<[u8]> = {
                     let data = memory.data(&*caller);
                     match data.get(start..end) {
-                        Some(slice) => {
-                            let m = Module::new(&engine, slice);
-                            let ob = if need_opt_copy && m.is_ok() {
-                                Some(slice.to_vec())
-                            } else {
-                                None
-                            };
-                            (m, ob)
-                        }
+                        Some(slice) => Arc::from(slice),
                         None => {
                             caller.data_mut().jit_stats.failures += 1;
                             caller.data_mut().push_error(format!(
@@ -634,9 +596,30 @@ fn handle_jit_compile(
                         }
                     }
                 };
+                let is_mem32 = caller.data().jit_cfg.is_mem32;
+                if let Some(ref mut pool) = caller.data_mut().bg_pool {
+                    pool.enqueue_compile_raw_arc(Arc::clone(&wasm_arc), w2a_dir, is_mem32);
+                }
+                let t_comp = Instant::now();
+                let res = Module::new(&engine, &wasm_arc);
                 let comp_ns = t_comp.elapsed().as_nanos() as u64;
-                let module = match mod_res {
-                    Ok(m) => m,
+                match res {
+                    Ok(m) => {
+                        let st = caller.data_mut();
+                        st.timing.jit_compile_ns += comp_ns;
+                        // Keep bounded in-process Winch dedup cache (<= 8 MiB).
+                        const MAX_WINCH_LOCAL_BYTES: usize = 8 * 1024 * 1024;
+                        if st.winch_local_bytes.saturating_add(wasm_arc.len())
+                            <= MAX_WINCH_LOCAL_BYTES
+                        {
+                            st.winch_local_bytes += wasm_arc.len();
+                            st.winch_local_modules
+                                .entry(fast_h)
+                                .or_default()
+                                .push((wasm_arc, m.clone()));
+                        }
+                        (m, false, comp_ns, None)
+                    }
                     Err(e) => {
                         caller.data_mut().jit_stats.failures += 1;
                         caller.data_mut().push_error(format!(
@@ -644,37 +627,156 @@ fn handle_jit_compile(
                         ));
                         return -1;
                     }
+                }
+            }
+        } else if let Some(ref dir) = cache_dir {
+            let digest: [u8; 32] = {
+                let data = memory.data(&*caller);
+                let Some(slice) = data.get(start..end) else {
+                    caller.data_mut().jit_stats.failures += 1;
+                    caller.data_mut().push_error(format!(
+                        "module slice out of bounds (slot {slot}, ptr={ptr}, len={len})"
+                    ));
+                    return -1;
                 };
-                caller.data_mut().timing.jit_compile_ns += comp_ns;
-                caller.data_mut().jit_stats.aot_cache_misses += 1;
-                let is_mem32 = caller.data().jit_cfg.is_mem32;
-                if let Some(ref mut pool) = caller.data_mut().bg_pool {
-                    if let Some(ob) = opt_bytes {
-                        pool.enqueue_compile(ob, Some(module.clone()), cwasm_path, is_mem32);
-                    } else {
-                        pool.enqueue_serialize(module.clone(), cwasm_path);
-                    }
+                Sha256::digest(slice).into()
+            };
+            let hash = hex::encode(digest);
+            // 1. Lock-free per-run in-process hit (~20 ns, zero syscalls).
+            if let Some(m) = caller.data().local_modules.get(&digest).cloned() {
+                caller.data_mut().record_hash(&hash);
+                caller.data_mut().jit_stats.aot_cache_hits += 1;
+                (m, true, 0u64, Some(digest))
+            } else if let Some(m) = global_cwasm_pool().get_for_engine(&engine, digest) {
+                // 2. Global content-addressed in-process pool hit (zero disk I/O).
+                let st = caller.data_mut();
+                st.local_modules.insert(digest, m.clone());
+                st.record_hash(&hash);
+                st.jit_stats.aot_cache_hits += 1;
+                (m, true, 0u64, Some(digest))
+            } else {
+                let cwasm_path = dir.join(format!("{hash}.cwasm"));
+                let use_mmap = caller.data().jit_cfg.mmap_cache;
+                let t_deser = Instant::now();
+                let prefetched = caller
+                    .data()
+                    .prefetcher
+                    .as_ref()
+                    .and_then(|pf| pf.take(&hash));
+                let loaded = if prefetched.is_some() {
+                    prefetched
+                } else if use_mmap {
+                    // SAFETY: `.cwasm` files in our engine-fingerprinted cache directory
+                    // are produced by this exact Wasmtime engine and written atomically.
+                    unsafe { Module::deserialize_file(&engine, &cwasm_path) }.ok()
+                } else if cwasm_path.exists() {
+                    std::fs::read(&cwasm_path)
+                        .ok()
+                        .and_then(|b| unsafe { Module::deserialize(&engine, &b) }.ok())
                 } else {
-                    let t_ser = Instant::now();
-                    match module
-                        .serialize()
-                        .context("Module::serialize failed for AOT cache")
-                        .and_then(|s| atomic_write(&cwasm_path, &s))
-                    {
-                        Ok(()) => {
-                            caller.data_mut().timing.jit_serialize_ns +=
-                                t_ser.elapsed().as_nanos() as u64;
+                    None
+                };
+                caller.data_mut().record_hash(&hash);
+                if let Some(m) = loaded {
+                    let dt = t_deser.elapsed().as_nanos() as u64;
+                    let st = caller.data_mut();
+                    st.timing.jit_deserialize_ns += dt;
+                    st.jit_stats.aot_cache_hits += 1;
+                    st.local_modules.insert(digest, m.clone());
+                    global_cwasm_pool().insert_module(&engine, digest, m.clone());
+                    (m, true, 0u64, Some(digest))
+                } else {
+                    let t_comp = Instant::now();
+                    let need_opt_copy = caller.data().jit_cfg.aot_wasm_opt;
+                    let (mod_res, opt_bytes) = {
+                        let data = memory.data(&*caller);
+                        match data.get(start..end) {
+                            Some(slice) => {
+                                let m = Module::new(&engine, slice);
+                                let ob = if need_opt_copy && m.is_ok() {
+                                    Some(slice.to_vec())
+                                } else {
+                                    None
+                                };
+                                (m, ob)
+                            }
+                            None => {
+                                caller.data_mut().jit_stats.failures += 1;
+                                caller.data_mut().push_error(format!(
+                                    "module slice out of bounds (slot {slot}, ptr={ptr}, len={len})"
+                                ));
+                                return -1;
+                            }
                         }
+                    };
+                    let comp_ns = t_comp.elapsed().as_nanos() as u64;
+                    let module = match mod_res {
+                        Ok(m) => m,
                         Err(e) => {
                             caller.data_mut().jit_stats.failures += 1;
                             caller.data_mut().push_error(format!(
-                                "serialize failed (slot {slot}, {byte_len} bytes): {e:#}"
+                                "compile failed (slot {slot}, {byte_len} bytes): {e:#}"
                             ));
                             return -1;
                         }
+                    };
+                    let compat_hash = engine_compat_key(&engine);
+                    {
+                        let st = caller.data_mut();
+                        st.timing.jit_compile_ns += comp_ns;
+                        st.jit_stats.aot_cache_misses += 1;
+                        st.local_modules.insert(digest, module.clone());
                     }
+                    global_cwasm_pool().insert_module(&engine, digest, module.clone());
+                    let is_mem32 = caller.data().jit_cfg.is_mem32;
+                    if let Some(ref mut pool) = caller.data_mut().bg_pool {
+                        if let Some(ob) = opt_bytes {
+                            pool.enqueue_compile_with_hash(
+                                ob,
+                                Some(module.clone()),
+                                cwasm_path,
+                                is_mem32,
+                                digest,
+                                compat_hash,
+                            );
+                        } else {
+                            pool.enqueue_serialize_with_hash(
+                                module.clone(),
+                                cwasm_path,
+                                digest,
+                                compat_hash,
+                            );
+                        }
+                    } else {
+                        let t_ser = Instant::now();
+                        match module
+                            .serialize()
+                            .context("Module::serialize failed for AOT cache")
+                            .and_then(|s| {
+                                atomic_write(&cwasm_path, &s)?;
+                                Ok(s)
+                            }) {
+                            Ok(s) => {
+                                caller.data_mut().timing.jit_serialize_ns +=
+                                    t_ser.elapsed().as_nanos() as u64;
+                                global_cwasm_pool().insert_cwasm(
+                                    compat_hash,
+                                    digest,
+                                    Arc::new(s),
+                                    Some(module.clone()),
+                                );
+                            }
+                            Err(e) => {
+                                caller.data_mut().jit_stats.failures += 1;
+                                caller.data_mut().push_error(format!(
+                                    "serialize failed (slot {slot}, {byte_len} bytes): {e:#}"
+                                ));
+                                return -1;
+                            }
+                        }
+                    }
+                    (module, false, comp_ns, Some(digest))
                 }
-                (module, false, comp_ns)
             }
         } else {
             // Plain Winch / Cranelift JIT: zero-copy compile directly from Wasm linear memory.
@@ -696,7 +798,7 @@ fn handle_jit_compile(
             match res {
                 Ok(m) => {
                     caller.data_mut().timing.jit_compile_ns += comp_ns;
-                    (m, false, comp_ns)
+                    (m, false, comp_ns, None)
                 }
                 Err(e) => {
                     caller.data_mut().jit_stats.failures += 1;
@@ -744,7 +846,7 @@ fn handle_jit_compile(
         }
 
         match compile_or_load_module(&engine, &bytes, cache_dir.as_deref(), caller) {
-            Ok(m) => m,
+            Ok((m, hit, cns, sha)) => (m, hit, cns, sha),
             Err(e) => {
                 caller.data_mut().jit_stats.failures += 1;
                 caller.data_mut().push_error(format!(
@@ -851,6 +953,11 @@ fn handle_jit_compile(
             .push_error(format!("table.set failed (slot {slot}): {e}"));
         return -1;
     }
+    if let Some(sha) = module_sha256 {
+        caller.data_mut().slot_hashes.insert(slot, sha);
+    } else {
+        caller.data_mut().slot_hashes.remove(&slot);
+    }
 
     // flags bit 0 (`compile_warm`): Wasmtime compiles eagerly before `Instance::new`,
     // so only run the `f(0, 0, 0, 0) == 0` contract check in strict (unit test) mode.
@@ -913,27 +1020,162 @@ fn handle_jit_compile(
     0
 }
 
+/// Non-blocking hot-swap of completed background tier-up `.cwasm` modules
+/// (e.g. `wasm-opt -O3` Cranelift upgrades) into currently-active table slots.
+/// Preserves full SMC / eviction safety by checking `slot_hashes` before
+/// replacing any slot.
+fn poll_ready_tierups(caller: &mut Caller<'_, HostState>, memory: Memory, table: Table) {
+    let ready = match caller.data().bg_pool.as_ref() {
+        Some(pool) => pool.try_drain_ready(),
+        None => return,
+    };
+    if ready.is_empty() {
+        return;
+    }
+    let fg_engine = caller.engine().clone();
+    let fg_compat = engine_compat_key(&fg_engine);
+    let guest_va = caller.data().guest_va;
+
+    for item in ready {
+        if item.compat_hash != fg_compat {
+            continue;
+        }
+        let matching_slots: Vec<u32> = caller
+            .data()
+            .slot_hashes
+            .iter()
+            .filter_map(|(&slot, &sha)| (sha == item.sha256).then_some(slot))
+            .collect();
+        let module = match item.module {
+            Some(m) if wasmtime::Engine::same(&fg_engine, m.engine()) => m,
+            _ => {
+                // SAFETY: `ReadyTierUp` `.cwasm` bytes were produced in-process
+                // by an engine with matching `precompile_compatibility_hash()`.
+                match unsafe { Module::deserialize(&fg_engine, item.cwasm_bytes.as_slice()) } {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                }
+            }
+        };
+        caller
+            .data_mut()
+            .local_modules
+            .insert(item.sha256, module.clone());
+        global_cwasm_pool().insert_module(&fg_engine, item.sha256, module.clone());
+
+        if matching_slots.is_empty() {
+            continue;
+        }
+        let mut imports_buf: [Extern; 3] = [
+            Extern::Memory(memory),
+            Extern::Memory(memory),
+            Extern::Memory(memory),
+        ];
+        let mut n_imports = 0usize;
+        let mut imports_ok = true;
+        for imp in module.imports() {
+            if n_imports >= imports_buf.len() {
+                imports_ok = false;
+                break;
+            }
+            match (imp.module(), imp.name()) {
+                ("env", "memory") => {
+                    imports_buf[n_imports] = Extern::Memory(memory);
+                    n_imports += 1;
+                }
+                ("env", "guest_va") => {
+                    let Some(mem1) = guest_va else {
+                        imports_ok = false;
+                        break;
+                    };
+                    imports_buf[n_imports] = Extern::Memory(mem1);
+                    n_imports += 1;
+                }
+                ("env", "table") => {
+                    imports_buf[n_imports] = Extern::Table(table);
+                    n_imports += 1;
+                }
+                _ => {
+                    imports_ok = false;
+                    break;
+                }
+            }
+        }
+        if !imports_ok {
+            continue;
+        }
+        let Ok(inst) = Instance::new(&mut *caller, &module, &imports_buf[..n_imports]) else {
+            continue;
+        };
+        let Some(f_func) = inst.get_func(&mut *caller, "f") else {
+            continue;
+        };
+        for slot in matching_slots {
+            if caller.data().slot_hashes.get(&slot) == Some(&item.sha256) {
+                let _ = table.set(&mut *caller, slot as u64, Ref::Func(Some(f_func)));
+            }
+        }
+    }
+}
+
 fn compile_or_load_module(
     engine: &wasmtime::Engine,
     wasm_bytes: &[u8],
     cache_dir: Option<&std::path::Path>,
     caller: &mut Caller<'_, HostState>,
-) -> Result<(Module, bool, u64)> {
+) -> Result<(Module, bool, u64, Option<[u8; 32]>)> {
     // Winch -> AOT background precompilation path (when strict/dump is active).
     if let Some(winch_aot_dir) = caller.data().jit_cfg.winch_to_aot_dir.clone() {
+        let fast_h = fast_wasm_hash64(wasm_bytes);
+        if let Some(m) = caller
+            .data()
+            .winch_local_modules
+            .get(&fast_h)
+            .and_then(|bucket| {
+                bucket
+                    .iter()
+                    .find(|(b, _)| &**b == wasm_bytes)
+                    .map(|(_, m)| m.clone())
+            })
+        {
+            return Ok((m, true, 0, None));
+        }
         let is_mem32 = caller.data().jit_cfg.is_mem32;
+        let wasm_arc: Arc<[u8]> = Arc::from(wasm_bytes);
         if let Some(ref mut pool) = caller.data_mut().bg_pool {
-            pool.enqueue_compile_raw(wasm_bytes.to_vec(), winch_aot_dir, is_mem32);
+            pool.enqueue_compile_raw_arc(Arc::clone(&wasm_arc), winch_aot_dir, is_mem32);
         }
         let t_comp = Instant::now();
-        let module = Module::new(engine, wasm_bytes)?;
+        let module = Module::new(engine, &wasm_arc)?;
         let comp_ns = t_comp.elapsed().as_nanos() as u64;
-        caller.data_mut().timing.jit_compile_ns += comp_ns;
-        return Ok((module, false, comp_ns));
+        let st = caller.data_mut();
+        st.timing.jit_compile_ns += comp_ns;
+        const MAX_WINCH_LOCAL_BYTES: usize = 8 * 1024 * 1024;
+        if st.winch_local_bytes.saturating_add(wasm_arc.len()) <= MAX_WINCH_LOCAL_BYTES {
+            st.winch_local_bytes += wasm_arc.len();
+            st.winch_local_modules
+                .entry(fast_h)
+                .or_default()
+                .push((wasm_arc, module.clone()));
+        }
+        return Ok((module, false, comp_ns, None));
     }
 
     if let Some(dir) = cache_dir {
-        let hash = hex::encode(Sha256::digest(wasm_bytes));
+        let digest: [u8; 32] = Sha256::digest(wasm_bytes).into();
+        let hash = hex::encode(digest);
+        if let Some(m) = caller.data().local_modules.get(&digest).cloned() {
+            caller.data_mut().record_hash(&hash);
+            caller.data_mut().jit_stats.aot_cache_hits += 1;
+            return Ok((m, true, 0, Some(digest)));
+        }
+        if let Some(m) = global_cwasm_pool().get_for_engine(engine, digest) {
+            let st = caller.data_mut();
+            st.local_modules.insert(digest, m.clone());
+            st.record_hash(&hash);
+            st.jit_stats.aot_cache_hits += 1;
+            return Ok((m, true, 0, Some(digest)));
+        }
         let cwasm_path = dir.join(format!("{hash}.cwasm"));
         let use_mmap = caller.data().jit_cfg.mmap_cache;
 
@@ -952,31 +1194,43 @@ fn compile_or_load_module(
             None
         };
 
+        caller.data_mut().record_hash(&hash);
         if let Some(module) = loaded {
             let dt = t_deser.elapsed().as_nanos() as u64;
-            caller.data_mut().timing.jit_deserialize_ns += dt;
-            caller.data_mut().jit_stats.aot_cache_hits += 1;
-            return Ok((module, true, 0));
+            let st = caller.data_mut();
+            st.timing.jit_deserialize_ns += dt;
+            st.jit_stats.aot_cache_hits += 1;
+            st.local_modules.insert(digest, module.clone());
+            global_cwasm_pool().insert_module(engine, digest, module.clone());
+            return Ok((module, true, 0, Some(digest)));
         }
 
         let t_comp = Instant::now();
         let module = Module::new(engine, wasm_bytes)?;
         let comp_ns = t_comp.elapsed().as_nanos() as u64;
-        caller.data_mut().timing.jit_compile_ns += comp_ns;
-        caller.data_mut().jit_stats.aot_cache_misses += 1;
+        let compat_hash = engine_compat_key(engine);
+        {
+            let st = caller.data_mut();
+            st.timing.jit_compile_ns += comp_ns;
+            st.jit_stats.aot_cache_misses += 1;
+            st.local_modules.insert(digest, module.clone());
+        }
+        global_cwasm_pool().insert_module(engine, digest, module.clone());
 
         let use_wasm_opt = caller.data().jit_cfg.aot_wasm_opt;
         let is_mem32 = caller.data().jit_cfg.is_mem32;
         if let Some(ref mut pool) = caller.data_mut().bg_pool {
             if use_wasm_opt {
-                pool.enqueue_compile(
+                pool.enqueue_compile_with_hash(
                     wasm_bytes.to_vec(),
                     Some(module.clone()),
                     cwasm_path,
                     is_mem32,
+                    digest,
+                    compat_hash,
                 );
             } else {
-                pool.enqueue_serialize(module.clone(), cwasm_path);
+                pool.enqueue_serialize_with_hash(module.clone(), cwasm_path, digest, compat_hash);
             }
         } else {
             let t_ser = Instant::now();
@@ -985,18 +1239,25 @@ fn compile_or_load_module(
                 .context("Module::serialize failed for AOT cache")?;
             atomic_write(&cwasm_path, &serialized)?;
             caller.data_mut().timing.jit_serialize_ns += t_ser.elapsed().as_nanos() as u64;
+            global_cwasm_pool().insert_cwasm(
+                compat_hash,
+                digest,
+                Arc::new(serialized),
+                Some(module.clone()),
+            );
         }
-        Ok((module, false, comp_ns))
+        Ok((module, false, comp_ns, Some(digest)))
     } else {
         let t_comp = Instant::now();
         let module = Module::new(engine, wasm_bytes)?;
         let comp_ns = t_comp.elapsed().as_nanos() as u64;
         caller.data_mut().timing.jit_compile_ns += comp_ns;
-        Ok((module, false, comp_ns))
+        Ok((module, false, comp_ns, None))
     }
 }
 
 fn handle_jit_free(caller: &mut Caller<'_, HostState>, slot: u32) {
+    caller.data_mut().slot_hashes.remove(&slot);
     // SMC / eviction safety: reset any Super-Module witness global bound to `slot` to 0
     // so direct `return_call` guards immediately fall back to `return_call_indirect`.
     let super_global = caller
@@ -1157,4 +1418,381 @@ pub fn count_branch_hints(bytes: &[u8]) -> Result<u64> {
         bail!("branch hint section without a code section");
     }
     Ok(total_hints)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bg_aot::{BgAotLimits, BgQos};
+    use crate::engine::{
+        CompilerKind, EngineTuning, InliningArg, OptLevelArg, RegallocArg, build_engine,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use wasm_encoder::{
+        CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
+        ImportSection, Instruction, MemorySection, MemoryType as EncMemoryType,
+        Module as EncModule, RefType, TableSection, TableType as EncTableType, TypeSection,
+        ValType,
+    };
+    use wasmtime::Store;
+
+    fn test_tuning() -> EngineTuning {
+        EngineTuning {
+            opt_level: OptLevelArg::Speed,
+            regalloc: RegallocArg::Backtracking,
+            inlining: InliningArg::No,
+            enable_branch_hinting: false,
+            unwind_info: false,
+            address_map: false,
+            table_lazy_init: false,
+            guard_before_memory: false,
+            memory_init_cow: true,
+            alias_analysis: true,
+            licm: true,
+            func_align_log2: 0,
+            spectre_mitigations: false,
+            pauth: false,
+            parallel_compilation: false,
+            pooling: false,
+        }
+    }
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kwemu-jit-host-test-{}-{}-{seq}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Minimal harness exporting `memory`, `__indirect_function_table`, and
+    /// wrappers calling `unkernel.kw_host_jit_{compile,free}` + indirect slot dispatch.
+    fn build_mini_harness_wasm() -> Vec<u8> {
+        let mut types = TypeSection::new();
+        // 0: (i64, i64, i32, i32) -> i32   (kw_host_jit_compile)
+        types.ty().function(
+            [ValType::I64, ValType::I64, ValType::I32, ValType::I32],
+            [ValType::I32],
+        );
+        // 1: (i32) -> ()                   (kw_host_jit_free)
+        types.ty().function([ValType::I32], []);
+        // 2: (i64, i64, i64, i64) -> i64   (JIT slot entry `f`)
+        types.ty().function(
+            [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+            [ValType::I64],
+        );
+        // 3: (i32) -> i64                  (call_slot)
+        types.ty().function([ValType::I32], [ValType::I64]);
+
+        let mut imports = ImportSection::new();
+        imports.import("unkernel", "kw_host_jit_compile", EntityType::Function(0));
+        imports.import("unkernel", "kw_host_jit_free", EntityType::Function(1));
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(0); // func 2: do_compile
+        funcs.function(1); // func 3: do_free
+        funcs.function(3); // func 4: call_slot
+
+        let mut tables = TableSection::new();
+        tables.table(EncTableType {
+            element_type: RefType::FUNCREF,
+            minimum: 16,
+            maximum: Some(16),
+            table64: false,
+            shared: false,
+        });
+
+        let mut mems = MemorySection::new();
+        mems.memory(EncMemoryType {
+            minimum: 2,
+            maximum: Some(2),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("__indirect_function_table", ExportKind::Table, 0);
+        exports.export("do_compile", ExportKind::Func, 2);
+        exports.export("do_free", ExportKind::Func, 3);
+        exports.export("call_slot", ExportKind::Func, 4);
+
+        let mut codes = CodeSection::new();
+        // do_compile(ptr, len, slot, flags) -> i32
+        {
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::Call(0));
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+        // do_free(slot)
+        {
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::Call(1));
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+        // call_slot(slot) -> i64
+        {
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::CallIndirect {
+                type_index: 2,
+                table_index: 0,
+            });
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+
+        let mut m = EncModule::new();
+        m.section(&types);
+        m.section(&imports);
+        m.section(&funcs);
+        m.section(&tables);
+        m.section(&mems);
+        m.section(&exports);
+        m.section(&codes);
+        m.finish()
+    }
+
+    /// Minimal JIT micro-module importing `env.memory` and exporting `f(4x i64) -> i64`.
+    fn build_jit_module_wasm(ret_val: i64) -> Vec<u8> {
+        let mut types = TypeSection::new();
+        types.ty().function(
+            [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+            [ValType::I64],
+        );
+        let mut imports = ImportSection::new();
+        imports.import(
+            "env",
+            "memory",
+            EntityType::Memory(EncMemoryType {
+                minimum: 1,
+                maximum: None,
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            }),
+        );
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        let mut exports = ExportSection::new();
+        exports.export("f", ExportKind::Func, 0);
+        let mut codes = CodeSection::new();
+        let mut f = Function::new([]);
+        f.instruction(&Instruction::I64Const(ret_val));
+        f.instruction(&Instruction::End);
+        codes.function(&f);
+
+        let mut m = EncModule::new();
+        m.section(&types);
+        m.section(&imports);
+        m.section(&funcs);
+        m.section(&exports);
+        m.section(&codes);
+        m.finish()
+    }
+
+    fn default_jit_cfg(cache_dir: Option<PathBuf>) -> JitConfig {
+        JitConfig {
+            caps: 0,
+            strict: false,
+            is_mem32: true,
+            aot_cache_dir: cache_dir,
+            winch_to_aot_dir: None,
+            guest_idx_path: None,
+            aot_wasm_opt: false,
+            mmap_cache: true,
+            adaptive_cost: false,
+            dump_jit_dir: None,
+            super_aot_collect: false,
+        }
+    }
+
+    #[test]
+    fn async_aot_serialize_has_zero_foreground_ser_ms_and_sync_honors_flag() {
+        let engine = build_engine(CompilerKind::Cranelift, test_tuning()).unwrap();
+        let harness_wasm = build_mini_harness_wasm();
+        let harness_mod = Module::new(&engine, &harness_wasm).unwrap();
+
+        // 1. Default async serialization path: `jit_serialize_ns == 0` while `.cwasm` is persisted on drain.
+        let async_dir = make_temp_dir("async-fg-zero");
+        let jit_a = build_jit_module_wasm(4201);
+        let hash_a = hex::encode(Sha256::digest(&jit_a));
+        {
+            let pool = BgAotPool::spawn_with_limits(
+                2,
+                None,
+                None,
+                None,
+                BgQos::Utility,
+                BgAotLimits::default(),
+            );
+            let mut store = Store::new(
+                &engine,
+                HostState::new(default_jit_cfg(Some(async_dir.clone())), Some(pool), None, true),
+            );
+            let mut linker = Linker::new(&engine);
+            register_host_imports(&mut linker, true).unwrap();
+            let inst = linker.instantiate(&mut store, &harness_mod).unwrap();
+            let mem = inst.get_memory(&mut store, "memory").unwrap();
+            let tbl = inst.get_table(&mut store, "__indirect_function_table");
+            store.data_mut().memory = Some(mem);
+            store.data_mut().table = tbl;
+
+            mem.data_mut(&mut store)[0..jit_a.len()].copy_from_slice(&jit_a);
+            let do_compile = inst
+                .get_typed_func::<(i64, i64, i32, i32), i32>(&mut store, "do_compile")
+                .unwrap();
+            let call_slot = inst
+                .get_typed_func::<i32, i64>(&mut store, "call_slot")
+                .unwrap();
+
+            assert_eq!(do_compile.call(&mut store, (0, jit_a.len() as i64, 1, 1)).unwrap(), 0);
+            assert_eq!(call_slot.call(&mut store, 1).unwrap(), 4201);
+
+            // Second compile of identical Wasm bytes hits in-process cache (no extra miss!).
+            assert_eq!(do_compile.call(&mut store, (0, jit_a.len() as i64, 2, 1)).unwrap(), 0);
+            assert_eq!(call_slot.call(&mut store, 2).unwrap(), 4201);
+
+            store.data_mut().drain_bg_pool();
+            assert_eq!(
+                store.data().timing.jit_serialize_ns,
+                0,
+                "async AOT serialization must report exact 0 foreground ser_ms"
+            );
+            assert_eq!(store.data().jit_stats.aot_cache_misses, 1);
+            assert_eq!(store.data().jit_stats.aot_cache_hits, 1);
+            assert_eq!(store.data().jit_stats.bg_aot_queued, 1);
+            assert_eq!(store.data().jit_stats.bg_aot_compiled, 1);
+        }
+        let cwasm_a = async_dir.join(format!("{hash_a}.cwasm"));
+        assert!(cwasm_a.is_file(), "async .cwasm must exist after drain");
+
+        // 2. Explicit synchronous serialization (`bg_pool: None`, matching `--sync-serialize`).
+        let sync_dir = make_temp_dir("sync-fg-nonzero");
+        let jit_b = build_jit_module_wasm(4202);
+        let hash_b = hex::encode(Sha256::digest(&jit_b));
+        {
+            let mut store = Store::new(
+                &engine,
+                HostState::new(default_jit_cfg(Some(sync_dir.clone())), None, None, true),
+            );
+            let mut linker = Linker::new(&engine);
+            register_host_imports(&mut linker, true).unwrap();
+            let inst = linker.instantiate(&mut store, &harness_mod).unwrap();
+            let mem = inst.get_memory(&mut store, "memory").unwrap();
+            let tbl = inst.get_table(&mut store, "__indirect_function_table");
+            store.data_mut().memory = Some(mem);
+            store.data_mut().table = tbl;
+
+            mem.data_mut(&mut store)[0..jit_b.len()].copy_from_slice(&jit_b);
+            let do_compile = inst
+                .get_typed_func::<(i64, i64, i32, i32), i32>(&mut store, "do_compile")
+                .unwrap();
+            assert_eq!(do_compile.call(&mut store, (0, jit_b.len() as i64, 1, 1)).unwrap(), 0);
+            assert!(
+                store.data().timing.jit_serialize_ns > 0,
+                "--sync-serialize must measure foreground serialization time"
+            );
+            assert!(sync_dir.join(format!("{hash_b}.cwasm")).is_file());
+        }
+
+        let _ = std::fs::remove_dir_all(&async_dir);
+        let _ = std::fs::remove_dir_all(&sync_dir);
+    }
+
+    #[test]
+    fn nonblocking_tierup_hotswap_and_smc_free_safety() {
+        let engine = build_engine(CompilerKind::Cranelift, test_tuning()).unwrap();
+        let harness_wasm = build_mini_harness_wasm();
+        let harness_mod = Module::new(&engine, &harness_wasm).unwrap();
+        let dir = make_temp_dir("hotswap-smc");
+
+        // Install a module into slots 1 and 2 via AOT cache + compile pool,
+        // free slot 2 before the next compile triggers `poll_ready_tierups`,
+        // and confirm slot 1 stays upgraded while freed slot 2 is untouched.
+        let jit_1 = build_jit_module_wasm(5101);
+        let jit_2 = build_jit_module_wasm(5102);
+
+        let pool = BgAotPool::spawn_with_limits(
+            2,
+            Some(engine.clone()),
+            None,
+            None,
+            BgQos::Utility,
+            BgAotLimits::default(),
+        );
+        let mut cfg = default_jit_cfg(Some(dir.clone()));
+        cfg.aot_wasm_opt = true; // routes misses through CompileWasm -> ReadyTierUp
+
+        let mut store = Store::new(&engine, HostState::new(cfg, Some(pool), None, true));
+        let mut linker = Linker::new(&engine);
+        register_host_imports(&mut linker, true).unwrap();
+        let inst = linker.instantiate(&mut store, &harness_mod).unwrap();
+        let mem = inst.get_memory(&mut store, "memory").unwrap();
+        let tbl = inst.get_table(&mut store, "__indirect_function_table").unwrap();
+        store.data_mut().memory = Some(mem);
+        store.data_mut().table = Some(tbl);
+
+        let do_compile = inst
+            .get_typed_func::<(i64, i64, i32, i32), i32>(&mut store, "do_compile")
+            .unwrap();
+        let do_free = inst
+            .get_typed_func::<i32, ()>(&mut store, "do_free")
+            .unwrap();
+        let call_slot = inst
+            .get_typed_func::<i32, i64>(&mut store, "call_slot")
+            .unwrap();
+
+        mem.data_mut(&mut store)[0..jit_1.len()].copy_from_slice(&jit_1);
+        assert_eq!(do_compile.call(&mut store, (0, jit_1.len() as i64, 1, 1)).unwrap(), 0);
+        assert_eq!(do_compile.call(&mut store, (0, jit_1.len() as i64, 2, 1)).unwrap(), 0);
+        assert_eq!(call_slot.call(&mut store, 1).unwrap(), 5101);
+        assert_eq!(call_slot.call(&mut store, 2).unwrap(), 5101);
+
+        // Wait briefly for the background worker to finish and publish ReadyTierUp.
+        for _ in 0..200 {
+            if store.data().bg_pool.as_ref().is_some_and(BgAotPool::has_ready) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(store.data().bg_pool.as_ref().unwrap().has_ready());
+
+        // Free slot 2 BEFORE polling ready tier-ups (SMC / eviction test).
+        do_free.call(&mut store, 2).unwrap();
+        assert!(!store.data().slot_hashes.contains_key(&2));
+
+        // Compiling jit_2 triggers non-blocking `poll_ready_tierups`.
+        mem.data_mut(&mut store)[0..jit_2.len()].copy_from_slice(&jit_2);
+        assert_eq!(do_compile.call(&mut store, (0, jit_2.len() as i64, 3, 1)).unwrap(), 0);
+
+        // Slot 1 still executes cleanly (hot-swapped), slot 3 works, and freed slot 2 stayed null.
+        assert_eq!(call_slot.call(&mut store, 1).unwrap(), 5101);
+        assert_eq!(call_slot.call(&mut store, 3).unwrap(), 5102);
+        assert!(
+            matches!(tbl.get(&mut store, 2), Some(Ref::Func(None))),
+            "freed slot 2 must never be re-populated by stale tier-up"
+        );
+        store.data_mut().drain_bg_pool();
+        assert_eq!(store.data().timing.jit_serialize_ns, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

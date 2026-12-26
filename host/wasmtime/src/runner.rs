@@ -18,16 +18,37 @@ use crate::hw_mmu::{APERTURE_PAGES, HwMmuController, HwMmuMemoryCreator};
 use crate::jit_host::{HostState, JitConfig, JitStats, TimingStats, register_host_imports};
 use crate::super_aot::{
     InputModule, SUPER_MANIFEST_VERSION, SuperAotManifest, SuperLinkOptions, SuperModuleRuntime,
-    link_super_module,
+    SuperPgoProfile, get_reg_abi_adaptive, get_reg_abi_k, link_super_module,
 };
 use clap::ValueEnum;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+use wasm_encoder::reencode::{self, Reencode};
+use wasm_encoder::{EntityType, Instruction, Module as EncModule, TypeSection, ValType};
+use wasmparser::{CompositeInnerType, Operator, Parser, Payload, TypeRef};
 use wasmtime::error::Context;
-use wasmtime::{Engine, Linker, Memory, MemoryType, Module, Result, Store, bail};
+use wasmtime::{Engine, Linker, Memory, MemoryType, Module, Result, Store, Trap, bail};
+
+/// Speculative zero-`hw_perm` host-trap recovery capability bit (bit 20 = 1048576;
+/// opt-in via `--spec-zero-hwperm` / `KWEMU_SPEC_ZERO_HWPERM=1`, requires `CAP_HW_MMU`
+/// + `CAP_HW_MMU_EXACT` + `kw_spec_jit_tramp`).
+pub const CAP_SPEC_ZERO_HWPERM: u32 = 1 << 20;
+
+/// Check whether `KWEMU_SPEC_ZERO_HWPERM` env override enables speculative zero-`hw_perm`.
+pub fn spec_zero_hwperm_env_enabled() -> bool {
+    std::env::var("KWEMU_SPEC_ZERO_HWPERM")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum JitModePreset {
@@ -74,6 +95,7 @@ pub struct RunOptions {
     pub wasm_path: PathBuf,
     pub mem32: bool,
     pub hw_mmu: bool,
+    pub spec_zero_hwperm: bool,
     pub no_budget: bool,
     pub fast_fp: bool,
     pub ro_zero_smc: bool,
@@ -104,6 +126,8 @@ pub struct RunOptions {
     pub super_aot_pgo: bool,
     pub super_aot_direct_calls: bool,
     pub super_aot_max_targets: usize,
+    pub super_aot_pgo_recompile: bool,
+    pub super_aot_pgo_profile: Option<PathBuf>,
     pub quiet_guest: bool,
     pub strict: bool,
 }
@@ -114,6 +138,8 @@ pub struct RunReport {
     pub opt_level: String,
     pub mem32: bool,
     pub hw_mmu: bool,
+    pub spec_zero_hwperm: bool,
+    pub spec_hwperm_traps: u64,
     pub caps: u32,
     pub guest: String,
     pub exit_status: i32,
@@ -248,8 +274,314 @@ pub fn compute_caps(
     if opts.no_ro_zero_smc {
         caps &= !CAP_RO_ZERO_SMC;
     }
+    if opts.spec_zero_hwperm && enable_hw_mmu && (caps & crate::caps::CAP_HW_MMU_EXACT) != 0 {
+        caps |= CAP_SPEC_ZERO_HWPERM;
+    }
 
     caps
+}
+
+/// Rewrite a lowered memory32/table32 harness `.wasm` so all `call_indirect`
+/// entries of `JitFn` signature `(i64, i64, i64, i64) -> i64` on table 0
+/// (`jitcore.zig::enter` and `enterXfer`) invoke host import
+/// `env.kw_spec_jit_tramp(x, cpu, irqp, budget, tidx) -> i64`, enabling
+/// `Trap::MemoryOutOfBounds` catch & resume without unwinding `kwh_run`.
+pub fn instrument_harness_spec_tramp(wasm_bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
+    let mut num_imported_funcs: u32 = 0;
+    let mut total_types: u32 = 0;
+    let mut jit_fn_types: HashSet<u32> = HashSet::new();
+
+    for payload in Parser::new(0).parse_all(wasm_bytes) {
+        match payload.context("wasmparser scan of harness failed")? {
+            Payload::TypeSection(reader) => {
+                for rec_group in reader {
+                    let rg = rec_group.context("bad rec group in harness")?;
+                    for st in rg.into_types() {
+                        if let CompositeInnerType::Func(ft) = st.composite_type.inner {
+                            if ft.params()
+                                == [
+                                    wasmparser::ValType::I64,
+                                    wasmparser::ValType::I64,
+                                    wasmparser::ValType::I64,
+                                    wasmparser::ValType::I64,
+                                ]
+                                && ft.results() == [wasmparser::ValType::I64]
+                            {
+                                jit_fn_types.insert(total_types);
+                            }
+                        }
+                        total_types += 1;
+                    }
+                }
+            }
+            Payload::ImportSection(reader) => {
+                for imp in reader.into_imports() {
+                    let imp = imp.context("bad import in harness")?;
+                    if matches!(imp.ty, TypeRef::Func(_) | TypeRef::FuncExact(_)) {
+                        num_imported_funcs += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if jit_fn_types.is_empty() {
+        return Ok((wasm_bytes.to_vec(), 0));
+    }
+
+    struct SpecTrampReencoder {
+        num_imported_funcs: u32,
+        tramp_type_idx: u32,
+        jit_fn_types: HashSet<u32>,
+        replaced: usize,
+    }
+
+    impl Reencode for SpecTrampReencoder {
+        type Error = std::convert::Infallible;
+
+        fn function_index(&mut self, func: u32) -> std::result::Result<u32, reencode::Error<Self::Error>> {
+            Ok(if func >= self.num_imported_funcs {
+                func + 1
+            } else {
+                func
+            })
+        }
+
+        fn parse_type_section(
+            &mut self,
+            types: &mut TypeSection,
+            section: wasmparser::TypeSectionReader<'_>,
+        ) -> std::result::Result<(), reencode::Error<Self::Error>> {
+            reencode::utils::parse_type_section(self, types, section)?;
+            types.ty().function(
+                [
+                    ValType::I64,
+                    ValType::I64,
+                    ValType::I64,
+                    ValType::I64,
+                    ValType::I32,
+                ],
+                [ValType::I64],
+            );
+            Ok(())
+        }
+
+        fn parse_import_section(
+            &mut self,
+            imports: &mut wasm_encoder::ImportSection,
+            section: wasmparser::ImportSectionReader<'_>,
+        ) -> std::result::Result<(), reencode::Error<Self::Error>> {
+            reencode::utils::parse_import_section(self, imports, section)?;
+            imports.import(
+                "env",
+                "kw_spec_jit_tramp",
+                EntityType::Function(self.tramp_type_idx),
+            );
+            Ok(())
+        }
+
+        fn parse_function_body(
+            &mut self,
+            code: &mut wasm_encoder::CodeSection,
+            func: wasmparser::FunctionBody<'_>,
+        ) -> std::result::Result<(), reencode::Error<Self::Error>> {
+            let mut locals = Vec::new();
+            for local in func.get_locals_reader()? {
+                let (cnt, ty) = local?;
+                locals.push((cnt, self.val_type(ty)?));
+            }
+            let mut out = wasm_encoder::Function::new(locals);
+            for op in func.get_operators_reader()? {
+                let op = op?;
+                match op {
+                    Operator::CallIndirect {
+                        type_index,
+                        table_index: 0,
+                    } if self.jit_fn_types.contains(&type_index) => {
+                        out.instruction(&Instruction::Call(self.num_imported_funcs));
+                        self.replaced += 1;
+                    }
+                    other => {
+                        let inst = self.instruction(other)?;
+                        out.instruction(&inst);
+                    }
+                }
+            }
+            code.function(&out);
+            Ok(())
+        }
+    }
+
+    let mut re = SpecTrampReencoder {
+        num_imported_funcs,
+        tramp_type_idx: total_types,
+        jit_fn_types,
+        replaced: 0,
+    };
+    let mut out_mod = EncModule::new();
+    re.parse_core_module(&mut out_mod, Parser::new(0), wasm_bytes)
+        .map_err(|e| wasmtime::format_err!("failed to instrument harness for spec-zero-hwperm: {e}"))?;
+    Ok((out_mod.finish(), re.replaced))
+}
+
+/// Register the `env.kw_spec_jit_tramp` host trap-recovery trampoline on `linker`.
+fn register_spec_jit_tramp(linker: &mut Linker<HostState>) -> Result<()> {
+    let debug = std::env::var_os("KWEMU_SPEC_DEBUG").is_some();
+    let call_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let sync_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let cc_bg = Arc::clone(&call_count);
+    let sc_bg = Arc::clone(&sync_count);
+
+    thread_local! {
+        static SPEC_CACHE: std::cell::RefCell<(
+            usize, // store/engine generation tag (hw_mmu Arc ptr)
+            u64,   // last_compiles
+            u64,   // last_frees
+            Vec<Option<wasmtime::TypedFunc<(i64, i64, i64, i64), i64>>>,
+        )> = const { std::cell::RefCell::new((0, 0, 0, Vec::new())) };
+    }
+
+    linker.func_wrap(
+        "env",
+        "kw_spec_jit_tramp",
+        move |mut caller: wasmtime::Caller<'_, HostState>,
+              x: i64,
+              cpu: i64,
+              irqp: i64,
+              budget: i64,
+              tidx: i32|
+              -> Result<i64> {
+            let tidx_u = tidx as usize;
+            let compiles_now = caller.data().jit_stats.compiles;
+            let frees_now = caller.data().jit_stats.frees;
+            let store_tag = caller
+                .data()
+                .hw_mmu
+                .as_ref()
+                .map_or(0usize, |c| Arc::as_ptr(c) as usize);
+
+            if debug {
+                let n = cc_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n == 1 || n % 50_000 == 0 {
+                    eprintln!(
+                        "[spec-tramp] calls={n} syncs={}",
+                        sc_bg.load(std::sync::atomic::Ordering::Relaxed)
+                    );
+                }
+            }
+
+            let (cached_fn, need_compile_sync) = SPEC_CACHE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                let changed = st.0 != store_tag || st.1 != compiles_now || st.2 != frees_now;
+                if changed {
+                    st.0 = store_tag;
+                    st.1 = compiles_now;
+                    st.2 = frees_now;
+                    st.3.clear();
+                }
+                let f = st.3.get(tidx_u).and_then(|o| o.clone());
+                (f, changed)
+            });
+
+            if let (Some(ctrl), Some(mem)) = (caller.data().hw_mmu.clone(), caller.data().memory) {
+                if need_compile_sync {
+                    ctrl.mark_sync_dirty();
+                }
+                let synced = ctrl.sync_from_hw_perm_if_dirty(mem.data(&caller));
+                if debug && synced > 0 {
+                    sc_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+
+            let typed_fn = match cached_fn {
+                Some(f) => f,
+                None => {
+                    let Some(table) = caller.data().table else {
+                        return Ok(budget << 8);
+                    };
+                    let Some(wasmtime::Ref::Func(Some(func))) = table.get(&mut caller, tidx as u64)
+                    else {
+                        return Ok(budget << 8);
+                    };
+                    let f = func.typed::<(i64, i64, i64, i64), i64>(&caller)?;
+                    if tidx_u < 16384 {
+                        SPEC_CACHE.with(|cell| {
+                            let mut st = cell.borrow_mut();
+                            if st.3.len() <= tidx_u {
+                                st.3.resize(tidx_u + 1, None);
+                            }
+                            st.3[tidx_u] = Some(f.clone());
+                        });
+                    }
+                    f
+                }
+            };
+
+            match typed_fn.call(&mut caller, (x, cpu, irqp, budget)) {
+                Ok(res) => {
+                    // Syscalls (67: mprotect/munmap/brk/mmap) can modify `hw_perm` in place
+                    // without calling `kw_host_jit_mmu`; mark dirty so the next entry syncs.
+                    let code = (res & 0xff) as u32;
+                    if code == 67 {
+                        if let Some(ctrl) = caller.data().hw_mmu.as_ref() {
+                            ctrl.mark_sync_dirty();
+                        }
+                    }
+                    Ok(res)
+                }
+                Err(err) => {
+                    if err.downcast_ref::<Trap>() == Some(&Trap::MemoryOutOfBounds) {
+                        let trap_n = if let Some(ctrl) = caller.data().hw_mmu.as_ref() {
+                            ctrl.mark_sync_dirty();
+                            let n = ctrl.record_spec_trap();
+                            if n >= 64 {
+                                ctrl.disable_spec_elide();
+                            }
+                            n
+                        } else {
+                            0
+                        };
+                        if debug && (trap_n <= 10 || trap_n % 5000 == 0) {
+                            let cur_pc = caller
+                                .data()
+                                .hw_mmu
+                                .as_ref()
+                                .and_then(|c| c.spec_offsets())
+                                .and_then(|(_, cur_off, _)| {
+                                    let mem = caller.data().memory?;
+                                    let data = mem.data(&caller);
+                                    let cur_addr = u64::from_le_bytes(
+                                        data.get(
+                                            (cpu as usize + cur_off as usize)
+                                                ..(cpu as usize + cur_off as usize + 8),
+                                        )?
+                                        .try_into()
+                                        .ok()?,
+                                    ) as usize;
+                                    let pc = u64::from_le_bytes(
+                                        data.get(cur_addr..cur_addr + 8)?.try_into().ok()?,
+                                    );
+                                    Some((cur_addr, pc))
+                                });
+                            eprintln!(
+                                "[spec-trap #{trap_n}] tidx={tidx} budget={budget} cur={cur_pc:?} comp={} frees={}",
+                                caller.data().jit_stats.compiles,
+                                caller.data().jit_stats.frees
+                            );
+                        }
+                        // Clean op-0 hand-back to `jitcore.zig::enter()` -> `tier.zig` runs
+                        // the exact interpreter on `lastBlock(cpu)`, resolving demand paging,
+                        // A/D faults, `hwMapBlock`, SMC, or exact SIGSEGV without unwinding `kwh_run`!
+                        Ok(budget << 8)
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        },
+    )?;
+    Ok(())
 }
 
 /// Load (compile or deserialize) the harness or unit-test module for the chosen backend.
@@ -271,11 +603,22 @@ fn load_harness_module(
         return Ok((module, is_mem32, t0.elapsed().as_nanos() as u64, None));
     }
 
+    let want_spec_tramp = opts.spec_zero_hwperm
+        && opts.hw_mmu
+        && opts.mem32
+        && !opts.pooling
+        && !opts.jit_off
+        && opts.jit_mode != Some(JitModePreset::Off);
+
     // Fast AOT warm path: check precompiled harness `.cwasm` by file metadata key
     // before reading or lowering the `.wasm` bytes.
     if opts.backend == BackendKind::Aot {
         if let Some(dir) = cache_subdir {
-            let mode = if opts.mem32 { "m32" } else { "m64" };
+            let mode = match (opts.mem32, want_spec_tramp) {
+                (true, true) => "m32-spec",
+                (true, false) => "m32",
+                (false, _) => "m64",
+            };
             let key = file_stat_key(&opts.wasm_path)?;
             let cwasm_path = dir.join(format!("harness-{mode}-{key}.cwasm"));
             // SAFETY: Produced by this exact engine fingerprint via precompile_module + atomic_write.
@@ -284,12 +627,16 @@ fn load_harness_module(
                 return Ok((m, is_mem32, t0.elapsed().as_nanos() as u64, None));
             }
 
-            let wasm_bytes = if opts.mem32 {
+            let mut wasm_bytes = if opts.mem32 {
                 lower_to_mem32(&opts.wasm_path, opts.wasm_opt.as_deref())?
             } else {
                 std::fs::read(&opts.wasm_path)
                     .with_context(|| format!("failed to read {}", opts.wasm_path.display()))?
             };
+            if want_spec_tramp {
+                let (inst_bytes, _) = instrument_harness_spec_tramp(&wasm_bytes)?;
+                wasm_bytes = inst_bytes;
+            }
             let cwasm = engine.precompile_module(&wasm_bytes)?;
             atomic_write(&cwasm_path, &cwasm)?;
             // SAFETY: Just produced by `engine.precompile_module`.
@@ -300,12 +647,16 @@ fn load_harness_module(
     }
 
     // Obtain Wasm bytes (lowered to memory32 if requested).
-    let wasm_bytes = if opts.mem32 {
+    let mut wasm_bytes = if opts.mem32 {
         lower_to_mem32(&opts.wasm_path, opts.wasm_opt.as_deref())?
     } else {
         std::fs::read(&opts.wasm_path)
             .with_context(|| format!("failed to read {}", opts.wasm_path.display()))?
     };
+    if want_spec_tramp {
+        let (inst_bytes, _) = instrument_harness_spec_tramp(&wasm_bytes)?;
+        wasm_bytes = inst_bytes;
+    }
 
     let module = if opts.backend == BackendKind::Aot {
         let cwasm = engine.precompile_module(&wasm_bytes)?;
@@ -439,6 +790,12 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     };
 
     let has_unkernel = module.imports().any(|i| i.module() == "unkernel");
+    let has_spec_tramp = module
+        .imports()
+        .any(|i| i.module() == "env" && i.name() == "kw_spec_jit_tramp");
+    if !has_spec_tramp {
+        effective_opts.spec_zero_hwperm = false;
+    }
     if aot_pack_seed.is_some()
         && has_unkernel
         && !effective_opts.jit_off
@@ -458,12 +815,21 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     // parallel warm-AOT prefetching (works in both per-guest and shared caches!).
     let guest_key = file_stat_key(guest_elf).ok();
     let idx_filename = guest_key.as_ref().map(|k| format!("guest-{k}-{caps}.idx"));
+    let pgo_recompile_enabled = effective_opts.super_aot_pgo_recompile
+        || std::env::var("KWEMU_SUPER_AOT_PGO")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let super_cache_stem = {
         let key = guest_key.as_deref().unwrap_or("guest");
-        if let Some((_, ref aot_key)) = aot_pack_seed {
-            format!("super-{key}-{caps}-aot-{aot_key}")
+        let k_tag = if get_reg_abi_adaptive() {
+            "auto".to_string()
         } else {
-            format!("super-{key}-{caps}")
+            format!("k{}", get_reg_abi_k())
+        };
+        if let Some((_, ref aot_key)) = aot_pack_seed {
+            format!("super-{key}-{caps}-{k_tag}-aot-{aot_key}")
+        } else {
+            format!("super-{key}-{caps}-{k_tag}")
         }
     };
 
@@ -664,6 +1030,9 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     store.data_mut().timing.harness_load_ns = harness_load_ns;
 
     let mut linker = Linker::new(&engine);
+    if has_spec_tramp {
+        register_spec_jit_tramp(&mut linker)?;
+    }
     register_host_imports(&mut linker, has_unkernel)?;
 
     let want_hw_mmu = (caps & CAP_HW_MMU) != 0 && hw_ctrl.is_some();
@@ -710,6 +1079,7 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
 
     // Warm Super-Module AOT path: deserialize ONCE (`mmap`) and instantiate ONCE against
     // the harness's `memory`, optional `guest_va` (mem 1), and `table`.
+    let mut active_pgo_harvest: Option<(PathBuf, SuperAotManifest)> = None;
     if let Some((super_cwasm_path, manifest)) = validated_super {
         let guest_va = store.data().guest_va;
         if !manifest.has_guest_va || guest_va.is_some() {
@@ -739,6 +1109,11 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
                     st.jit_stats.super_aot_members = manifest.hashes.len() as u64;
                     st.jit_stats.super_aot_cwasm_bytes = cwasm_len;
                     st.super_rt = Some(rt);
+                    if manifest.pgo_instrumented
+                        && let Some(parent) = super_cwasm_path.parent()
+                    {
+                        active_pgo_harvest = Some((parent.to_path_buf(), manifest));
+                    }
                 }
             }
         }
@@ -809,6 +1184,102 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
                 let exit_status = run_res?;
                 let guest_run_ns = t_run.elapsed().as_nanos() as u64;
 
+    // Pass-2 exact Runtime PGO harvest & zero-overhead recompilation:
+    // If the executed Super-Module was PGO-instrumented (`pgo_instrumented == true`), read
+    // all observed `pgo_m*` / `pgo_e*` transition counters from the live Store, persist
+    // `<stem>.pgo.json`, and atomically recompile the final 0-counter Super-Module!
+    if let Some((pgo_dir, pgo_manifest)) = active_pgo_harvest {
+        let harvested = {
+            let rt_opt = store.data().super_rt.as_ref().map(|rt| {
+                // Clone only lightweight Handle maps needed to read Global values from `store`.
+                (rt.aot_globals.clone(),)
+            });
+            if let Some((aot_globals,)) = rt_opt {
+                let mut prof = SuperPgoProfile {
+                    exact_counters: true,
+                    ..Default::default()
+                };
+                for (g_name, sha, entry_pc) in &pgo_manifest.pgo_module_map {
+                    if let Some(g) = aot_globals.get(g_name)
+                        && let wasmtime::Val::I64(v) = g.get(&mut store)
+                        && v > 0
+                    {
+                        let cnt = v as u64;
+                        *prof.module_hits.entry(sha.clone()).or_insert(0) += cnt;
+                        if *entry_pc != 0 {
+                            *prof.frag_hits.entry(*entry_pc).or_insert(0) += cnt;
+                        }
+                    }
+                }
+                for (g_name, src_pc, dst_pc) in &pgo_manifest.pgo_edge_map {
+                    if let Some(g) = aot_globals.get(g_name)
+                        && let wasmtime::Val::I64(v) = g.get(&mut store)
+                        && v > 0
+                    {
+                        let cnt = v as u64;
+                        *prof
+                            .edge_counts
+                            .entry(SuperPgoProfile::edge_key(*src_pc, *dst_pc))
+                            .or_insert(0) += cnt;
+                    }
+                }
+                Some(prof)
+            } else {
+                None
+            }
+        };
+        if let Some(exact_prof) = harvested {
+            let pgo_json_path = pgo_dir.join(format!("{super_cache_stem}.pgo.json"));
+            if let Ok(pgo_bytes) = serde_json::to_vec_pretty(&exact_prof) {
+                let _ = atomic_write(&pgo_json_path, &pgo_bytes);
+            }
+            let inputs_bin_path = pgo_dir.join(format!("{super_cache_stem}.pgo-inputs.bin"));
+            if let Ok(saved_inputs) = read_pgo_inputs_file(&inputs_bin_path)
+                && !saved_inputs.is_empty()
+            {
+                let t_recomp = Instant::now();
+                let re_opts = SuperLinkOptions {
+                    max_direct_targets: effective_opts.super_aot_max_targets,
+                    pgo_layout: effective_opts.super_aot_pgo,
+                    direct_calls: effective_opts.super_aot_direct_calls,
+                    adaptive_reg_abi: get_reg_abi_adaptive(),
+                    synthesize_branch_hints: !effective_opts.no_branch_hint,
+                    pgo_profile: Some(exact_prof),
+                    instrument_pgo_counters: false,
+                };
+                if let Ok(linked) = link_super_module(&saved_inputs, &re_opts)
+                    && let Ok(cwasm) = engine.precompile_module(&linked.super_wasm)
+                {
+                    let cwasm_path = pgo_dir.join(format!("{super_cache_stem}.cwasm"));
+                    let manifest_path = pgo_dir.join(format!("{super_cache_stem}.json"));
+                    let new_manifest = SuperAotManifest {
+                        version: SUPER_MANIFEST_VERSION,
+                        caps,
+                        is_mem32: linked.is_mem32,
+                        has_guest_va: linked.has_guest_va,
+                        has_table: linked.has_table,
+                        engine_fingerprint: fp.clone(),
+                        hashes: linked.ordered_hashes,
+                        pgo_instrumented: false,
+                        pgo_edge_map: Vec::new(),
+                        pgo_module_map: Vec::new(),
+                        stats: linked.stats,
+                    };
+                    if let Ok(mj) = serde_json::to_vec_pretty(&new_manifest)
+                        && atomic_write(&cwasm_path, &cwasm).is_ok()
+                        && atomic_write(&manifest_path, &mj).is_ok()
+                    {
+                        let st = store.data_mut();
+                        st.jit_stats.super_aot_build_ms =
+                            t_recomp.elapsed().as_secs_f64() * 1000.0;
+                        st.jit_stats.super_aot_cwasm_bytes = cwasm.len() as u64;
+                        let _ = std::fs::remove_file(&inputs_bin_path);
+                    }
+                }
+            }
+        }
+    }
+
     let state = store.data_mut();
     state.timing.guest_run_ns = guest_run_ns;
     state.drain_bg_pool();
@@ -821,11 +1292,6 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     if let Some(build_dir) = super_build_dir {
         if !state.super_collected.is_empty() || aot_pack_seed.is_some() {
             let t_build = Instant::now();
-            let link_opts = SuperLinkOptions {
-                max_direct_targets: effective_opts.super_aot_max_targets,
-                pgo_layout: effective_opts.super_aot_pgo,
-                direct_calls: effective_opts.super_aot_direct_calls,
-            };
             let mut seeded_inputs: Vec<InputModule> = Vec::new();
             let link_inputs: &[InputModule] = if let Some((ref aot_path, _)) = aot_pack_seed {
                 let aot_bytes = std::fs::read(aot_path).with_context(|| {
@@ -841,6 +1307,35 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
                 &seeded_inputs
             } else {
                 &state.super_collected
+            };
+
+            // Load explicit / cached exact PGO profile if available; otherwise construct a
+            // live collection-epoch runtime trace PGO profile from `state.super_collected`!
+            let cached_pgo_path = build_dir.join(format!("{super_cache_stem}.pgo.json"));
+            let explicit_or_cached_pgo: Option<SuperPgoProfile> = effective_opts
+                .super_aot_pgo_profile
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .or_else(|| std::fs::read_to_string(&cached_pgo_path).ok())
+                .and_then(|s| serde_json::from_str::<SuperPgoProfile>(&s).ok());
+            let want_instrument = pgo_recompile_enabled
+                && explicit_or_cached_pgo.as_ref().is_none_or(|p| !p.exact_counters);
+            let active_pgo = explicit_or_cached_pgo.or_else(|| {
+                Some(SuperPgoProfile::from_collection_trace(
+                    link_inputs,
+                    &state.recorded_set,
+                    state.jit_stats.compiles,
+                ))
+            });
+
+            let link_opts = SuperLinkOptions {
+                max_direct_targets: effective_opts.super_aot_max_targets,
+                pgo_layout: effective_opts.super_aot_pgo,
+                direct_calls: effective_opts.super_aot_direct_calls,
+                adaptive_reg_abi: get_reg_abi_adaptive(),
+                synthesize_branch_hints: !effective_opts.no_branch_hint,
+                pgo_profile: active_pgo,
+                instrument_pgo_counters: want_instrument,
             };
             if let Ok(linked) = link_super_module(link_inputs, &link_opts) {
                 let (compile_eng, target_fp) = if effective_opts.winch_to_aot.is_some() {
@@ -889,9 +1384,17 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
                         has_table: linked.has_table,
                         engine_fingerprint: target_fp,
                         hashes: linked.ordered_hashes,
+                        pgo_instrumented: linked.pgo_instrumented,
+                        pgo_edge_map: linked.pgo_edge_map,
+                        pgo_module_map: linked.pgo_module_map,
                         stats: linked.stats,
                     };
                     if let Ok(manifest_json) = serde_json::to_vec_pretty(&manifest) {
+                        if want_instrument {
+                            let inputs_bin_path =
+                                build_dir.join(format!("{super_cache_stem}.pgo-inputs.bin"));
+                            let _ = write_pgo_inputs_file(&inputs_bin_path, link_inputs);
+                        }
                         if atomic_write(&cwasm_path, &cwasm).is_ok()
                             && atomic_write(&manifest_path, &manifest_json).is_ok()
                         {
@@ -918,12 +1421,18 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
 
     let stdout_sha256 = hex::encode(Sha256::digest(&state.guest_stdout));
     let stdout_bytes = state.guest_stdout.len();
+    let spec_hwperm_traps = state
+        .hw_mmu
+        .as_ref()
+        .map_or(0, |ctrl| ctrl.spec_traps());
 
     Ok(RunReport {
         backend: opts.backend.as_str().to_string(),
         opt_level: opts.opt_level.as_str().to_string(),
         mem32: actual_mem32,
         hw_mmu: (caps & CAP_HW_MMU) != 0,
+        spec_zero_hwperm: (caps & CAP_SPEC_ZERO_HWPERM) != 0,
+        spec_hwperm_traps,
         caps,
         guest: guest_str,
         exit_status,
@@ -1013,6 +1522,12 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
         load_harness_module(&engine, &effective_opts, cache_subdir.as_deref())?;
 
     let has_unkernel = module.imports().any(|i| i.module() == "unkernel");
+    let has_spec_tramp = module
+        .imports()
+        .any(|i| i.module() == "env" && i.name() == "kw_spec_jit_tramp");
+    if !has_spec_tramp {
+        effective_opts.spec_zero_hwperm = false;
+    }
     let mut caps = if has_unkernel {
         compute_caps(&effective_opts, &probed, actual_mem32, hw_ctrl.is_some())
     } else {
@@ -1051,6 +1566,9 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
     store.data_mut().timing.harness_load_ns = harness_load_ns;
 
     let mut linker = Linker::new(&engine);
+    if has_spec_tramp {
+        register_spec_jit_tramp(&mut linker)?;
+    }
     register_host_imports(&mut linker, has_unkernel)?;
 
     let want_hw_mmu = (caps & CAP_HW_MMU) != 0 && hw_ctrl.is_some();
@@ -1159,6 +1677,59 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
     })
 }
 
+/// Serialize raw `InputModule` entries for 2-pass exact PGO recompilation.
+fn write_pgo_inputs_file(path: &Path, inputs: &[InputModule]) -> Result<()> {
+    let mut buf = Vec::with_capacity(inputs.len() * 1024);
+    buf.extend_from_slice(&(inputs.len() as u32).to_le_bytes());
+    for inp in inputs {
+        let sha = inp.sha256.as_bytes();
+        buf.extend_from_slice(&(inp.compile_idx as u64).to_le_bytes());
+        buf.extend_from_slice(&(sha.len() as u32).to_le_bytes());
+        buf.extend_from_slice(sha);
+        buf.extend_from_slice(&(inp.wasm_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&inp.wasm_bytes);
+    }
+    atomic_write(path, &buf)
+}
+
+/// Deserialize raw `InputModule` entries saved during Pass 1 PGO instrumentation.
+fn read_pgo_inputs_file(path: &Path) -> Result<Vec<InputModule>> {
+    let data = std::fs::read(path)?;
+    if data.len() < 4 {
+        bail!("truncated pgo inputs file");
+    }
+    let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+    let mut cursor = 4usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if cursor + 12 > data.len() {
+            bail!("truncated pgo input header");
+        }
+        let compile_idx = u64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap()) as usize;
+        cursor += 8;
+        let sha_len = u32::from_le_bytes(data[cursor..cursor + 4].try_into().unwrap()) as usize;
+        cursor += 4;
+        if cursor + sha_len + 4 > data.len() {
+            bail!("truncated pgo input sha");
+        }
+        let sha256 = String::from_utf8(data[cursor..cursor + sha_len].to_vec())?;
+        cursor += sha_len;
+        let wasm_len = u32::from_le_bytes(data[cursor..cursor + 4].try_into().unwrap()) as usize;
+        cursor += 4;
+        if cursor + wasm_len > data.len() {
+            bail!("truncated pgo input wasm");
+        }
+        let wasm_bytes = data[cursor..cursor + wasm_len].to_vec();
+        cursor += wasm_len;
+        out.push(InputModule {
+            sha256,
+            wasm_bytes,
+            compile_idx,
+        });
+    }
+    Ok(out)
+}
+
 /// Parse `instret=<N>` and `MIPS=<F>` from harness stderr `[kwemu] ...`.
 fn parse_kwemu_stats(stderr: &str) -> (u64, Option<f64>) {
     let mut instret = 0u64;
@@ -1183,4 +1754,365 @@ fn parse_kwemu_stats(stderr: &str) -> (u64, Option<f64>) {
         }
     }
     (instret, mips)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hw_mmu::{MMU_OP_SPEC_REGISTER, MMU_PROT_RW};
+    use wasm_encoder::{
+        CodeSection, ConstExpr, ElementSection, Elements, ExportKind, ExportSection, Function,
+        FunctionSection, ImportSection, MemArg, MemArgTarget, MemorySection,
+        MemoryType as EncMemTy, RefType, TableSection, TableType as EncTableTy,
+    };
+
+    /// Build a synthetic mini-harness Wasm module simulating `kwh_run` -> `enter()` ->
+    /// `call_indirect (type 0) (table 0)` with an outer loop that survives traps cleanly!
+    fn build_mini_harness_wasm() -> Vec<u8> {
+        let mut types = TypeSection::new();
+        // 0: JitFn (i64, i64, i64, i64) -> i64
+        types.ty().function(
+            [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+            [ValType::I64],
+        );
+        // 1: enter_slot(slot: i32, x: i64, cpu: i64, budget: i64) -> i64
+        types.ty().function(
+            [ValType::I32, ValType::I64, ValType::I64, ValType::I64],
+            [ValType::I64],
+        );
+        // 2: host_write(i32, i64, i64) -> () (existing import to test index remapping!)
+        types
+            .ty()
+            .function([ValType::I32, ValType::I64, ValType::I64], []);
+
+        let mut imports = ImportSection::new();
+        imports.import("env", "host_write", EntityType::Function(2));
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(0); // func 1: stub(x, cpu, irqp, jl) -> jl << 8
+        funcs.function(1); // func 2: enter_slot(slot, x, cpu, budget) -> call_indirect type 0
+
+        let mut tables = TableSection::new();
+        tables.table(EncTableTy {
+            element_type: RefType::FUNCREF,
+            minimum: 4,
+            maximum: Some(4),
+            table64: false,
+            shared: false,
+        });
+
+        let mut mems = MemorySection::new();
+        mems.memory(EncMemTy {
+            minimum: 32,
+            maximum: Some(64),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("__indirect_function_table", ExportKind::Table, 0);
+        exports.export("enter_slot", ExportKind::Func, 2);
+
+        let mut elems = ElementSection::new();
+        elems.active(
+            Some(0),
+            &ConstExpr::i32_const(0),
+            Elements::Functions(std::borrow::Cow::Borrowed(&[1, 1, 1, 1])),
+        );
+
+        let mut codes = CodeSection::new();
+        // func 1: stub -> (jl << 8) | 0
+        {
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::I64Const(8));
+            f.instruction(&Instruction::I64Shl);
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+        // func 2: enter_slot(slot, x, cpu, budget) -> call_indirect (type 0) table 0
+        {
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::CallIndirect {
+                type_index: 0,
+                table_index: 0,
+            });
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+
+        let mut m = EncModule::new();
+        m.section(&types);
+        m.section(&imports);
+        m.section(&funcs);
+        m.section(&tables);
+        m.section(&mems);
+        m.section(&exports);
+        m.section(&elems);
+        m.section(&codes);
+        m.finish()
+    }
+
+    /// Build a synthetic zero-`hw_perm` JIT module performing unguarded `i64.load 1` or `i64.store 1`.
+    fn build_unguarded_mem1_jit_wasm(is_store: bool) -> Vec<u8> {
+        let mut types = TypeSection::new();
+        types.ty().function(
+            [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+            [ValType::I64],
+        );
+
+        let mut imports = ImportSection::new();
+        imports.import(
+            "env",
+            "memory",
+            EntityType::Memory(EncMemTy {
+                minimum: 1,
+                maximum: None,
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            }),
+        );
+        imports.import(
+            "env",
+            "guest_va",
+            EntityType::Memory(EncMemTy {
+                minimum: APERTURE_PAGES as u64,
+                maximum: Some(APERTURE_PAGES as u64),
+                memory64: false,
+                shared: false,
+                page_size_log2: None,
+            }),
+        );
+
+        let mut funcs = FunctionSection::new();
+        funcs.function(0);
+        let mut exports = ExportSection::new();
+        exports.export("f", ExportKind::Func, 0);
+
+        let mem0 = MemArg {
+            offset: 0,
+            align: 3,
+            target: MemArgTarget::Memory(0),
+            ordering: None,
+        };
+        let mem1 = MemArg {
+            offset: 0,
+            align: 3,
+            target: MemArgTarget::Memory(1),
+            ordering: None,
+        };
+
+        let mut codes = CodeSection::new();
+        {
+            // x[0] = guest VA to access; x[1] = value (store) or output (load).
+            // Returns ((jl - 1) << 8) | 64 (CODE_DONE) on success!
+            let mut f = Function::new([]);
+            if is_store {
+                f.instruction(&Instruction::LocalGet(0));
+                f.instruction(&Instruction::I32WrapI64);
+                f.instruction(&Instruction::I64Load(mem0)); // va = x[0]
+                f.instruction(&Instruction::I32WrapI64);
+                f.instruction(&Instruction::LocalGet(0));
+                f.instruction(&Instruction::I32WrapI64);
+                f.instruction(&Instruction::I64Load(MemArg { offset: 8, ..mem0 })); // val = x[1]
+                f.instruction(&Instruction::I64Store(mem1));
+            } else {
+                f.instruction(&Instruction::LocalGet(0));
+                f.instruction(&Instruction::I32WrapI64);
+                f.instruction(&Instruction::LocalGet(0));
+                f.instruction(&Instruction::I32WrapI64);
+                f.instruction(&Instruction::I64Load(mem0)); // va = x[0]
+                f.instruction(&Instruction::I32WrapI64);
+                f.instruction(&Instruction::I64Load(mem1));
+                f.instruction(&Instruction::I64Store(MemArg { offset: 8, ..mem0 })); // x[1] = *va
+            }
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::I64Const(1));
+            f.instruction(&Instruction::I64Sub);
+            f.instruction(&Instruction::I64Const(8));
+            f.instruction(&Instruction::I64Shl);
+            f.instruction(&Instruction::I64Const(64)); // CODE_DONE
+            f.instruction(&Instruction::I64Or);
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+
+        let mut m = EncModule::new();
+        m.section(&types);
+        m.section(&imports);
+        m.section(&funcs);
+        m.section(&exports);
+        m.section(&codes);
+        m.finish()
+    }
+
+    #[test]
+    fn spec_zero_hwperm_catches_trap_memory_out_of_bounds_and_resumes_without_unwinding() {
+        let ctrl = Arc::new(HwMmuController::new().unwrap());
+        let gran = ctrl.granularity() as u64;
+        if gran == 0 {
+            return;
+        }
+        let creator: Arc<dyn wasmtime::MemoryCreator> =
+            Arc::new(HwMmuMemoryCreator::new(Arc::clone(&ctrl), true));
+        let tuning = EngineTuning {
+            opt_level: OptLevelArg::Speed,
+            regalloc: RegallocArg::Backtracking,
+            inlining: InliningArg::No,
+            enable_branch_hinting: true,
+            unwind_info: false,
+            address_map: false,
+            table_lazy_init: false,
+            guard_before_memory: true,
+            memory_init_cow: true,
+            alias_analysis: true,
+            licm: true,
+            func_align_log2: 0,
+            spectre_mitigations: false,
+            pauth: false,
+            parallel_compilation: false,
+            pooling: false,
+        };
+        let engine = build_engine_with_options(
+            CompilerKind::Cranelift,
+            tuning,
+            Some(creator),
+            false,
+        )
+        .unwrap();
+
+        let raw_harness = build_mini_harness_wasm();
+        let (inst_harness, replaced) = instrument_harness_spec_tramp(&raw_harness).unwrap();
+        assert_eq!(replaced, 1, "must rewrite exactly 1 JitFn call_indirect site");
+        wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
+            .validate_all(&inst_harness)
+            .expect("instrumented harness must validate cleanly");
+
+        let harness_mod = Module::new(&engine, &inst_harness).unwrap();
+        let jit_cfg = JitConfig {
+            caps: CAP_HW_MMU | CAP_SPEC_ZERO_HWPERM,
+            strict: false,
+            is_mem32: true,
+            aot_cache_dir: None,
+            winch_to_aot_dir: None,
+            guest_idx_path: None,
+            aot_wasm_opt: false,
+            mmap_cache: false,
+            adaptive_cost: false,
+            dump_jit_dir: None,
+            super_aot_collect: false,
+        };
+        let mut store = Store::new(&engine, HostState::new(jit_cfg, None, None, true));
+        store.limiter(|s| &mut s.limits);
+
+        let mut linker = Linker::new(&engine);
+        register_spec_jit_tramp(&mut linker).unwrap();
+        register_host_imports(&mut linker, false).unwrap();
+
+        ctrl.arm_mem0();
+        let inst = linker.instantiate(&mut store, &harness_mod).unwrap();
+        ctrl.disarm();
+        let memory = inst.get_memory(&mut store, "memory").unwrap();
+        let table = inst.get_table(&mut store, "__indirect_function_table").unwrap();
+        ctrl.arm_mem1();
+        let mem1 = Memory::new(
+            &mut store,
+            MemoryType::new(APERTURE_PAGES, Some(APERTURE_PAGES)).unwrap(),
+        )
+        .unwrap();
+        ctrl.disarm();
+        {
+            let st = store.data_mut();
+            st.memory = Some(memory);
+            st.table = Some(table);
+            st.guest_va = Some(mem1);
+            st.hw_mmu = Some(Arc::clone(&ctrl));
+        }
+
+        // Install unguarded load (slot 1) and unguarded store (slot 2) JIT modules.
+        let load_mod = Module::new(&engine, build_unguarded_mem1_jit_wasm(false)).unwrap();
+        let store_mod = Module::new(&engine, build_unguarded_mem1_jit_wasm(true)).unwrap();
+        let load_inst =
+            wasmtime::Instance::new(&mut store, &load_mod, &[memory.into(), mem1.into()]).unwrap();
+        let store_inst =
+            wasmtime::Instance::new(&mut store, &store_mod, &[memory.into(), mem1.into()]).unwrap();
+        let f_load = load_inst.get_func(&mut store, "f").unwrap();
+        let f_store = store_inst.get_func(&mut store, "f").unwrap();
+        table
+            .set(&mut store, 1, wasmtime::Ref::Func(Some(f_load)))
+            .unwrap();
+        table
+            .set(&mut store, 2, wasmtime::Ref::Func(Some(f_store)))
+            .unwrap();
+
+        let enter_slot = inst
+            .get_typed_func::<(i32, i64, i64, i64), i64>(&mut store, "enter_slot")
+            .unwrap();
+
+        // Register `hw_perm` at offset 65536 in mem0.
+        let perm_base: usize = 65536;
+        assert_eq!(ctrl.handle_op(MMU_OP_SPEC_REGISTER, perm_base as u64, 0, 0), 1);
+
+        let x_ptr: usize = 0x1000;
+        let va: u64 = 0x0020_0000;
+        let vpn0 = (va >> 12) as usize;
+        let n_sub = (gran / 4096) as usize;
+        {
+            let m = memory.data_mut(&mut store);
+            m[x_ptr..x_ptr + 8].copy_from_slice(&va.to_le_bytes());
+            m[x_ptr + 8..x_ptr + 16].copy_from_slice(&0xCAFE_BABEu64.to_le_bytes());
+            m[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        }
+
+        // 1. Unmapped page: unguarded `i64.load 1` hits `PROT_NONE` -> `Trap::MemoryOutOfBounds`
+        //    is CAUGHT by `kw_spec_jit_tramp`, returning clean op-0 hand-back `(1000 << 8) | 0`
+        //    WITHOUT unwinding `enter_slot`! `x[1]` stays completely untouched!
+        let r1 = enter_slot.call(&mut store, (1, x_ptr as i64, 0, 1000)).unwrap();
+        assert_eq!(r1, 1000 << 8, "unmapped load must return clean op-0 hand-back");
+        assert_eq!(ctrl.spec_traps(), 1);
+        assert_eq!(
+            u64::from_le_bytes(memory.data(&store)[x_ptr + 8..x_ptr + 16].try_into().unwrap()),
+            0xCAFE_BABE,
+            "trapping load must not corrupt x[1]"
+        );
+
+        // 2. Resolve demand fault: map page RW + populate `hw_perm = 3` -> resume cleanly!
+        assert_eq!(ctrl.alias_map(va, 0, gran, MMU_PROT_RW), 1);
+        for k in 0..n_sub {
+            memory.data_mut(&mut store)[perm_base + vpn0 + k] = 3;
+        }
+        let r2 = enter_slot.call(&mut store, (1, x_ptr as i64, 0, 1000)).unwrap();
+        assert_eq!(r2, (999 << 8) | 64, "mapped load must complete with CODE_DONE");
+        assert_eq!(ctrl.spec_traps(), 1);
+        assert_eq!(
+            u64::from_le_bytes(memory.data(&store)[x_ptr + 8..x_ptr + 16].try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
+
+        // 3. Simulate SMC/RO code superpage (`hw_perm` bit 1 cleared across host page):
+        //    `sync_from_hw_perm` downgrades hardware protection to `PROT_READ`, so unguarded
+        //    `i64.store 1` traps cleanly -> op-0 hand-back with ZERO memory corruption!
+        for k in 0..n_sub {
+            memory.data_mut(&mut store)[perm_base + vpn0 + k] = 1;
+        }
+        ctrl.mark_sync_dirty();
+        memory.data_mut(&mut store)[x_ptr + 8..x_ptr + 16]
+            .copy_from_slice(&0xDEAD_BEEFu64.to_le_bytes());
+        let r3 = enter_slot.call(&mut store, (2, x_ptr as i64, 0, 500)).unwrap();
+        assert_eq!(r3, 500 << 8, "SMC/RO store must trap cleanly to op-0 hand-back");
+        assert_eq!(ctrl.spec_traps(), 2);
+        assert_eq!(
+            u64::from_le_bytes(memory.data(&store)[0..8].try_into().unwrap()),
+            0x1122_3344_5566_7788,
+            "trapped store must not mutate guest memory"
+        );
+    }
 }

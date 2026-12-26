@@ -25,13 +25,15 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use wasmtime::{LinearMemory, MemoryCreator, MemoryRequest, Result, bail};
 
 /// Fixed 4 GiB size of `memory 1` (`env.guest_va`, 65536 Wasm 64 KiB pages).
 pub const APERTURE_PAGES: u32 = 65536;
 pub const APERTURE_BYTES: usize = 1usize << 32;
+/// Guest AArch64 MMU page size (4 KiB).
+pub const GUEST_PAGE_SIZE: u64 = 4096;
 
 // `unkernel.kw_host_jit_mmu(op, a, b, c) -> i32` operation codes.
 pub const MMU_OP_GRANULARITY: u32 = 0;
@@ -40,6 +42,14 @@ pub const MMU_OP_UNMAP: u32 = 2;
 pub const MMU_OP_PROTECT: u32 = 3;
 pub const MMU_OP_RESET: u32 = 4;
 pub const MMU_OP_DISCARD: u32 = 5;
+/// Exact 4 KiB hardware-MMU query & mixed-superpage enforcement ops (leaving
+/// ops 6/7 reserved for ASID cache switch/evict).
+pub const MMU_OP_EXACT_STATUS: u32 = 8;
+pub const MMU_OP_MAP_EXACT: u32 = 9;
+pub const MMU_OP_PROTECT_4K: u32 = 10;
+/// Register `hw_perm` base & `cpu.priv.jit.{cur, cur_slot}` offsets for
+/// speculative zero-`hw_perm` hardware-protection sync and trap recovery.
+pub const MMU_OP_SPEC_REGISTER: u32 = 11;
 
 // Hardware protection levels encoded in `kw_host_jit_mmu`.
 pub const MMU_PROT_NONE: u32 = 0;
@@ -78,6 +88,69 @@ struct Mem0Backing {
     mapping_handle: usize,
 }
 
+/// Per-host-protection-page sub-page permission tracker for exact 4 KiB
+/// hardware MMU enforcement on coarse hosts (e.g. macOS 16 KiB = 4 × 4 KiB).
+///
+/// On 4 KiB `page_size` hosts (Linux, Windows `VirtualProtect`), every host
+/// protection page IS a 4 KiB guest page, so `is_mixed` is ALWAYS `false` and
+/// `mixed_host_pages` is ALWAYS `0`.
+/// On coarse hosts (`page_size > 4096`), a host page is mixed whenever its
+/// `page_size / 4096` guest sub-pages do not all share identical `(R, W)`
+/// permissions; `strict_prot()` computes the strictest sub-page permission so
+/// OS `mprotect` NEVER allows an illegal read/write to a protected 4 KiB
+/// sub-page to succeed silently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostPagePerms {
+    sub_prot: [u8; 16],
+    n_sub: u8,
+    is_mixed: bool,
+}
+
+impl HostPagePerms {
+    fn uniform(prot: u32, n_sub: usize) -> Self {
+        debug_assert!(n_sub >= 1 && n_sub <= 16);
+        let mut sub_prot = [0u8; 16];
+        let p = prot.min(MMU_PROT_RW) as u8;
+        for slot in &mut sub_prot[..n_sub] {
+            *slot = p;
+        }
+        Self {
+            sub_prot,
+            n_sub: n_sub as u8,
+            is_mixed: false,
+        }
+    }
+
+    fn from_slice(prots: &[u8]) -> Self {
+        let n_sub = prots.len().clamp(1, 16);
+        let mut sub_prot = [0u8; 16];
+        for (i, &p) in prots[..n_sub].iter().enumerate() {
+            sub_prot[i] = p.min(MMU_PROT_RW as u8);
+        }
+        let mut s = Self {
+            sub_prot,
+            n_sub: n_sub as u8,
+            is_mixed: false,
+        };
+        s.recompute();
+        s
+    }
+
+    fn recompute(&mut self) {
+        let n = self.n_sub as usize;
+        let first = self.sub_prot[0];
+        self.is_mixed = self.sub_prot[1..n].iter().any(|&p| p != first);
+    }
+
+    /// Strictest hardware protection across all 4 KiB sub-pages in this host page:
+    /// `PROT_NONE` if ANY sub-page is NONE, `PROT_READ` if ANY sub-page is R-only,
+    /// `PROT_RW` iff ALL sub-pages are RW.
+    fn strict_prot(&self) -> u32 {
+        let n = self.n_sub as usize;
+        self.sub_prot[..n].iter().copied().min().unwrap_or(0) as u32
+    }
+}
+
 #[derive(Debug)]
 struct Mem1Backing {
     base: usize,
@@ -87,6 +160,20 @@ struct Mem1Backing {
     /// entry is a fixed 64 KiB (`WIN_GRANULARITY`) `MapViewOfFile3` view so
     /// partial unmap, remap, and `VirtualProtect` across views work cleanly.
     mapped: BTreeMap<u64, u64>,
+    /// Per-host-protection-page (`page_size`-aligned) 4 KiB sub-page permissions.
+    /// Populated on coarse hosts (`page_size > 4096`) when `alias_map_exact` or
+    /// `protect_4k` tracks sub-page state; stays empty on 4 KiB `page_size` hosts.
+    sub_pages: BTreeMap<u64, HostPagePerms>,
+    /// Count of mapped host protection pages with non-uniform 4 KiB sub-pages.
+    /// Always 0 on 4 KiB `page_size` hosts (Linux / Windows).
+    mixed_host_pages: usize,
+    /// Monotonic counter incremented whenever mixed-page state changes or a
+    /// sub-page protection tightens (for exact-mode deopt / invalidation).
+    mixed_epoch: u64,
+    /// Last OS hardware protection (`MMU_PROT_*`) applied to each host protection
+    /// page (`page_size`-aligned) so `sync_from_hw_perm` performs 0 syscalls on
+    /// steady state across macOS (16 KiB), Linux (4 KiB), and Windows (4 KiB).
+    applied_prot: BTreeMap<u64, u8>,
     /// On Windows, tracks exact placeholder intervals covering `[0, APERTURE_BYTES)`
     /// so each 64 KiB granule is split cleanly with `MEM_PRESERVE_PLACEHOLDER` once.
     #[cfg(target_os = "windows")]
@@ -105,6 +192,12 @@ pub struct HwMmuController {
     granularity: u32,
     page_size: u32,
     next_mode: AtomicU8,
+    spec_hw_perm_base: AtomicU64,
+    spec_jit_cur_off: AtomicU64,
+    spec_jit_cur_slot_off: AtomicU64,
+    spec_trap_count: AtomicU64,
+    spec_disabled: AtomicBool,
+    sync_dirty: AtomicBool,
     inner: Mutex<HwMmuInner>,
 }
 
@@ -116,8 +209,165 @@ impl HwMmuController {
             granularity,
             page_size,
             next_mode: AtomicU8::new(MODE_GENERIC),
+            spec_hw_perm_base: AtomicU64::new(0),
+            spec_jit_cur_off: AtomicU64::new(0),
+            spec_jit_cur_slot_off: AtomicU64::new(0),
+            spec_trap_count: AtomicU64::new(0),
+            spec_disabled: AtomicBool::new(false),
+            sync_dirty: AtomicBool::new(true),
             inner: Mutex::new(HwMmuInner::default()),
         })
+    }
+
+    /// Permanently disable speculative zero-`hw_perm` elision for subsequent JIT
+    /// compiles on this Store (anti-trap-storm guard for unmappable coarse slots).
+    pub fn disable_spec_elide(&self) {
+        self.spec_disabled.store(true, Ordering::Release);
+    }
+
+    /// True if speculative zero-`hw_perm` elision was tripped off by a trap storm.
+    #[allow(dead_code)]
+    pub fn is_spec_disabled(&self) -> bool {
+        self.spec_disabled.load(Ordering::Acquire)
+    }
+
+    /// Mark `memory 1` hardware protections as needing a `sync_from_hw_perm` check
+    /// before the next speculative JIT entry (called on syscalls, faults, hand-backs,
+    /// new compiles, or `kw_host_jit_mmu` ops).
+    #[inline]
+    pub fn mark_sync_dirty(&self) {
+        self.sync_dirty.store(true, Ordering::Release);
+    }
+
+    /// Fast-path `sync_from_hw_perm`: single atomic check (~1 ns, 0 mutex locks,
+    /// 0 page scans) when `sync_dirty` is false!
+    #[inline]
+    pub fn sync_from_hw_perm_if_dirty(&self, mem0: &[u8]) -> usize {
+        if !self.sync_dirty.swap(false, Ordering::AcqRel) {
+            return 0;
+        }
+        self.sync_from_hw_perm(mem0)
+    }
+
+    /// Record a speculative zero-`hw_perm` `Trap::MemoryOutOfBounds` recovery.
+    pub fn record_spec_trap(&self) -> u64 {
+        self.spec_trap_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Total speculative zero-`hw_perm` `Trap::MemoryOutOfBounds` recoveries.
+    pub fn spec_traps(&self) -> u64 {
+        self.spec_trap_count.load(Ordering::Relaxed)
+    }
+
+    /// Registered `(hw_perm_base, jit_cur_off, jit_cur_slot_off)` from `MMU_OP_SPEC_REGISTER`.
+    #[allow(dead_code)]
+    pub fn spec_offsets(&self) -> Option<(u64, u64, u64)> {
+        let base = self.spec_hw_perm_base.load(Ordering::Acquire);
+        if base == 0 {
+            return None;
+        }
+        Some((
+            base,
+            self.spec_jit_cur_off.load(Ordering::Relaxed),
+            self.spec_jit_cur_slot_off.load(Ordering::Relaxed),
+        ))
+    }
+
+    /// Synchronize `memory 1` hardware OS protections (`mprotect`/`VirtualProtect`)
+    /// for all mapped host pages against live 4 KiB `hw_perm` bytes in `memory 0`.
+    ///
+    /// - On 4 KiB `page_size` hosts (Linux / Windows, `n_sub == 1`): enforces exact
+    ///   4 KiB `PROT_NONE` / `PROT_READ` (incl. SMC code pages) / `PROT_RW` with
+    ///   `mixed_host_pages == 0` always.
+    /// - On coarse `page_size` hosts (macOS 16 KiB, `n_sub == 4`): applies the
+    ///   maximum permitted sub-page hardware protection (`NONE` if all 4 lack R,
+    ///   `R` if none have W — e.g. RO `.rodata` or SMC code pages — and `RW` if
+    ///   any sub-page has W, so Wasm `memory.fill`/`memory.copy` libcalls on valid
+    ///   RW sub-pages never trigger uncatchable host `SIGBUS`) while accurately
+    ///   tracking `mixed_host_pages` for `MMU_OP_EXACT_STATUS`!
+    ///
+    /// Zero heap allocations and zero OS syscalls when steady-state permissions are unchanged.
+    pub fn sync_from_hw_perm(&self, mem0: &[u8]) -> usize {
+        let perm_base = self.spec_hw_perm_base.load(Ordering::Acquire) as usize;
+        if perm_base == 0 || self.page_size == 0 {
+            return 0;
+        }
+        let psize = self.page_size as u64;
+        let n_sub = (psize / GUEST_PAGE_SIZE).clamp(1, 16) as usize;
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return 0,
+        };
+        let Some(mem1) = inner.mem1.as_mut() else {
+            return 0;
+        };
+        if mem1.mapped.is_empty() {
+            return 0;
+        }
+
+        let mut pending: Vec<(u64, u32)> = Vec::new();
+        let mut mixed_count = 0usize;
+        for (&start, &len) in &mem1.mapped {
+            let mut hp_va = start;
+            let end = start.saturating_add(len);
+            while hp_va < end {
+                let vpn0 = (hp_va >> 12) as usize;
+                let Some(slice) = mem0.get(perm_base + vpn0..perm_base + vpn0 + n_sub) else {
+                    hp_va += psize;
+                    continue;
+                };
+                let mut min_p = MMU_PROT_RW;
+                let mut max_p = MMU_PROT_NONE;
+                for &b in slice {
+                    let sub_p = if (b & 1) == 0 {
+                        MMU_PROT_NONE
+                    } else if (b & 2) == 0 {
+                        MMU_PROT_R
+                    } else {
+                        MMU_PROT_RW
+                    };
+                    if sub_p < min_p {
+                        min_p = sub_p;
+                    }
+                    if sub_p > max_p {
+                        max_p = sub_p;
+                    }
+                }
+                if n_sub > 1 && min_p != max_p {
+                    mixed_count += 1;
+                }
+                // On 4 KiB hosts (`n_sub == 1`), `min_p == max_p` always. On coarse hosts
+                // (`n_sub > 1`), preserve strict protection (`min_p`) for any superpage
+                // explicitly marked mixed by `alias_map_exact`/`protect_4k`, and apply
+                // `max_p` on demand-populated superpages so `memory.fill`/`memory.copy`
+                // libcalls on valid RW sub-pages never SIGBUS while pure-NONE and
+                // pure-RO/SMC slots trap in hardware!
+                let explicit_mixed = n_sub > 1
+                    && mem1
+                        .sub_pages
+                        .get(&hp_va)
+                        .map(|s| s.is_mixed)
+                        .unwrap_or(false);
+                let target_prot = if explicit_mixed { min_p } else { max_p };
+                if mem1.applied_prot.get(&hp_va).copied() != Some(target_prot as u8) {
+                    pending.push((hp_va, target_prot));
+                }
+                hp_va += psize;
+            }
+        }
+        if n_sub > 1 && mem1.mixed_host_pages != mixed_count {
+            mem1.mixed_host_pages = mixed_count;
+            mem1.mixed_epoch = mem1.mixed_epoch.wrapping_add(1);
+        }
+
+        let mut updates = 0usize;
+        for (hp_va, prot) in pending {
+            if os::protect(mem1, hp_va, psize, prot) == 1 {
+                mem1.applied_prot.insert(hp_va, prot as u8);
+                updates += 1;
+            }
+        }
+        updates
     }
 
     /// Host hardware alias granularity in bytes (e.g. 16384 on Apple Silicon,
@@ -131,6 +381,48 @@ impl HwMmuController {
     #[allow(dead_code)]
     pub fn page_size(&self) -> u32 {
         self.page_size
+    }
+
+    /// True when the host OS natively enforces 4 KiB page protection granularity
+    /// (Linux 4 KiB, Windows 4 KiB `VirtualProtect`), so `mixed_host_pages == 0` always.
+    #[allow(dead_code)]
+    pub fn is_exact_host_page_size(&self) -> bool {
+        self.page_size == GUEST_PAGE_SIZE as u32
+    }
+
+    /// Number of currently mapped host superpages whose 4 KiB guest sub-pages
+    /// have heterogeneous `(R, W)` permissions. Always 0 on 4 KiB `page_size` hosts.
+    #[allow(dead_code)]
+    pub fn mixed_host_pages(&self) -> usize {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.mem1.as_ref().map(|m| m.mixed_host_pages))
+            .unwrap_or(0)
+    }
+
+    /// Monotonic epoch bumped whenever `mixed_host_pages` changes or any 4 KiB
+    /// sub-page protection tightens (used to drive exact-mode block deopt).
+    #[allow(dead_code)]
+    pub fn mixed_epoch(&self) -> u64 {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.mem1.as_ref().map(|m| m.mixed_epoch))
+            .unwrap_or(0)
+    }
+
+    /// True iff `memory 1` is ready and every currently mapped host superpage
+    /// has uniform 4 KiB sub-page permissions (`mixed_host_pages == 0`).
+    pub fn exact_safe(&self) -> bool {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        match (&guard.mem0, &guard.mem1) {
+            (Some(_), Some(m1)) => self.granularity > 0 && m1.mixed_host_pages == 0,
+            _ => false,
+        }
     }
 
     /// Arm the creator so the very next `LinearMemory` allocation binds as `memory 0`.
@@ -177,6 +469,27 @@ impl HwMmuController {
             MMU_OP_PROTECT => self.protect(a, b, c as u32),
             MMU_OP_RESET => self.reset(),
             MMU_OP_DISCARD => self.discard_mem0(a, b),
+            MMU_OP_EXACT_STATUS => i32::from(self.exact_safe()),
+            MMU_OP_MAP_EXACT => {
+                let n_sub = (self.granularity as u64 / GUEST_PAGE_SIZE).clamp(1, 16) as usize;
+                let mut sub = [0u8; 16];
+                for (k, slot) in sub[..n_sub].iter_mut().enumerate() {
+                    *slot = ((c >> (2 * k)) & 0x3) as u8;
+                }
+                self.alias_map_exact(a, b, &sub[..n_sub])
+            }
+            MMU_OP_PROTECT_4K => self.protect_4k(a, b, c as u32),
+            MMU_OP_SPEC_REGISTER => {
+                self.spec_jit_cur_off.store(b, Ordering::Relaxed);
+                self.spec_jit_cur_slot_off.store(c, Ordering::Relaxed);
+                self.spec_hw_perm_base.store(a, Ordering::Release);
+                self.mark_sync_dirty();
+                if self.spec_disabled.load(Ordering::Acquire) {
+                    0
+                } else {
+                    1
+                }
+            }
             _ => -1,
         }
     }
@@ -220,8 +533,218 @@ impl HwMmuController {
         if rc == 1 {
             #[cfg(not(target_os = "windows"))]
             insert_coalesced_range(&mut mem1.mapped, guest_va, len);
+            record_applied_prot(mem1, guest_va, len, self.page_size as u64, prot);
+            if self.page_size as u64 > GUEST_PAGE_SIZE {
+                update_uniform_sub_pages(mem1, guest_va, len, self.page_size as u64, prot);
+            }
+            self.mark_sync_dirty();
         }
         rc
+    }
+
+    /// Map a single `granularity`-aligned superpage `[guest_va, guest_va + gran)`
+    /// aliasing `mem0[mem0_off..mem0_off + gran)` with exact per-4 KiB sub-page
+    /// permissions (`0=NONE, 1=R, 2=RW`).
+    ///
+    /// On 4 KiB `page_size` hosts (Linux & Windows), applies exact 4 KiB OS
+    /// protection to every sub-page (`mixed_host_pages` stays 0).
+    /// On coarse `page_size` hosts (macOS 16 KiB), computes `is_mixed` per host
+    /// page and enforces **strictest-subpage** hardware protection (`PROT_NONE`
+    /// if any sub-page is unmapped, `PROT_READ` if any sub-page is R-only,
+    /// `PROT_RW` iff all sub-pages are RW) so an illegal read/write to a
+    /// protected 4 KiB sub-page can NEVER succeed silently!
+    pub fn alias_map_exact(&self, guest_va: u64, mem0_off: u64, sub_prots: &[u8]) -> i32 {
+        let gran = self.granularity as u64;
+        let psize = self.page_size as u64;
+        if gran == 0 || psize == 0 {
+            return 0;
+        }
+        let expected_sub = (gran / GUEST_PAGE_SIZE) as usize;
+        if sub_prots.len() != expected_sub || expected_sub == 0 || expected_sub > 16 {
+            return 0;
+        }
+        if sub_prots.iter().any(|&p| p as u32 > MMU_PROT_RW) {
+            return 0;
+        }
+        if (guest_va & (gran - 1)) != 0 || (mem0_off & (gran - 1)) != 0 {
+            return 0;
+        }
+        let Some(va_end) = guest_va.checked_add(gran) else {
+            return 0;
+        };
+        let Some(m0_end) = mem0_off.checked_add(gran) else {
+            return 0;
+        };
+
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return -1,
+        };
+        let HwMmuInner {
+            mem0: Some(mem0),
+            mem1: Some(mem1),
+        } = &mut *inner
+        else {
+            return -1;
+        };
+        if va_end > mem1.size as u64 || m0_end > mem0.committed as u64 {
+            return 0;
+        }
+
+        // First establish the zero-copy physical alias at the strictest initial
+        // non-NONE protection (or R then tighten to NONE if any sub-page is NONE).
+        let init_prot = if psize <= GUEST_PAGE_SIZE {
+            // 4 KiB protect granularity (Linux / Windows): map RW, then tighten
+            // each 4 KiB sub-page individually below.
+            MMU_PROT_RW
+        } else {
+            let hp = HostPagePerms::from_slice(sub_prots);
+            let strict = hp.strict_prot();
+            if strict == MMU_PROT_RW { MMU_PROT_RW } else { MMU_PROT_R }
+        };
+
+        let rc = os::alias_map(mem0, mem1, guest_va, mem0_off, gran, init_prot);
+        if rc != 1 {
+            return rc;
+        }
+        #[cfg(not(target_os = "windows"))]
+        insert_coalesced_range(&mut mem1.mapped, guest_va, gran);
+
+        if psize <= GUEST_PAGE_SIZE {
+            for (k, &p) in sub_prots.iter().enumerate() {
+                let p32 = p as u32;
+                let sub_va = guest_va + (k as u64) * GUEST_PAGE_SIZE;
+                if p32 != init_prot {
+                    let prc = os::protect(mem1, sub_va, GUEST_PAGE_SIZE, p32);
+                    if prc != 1 {
+                        return prc;
+                    }
+                }
+                mem1.applied_prot.insert(sub_va, p32 as u8);
+            }
+            return 1;
+        }
+
+        // Coarse host `page_size > 4096` (e.g. macOS 16 KiB): track each host page
+        // and enforce strictest-subpage hardware protection.
+        let sub_per_hp = (psize / GUEST_PAGE_SIZE) as usize;
+        let mut off = 0u64;
+        let mut idx = 0usize;
+        while off < gran {
+            let hp_va = guest_va + off;
+            let next_state = HostPagePerms::from_slice(&sub_prots[idx..idx + sub_per_hp]);
+            let strict = next_state.strict_prot();
+            if strict != init_prot {
+                let prc = os::protect(mem1, hp_va, psize, strict);
+                if prc != 1 {
+                    return prc;
+                }
+            }
+            mem1.applied_prot.insert(hp_va, strict as u8);
+            let prev_mixed = mem1
+                .sub_pages
+                .insert(hp_va, next_state)
+                .map(|p| p.is_mixed)
+                .unwrap_or(false);
+            if prev_mixed != next_state.is_mixed {
+                if next_state.is_mixed {
+                    mem1.mixed_host_pages += 1;
+                } else {
+                    mem1.mixed_host_pages = mem1.mixed_host_pages.saturating_sub(1);
+                }
+                mem1.mixed_epoch = mem1.mixed_epoch.wrapping_add(1);
+            } else if next_state.is_mixed {
+                mem1.mixed_epoch = mem1.mixed_epoch.wrapping_add(1);
+            }
+            off += psize;
+            idx += sub_per_hp;
+        }
+        1
+    }
+
+    /// Update exact 4 KiB hardware protection on `[guest_va, guest_va + len)`.
+    ///
+    /// - On 4 KiB `page_size` hosts (Linux & Windows): delegates directly to
+    ///   4 KiB `os::protect` (`mixed_host_pages` stays 0 always).
+    /// - On coarse `page_size` hosts (macOS 16 KiB): updates per-4 KiB sub-page
+    ///   permissions, updates `mixed_host_pages` / `mixed_epoch`, and applies
+    ///   strictest-subpage `os::protect` to every affected host superpage so
+    ///   protected 4 KiB sub-pages ALWAYS trap in hardware.
+    pub fn protect_4k(&self, guest_va: u64, len: u64, prot: u32) -> i32 {
+        let psize = self.page_size as u64;
+        if psize == 0 || len == 0 || prot > MMU_PROT_RW {
+            return 0;
+        }
+        if (guest_va & (GUEST_PAGE_SIZE - 1)) != 0 || (len & (GUEST_PAGE_SIZE - 1)) != 0 {
+            return 0;
+        }
+        let Some(va_end) = guest_va.checked_add(len) else {
+            return 0;
+        };
+
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return -1,
+        };
+        let Some(mem1) = inner.mem1.as_mut() else {
+            return -1;
+        };
+        if va_end > mem1.size as u64 {
+            return 0;
+        }
+        if !is_range_fully_mapped(&mem1.mapped, guest_va, va_end) {
+            return 0;
+        }
+
+        if psize <= GUEST_PAGE_SIZE {
+            let rc = os::protect(mem1, guest_va, len, prot);
+            if rc == 1 {
+                record_applied_prot(mem1, guest_va, len, psize, prot);
+            }
+            return rc;
+        }
+
+        let sub_per_hp = (psize / GUEST_PAGE_SIZE) as usize;
+        let hp_lo = align_down_u64(guest_va, psize);
+        let Some(hp_hi) = align_up_u64(va_end, psize) else {
+            return 0;
+        };
+        let mut hp_va = hp_lo;
+        while hp_va < hp_hi {
+            let mut state = mem1
+                .sub_pages
+                .get(&hp_va)
+                .copied()
+                .unwrap_or_else(|| HostPagePerms::uniform(MMU_PROT_RW, sub_per_hp));
+            let prev_mixed = state.is_mixed;
+            let prev_strict = state.strict_prot();
+            for k in 0..sub_per_hp {
+                let sub_va = hp_va + (k as u64) * GUEST_PAGE_SIZE;
+                if sub_va >= guest_va && sub_va < va_end {
+                    state.sub_prot[k] = prot as u8;
+                }
+            }
+            state.recompute();
+            let new_strict = state.strict_prot();
+            let prc = os::protect(mem1, hp_va, psize, new_strict);
+            if prc != 1 {
+                return prc;
+            }
+            mem1.applied_prot.insert(hp_va, new_strict as u8);
+            mem1.sub_pages.insert(hp_va, state);
+            if prev_mixed != state.is_mixed {
+                if state.is_mixed {
+                    mem1.mixed_host_pages += 1;
+                } else {
+                    mem1.mixed_host_pages = mem1.mixed_host_pages.saturating_sub(1);
+                }
+                mem1.mixed_epoch = mem1.mixed_epoch.wrapping_add(1);
+            } else if new_strict < prev_strict {
+                mem1.mixed_epoch = mem1.mixed_epoch.wrapping_add(1);
+            }
+            hp_va += psize;
+        }
+        1
     }
 
     /// Unmap `[guest_va, guest_va + len)` in `memory 1`, restoring `PROT_NONE`.
@@ -253,6 +776,11 @@ impl HwMmuController {
         if rc == 1 {
             #[cfg(not(target_os = "windows"))]
             remove_range(&mut mem1.mapped, guest_va, len);
+            remove_applied_prot(mem1, guest_va, len, self.page_size as u64);
+            if self.page_size as u64 > GUEST_PAGE_SIZE {
+                remove_sub_pages(mem1, guest_va, len, self.page_size as u64);
+            }
+            self.mark_sync_dirty();
         }
         rc
     }
@@ -289,7 +817,15 @@ impl HwMmuController {
             return 0;
         }
 
-        os::protect(mem1, guest_va, len, prot)
+        let rc = os::protect(mem1, guest_va, len, prot);
+        if rc == 1 {
+            record_applied_prot(mem1, guest_va, len, self.page_size as u64, prot);
+            if self.page_size as u64 > GUEST_PAGE_SIZE {
+                update_uniform_sub_pages(mem1, guest_va, len, self.page_size as u64, prot);
+            }
+            self.mark_sync_dirty();
+        }
+        rc
     }
 
     /// Unmap all currently mapped ranges in `memory 1` back to `PROT_NONE` in O(mapped).
@@ -301,7 +837,17 @@ impl HwMmuController {
         let Some(mem1) = inner.mem1.as_mut() else {
             return -1;
         };
-        os::reset(mem1)
+        let rc = os::reset(mem1);
+        if rc == 1 {
+            if mem1.mixed_host_pages > 0 {
+                mem1.mixed_epoch = mem1.mixed_epoch.wrapping_add(1);
+            }
+            mem1.sub_pages.clear();
+            mem1.applied_prot.clear();
+            mem1.mixed_host_pages = 0;
+            self.mark_sync_dirty();
+        }
+        rc
     }
 
     /// Reclaim physical host RAM for `memory 0` `[off, off + len)` by inward-aligning
@@ -349,6 +895,72 @@ impl HwMmuController {
             .ok()
             .and_then(|g| g.mem1.as_ref().map(|m| m.mapped.len()))
             .unwrap_or(0)
+    }
+}
+
+/// Record last-applied hardware OS protection for `[start, start + len)`.
+fn record_applied_prot(mem1: &mut Mem1Backing, start: u64, len: u64, psize: u64, prot: u32) {
+    if psize == 0 {
+        return;
+    }
+    let mut va = start;
+    let end = start.saturating_add(len);
+    let p = prot.min(MMU_PROT_RW) as u8;
+    while va < end {
+        mem1.applied_prot.insert(va, p);
+        va += psize;
+    }
+}
+
+/// Remove tracked hardware OS protection entries for `[start, start + len)`.
+fn remove_applied_prot(mem1: &mut Mem1Backing, start: u64, len: u64, psize: u64) {
+    if psize == 0 {
+        return;
+    }
+    let mut va = start;
+    let end = start.saturating_add(len);
+    while va < end {
+        mem1.applied_prot.remove(&va);
+        va += psize;
+    }
+}
+
+/// Update tracked `sub_pages` on a coarse host (`page_size > 4096`) when a full
+/// host-page-aligned range `[start, start + len)` is mapped or protected uniformly.
+fn update_uniform_sub_pages(
+    mem1: &mut Mem1Backing,
+    start: u64,
+    len: u64,
+    psize: u64,
+    prot: u32,
+) {
+    let sub_per_hp = (psize / GUEST_PAGE_SIZE).clamp(1, 16) as usize;
+    let uniform = HostPagePerms::uniform(prot, sub_per_hp);
+    let mut va = start;
+    let end = start.saturating_add(len);
+    while va < end {
+        if let Some(prev) = mem1.sub_pages.insert(va, uniform) {
+            if prev.is_mixed {
+                mem1.mixed_host_pages = mem1.mixed_host_pages.saturating_sub(1);
+                mem1.mixed_epoch = mem1.mixed_epoch.wrapping_add(1);
+            }
+        }
+        va += psize;
+    }
+}
+
+/// Remove tracked `sub_pages` entries when `[start, start + len)` is unmapped.
+fn remove_sub_pages(mem1: &mut Mem1Backing, start: u64, len: u64, psize: u64) {
+    let mut va = start;
+    let end = start.saturating_add(len);
+    while va < end {
+        if let Some(prev) = mem1.sub_pages.remove(&va) {
+            if prev.is_mixed {
+                mem1.mixed_host_pages = mem1.mixed_host_pages.saturating_sub(1);
+                mem1.mixed_epoch = mem1.mixed_epoch.wrapping_add(1);
+            }
+        }
+        va += psize;
     }
 }
 
@@ -854,6 +1466,10 @@ mod os {
                     base: data_base as usize,
                     size: APERTURE_BYTES,
                     mapped: BTreeMap::new(),
+                    sub_pages: BTreeMap::new(),
+                    mixed_host_pages: 0,
+                    mixed_epoch: 0,
+                    applied_prot: BTreeMap::new(),
                 });
             }
 
@@ -1402,6 +2018,10 @@ mod os {
                     base: data_base as usize,
                     size: APERTURE_BYTES,
                     mapped: BTreeMap::new(),
+                    sub_pages: BTreeMap::new(),
+                    mixed_host_pages: 0,
+                    mixed_epoch: 0,
+                    applied_prot: BTreeMap::new(),
                 });
             }
 
@@ -2087,6 +2707,10 @@ mod os {
                     base: data_base as usize,
                     size: APERTURE_BYTES,
                     mapped: BTreeMap::new(),
+                    sub_pages: BTreeMap::new(),
+                    mixed_host_pages: 0,
+                    mixed_epoch: 0,
+                    applied_prot: BTreeMap::new(),
                     placeholders,
                 });
             }
@@ -3127,5 +3751,245 @@ mod tests {
             assert!(data[0..psize as usize].iter().all(|&b| b == 0xa0));
             assert!(data[3 * psize as usize..4 * psize as usize].iter().all(|&b| b == 0xa3));
         }
+    }
+
+    #[test]
+    fn hw_mmu_exact_mixed_subpage_fault_precision_and_deopt_epoch() {
+        let ctrl = Arc::new(HwMmuController::new().expect("HwMmuController::new"));
+        let gran = ctrl.granularity() as u64;
+        let psize = ctrl.page_size() as u64;
+        let n_sub = (gran / GUEST_PAGE_SIZE) as usize;
+        assert!(n_sub >= 1 && n_sub <= 16);
+
+        let mut cfg = Config::new();
+        cfg.strategy(Strategy::Cranelift);
+        cfg.wasm_multi_memory(true);
+        cfg.guard_before_linear_memory(true);
+        cfg.with_host_memory(Arc::new(HwMmuMemoryCreator::new(Arc::clone(&ctrl), true)));
+        let engine = Engine::new(&cfg).expect("Engine::new");
+
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(usize::MAX)
+            .memories(usize::MAX)
+            .build();
+        let mut store = Store::new(&engine, limits);
+        store.limiter(|l| l);
+
+        ctrl.arm_mem0();
+        let mem0 = Memory::new(&mut store, MemoryType::new(4, Some(16)).unwrap()).unwrap();
+        ctrl.arm_mem1();
+        let mem1 = Memory::new(
+            &mut store,
+            MemoryType::new(APERTURE_PAGES, Some(APERTURE_PAGES)).unwrap(),
+        )
+        .unwrap();
+
+        let wasm = build_alias_test_wasm();
+        let module = Module::new(&engine, &wasm).unwrap();
+        let inst = Instance::new(
+            &mut store,
+            &module,
+            &[Extern::Memory(mem0), Extern::Memory(mem1)],
+        )
+        .unwrap();
+        let r0 = inst.get_typed_func::<i32, i64>(&mut store, "r0").unwrap();
+        let w0 = inst.get_typed_func::<(i32, i64), ()>(&mut store, "w0").unwrap();
+        let r1 = inst.get_typed_func::<i32, i64>(&mut store, "r1").unwrap();
+        let w1 = inst.get_typed_func::<(i32, i64), ()>(&mut store, "w1").unwrap();
+
+        // Initially homogeneous: mixed_host_pages == 0, exact_safe() == true, OP_EXACT_STATUS == 1.
+        assert_eq!(ctrl.mixed_host_pages(), 0);
+        assert!(ctrl.exact_safe());
+        assert_eq!(ctrl.handle_op(MMU_OP_EXACT_STATUS, 0, 0, 0), 1);
+
+        let va = 0x1800_0000u64;
+        let m0_off = gran;
+        w0.call(&mut store, (m0_off as i32, 0x1234_5678)).unwrap();
+
+        // 1. Homogeneous RW superpage via MMU_OP_MAP_EXACT.
+        let mut pack_rw: u64 = 0;
+        for k in 0..n_sub {
+            pack_rw |= (MMU_PROT_RW as u64) << (2 * k);
+        }
+        assert_eq!(ctrl.handle_op(MMU_OP_MAP_EXACT, va, m0_off, pack_rw), 1);
+        assert_eq!(ctrl.mixed_host_pages(), 0);
+        assert!(ctrl.exact_safe());
+        assert_eq!(r1.call(&mut store, va as i32).unwrap(), 0x1234_5678);
+        w1.call(&mut store, (va as i32 + 8, 0x55aa)).unwrap();
+        assert_eq!(r0.call(&mut store, (m0_off + 8) as i32).unwrap(), 0x55aa);
+
+        // 2. Downgrade sub-page 0 (first 4 KiB) to Read-Only via MMU_OP_PROTECT_4K
+        //    (simulates ELF `.rodata`/`.data` boundary or partial `mprotect(PROT_READ)`!).
+        let ep0 = ctrl.mixed_epoch();
+        assert_eq!(
+            ctrl.handle_op(MMU_OP_PROTECT_4K, va, GUEST_PAGE_SIZE, MMU_PROT_R as u64),
+            1
+        );
+        // Reads from sub-page 0 succeed; writes to RO sub-page 0 MUST trap in hardware!
+        assert_eq!(r1.call(&mut store, va as i32).unwrap(), 0x1234_5678);
+        assert!(
+            w1.call(&mut store, (va as i32, 0xdead)).is_err(),
+            "write to RO 4 KiB sub-page MUST trap in hardware"
+        );
+        assert_eq!(r0.call(&mut store, m0_off as i32).unwrap(), 0x1234_5678);
+
+        if psize > GUEST_PAGE_SIZE {
+            // Coarse host (macOS 16 KiB): superpage is now mixed, epoch bumped, exact_safe() == false,
+            // and strictest-subpage hardware protection (PROT_READ) blocks silent writes everywhere in the slot!
+            assert_eq!(ctrl.mixed_host_pages(), 1);
+            assert!(ctrl.mixed_epoch() > ep0);
+            assert!(!ctrl.exact_safe());
+            assert_eq!(ctrl.handle_op(MMU_OP_EXACT_STATUS, 0, 0, 0), 0);
+            assert!(
+                w1.call(&mut store, ((va + GUEST_PAGE_SIZE) as i32, 0xbeef))
+                    .is_err(),
+                "coarse mixed superpage enforces strictest-subpage PROT_READ so illegal writes never slip through"
+            );
+        } else {
+            // 4 KiB page_size host (Linux / Windows): exact 4 KiB hardware protection, ALWAYS 0 mixed pages!
+            assert_eq!(ctrl.mixed_host_pages(), 0);
+            assert!(ctrl.exact_safe());
+            assert_eq!(ctrl.handle_op(MMU_OP_EXACT_STATUS, 0, 0, 0), 1);
+        }
+
+        // 3. Guard/unmapped sub-page inside a superpage (`[RW, NONE, ...]` on coarse host,
+        //    or `[NONE]` on 4 KiB host): access to the NONE 4 KiB sub-page MUST trap!
+        let va2 = 0x1900_0000u64;
+        let mut sub_guard = vec![MMU_PROT_NONE as u8; n_sub];
+        if n_sub > 1 {
+            sub_guard[0] = MMU_PROT_RW as u8;
+            sub_guard[1] = MMU_PROT_NONE as u8;
+        }
+        assert_eq!(ctrl.alias_map_exact(va2, 0, &sub_guard), 1);
+        let guard_probe_va = if n_sub > 1 { va2 + GUEST_PAGE_SIZE } else { va2 };
+        assert!(
+            r1.call(&mut store, guard_probe_va as i32).is_err(),
+            "read on PROT_NONE 4 KiB guard sub-page MUST trap in hardware"
+        );
+        if psize > GUEST_PAGE_SIZE {
+            assert_eq!(ctrl.mixed_host_pages(), 2);
+            // Strictest prot = NONE, so even sub-page 0 traps for deopt-safe recovery!
+            assert!(r1.call(&mut store, va2 as i32).is_err());
+        }
+
+        // 4. Re-homogenize `va` back to full RW -> mixed_host_pages drops by 1 and writes succeed again!
+        assert_eq!(
+            ctrl.handle_op(MMU_OP_PROTECT_4K, va, GUEST_PAGE_SIZE, MMU_PROT_RW as u64),
+            1
+        );
+        w1.call(&mut store, (va as i32, 0x7777_8888)).unwrap();
+        assert_eq!(r0.call(&mut store, m0_off as i32).unwrap(), 0x7777_8888);
+        if psize > GUEST_PAGE_SIZE {
+            assert_eq!(ctrl.mixed_host_pages(), 1);
+        }
+
+        // 5. Unmap `va2` -> mixed_host_pages returns to 0 and exact_safe() returns to true!
+        assert_eq!(ctrl.unmap(va2, gran), 1);
+        assert_eq!(ctrl.mixed_host_pages(), 0);
+        assert!(ctrl.exact_safe());
+        assert_eq!(ctrl.handle_op(MMU_OP_EXACT_STATUS, 0, 0, 0), 1);
+
+        // 6. Reset cleans everything.
+        assert_eq!(ctrl.reset(), 1);
+        assert_eq!(ctrl.mixed_host_pages(), 0);
+    }
+
+    #[test]
+    fn hw_mmu_sync_from_hw_perm_enforces_exact_4k_guard_ro_and_smc_traps() {
+        let ctrl = Arc::new(HwMmuController::new().unwrap());
+        let gran = ctrl.granularity() as u64;
+        if gran == 0 {
+            return;
+        }
+        let mut cfg = Config::new();
+        cfg.strategy(Strategy::Cranelift);
+        cfg.wasm_multi_memory(true);
+        cfg.guard_before_linear_memory(true);
+        cfg.with_host_memory(Arc::new(HwMmuMemoryCreator::new(Arc::clone(&ctrl), true)));
+        let engine = Engine::new(&cfg).expect("Engine::new");
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(usize::MAX)
+            .memories(usize::MAX)
+            .build();
+        let mut store = Store::new(&engine, limits);
+        store.limiter(|l| l);
+
+        ctrl.arm_mem0();
+        // Allocate enough mem0 to hold a 1 MiB `hw_perm` table + data folio.
+        let mem0 = Memory::new(&mut store, MemoryType::new(32, Some(64)).unwrap()).unwrap();
+        ctrl.arm_mem1();
+        let mem1 = Memory::new(
+            &mut store,
+            MemoryType::new(APERTURE_PAGES, Some(APERTURE_PAGES)).unwrap(),
+        )
+        .unwrap();
+
+        let wasm = build_alias_test_wasm();
+        let module = Module::new(&engine, &wasm).unwrap();
+        let inst = Instance::new(
+            &mut store,
+            &module,
+            &[Extern::Memory(mem0), Extern::Memory(mem1)],
+        )
+        .unwrap();
+        let r1 = inst.get_typed_func::<i32, i64>(&mut store, "r1").unwrap();
+        let w1 = inst.get_typed_func::<(i32, i64), ()>(&mut store, "w1").unwrap();
+
+        let perm_base: usize = 65536; // offset inside mem0
+        let va: u64 = 0x0010_0000; // vpn 256
+        let vpn0 = (va >> 12) as usize;
+        let n_sub = (gran / GUEST_PAGE_SIZE) as usize;
+        assert_eq!(ctrl.handle_op(MMU_OP_SPEC_REGISTER, perm_base as u64, 16, 24), 1);
+        assert_eq!(ctrl.spec_offsets(), Some((perm_base as u64, 16, 24)));
+
+        // Alias `va` as RW via standard `alias_map` (simulates `kwemu.zig::hwMapBlock`).
+        assert_eq!(ctrl.alias_map(va, 0, gran, MMU_PROT_RW), 1);
+        for k in 0..n_sub {
+            mem0.data_mut(&mut store)[perm_base + vpn0 + k] = 3; // R | W
+        }
+        // Steady-state sync: 0 syscalls, RW works!
+        assert_eq!(ctrl.sync_from_hw_perm(mem0.data(&store)), 0);
+        w1.call(&mut store, (va as i32, 0x1122_3344)).unwrap();
+        assert_eq!(r1.call(&mut store, va as i32).unwrap(), 0x1122_3344);
+
+        // Simulate SMC / RO code superpage (`hw_perm` bit 1 cleared across host page WITHOUT `mprotect`):
+        for k in 0..n_sub {
+            mem0.data_mut(&mut store)[perm_base + vpn0 + k] = 1; // R only (code-marked!)
+        }
+        assert_eq!(ctrl.sync_from_hw_perm(mem0.data(&store)), 1);
+        // Second sync is 0 syscalls!
+        assert_eq!(ctrl.sync_from_hw_perm(mem0.data(&store)), 0);
+        // Reads still succeed, unguarded write MUST trap with `Trap::MemoryOutOfBounds`!
+        assert_eq!(r1.call(&mut store, va as i32).unwrap(), 0x1122_3344);
+        let err = w1.call(&mut store, (va as i32, 0xdead)).unwrap_err();
+        assert_eq!(err.downcast_ref::<wasmtime::Trap>(), Some(&wasmtime::Trap::MemoryOutOfBounds));
+
+        // Simulate unmapped/guard host page (`hw_perm = 0`):
+        for k in 0..n_sub {
+            mem0.data_mut(&mut store)[perm_base + vpn0 + k] = 0;
+        }
+        assert_eq!(ctrl.sync_from_hw_perm(mem0.data(&store)), 1);
+        let err_r = r1.call(&mut store, va as i32).unwrap_err();
+        assert_eq!(err_r.downcast_ref::<wasmtime::Trap>(), Some(&wasmtime::Trap::MemoryOutOfBounds));
+
+        // On coarse hosts (`n_sub > 1`), verify mixed sub-page tracking sets `mixed_host_pages == 1`
+        // (keeping valid RW sub-page safe for Wasm `memory.fill` libcalls while reporting `!exact_safe()`).
+        if n_sub > 1 {
+            mem0.data_mut(&mut store)[perm_base + vpn0] = 3;
+            assert_eq!(ctrl.sync_from_hw_perm(mem0.data(&store)), 1);
+            assert_eq!(ctrl.mixed_host_pages(), 1);
+            assert!(!ctrl.exact_safe());
+        }
+
+        // Restore all sub-pages to RW (`hw_perm = 3`): writes succeed again and mixed_host_pages == 0!
+        for k in 0..n_sub {
+            mem0.data_mut(&mut store)[perm_base + vpn0 + k] = 3;
+        }
+        let expected_updates = if n_sub > 1 { 0 } else { 1 };
+        assert_eq!(ctrl.sync_from_hw_perm(mem0.data(&store)), expected_updates);
+        assert_eq!(ctrl.mixed_host_pages(), 0);
+        assert!(ctrl.exact_safe());
+        w1.call(&mut store, (va as i32, 0x5566_7788)).unwrap();
+        assert_eq!(r1.call(&mut store, va as i32).unwrap(), 0x5566_7788);
     }
 }
