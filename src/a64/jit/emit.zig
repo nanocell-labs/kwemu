@@ -156,6 +156,9 @@ pub const EmitExt = struct {
     /// Bitmask of `d_only | s_only` registers already written in the current member prefix
     /// (merged into `cm.l_dw` at exits/member-transfers/back-edges/spills via `syncDw`).
     dw_written: u32 = 0,
+    /// Write-only registers omitted from the prologue of an acyclic single-member
+    /// function; restored strictly inside cold `handBack` branches when unwritten.
+    wo_cold: EntryKills = .{},
     lm: locals_mod.LocalMap = .{},
     ir: ir_mod.IrBuf = .{},
     ro: alu.RoPlan = .{},
@@ -619,6 +622,7 @@ pub fn beginModule(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*const jc.Region) 
     e.x.d_only = sc.d_only;
     e.x.s_only = sc.s_only;
     e.x.dw_written = 0;
+    e.x.wo_cold = .{};
     mem.beginModule(e, cpu, b, rg);
 }
 
@@ -949,7 +953,7 @@ fn computeV2SingleDead(e: *Emit, cpu: *Cpu, rg: *const jc.Region, cl: u8) u32 {
         const all = ops(cpu, blk);
         var u: usize = 0;
         while (u < all.len and supported(all[u])) u += 1;
-        if (memberKills(all[0..u]).flags) {
+        if (lower.entryKills(e, all[0..u]).flags) {
             mask |= @as(u32, 1) << @intCast(t);
         }
     }
@@ -3173,36 +3177,92 @@ fn store(e: *Emit, opc: u8, alignment: u8, slot: u8, l: u32) void {
     e.mem(opc, alignment, cm.off(slot));
 }
 
-const EntryKills = struct {
+pub const EntryKills = struct {
     x: u32 = 0,
+    v: u32 = 0,
     flags: bool = false,
 };
 
-/// Registers / NZCV unconditionally written by the non-exiting prefix of `o`
-/// before any read or possible exit, hand-back, or generic spill.
-fn memberKills(o: []const Op) EntryKills {
+/// True iff op `o` falls through to `generic()` (which can emit a `pc +% 4`
+/// `regionSide` exit on code-invalidation return value 2).
+pub fn isGenericFallback(e: *Emit, o: Op) bool {
+    return family(o.h) == .none and mem.isGenericCall(e, o);
+}
+
+/// True iff block `blk` with prefix `o` emits `.rodata` immutability guards
+/// before op 0 (which may `handBack(0, blk.pc)` before any register write).
+pub fn memberHasRoGuards(e: *Emit, blk: *const Block, o: []const Op) bool {
+    var tmp_ro: alu.RoPlan = .{};
+    alu.planRoFolds(e, blk, o, &tmp_ro);
+    return tmp_ro.n_guards > 0;
+}
+
+/// Exact write-only registers (never read before being written) guaranteed
+/// written before any normal exit (`bcond_x`/`cbz_x`/`tbz_x`/`svc`) or
+/// `generic()` spill in an acyclic single-member block `o`.
+pub fn computeWriteOnly(e: *Emit, blk: *const Block, o: []const Op) EntryKills {
+    if (o.len == 0) return .{};
+    if (atomic.findNextLlsc(e, blk, o, 0) != null) return .{};
     var read_x: u32 = 0;
-    var kill_x: u32 = 0;
-    var read_flags = false;
-    var kill_flags = false;
+    var write_x: u32 = 0;
+    var read_v: u32 = 0;
+    var write_v: u32 = 0;
+    var read_f = false;
+    var write_f = false;
     for (o) |op| {
+        if (isGenericFallback(e, op)) break;
         const fam = family(op.h);
-        if (fam == .alu or fam == .bits) {
-            const u = usage(op);
-            read_x |= u.read;
-            kill_x |= u.write & ~read_x;
-            if (u.flags_read) read_flags = true;
-            if (u.flags_write and !read_flags) kill_flags = true;
-        } else if (fam == .branch and (op.h == .b_f or op.h == .bl_f)) {
-            const u = usage(op);
-            read_x |= u.read;
-            kill_x |= u.write & ~read_x;
-        } else {
-            if (fam == .branch and op.h == .bl) kill_x |= (@as(u32, 1) << 30) & ~read_x;
-            break;
+        const u = usage(op);
+        read_x |= u.read & ~write_x;
+        read_v |= u.vread & ~write_v;
+        if (u.flags_read and !write_f) read_f = true;
+        if (fam == .branch and (op.h == .bcond_x or op.h == .cbz_x or op.h == .tbz_x)) break;
+        if (fam == .none) {
+            if (gen.decode(op.aux())) |f| {
+                if (f.kind == .svc) break;
+            }
+        }
+        write_x |= u.write;
+        write_v |= u.vwrite;
+        if (u.flags_write) write_f = true;
+    }
+    return .{
+        .x = write_x & ~read_x,
+        .v = if (e.x.fp_has_vec) 0 else (write_v & ~read_v),
+        .flags = write_f and !read_f,
+    };
+}
+
+/// Strictly inside a cold `handBack(eff_k, pc)` branch of an acyclic
+/// single-member function: reload any write-only register omitted from the
+/// prologue that has not yet been written by `e.x.member[0..eff_k]` so the
+/// shared epilogue writes back its original untouched value.
+pub fn restoreColdWo(e: *Emit, eff_k: usize) void {
+    const wo = e.x.wo_cold;
+    if (wo.x == 0 and wo.v == 0 and !wo.flags) return;
+    const lim = @min(eff_k, e.x.member.len);
+    var wx: u32 = 0;
+    var wv: u32 = 0;
+    var wf = false;
+    for (e.x.member[0..lim]) |op| {
+        const u = usage(op);
+        wx |= u.write;
+        wv |= u.vwrite;
+        if (u.flags_write) wf = true;
+    }
+    const need_x = wo.x & ~wx;
+    const need_v = wo.v & ~wv;
+    const need_f = wo.flags and !wf;
+    if (need_x == 0 and need_v == 0 and !need_f) return;
+    for (0..32) |s| {
+        if (need_x & (@as(u32, 1) << @intCast(s)) != 0) {
+            load(e, W.i64_load, 3, @intCast(s), cm.local(@intCast(s)));
         }
     }
-    return .{ .x = kill_x, .flags = kill_flags };
+    for (0..32) |n| {
+        if (need_v & (@as(u32, 1) << @intCast(n)) != 0) cm.loadV(e, @intCast(n));
+    }
+    if (need_f) load(e, W.i64_load32_u, 2, O.nzcv_slot, cm.l_nzcv);
 }
 
 fn loadRegs(e: *Emit, use: Use, kill: EntryKills) void {
@@ -3210,7 +3270,7 @@ fn loadRegs(e: *Emit, use: Use, kill: EntryKills) void {
     for (0..32) |s| {
         if (live & (@as(u32, 1) << @intCast(s)) != 0) load(e, W.i64_load, 3, @intCast(s), cm.local(@intCast(s)));
     }
-    const vlive = use.vread | use.vwrite;
+    const vlive = (use.vread | use.vwrite) & ~kill.v;
     for (0..32) |n| {
         if (vlive & (@as(u32, 1) << @intCast(n)) != 0) cm.loadV(e, @intCast(n));
     }
@@ -3220,24 +3280,9 @@ fn loadRegs(e: *Emit, use: Use, kill: EntryKills) void {
 }
 
 pub fn prologue(e: *Emit, use: Use) void {
-    var kill: EntryKills = .{};
-    if (!e.v2) {
-        if (e.rg) |rg| {
-            kill = .{ .x = std.math.maxInt(u32), .flags = true };
-            for (0..rg.n) |m| {
-                const all = ops(rg.cpu, rg.block(m));
-                var u: usize = 0;
-                while (u < all.len and supported(all[u])) u += 1;
-                const mk = memberKills(all[0..u]);
-                kill.x &= mk.x;
-                kill.flags = kill.flags and mk.flags;
-                if (kill.x == 0 and !kill.flags) break;
-            }
-        } else {
-            kill = memberKills(e.x.member);
-        }
-    }
-    loadRegs(e, use, kill);
+    // Exact `entryKills` / `wo_cold` trimming is performed by `jitcore.zig`
+    // before calling `prologue` for single-block, v1 region, and v2 clusters.
+    loadRegs(e, use, .{});
 }
 
 pub fn epilogue(e: *Emit, use: Use) void {
@@ -3254,6 +3299,8 @@ pub fn epilogue(e: *Emit, use: Use) void {
 
 pub const selfLoop = branch.selfLoop;
 pub const targets = branch.targets;
+pub const directTargets = branch.directTargets;
+pub const isSvcOp = branch.isSvcOp;
 pub const clusterEdges = branch.clusterEdges;
 pub const memberTail = branch.memberTail;
 pub const indirect = branch.indirect;

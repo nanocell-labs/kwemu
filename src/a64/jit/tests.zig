@@ -5697,12 +5697,15 @@ test "a64 jit: cap_fast_fp execution matches reference on normal FP, trunc_sat s
 }
 
 fn countHwPermLoads(wasm: []const u8) usize {
-    // Matches `hwPermCheckImpl`'s exact hot-path signature (both pre- and post-`i32.eqz` tightening):
-    //   i32.load8_u align=0 off=0; i32.const bit; i32.and; (i32.eqz | i32.const bit; i32.xor)
+    // Matches `hwPermCheckImpl` / `hwPermCheckVa32`'s exact hot-path signature:
+    //  - len == 1: `i32.load8_u align=0 off=0; i32.const bit; i32.and; (i32.eqz | i32.const bit; i32.xor)`
+    //  - len >  1 (`single_load_straddle`): `i32.load16_u align=0 off=0; i32.const 0x0101|0x0202; i32.xor`
     const r_xor = [_]u8{ 0x2d, 0x00, 0x00, 0x41, 0x01, 0x71, 0x41, 0x01, 0x73 };
     const w_xor = [_]u8{ 0x2d, 0x00, 0x00, 0x41, 0x02, 0x71, 0x41, 0x02, 0x73 };
     const r_eqz = [_]u8{ 0x2d, 0x00, 0x00, 0x41, 0x01, 0x71, 0x45 };
     const w_eqz = [_]u8{ 0x2d, 0x00, 0x00, 0x41, 0x02, 0x71, 0x45 };
+    const r16_xor = [_]u8{ 0x2f, 0x00, 0x00, 0x41, 0x81, 0x02, 0x73 };
+    const w16_xor = [_]u8{ 0x2f, 0x00, 0x00, 0x41, 0x82, 0x04, 0x73 };
     var n: usize = 0;
     var i: usize = 0;
     while (i + r_eqz.len <= wasm.len) : (i += 1) {
@@ -5713,7 +5716,9 @@ fn countHwPermLoads(wasm: []const u8) usize {
             n += 1;
             i += r_xor.len - 1;
         } else if (std.mem.eql(u8, wasm[i..][0..r_eqz.len], &r_eqz) or
-            std.mem.eql(u8, wasm[i..][0..w_eqz.len], &w_eqz))
+            std.mem.eql(u8, wasm[i..][0..w_eqz.len], &w_eqz) or
+            std.mem.eql(u8, wasm[i..][0..r16_xor.len], &r16_xor) or
+            std.mem.eql(u8, wasm[i..][0..w16_xor.len], &w16_xor))
         {
             n += 1;
             i += r_eqz.len - 1;
@@ -6659,5 +6664,413 @@ test "a64 jit: zero consecutive unreachable br pairs including SVC #0 + goto blo
             if (prev_uncond) try t.expect(in.op != W.br);
             prev_uncond = (in.op == W.br or in.op == W.br_table or in.op == W.@"return" or in.op == W.return_call or in.op == 0x13);
         }
+    }
+}
+
+/// Count `(total_loops, phantom_zero_backedge_loops)` inside a single Wasm function body.
+fn countBodyLoops(body: []const u8) !struct { total: usize, phantom: usize } {
+    const W = jc.W;
+    var p = WasmScan.skipLocals(body) orelse return error.TestUnexpectedResult;
+    var kind_stk: [128]u8 = undefined;
+    var br_stk: [128]bool = @splat(false);
+    var nest: usize = 0;
+    var total: usize = 0;
+    var phantom: usize = 0;
+    while (p < body.len) {
+        const start = p;
+        const in = WasmScan.nextInsn(body, &p) orelse return error.TestUnexpectedResult;
+        switch (in.op) {
+            W.block, W.loop, W.@"if" => {
+                if (in.op == W.loop) total += 1;
+                kind_stk[nest] = in.op;
+                br_stk[nest] = false;
+                nest += 1;
+            },
+            W.end => {
+                if (nest > 0) {
+                    nest -= 1;
+                    if (kind_stk[nest] == W.loop and !br_stk[nest]) phantom += 1;
+                }
+            },
+            W.br, W.br_if => {
+                const d: usize = @intCast(@as(u64, @bitCast(in.val)));
+                if (d < nest) br_stk[nest - 1 - d] = true;
+            },
+            W.br_table => {
+                var tp = start + 1;
+                const cnt = WasmScan.readUleb(body, &tp) orelse return error.TestUnexpectedResult;
+                var ti: u64 = 0;
+                while (ti <= cnt) : (ti += 1) {
+                    const d: usize = @intCast(WasmScan.readUleb(body, &tp) orelse return error.TestUnexpectedResult);
+                    if (d < nest) br_stk[nest - 1 - d] = true;
+                }
+            },
+            else => {},
+        }
+    }
+    return .{ .total = total, .phantom = phantom };
+}
+
+/// Count declared non-param locals that have zero `local.get`/`local.set`/`local.tee` references.
+fn countDeadLocals(body: []const u8, n_params: u32) !struct { declared: u32, dead: u32 } {
+    const W = jc.W;
+    var p: usize = 0;
+    const ng = WasmScan.readUleb(body, &p) orelse return error.TestUnexpectedResult;
+    var decl: u32 = 0;
+    for (0..@intCast(ng)) |_| {
+        const cnt: u32 = @truncate(WasmScan.readUleb(body, &p) orelse return error.TestUnexpectedResult);
+        if (p >= body.len) return error.TestUnexpectedResult;
+        p += 1;
+        decl += cnt;
+    }
+    var used: [8]u64 = @splat(0);
+    while (WasmScan.nextInsn(body, &p)) |in| {
+        if (in.op == W.local_get or in.op == W.local_set or in.op == W.local_tee) {
+            const idx: u32 = @truncate(@as(u64, @bitCast(in.val)));
+            if (idx < 512) used[idx >> 6] |= @as(u64, 1) << @intCast(idx & 63);
+        }
+    }
+    var dead: u32 = 0;
+    for (n_params..n_params + decl) |idx| {
+        if (((used[idx >> 6] >> @intCast(idx & 63)) & 1) == 0) dead += 1;
+    }
+    return .{ .declared = decl, .dead = dead };
+}
+
+test "a64 jit: acyclic multi-member clusters emit zero phantom loops and zero dead locals" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const cbzEnc = struct {
+        fn f(nz: bool, rt: u32, pc: u64, dst: u64) u32 {
+            const off19 = @as(u32, @truncate((dst -% pc) >> 2)) & 0x7ffff;
+            return 0xb400_0000 | (@as(u32, @intFromBool(nz)) << 24) | (off19 << 5) | rt;
+        }
+    }.f;
+
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const saved_caps = m.cpu.priv.jit.caps;
+    jc.applyCaps(m.cpu, (saved_caps | jc.cap_mem32 | jc.cap_simd | jc.cap_relocatable | jc.cap_ro_zero_smc) & ~(jc.cap_v2 | jc.cap_fast_jit));
+    defer jc.applyCaps(m.cpu, saved_caps);
+
+    // Pure acyclic 4-member diamond DAG (with NEON + ALU ops) -> 0 backedges!
+    var page0: [0x20]u32 = @splat(svc);
+    page0[0] = 0x4e21_8400; // 0x10000 (m0): add v0.16b, v0.16b, v1.16b
+    page0[1] = cbzEnc(false, 1, 0x10004, 0x10010); // cbz x1, m2 (fallthrough m1 = 0x10008)
+    page0[2] = 0x9100_0400; // 0x10008 (m1): add x0, x0, #1
+    page0[3] = cbzEnc(true, 2, 0x1000c, 0x10018); // cbnz x2, m3 (fallthrough m2 = 0x10010)
+    page0[4] = 0x9100_0800; // 0x10010 (m2): add x0, x0, #2
+    page0[5] = cbzEnc(false, 3, 0x10014, 0x10018); // cbz x3, m3
+    page0[6] = 0x9100_0c00; // 0x10018 (m3): add x0, x0, #3
+    page0[7] = svc;
+    const pa = m.frame();
+    @memcpy(m.bytes(pa)[0 .. page0.len * 4], std.mem.sliceAsBytes(&page0));
+    m.map(0x10000, pa, 2 | 8);
+
+    var rg: jc.Region = .{ .cpu = m.cpu };
+    for ([_]u64{ 0x10000, 0x10008, 0x10010, 0x10018 }) |pc| {
+        const blk = try m.cpu.lookupIn(tier.Blocks, pc);
+        rg.idx[rg.n] = @intCast((@intFromPtr(blk) - @intFromPtr(m.cpu.blocks().ptr)) / @sizeOf(kwemu.Block));
+        rg.n += 1;
+    }
+    var lim: usize = rg.block(0).n;
+    const len = try emit.C.emitModule(m.cpu, rg.block(0), &rg, &lim);
+    const wasm = m.cpu.priv.jit.buf[0..len];
+
+    var bodies: [8][]const u8 = undefined;
+    const nf = WasmScan.funcBodies(wasm, &bodies) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(usize, 1), nf);
+
+    const loops = try countBodyLoops(bodies[0]);
+    try t.expectEqual(@as(usize, 0), loops.total);
+    try t.expectEqual(@as(usize, 0), loops.phantom);
+
+    const locs = try countDeadLocals(bodies[0], 4);
+    try t.expectEqual(@as(u32, 0), locs.dead);
+}
+
+test "a64 jit: exact live_in/dirty_out omits write-only prologue loads, read-only epilogue stores, and preserves fault state" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const W = jc.W;
+
+    // Acyclic block:
+    //   ldr x2, [x0, #0]   ; reads x0 (live_in, read-only), writes x2 (write-only!)
+    //   add x3, x2, x1     ; reads x1 (live_in, read-only) & x2, writes x3 (write-only!)
+    //   cmp x3, #42        ; writes nzcv (write-only!)
+    //   svc #0
+    const words = [_]u32{
+        0xf940_0002, // ldr x2, [x0]
+        0x8b01_0043, // add x3, x2, x1
+        0xf100_a87f, // cmp x3, #42
+        svc,
+    };
+
+    // 1) Structural Wasm check: prologue loads ONLY x0 (off 0) and x1 (off 8) — NEVER x2 (16), x3 (24), or nzcv (264)!
+    //    Epilogue stores ONLY x2 (16), x3 (24), nzcv (264) — NEVER x0 (0) or x1 (8)!
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        const saved_caps = m.cpu.priv.jit.caps;
+        m.cpu.priv.hw_perm_base = 0x1000_0000;
+        m.cpu.priv.hw_gran = 4096;
+        jc.applyCaps(m.cpu, (saved_caps | jc.cap_mem32 | jc.cap_hw_mmu | jc.cap_relocatable) & ~jc.cap_fast_jit);
+        defer jc.applyCaps(m.cpu, saved_caps);
+
+        m.code(0x10000, &words);
+        const blk = try m.cpu.lookupIn(tier.Blocks, 0x10000);
+        var lim: usize = blk.n;
+        const len = try emit.C.emitModule(m.cpu, blk, null, &lim);
+        const wasm = m.cpu.priv.jit.buf[0..len];
+
+        var bodies: [4][]const u8 = undefined;
+        const nf = WasmScan.funcBodies(wasm, &bodies) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(usize, 1), nf);
+
+        const locs = try countDeadLocals(bodies[0], 4);
+        try t.expectEqual(@as(u32, 0), locs.dead);
+
+        var p = WasmScan.skipLocals(bodies[0]) orelse return error.TestUnexpectedResult;
+        var seen_exit_block = false;
+        var nest: usize = 0;
+        var after_exit = false;
+        var pro_loaded_x0 = false;
+        var pro_loaded_x1 = false;
+        while (WasmScan.nextInsn(bodies[0], &p)) |in| {
+            if (!seen_exit_block and in.op == W.block and nest == 0) {
+                seen_exit_block = true;
+                nest = 1;
+                continue;
+            }
+            if (seen_exit_block and !after_exit) {
+                if (in.op == W.block or in.op == W.loop or in.op == W.@"if") nest += 1 else if (in.op == W.end) {
+                    nest -= 1;
+                    if (nest == 0) after_exit = true;
+                }
+                continue;
+            }
+            if (!seen_exit_block) {
+                if (in.op == W.i64_load and in.mem_off == 0) pro_loaded_x0 = true;
+                if (in.op == W.i64_load and in.mem_off == 8) pro_loaded_x1 = true;
+                // Write-only x2 (16), x3 (24), and nzcv (264) MUST NOT be loaded in prologue!
+                if (in.op == W.i64_load) try t.expect(in.mem_off != 16 and in.mem_off != 24);
+                if (in.op == W.i64_load32_u) try t.expect(in.mem_off != 264);
+            } else if (after_exit) {
+                // Read-only x0 (0) and x1 (8) MUST NOT be stored in epilogue!
+                if (in.op == W.i64_store) try t.expect(in.mem_off != 0 and in.mem_off != 8);
+            }
+        }
+        try t.expect(pro_loaded_x0);
+        try t.expect(pro_loaded_x1);
+    }
+
+    // 2) Full reference execution parity: both hot path (mapped load) AND cold fault path
+    //    (unmapped load -> handBack at k=0 must preserve pre-existing x2, x3, nzcv bit-exactly!).
+    for ([_]bool{ true, false }) |mapped| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var ref = try Machine.init(t.allocator);
+        defer ref.deinit();
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.code(0x10000, &words);
+            if (mapped) {
+                const dpa = x.frame();
+                std.mem.writeInt(u64, x.bytes(dpa)[0..8], 100, .little);
+                x.map(0x20000, dpa, 2 | 4);
+            }
+            x.regs = .{ .pc = 0x10000 };
+            x.regs.x[0] = 0x20000;
+            x.regs.x[1] = 23;
+            x.regs.x[2] = 0xdead_beef_cafe_1111;
+            x.regs.x[3] = 0x1234_5678_9abc_def0;
+            x.regs.nzcv = 0xa000_0000;
+        }
+        const expected_ev: u32 = if (mapped) mach.EV_SYSCALL else mach.EV_FAULT;
+        try t.expectEqual(expected_ev, m.run(100));
+        try t.expectEqual(expected_ev, ref.runRef(100));
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+    }
+}
+
+test "a64 jit: module-shared $xfer_exit deduplicates multi-cluster chainOut tails and preserves parity" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const W = jc.W;
+    const blEnc = struct {
+        fn f(pc: u64, dst: u64) u32 {
+            return 0x9400_0000 | (@as(u32, @truncate((dst -% pc) >> 2)) & 0x3ff_ffff);
+        }
+    }.f;
+
+    // Two separate natural loops (Loop A: 2 blocks, Loop B: 2 blocks) -> SCC clustering
+    // keeps them in 2 separate cluster functions + 1 shared `$xfer_exit` (`func 3`).
+    var page0: [0x60]u32 = @splat(svc);
+    // Loop A (0x10000, 0x10010): calls Loop B, decrements x1 until 0 -> exits to 0x10080 (svc)
+    page0[0] = 0x9100_0400; // 0x10000: add x0, x0, #1
+    page0[1] = blEnc(0x10004, 0x10040); // bl LoopB
+    page0[2] = 0xf100_0421; // 0x10008 (ret site): subs x1, x1, #1
+    page0[3] = 0x54ff_ffa1; // 0x1000c: b.ne 0x10000
+    page0[4] = b(0x10010, 0x10080); // 0x10010: b 0x10080
+    // Loop B (0x10040, 0x10048): inner loop adding x0 += 2 for x2 iterations, then ret
+    page0[16] = 0x9100_0800; // 0x10040: add x0, x0, #2
+    page0[17] = 0xf100_0442; // 0x10044: subs x2, x2, #1
+    page0[18] = 0x5400_0040; // 0x10048: b.eq 0x10050 (ret)
+    page0[19] = b(0x1004c, 0x10040); // 0x1004c: b 0x10040
+    page0[20] = 0xd280_0062; // 0x10050: mov x2, #3
+    page0[21] = 0xd65f_03c0; // 0x10054: ret x30
+    // External exit target (0x10080)
+    page0[32] = svc;
+
+    // 1) Structural Wasm check: nc >= 2 clusters + 1 shared `$xfer_exit`, exact 1 `return_call_indirect`,
+    //    cluster funcs tail-call `$xfer_exit`, `func 0` never references `$xfer_exit` in its entry dispatch,
+    //    0 phantom loops, and 0 dead locals across every function!
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        const saved_caps = m.cpu.priv.jit.caps;
+        jc.applyCaps(m.cpu, (saved_caps | jc.cap_mem32 | jc.cap_v2 | jc.cap_tail | jc.cap_chain | jc.cap_relocatable) & ~jc.cap_fast_jit);
+        defer jc.applyCaps(m.cpu, saved_caps);
+        m.code(0x10000, &page0);
+
+        var rg: jc.Region = .{ .cpu = m.cpu };
+        for ([_]u64{ 0x10000, 0x10008, 0x10010, 0x10040, 0x10050 }) |pc| {
+            const blk = try m.cpu.lookupIn(tier.Blocks, pc);
+            rg.idx[rg.n] = @intCast((@intFromPtr(blk) - @intFromPtr(m.cpu.blocks().ptr)) / @sizeOf(kwemu.Block));
+            rg.n += 1;
+        }
+        var lim: usize = rg.block(0).n;
+        const len = try emit.C.emitModule(m.cpu, rg.block(0), &rg, &lim);
+        const wasm = m.cpu.priv.jit.buf[0..len];
+
+        var bodies: [16][]const u8 = undefined;
+        const nf = WasmScan.funcBodies(wasm, &bodies) orelse return error.TestUnexpectedResult;
+        // func 0 (`f`) + >= 2 clusters + 1 shared `$xfer_exit` => nf >= 4!
+        try t.expect(nf >= 4);
+        const xfer_fn: i64 = @intCast(nf - 1);
+
+        // `func 0` entry dispatch must NEVER tail-call `$xfer_exit`!
+        {
+            var p = WasmScan.skipLocals(bodies[0]) orelse return error.TestUnexpectedResult;
+            while (WasmScan.nextInsn(bodies[0], &p)) |in| {
+                if (in.op == W.return_call) try t.expect(in.val != xfer_fn);
+            }
+        }
+
+        // Exactly ONE `return_call_indirect` in the entire module (inside `$xfer_exit`),
+        // every cluster func tail-calls `$xfer_exit`, 0 phantom loops, 0 dead locals!
+        var total_rci: usize = 0;
+        var xfer_rci: usize = 0;
+        var cluster_rc_xfer: usize = 0;
+        for (1..nf) |fi| {
+            const loops = try countBodyLoops(bodies[fi]);
+            try t.expectEqual(@as(usize, 0), loops.phantom);
+            const locs = try countDeadLocals(bodies[fi], 5);
+            try t.expectEqual(@as(u32, 0), locs.dead);
+            var p = WasmScan.skipLocals(bodies[fi]) orelse return error.TestUnexpectedResult;
+            while (WasmScan.nextInsn(bodies[fi], &p)) |in| {
+                if (in.op == 0x13) {
+                    total_rci += 1;
+                    if (fi == nf - 1) xfer_rci += 1;
+                }
+                if (fi < nf - 1 and in.op == W.return_call and in.val == xfer_fn) {
+                    cluster_rc_xfer += 1;
+                }
+            }
+        }
+        try t.expectEqual(@as(usize, 1), total_rci);
+        try t.expectEqual(@as(usize, 1), xfer_rci);
+        try t.expectEqual(nf - 2, cluster_rc_xfer);
+    }
+
+    // 2) Full reference execution parity through v2 cluster transfers + shared `$xfer_exit`!
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var ref = try Machine.init(t.allocator);
+        defer ref.deinit();
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.code(0x10000, &page0);
+            x.regs = .{ .pc = 0x10000 };
+            x.regs.x[0] = 0;
+            x.regs.x[1] = 25;
+            x.regs.x[2] = 3;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(50_000));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(50_000));
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+    }
+}
+
+test "a64 jit: single_load_straddle uses i32.load16_u+select on coalesced spans and preserves guard-page faults" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const W = jc.W;
+
+    // Coalesced 16-byte scalar span (`len = 16`, `set_span_flag = true`):
+    const words = [_]u32{
+        0xf940_0001, // ldr x1, [x0, #0]
+        0xf940_0402, // ldr x2, [x0, #8]
+        0x8b02_0023, // add x3, x1, x2
+        svc,
+    };
+
+    // 1) Structural Wasm check: single `i32.load16_u` + `select` (zero second `i32.load16_u` straddle branch!).
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        const saved_caps = m.cpu.priv.jit.caps;
+        m.cpu.priv.hw_perm_base = 0x1000_0000;
+        m.cpu.priv.hw_gran = 4096;
+        jc.applyCaps(m.cpu, jc.cap_available | jc.cap_mem32 | jc.cap_simd | jc.cap_hw_mmu | jc.cap_relocatable);
+        defer jc.applyCaps(m.cpu, saved_caps);
+
+        m.code(0x10000, &words);
+        const blk = try m.cpu.lookupIn(tier.Blocks, 0x10000);
+        var lim: usize = blk.n;
+        const len = try emit.C.emitModule(m.cpu, blk, null, &lim);
+        const wasm = m.cpu.priv.jit.buf[0..len];
+
+        var bodies: [4][]const u8 = undefined;
+        const nf = WasmScan.funcBodies(wasm, &bodies) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(usize, 1), nf);
+
+        var load16_cnt: usize = 0;
+        var select_cnt: usize = 0;
+        var p = WasmScan.skipLocals(bodies[0]) orelse return error.TestUnexpectedResult;
+        while (WasmScan.nextInsn(bodies[0], &p)) |in| {
+            if (in.op == W.i32_load16_u) load16_cnt += 1;
+            if (in.op == W.select) select_cnt += 1;
+        }
+        try t.expectEqual(@as(usize, 1), load16_cnt);
+        try t.expect(select_cnt >= 1);
+    }
+
+    // 2) Bit-exact parity across 3 boundary cases:
+    //    Case A: [0x20ff0, 0x21000) with UNMAPPED guard page at 0x21000 -> MUST succeed!
+    //    Case B: [0x20ff8, 0x21008) with BOTH 0x20000 and 0x21000 mapped -> MUST succeed!
+    //    Case C: [0x20ff8, 0x21008) with UNMAPPED guard page at 0x21000 -> MUST fault identically!
+    const cases = [_]struct { va: u64, map_next: bool, ev: u32 }{
+        .{ .va = 0x20ff0, .map_next = false, .ev = mach.EV_SYSCALL },
+        .{ .va = 0x20ff8, .map_next = true, .ev = mach.EV_SYSCALL },
+        .{ .va = 0x20ff8, .map_next = false, .ev = mach.EV_FAULT },
+    };
+    for (cases) |tc| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var ref = try Machine.init(t.allocator);
+        defer ref.deinit();
+        for ([_]*Machine{ &m, &ref }) |x| {
+            x.code(0x10000, &words);
+            const p0 = x.frame();
+            std.mem.writeInt(u64, x.bytes(p0)[0xff0..0xff8], 0x1111_2222_3333_4444, .little);
+            std.mem.writeInt(u64, x.bytes(p0)[0xff8..0x1000], 0x5555_6666_7777_8888, .little);
+            x.map(0x20000, p0, 2 | 4);
+            if (tc.map_next) {
+                const p1 = x.frame();
+                std.mem.writeInt(u64, x.bytes(p1)[0x000..0x008], 0xaaaa_bbbb_cccc_dddd, .little);
+                x.map(0x21000, p1, 2 | 4);
+            }
+            x.regs = .{ .pc = 0x10000 };
+            x.regs.x[0] = tc.va;
+        }
+        try t.expectEqual(tc.ev, m.run(100));
+        try t.expectEqual(tc.ev, ref.runRef(100));
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
     }
 }

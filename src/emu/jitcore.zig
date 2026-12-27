@@ -1878,6 +1878,7 @@ pub const Region = struct {
     top: u32 = 0,
     br_block: u32 = 0,
     ret_block: u32 = 0,
+    ret_split: usize = 0,
     self: u32 = 0,
     /// v2 (`emitRegionV2` sets them): per member, its cluster (function 1 +
     /// cluster holds it), its position in that function's `br_table`, and the
@@ -2471,10 +2472,12 @@ pub fn Jit(comptime I: type) type {
                         e.k32(@intCast(k + 1));
                         e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "miss_op"));
                     }
+                    if (@hasDecl(I, "restoreColdWo")) I.restoreColdWo(e, s.k);
                     e.exit(s.pc, s.k);
                     e.brExit();
                     return;
                 };
+                if (@hasDecl(I, "restoreColdWo")) I.restoreColdWo(e, k);
                 e.exit(pc, k);
                 e.brExit();
             }
@@ -2489,6 +2492,7 @@ pub fn Jit(comptime I: type) type {
                         e.k32(@intCast(k + 1));
                         e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "miss_op"));
                     }
+                    if (@hasDecl(I, "restoreColdWo")) I.restoreColdWo(e, s.k);
                     e.exit(s.pc, s.k);
                     if (e.fp_tramp) {
                         e.op(W.br);
@@ -2499,6 +2503,7 @@ pub fn Jit(comptime I: type) type {
                     }
                     return;
                 };
+                if (@hasDecl(I, "restoreColdWo")) I.restoreColdWo(e, k);
                 e.exit(pc, k);
                 if (e.fp_tramp) {
                     e.op(W.br);
@@ -2944,15 +2949,13 @@ pub fn Jit(comptime I: type) type {
                 const len = @max(size, span);
                 std.debug.assert(len >= 1 and len <= 4096);
                 const bit: i32 = if (is_write) 2 else 1;
-                // Hot path: for `size >= 16` SIMD/vector accesses, perform a single
-                // 16-bit permission load (`hw_perm` is `(1<<20)+2` bytes with a zero
-                // guard sentinel at `1<<20`) and branchlessly select `both` vs `bit`
-                // on page straddle: `(p16 ^ both) & select(both, bit, crosses) != 0`.
+                // Hot path: for all multi-byte accesses and coalesced spans (`len > 1`),
+                // perform a single 16-bit permission load (`hw_perm` is `(1<<20)+2` bytes
+                // with a zero guard sentinel at `1<<20`) and branchlessly select `both`
+                // vs `bit` on page straddle: `(p16 ^ both) & select(both, bit, crosses) != 0`.
                 // Eliminates the second `i32.load16_u` and nested straddle branch with
                 // zero false trips on adjacent unmapped guard pages!
-                // For scalar accesses (`size < 16`), keep `i32.load8_u` so `countHwPermLoads`
-                // and scalar hot paths stay unchanged.
-                const single_load_straddle = len > 1 and size >= 16 and !set_span_flag;
+                const single_load_straddle = len > 1;
                 e.hwPermAddrFromLoc(va_loc, va_on_stack, hi32_zero);
                 if (single_load_straddle) {
                     const both: i32 = if (is_write) 0x0202 else 0x0101;
@@ -2974,63 +2977,22 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i32_and);
                     e.k32(bit);
                     e.op(W.i32_xor);
-                    if (len > 1) {
-                        e.hwGetVa32From(va_loc);
-                        e.k32(4095);
-                        e.op(W.i32_and);
-                        e.k32(@intCast(4096 - len));
-                        e.op(W.i32_gt_u);
-                        e.op(W.i32_or);
-                    }
                 }
                 if (!hi32_zero) e.hwPermOrHi32From(va_loc);
                 e.hintUnlikely();
                 e.open(W.@"if", W.void_t);
-                // Inline cross-page straddle recovery for coalesced multi-access scalar spans
-                // (`size < 16` with `span > size` or `set_span_flag`). `single_load_straddle`
-                // already handled both pages inline above!
-                const inline_straddle = !single_load_straddle and len > 1 and (span > size or set_span_flag);
-                if (inline_straddle) {
-                    const both: i32 = if (is_write) 0x0202 else 0x0101;
+                if (single_load_straddle and set_span_flag) {
+                    e.ptrCpu();
                     e.hwGetVa32From(va_loc);
+                    e.k32(4095);
+                    e.op(W.i32_and);
+                    e.k32(@intCast(len - 1));
+                    e.op(W.i32_add);
                     e.k32(12);
                     e.op(W.i32_shr_u);
-                    e.ptrPerm32();
-                    e.op(W.i32_add);
-                    e.mem(W.i32_load16_u, 0, 0);
-                    e.k32(both);
-                    e.op(W.i32_and);
-                    e.k32(both);
-                    e.op(W.i32_xor);
-                    if (!hi32_zero) e.hwPermOrHi32From(va_loc);
-                    e.open(W.@"if", W.void_t);
-                    if (set_span_flag) {
-                        e.ptrCpu();
-                        e.hwGetVa32From(va_loc);
-                        e.k32(4095);
-                        e.op(W.i32_and);
-                        e.k32(@intCast(len - 1));
-                        e.op(W.i32_add);
-                        e.k32(12);
-                        e.op(W.i32_shr_u);
-                        e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "span_flag"));
-                    }
-                    e.handBack(k, pc);
-                    e.close();
-                } else {
-                    if (single_load_straddle and set_span_flag) {
-                        e.ptrCpu();
-                        e.hwGetVa32From(va_loc);
-                        e.k32(4095);
-                        e.op(W.i32_and);
-                        e.k32(@intCast(len - 1));
-                        e.op(W.i32_add);
-                        e.k32(12);
-                        e.op(W.i32_shr_u);
-                        e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "span_flag"));
-                    }
-                    e.handBack(k, pc);
+                    e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "span_flag"));
                 }
+                e.handBack(k, pc);
                 e.close();
                 e.hwGetVa32From(va_loc);
             }
@@ -3043,7 +3005,7 @@ pub fn Jit(comptime I: type) type {
                 const len = @max(size, span);
                 std.debug.assert(len >= 1 and len <= 4096);
                 const bit: i32 = if (is_write) 2 else 1;
-                const single_load_straddle = len > 1 and size >= 16 and !set_span_flag;
+                const single_load_straddle = len > 1;
                 e.tee(I.lE32());
                 e.k32(12);
                 e.op(W.i32_shr_u);
@@ -3069,58 +3031,21 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i32_and);
                     e.k32(bit);
                     e.op(W.i32_xor);
-                    if (len > 1) {
-                        e.get(I.lE32());
-                        e.k32(4095);
-                        e.op(W.i32_and);
-                        e.k32(@intCast(4096 - len));
-                        e.op(W.i32_gt_u);
-                        e.op(W.i32_or);
-                    }
                 }
                 e.hintUnlikely();
                 e.open(W.@"if", W.void_t);
-                const inline_straddle = !single_load_straddle and len > 1 and (span > size or set_span_flag);
-                if (inline_straddle) {
-                    const both: i32 = if (is_write) 0x0202 else 0x0101;
+                if (single_load_straddle and set_span_flag) {
+                    e.ptrCpu();
                     e.get(I.lE32());
+                    e.k32(4095);
+                    e.op(W.i32_and);
+                    e.k32(@intCast(len - 1));
+                    e.op(W.i32_add);
                     e.k32(12);
                     e.op(W.i32_shr_u);
-                    e.ptrPerm32();
-                    e.op(W.i32_add);
-                    e.mem(W.i32_load16_u, 0, 0);
-                    e.k32(both);
-                    e.op(W.i32_and);
-                    e.k32(both);
-                    e.op(W.i32_xor);
-                    e.open(W.@"if", W.void_t);
-                    if (set_span_flag) {
-                        e.ptrCpu();
-                        e.get(I.lE32());
-                        e.k32(4095);
-                        e.op(W.i32_and);
-                        e.k32(@intCast(len - 1));
-                        e.op(W.i32_add);
-                        e.k32(12);
-                        e.op(W.i32_shr_u);
-                        e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "span_flag"));
-                    }
-                    e.handBack(k, pc);
-                    e.close();
-                } else {
-                    if (single_load_straddle and set_span_flag) {
-                        e.ptrCpu();
-                        e.get(I.lE32());
-                        e.k32(4095);
-                        e.op(W.i32_and);
-                        e.k32(@intCast(len - 1));
-                        e.op(W.i32_add);
-                        e.k32(12);
-                        e.op(W.i32_shr_u);
-                        e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "span_flag"));
-                    }
-                    e.handBack(k, pc);
+                    e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "span_flag"));
                 }
+                e.handBack(k, pc);
                 e.close();
                 e.get(I.lE32());
             }
@@ -3303,6 +3228,7 @@ pub fn Jit(comptime I: type) type {
                     }
                 }
                 if (from_member and t == rg.cur) {
+                    std.debug.assert(rg.self != 0);
                     const b = rg.block(t);
                     I.poll(e);
                     if (!e.no_budget) {
@@ -3341,12 +3267,22 @@ pub fn Jit(comptime I: type) type {
                     if (pos_t > pos_cur) {
                         // Structured forward branch directly to member t's checked entry,
                         // bypassing the dispatch loop and br_table indirect jump.
-                        const base_nest = @max(rg.top, @max(rg.br_block, rg.ret_block));
-                        const nest_target = base_nest + 2 * @as(u32, @intCast(rg.k)) - 2 * @as(u32, @intCast(pos_t));
+                        const base_nest = if (rg.ret_split != 0) rg.top else @max(rg.top, @max(rg.br_block, rg.ret_block));
+                        const extra: u32 = if (rg.ret_split != 0 and pos_t < rg.ret_split) 1 else 0;
+                        const nest_target = base_nest + 2 * @as(u32, @intCast(rg.k)) - 2 * @as(u32, @intCast(pos_t)) + extra;
                         e.op(W.br);
                         e.uleb(e.nest - nest_target);
                         return;
                     }
+                } else if (rg.ret_split != 0) {
+                    // Acyclic `$shared_ret` handler (positioned right before `ret_split`):
+                    // every in-cluster call-return target has `pos_t >= ret_split`, so
+                    // emit a direct structured forward `br` with zero `loop`!
+                    std.debug.assert(pos_t >= rg.ret_split);
+                    const nest_target = rg.top + 2 * @as(u32, @intCast(rg.k)) - 2 * @as(u32, @intCast(pos_t));
+                    e.op(W.br);
+                    e.uleb(e.nest - nest_target);
+                    return;
                 }
                 if (e.entry32 != 0) {
                     e.k32(@intCast(2 * pos_t));
@@ -3647,6 +3583,10 @@ pub fn Jit(comptime I: type) type {
             }
 
             pub fn chainOut(e: *Emit, side_ninsn: ?u64, can_grow: bool, has_ret: bool) void {
+                e.chainOutImpl(side_ninsn, can_grow, has_ret, false);
+            }
+
+            pub fn chainOutImpl(e: *Emit, side_ninsn: ?u64, can_grow: bool, has_ret: bool, skip_code_check: bool) void {
                 if (!e.chain) return;
                 if (side_ninsn) |ni| {
                     e.get(I.l_code);
@@ -3670,14 +3610,16 @@ pub fn Jit(comptime I: type) type {
                 const xfer_mask: u64 = (xfer_sets - 1) << 5;
                 e.open(W.block, W.void_t); // leave: return to run
                 // done or side exit (not stop / syscall / handback); straight-line fast path
-                e.get(I.l_code);
-                e.k64(code_done);
-                e.op(W.i64_sub);
-                e.k64(code_done_stop - code_done);
-                e.op(W.i64_ge_u);
-                e.hintUnlikely();
-                e.op(W.br_if);
-                e.uleb(0);
+                if (!skip_code_check) {
+                    e.get(I.l_code);
+                    e.k64(code_done);
+                    e.op(W.i64_sub);
+                    e.k64(code_done_stop - code_done);
+                    e.op(W.i64_ge_u);
+                    e.hintUnlikely();
+                    e.op(W.br_if);
+                    e.uleb(0);
+                }
                 // When this module/cluster can exit via `RET X30`, probe the 1-cache-line
                 // 4-entry Software RAS ring first so cross-region `BL`/`BLR` -> `RET X30`
                 // hits even on cold return sites and skips the 64 KiB `xfer` hash probe.
@@ -4992,22 +4934,80 @@ pub fn Jit(comptime I: type) type {
             if (@hasDecl(I, "initPtrs")) I.initPtrs(e);
 
             var pro_use = use;
-            if (comptime @hasField(@TypeOf(e.x), "lm") and @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
+            if (comptime @hasField(@TypeOf(e.x), "lm") and @hasField(Use, "read") and @hasField(Use, "write") and @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
                 const lower_a64 = @import("../a64/jit/lower.zig");
-                var kill_v: u32 = std.math.maxInt(u32);
+                var kx: u32 = std.math.maxInt(u32);
+                var kv_kill: u32 = std.math.maxInt(u32);
+                var kf: bool = true;
                 if (rg) |r| {
+                    var any_home = false;
                     for (0..r.n) |m| {
-                        const ma = I.ops(cpu, r.block(m));
+                        if (!r.isHomeMember(m)) continue;
+                        any_home = true;
+                        const mb = r.block(m);
+                        const ma = I.ops(cpu, mb);
                         var mu: usize = 0;
                         while (mu < ma.len and I.supported(ma[mu])) mu += 1;
-                        kill_v &= lower_a64.entryKills(e, ma[0..mu]).v;
-                        if (kill_v == 0) break;
+                        if (I.memberHasRoGuards(e, mb, ma[0..mu])) {
+                            kx = 0;
+                            kv_kill = 0;
+                            kf = false;
+                            break;
+                        }
+                        const ek = lower_a64.entryKills(e, ma[0..mu]);
+                        kx &= ek.x;
+                        kv_kill &= ek.v;
+                        kf = kf and ek.flags;
+                        if (kx == 0 and kv_kill == 0 and !kf) break;
+                    }
+                    if (!any_home) {
+                        kx = 0;
+                        kv_kill = 0;
+                        kf = false;
                     }
                 } else {
-                    kill_v = lower_a64.entryKills(e, all[0..u]).v;
+                    const has_ro = I.memberHasRoGuards(e, b, all[0..u]);
+                    if (has_ro or self_loop) {
+                        // Self-loop `loopHead` IV probes or pre-op-0 `.rodata` guards may
+                        // `handBack(0, b.pc)` before op 0 retires.
+                        if (has_ro) {
+                            kx = 0;
+                            kv_kill = 0;
+                            kf = false;
+                        } else {
+                            const ek = lower_a64.entryKills(e, all[0..u]);
+                            kx = ek.x;
+                            kv_kill = ek.v;
+                            kf = ek.flags;
+                        }
+                    } else {
+                        const ek = lower_a64.entryKills(e, all[0..u]);
+                        kx = ek.x;
+                        kv_kill = ek.v;
+                        kf = ek.flags;
+                    }
+                    // Acyclic single-block: omit ALL write-only registers from the
+                    // prologue and restore unwritten ones strictly inside cold `handBack`.
+                    if (!self_loop) {
+                        const wo = I.computeWriteOnly(e, b, all[0..u]);
+                        e.x.wo_cold = .{
+                            .x = wo.x & ~kx,
+                            .v = wo.v & ~kv_kill,
+                            .flags = wo.flags and !kf,
+                        };
+                        kx |= wo.x;
+                        kv_kill |= wo.v;
+                        kf = kf or wo.flags;
+                    }
                 }
-                pro_use.vread &= ~kill_v;
-                pro_use.vwrite &= ~kill_v;
+                pro_use.read &= ~kx;
+                pro_use.write &= ~kx;
+                pro_use.vread &= ~kv_kill;
+                pro_use.vwrite &= ~kv_kill;
+                if (kf) {
+                    pro_use.flags_read = false;
+                    pro_use.flags_write = false;
+                }
             }
             I.prologue(e, pro_use);
             const has_fp_tramp = @hasDecl(I, "hasFpTramp") and I.hasFpTramp(e);
@@ -5038,6 +5038,7 @@ pub fn Jit(comptime I: type) type {
                 }
                 if (self_loop) e.close();
             }
+            if (comptime @hasField(@TypeOf(e.x), "wo_cold")) e.x.wo_cold = .{};
             if (has_fp_tramp) {
                 e.brExit();
                 e.close();
@@ -5156,17 +5157,24 @@ pub fn Jit(comptime I: type) type {
             var nc: u8 = 0;
             var size: [max_members]u8 = undefined;
             var cl_insns: [max_members]u16 = undefined;
+            var cl_xm: [max_members]u32 = @splat(0);
             var cl_vm: [max_members]u32 = @splat(0);
+            var cl_cyclic: [max_members]bool = @splat(false);
             for (0..n) |m| {
                 const me = @as(u32, 1) << @intCast(m);
                 const mi: u16 = rg.block(m).ninsn;
-                const mv: u32 = if (comptime @hasField(Use, "vread") and @hasField(Use, "vwrite")) blk: {
+                var mx: u32 = 0;
+                var mv: u32 = 0;
+                if (comptime @hasField(Use, "read") and @hasField(Use, "write")) {
                     const all = I.ops(cpu, rg.block(m));
                     var u: usize = 0;
                     while (u < all.len and I.supported(all[u])) u += 1;
                     const bu = I.blockUse(all[0..u]);
-                    break :blk bu.vread | bu.vwrite;
-                } else 0;
+                    mx = bu.read | bu.write;
+                    if (comptime @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
+                        mv = bu.vread | bu.vwrite;
+                    }
+                }
                 var c: ?u8 = null;
                 for (0..m) |j| {
                     const jb = @as(u32, 1) << @intCast(j);
@@ -5180,21 +5188,29 @@ pub fn Jit(comptime I: type) type {
                     rg.pos[m] = size[x];
                     size[x] += 1;
                     cl_insns[x] +|= mi;
+                    cl_xm[x] |= mx;
                     cl_vm[x] |= mv;
+                    cl_cyclic[x] = true; // nontrivial SCC (>= 2 members)
                 } else {
                     rg.cl[m] = nc;
                     rg.pos[m] = 0;
                     size[nc] = 1;
                     cl_insns[nc] = mi;
+                    cl_xm[nc] = mx;
                     cl_vm[nc] = mv;
+                    cl_cyclic[nc] = (reach[m] & me) != 0;
                     nc += 1;
                 }
             }
-            // Profile-guided DAG cluster coalescing up to `v2_cluster_max` members
-            // and `v2_cluster_insns_max` guest instructions (relaxed to 12 / 512 when
-            // connected FP/SIMD clusters share >= 6 live V-registers to eliminate
-            // heavy cross-cluster `cpu.v[]` spill/reload storms without touching
-            // pure-integer clusters).
+            // SCC-driven natural-loop & hot-straight-trace cluster coalescing:
+            // - Keep separate natural loops (nontrivial cyclic SCCs) isolated in
+            //   their own small cluster functions (`loop + br`, hot regs stay in
+            //   hardware registers with zero Cranelift spill bloat).
+            // - Protect natural loops from register-pressure pollution by unrelated
+            //   acyclic blocks (only absorb tiny preheader/leaf blocks adding <= 2
+            //   regs while total live regs <= 10, or heavy FP/SIMD sharing >= 6 V-regs).
+            // - Keep acyclic straight-line traces compact (`<= v2_cluster_max` and
+            //   bounded register union so each function stays small and spill-free).
             while (nc > 1) {
                 var best_w: u16 = 0;
                 var best_a: u8 = 0;
@@ -5207,11 +5223,26 @@ pub fn Jit(comptime I: type) type {
                         if (w_mx == 0) continue;
                         const cb = rg.cl[x];
                         if (cb == ca) continue;
+                        // Never merge two separate natural loops!
+                        if (cl_cyclic[ca] and cl_cyclic[cb]) continue;
                         const shared_v: u32 = @popCount(cl_vm[ca] & cl_vm[cb]);
                         const max_sz: u8 = if (shared_v >= 6) v2_cluster_max + 2 else v2_cluster_max;
                         const max_in: u16 = if (shared_v >= 6) 512 else v2_cluster_insns_max;
                         if (size[ca] + size[cb] > max_sz) continue;
                         if (cl_insns[ca] + cl_insns[cb] > max_in) continue;
+                        const regs_a: u32 = @popCount(cl_xm[ca]) + @popCount(cl_vm[ca]);
+                        const regs_b: u32 = @popCount(cl_xm[cb]) + @popCount(cl_vm[cb]);
+                        const union_regs: u32 = @popCount(cl_xm[ca] | cl_xm[cb]) + @popCount(cl_vm[ca] | cl_vm[cb]);
+                        if (cl_cyclic[ca] != cl_cyclic[cb]) {
+                            const cyc_regs = if (cl_cyclic[ca]) regs_a else regs_b;
+                            const dag_sz = if (cl_cyclic[ca]) size[cb] else size[ca];
+                            const added = union_regs - cyc_regs;
+                            const ok_cyc = (added <= 1 and dag_sz <= 2) or (added <= 2 and union_regs <= 12) or (shared_v >= 6 and union_regs <= 16);
+                            if (!ok_cyc) continue;
+                        } else {
+                            const added = union_regs - @max(regs_a, regs_b);
+                            if (union_regs > 14 and added >= 4 and shared_v < 6) continue;
+                        }
                         const pair_w: u16 = w_mx + @as(u16, edge_w[x][m]);
                         if (pair_w > best_w) {
                             best_w = pair_w;
@@ -5225,7 +5256,9 @@ pub fn Jit(comptime I: type) type {
                 const drop_c: u8 = @max(best_a, best_b);
                 size[keep] += size[drop_c];
                 cl_insns[keep] +|= cl_insns[drop_c];
+                cl_xm[keep] |= cl_xm[drop_c];
                 cl_vm[keep] |= cl_vm[drop_c];
+                cl_cyclic[keep] = cl_cyclic[keep] or cl_cyclic[drop_c];
                 for (0..n) |j| {
                     if (rg.cl[j] == drop_c) {
                         rg.cl[j] = keep;
@@ -5237,7 +5270,9 @@ pub fn Jit(comptime I: type) type {
                 while (ci + 1 < nc) : (ci += 1) {
                     size[ci] = size[ci + 1];
                     cl_insns[ci] = cl_insns[ci + 1];
+                    cl_xm[ci] = cl_xm[ci + 1];
                     cl_vm[ci] = cl_vm[ci + 1];
+                    cl_cyclic[ci] = cl_cyclic[ci + 1];
                 }
                 nc -= 1;
             }
@@ -5259,6 +5294,7 @@ pub fn Jit(comptime I: type) type {
             nc: u8,
             cl_vmask: *const [max_members]u8,
             priv_mem32: bool,
+            use_xfer_helper: bool,
             code_at_out: *usize,
             code_sec_out: *usize,
             fn_hint_end0: *u16,
@@ -5331,12 +5367,15 @@ pub fn Jit(comptime I: type) type {
             }
             e.patch(tsec);
             e.emitImports();
-            // Function section: f (type 0) and private clusters (type 1 or KV Reg-ABI type).
+            // Function section: f (type 0), private clusters (type 1 or KV Reg-ABI),
+            // and optional shared `$xfer_exit` helper (type 1, 5 GPR params).
+            const total_fns: u64 = 1 + @as(u64, nc) + @as(u64, @intFromBool(use_xfer_helper));
             e.op(0x03);
             const fsec = e.reserve();
-            e.uleb(1 + @as(u64, nc));
+            e.uleb(total_fns);
             e.op(0x00); // f
             for (0..nc) |c| e.op(kv_type_idx[@popCount(cl_vmask[c])]);
+            if (use_xfer_helper) e.op(0x01); // $xfer_exit (type 1)
             e.patch(fsec);
             // without tail calls: global 0, the nesting depth of cluster calls
             if (!e.tail) e.ops(&.{ 0x06, 0x06, 0x01, 0x7f, 0x01, W.i32_const, 0x00, W.end });
@@ -5344,7 +5383,7 @@ pub fn Jit(comptime I: type) type {
             code_at_out.* = e.pos;
             e.op(0x0a);
             code_sec_out.* = e.reserve();
-            e.uleb(1 + @as(u64, nc));
+            e.uleb(total_fns);
 
             // f: the cpu == 0 call (kw_host_jit_compile, omitted under `cap_no_warm`)
             // calls every cluster the same way so a lazy engine compiles all of them.
@@ -5400,6 +5439,21 @@ pub fn Jit(comptime I: type) type {
                         for (0..16) |_| e.op(0);
                     }
                     e.call(@intCast(1 + c));
+                    e.op(W.drop);
+                }
+                if (use_xfer_helper) {
+                    if (priv_mem32) {
+                        e.k32(0);
+                        e.k32(0);
+                        e.k32(0);
+                    } else {
+                        e.k64(0);
+                        e.k64(0);
+                        e.k64(0);
+                    }
+                    e.k64(0);
+                    e.k32(0);
+                    e.call(@intCast(1 + nc));
                     e.op(W.drop);
                 }
                 e.k64(0);
@@ -5715,6 +5769,7 @@ pub fn Jit(comptime I: type) type {
             // Pure-integer clusters (`KV == 0`) keep unchanged `(i64*4)->i64` type 0.
             var cl_vmask: [max_members]u8 = @splat(0);
             var cl_force_v128: [max_members]u8 = @splat(0);
+            var cl_vdirty_in: [max_members]u8 = @splat(0);
             if (comptime @hasField(@TypeOf(e.x), "lm") and @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
                 if (e.simd) {
                     for (0..nc) |c| {
@@ -5732,7 +5787,6 @@ pub fn Jit(comptime I: type) type {
                     // Exact dirty-ownership fixed point: if predecessor `s` writes `v[n]`
                     // (or holds dirty `v[n]` from an ancestor) and skips storing it on
                     // `transferV2 -> c`, `c` takes ownership of storing `v[n]` on non-xfer exits.
-                    var cl_vdirty_in: [max_members]u8 = @splat(0);
                     var changed = true;
                     while (changed) {
                         changed = false;
@@ -5765,11 +5819,13 @@ pub fn Jit(comptime I: type) type {
             }
 
             const priv_mem32 = e.mem32 and @hasDecl(I, "hasPtrs");
+            const use_xfer_helper = e.chain and nc >= 2;
             var code_at: usize = 0;
             var code_sec: usize = 0;
-            var fn_hint_end: [max_members + 1]u16 = @splat(0);
-            emitV2HeaderAndEntry(e, rg, n, nc, &cl_vmask, priv_mem32, &code_at, &code_sec, &fn_hint_end[0]);
+            var fn_hint_end: [max_members + 2]u16 = @splat(0);
+            emitV2HeaderAndEntry(e, rg, n, nc, &cl_vmask, priv_mem32, use_xfer_helper, &code_at, &code_sec, &fn_hint_end[0]);
 
+            var any_has_ret = false;
             var list: [max_members]u8 = undefined;
             for (0..nc) |c| {
                 var k: usize = 0;
@@ -5783,6 +5839,7 @@ pub fn Jit(comptime I: type) type {
                 e.v2_xfer_mask = 0;
                 e.v2_xfer_has_pos = false;
                 e.priv_mem32 = priv_mem32;
+                if (comptime @hasField(@TypeOf(e.x), "wo_cold")) e.x.wo_cold = .{};
                 rg.cur_cl = @intCast(c);
                 const body = e.reserve();
                 const fn_start = e.pos;
@@ -5832,7 +5889,7 @@ pub fn Jit(comptime I: type) type {
                 // by `finalizeFnBody`) carries `2 * pos + unchecked` directly as an `i32`.
                 // Zero `$jl` high-9-bit magic unpack or `max_jl` mask!
                 // Only cyclic non-RO-sealed multi-member clusters need `l_g = (entry & 1) << (entry >> 1)`.
-                const has_back = k > 1 and clusterHasBackEdge(cpu, rg, list[0..k], true);
+                const has_back = k > 1 and clusterHasBackEdge(e, cpu, rg, list[0..k], true);
                 if (k > 1 and has_back and !e.ro_sealed) {
                     e.getRaw(orig_entry);
                     e.k32(1);
@@ -5845,39 +5902,75 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i64_shl);
                     e.set(l_g);
                 }
-                // Trim prologue loads for:
+                // Single-member clusters:
+                // - When `cl_in[c] == 0` (entry-only from `f`), `entry32 == 1` always -> omit dead checkedEntry!
+                // - When `cl_in[c] != 0`, run checkedEntry BEFORE `I.prologue` with a direct cold bailout
+                //   so prologue never loads killed/write-only regs and bailout never loads or stores regs!
+                const pre_checked_k1 = (k == 1);
+                if (k == 1 and cl_in[c] != 0) {
+                    checkedEntryPrePrologue(e, rg, list[0], cl_vdirty_in[c]);
+                }
+                // Exact `live_in` prologue trimming across ALL clusters:
                 // 1) `cl_vmask[c]` V-registers already passed in Wasm v128 params;
-                // 2) registers unconditionally killed before read/exit on entry-only
-                //    clusters (`cl_in[c] == 0`, always entered unchecked from `f`).
+                // 2) registers unconditionally killed before read/exit (`entryKills`);
+                // 3) for acyclic 1-member clusters, write-only regs restored strictly in cold `handBack`.
                 var pro_use = use;
                 if (comptime @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
                     pro_use.vread &= ~@as(u32, cl_vmask[c]);
                     pro_use.vwrite &= ~@as(u32, cl_vmask[c]);
                 }
-                if (cl_in[c] == 0) {
-                    if (comptime @hasField(@TypeOf(e.x), "lm") and @hasField(Use, "read") and @hasField(Use, "write") and @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
-                        const lower_a64 = @import("../a64/jit/lower.zig");
-                        var kx: u32 = std.math.maxInt(u32);
-                        var kv_kill: u32 = std.math.maxInt(u32);
-                        var kf: bool = true;
-                        for (list[0..k]) |m| {
-                            const ma = I.ops(cpu, rg.block(m));
+                var need_zero_cur_guard = false;
+                if (comptime @hasField(@TypeOf(e.x), "lm") and @hasField(Use, "read") and @hasField(Use, "write") and @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
+                    const lower_a64 = @import("../a64/jit/lower.zig");
+                    var kx: u32 = std.math.maxInt(u32);
+                    var kv_kill: u32 = std.math.maxInt(u32);
+                    var kf: bool = true;
+                    for (list[0..k]) |m| {
+                        const mb = rg.block(m);
+                        const ma = I.ops(cpu, mb);
+                        var mu: usize = 0;
+                        while (mu < ma.len and I.supported(ma[mu])) mu += 1;
+                        if (I.memberHasRoGuards(e, mb, ma[0..mu])) {
+                            kx = 0;
+                            kv_kill = 0;
+                            kf = false;
+                            break;
+                        }
+                        const ek = lower_a64.entryKills(e, ma[0..mu]);
+                        kx &= ek.x;
+                        kv_kill &= ek.v;
+                        kf = kf and ek.flags;
+                        if (kx == 0 and kv_kill == 0 and !kf) break;
+                    }
+                    kv_kill &= ~@as(u32, cl_vmask[c]);
+                    if (k == 1) {
+                        const m0 = list[0];
+                        if (!memberHasSelfBackEdge(e, cpu, rg, m0)) {
+                            const mb = rg.block(m0);
+                            const ma = I.ops(cpu, mb);
                             var mu: usize = 0;
                             while (mu < ma.len and I.supported(ma[mu])) mu += 1;
-                            const ek = lower_a64.entryKills(e, ma[0..mu]);
-                            kx &= ek.x;
-                            kv_kill &= ek.v;
-                            kf = kf and ek.flags;
-                            if (kx == 0 and kv_kill == 0 and !kf) break;
+                            var wo = I.computeWriteOnly(e, mb, ma[0..mu]);
+                            wo.v &= ~@as(u32, cl_vmask[c]);
+                            e.x.wo_cold = .{
+                                .x = wo.x & ~kx,
+                                .v = wo.v & ~kv_kill,
+                                .flags = wo.flags and !kf,
+                            };
+                            kx |= wo.x;
+                            kv_kill |= wo.v;
+                            kf = kf or wo.flags;
                         }
-                        pro_use.read &= ~kx;
-                        pro_use.write &= ~kx;
-                        pro_use.vread &= ~kv_kill;
-                        pro_use.vwrite &= ~kv_kill;
-                        if (kf) {
-                            pro_use.flags_read = false;
-                            pro_use.flags_write = false;
-                        }
+                    } else if (cl_in[c] != 0 and (kx != 0 or kv_kill != 0 or kf)) {
+                        need_zero_cur_guard = true;
+                    }
+                    pro_use.read &= ~kx;
+                    pro_use.write &= ~kx;
+                    pro_use.vread &= ~kv_kill;
+                    pro_use.vwrite &= ~kv_kill;
+                    if (kf) {
+                        pro_use.flags_read = false;
+                        pro_use.flags_write = false;
                     }
                 }
                 I.prologue(e, pro_use);
@@ -5887,7 +5980,8 @@ pub fn Jit(comptime I: type) type {
                     e.open(W.block, W.void_t); // shared fp_fail_value trampoline (nest == 2)
                     e.fp_tramp = true;
                 }
-                emitMembersOf(e, cpu, rg, list[0..k], has_back);
+                emitMembersOf(e, cpu, rg, list[0..k], has_back, pre_checked_k1);
+                if (comptime @hasField(@TypeOf(e.x), "wo_cold")) e.x.wo_cold = .{};
                 if (has_fp_tramp) {
                     e.brExit();
                     e.close();
@@ -5895,6 +5989,31 @@ pub fn Jit(comptime I: type) type {
                     if (@hasDecl(I, "emitFpFailTramp")) I.emitFpFailTramp(e);
                 }
                 e.close();
+
+                // When `k >= 2` with `cl_in[c] != 0` and non-empty `entryKills`, a
+                // `checkedEntry` bailout before any member ran (`l_cur == 0`) leaves
+                // killed locals uninitialized: return directly without storing them!
+                if (need_zero_cur_guard) {
+                    e.get(l_cur);
+                    e.op(W.i64_eqz);
+                    e.hintUnlikely();
+                    e.open(W.@"if", W.void_t);
+                    storeVDirtyIn(e, cl_vdirty_in[c]);
+                    e.ptrX();
+                    e.get(I.l_npc);
+                    e.mem(W.i64_store, 3, 32 * 8);
+                    if (e.no_budget) {
+                        e.get(I.l_code);
+                    } else {
+                        e.get(l_jl);
+                        e.k64(8);
+                        e.op(W.i64_shl);
+                        e.get(I.l_code);
+                        e.op(W.i64_or);
+                    }
+                    e.op(W.@"return");
+                    e.close();
+                }
 
                 // Split epilogue around `emitV2XferDispatch` with ZERO static duplication:
                 // 1) `common_epi` stores GPRs, TPIDR, NZCV, and V-regs not live-in-param on all xfer targets;
@@ -5958,22 +6077,50 @@ pub fn Jit(comptime I: type) type {
                 for (list[0..k]) |m| {
                     if (blockHasRetX30(cpu, rg.block(m), rg.block(m).n)) {
                         cl_has_ret = true;
+                        any_has_ret = true;
                         break;
                     }
                 }
-                e.chainOut(null, !closed, cl_has_ret);
-                e.ptrX();
-                e.get(I.l_npc);
-                e.mem(W.i64_store, 3, 32 * 8);
-                regionExit(e);
-                if (e.no_budget) {
+                if (use_xfer_helper) {
+                    // Delegate the shared ~72-insn external dispatch cache (`chainOut`)
+                    // tail to the module-shared `$xfer_exit(x, cpu, irqp, jl, code)` helper!
+                    e.ptrX();
+                    e.get(I.l_npc);
+                    e.mem(W.i64_store, 3, 32 * 8);
+                    regionExit(e);
+                    if (priv_mem32) {
+                        e.ptrX();
+                        e.ptrCpu();
+                        e.ptrIrq();
+                    } else {
+                        e.get(l_x);
+                        e.get(l_cpu);
+                        e.get(l_irq);
+                    }
+                    if (e.no_budget) e.k64(0) else e.get(l_jl);
                     e.get(I.l_code);
+                    e.op(W.i32_wrap);
+                    if (e.tail) {
+                        e.op(W.return_call);
+                        e.uleb(1 + @as(u64, nc));
+                    } else {
+                        e.call(1 + @as(u32, nc));
+                    }
                 } else {
-                    e.get(l_jl);
-                    e.k64(8);
-                    e.op(W.i64_shl);
-                    e.get(I.l_code);
-                    e.op(W.i64_or);
+                    e.chainOut(null, !closed, cl_has_ret);
+                    e.ptrX();
+                    e.get(I.l_npc);
+                    e.mem(W.i64_store, 3, 32 * 8);
+                    regionExit(e);
+                    if (e.no_budget) {
+                        e.get(I.l_code);
+                    } else {
+                        e.get(l_jl);
+                        e.k64(8);
+                        e.op(W.i64_shl);
+                        e.get(I.l_code);
+                        e.op(W.i64_or);
+                    }
                 }
                 e.op(W.end);
                 // `emitHelpers` (`optimizeFnBody`) assumes 4 params and `l_npc == 4`;
@@ -5992,19 +6139,204 @@ pub fn Jit(comptime I: type) type {
                 fn_hint_end[1 + c] = @intCast(e.nhints);
                 e.body = 0;
             }
+            if (use_xfer_helper) {
+                // Emit ONE private module-shared `$xfer_exit(x, cpu, irqp, jl, code) -> i64`
+                // helper (Type 1, 5 GPR params, never exposed in `func 0` entry `br_table`).
+                var empty_use: Use = .{};
+                e.top = 0;
+                e.nest = 0;
+                e.v2_xfer_mask = 0;
+                e.v2_xfer_has_pos = false;
+                e.priv_mem32 = priv_mem32;
+                if (comptime @hasField(@TypeOf(e.x), "wo_cold")) e.x.wo_cold = .{};
+                rg.cur_cl = nc;
+                const body = e.reserve();
+                const fn_start = e.pos;
+                e.body = fn_start;
+                e.last_if_nest = 0;
+                e.fn_hint_start = @intCast(e.nhints);
+                e.use = &empty_use;
+                if (comptime @hasField(@TypeOf(e.x), "lm")) {
+                    e.x.lm.v2_param_vmask = 0;
+                    e.x.lm.v2_force_v128 = 0;
+                }
+                I.locals(e, true);
+                const orig_x32: u16 = if (priv_mem32 and e.hasPtrs()) @intCast(if (@hasDecl(I, "mapLocal")) I.mapLocal(e, I.lX32()) else I.lX32()) else 0xffff;
+                const orig_cpu32: u16 = if (priv_mem32 and e.hasPtrs()) @intCast(if (@hasDecl(I, "mapLocal")) I.mapLocal(e, I.lCpu32()) else I.lCpu32()) else 0xffff;
+                const orig_irq32: u16 = if (priv_mem32 and e.hasPtrs()) @intCast(if (@hasDecl(I, "mapLocal")) I.mapLocal(e, I.lIrq32()) else I.lIrq32()) else 0xffff;
+                const orig_code: u32 = appendI32Local(e, fn_start, 4);
+                e.entry32 = orig_code;
+
+                if (!e.no_warm) {
+                    if (priv_mem32) {
+                        e.ptrCpu();
+                        e.op(W.i32_eqz);
+                    } else {
+                        e.get(l_cpu);
+                        e.op(W.i64_eqz);
+                    }
+                    e.hintUnlikely();
+                    e.open(W.@"if", W.void_t);
+                    e.k64(0);
+                    e.op(W.@"return");
+                    e.close();
+                }
+                if (!priv_mem32) {
+                    if (@hasDecl(I, "initPtrs")) I.initPtrs(e);
+                }
+                // Fast-path non-chain exits (`code_done_stop`, `code_syscall`, `handBack`)
+                // return immediately without loading `x[32]` (`l_npc`).
+                e.getRaw(orig_code);
+                e.k32(@intCast(code_done));
+                e.op(W.i32_sub);
+                e.k32(@intCast(code_done_stop - code_done));
+                e.op(W.i32_lt_u);
+                e.open(W.@"if", W.void_t);
+                e.ptrX();
+                e.mem(W.i64_load, 3, 32 * 8);
+                e.set(I.l_npc);
+                e.chainOutImpl(null, !closed, any_has_ret, true);
+                e.close();
+                if (e.no_budget) {
+                    e.getRaw(orig_code);
+                    e.op(W.i64_ext_u);
+                } else {
+                    e.get(l_jl);
+                    e.k64(8);
+                    e.op(W.i64_shl);
+                    e.getRaw(orig_code);
+                    e.op(W.i64_ext_u);
+                    e.op(W.i64_or);
+                }
+                e.op(W.end);
+                finalizeFnBody(e, fn_start, .{
+                    .v2_priv = true,
+                    .priv_mem32 = priv_mem32,
+                    .kv = 0,
+                    .orig_x32 = orig_x32,
+                    .orig_cpu32 = orig_cpu32,
+                    .orig_irq32 = orig_irq32,
+                    .orig_entry = @intCast(orig_code),
+                });
+                e.patch(body);
+                fn_hint_end[1 + nc] = @intCast(e.nhints);
+                e.body = 0;
+            }
             e.patch(code_sec);
             if (!e.ok) return error.Overflow;
             if (e.n_kb_patch != 0) {
                 const kb: i32 = @intCast(growScale(e.pos, n) << chain_grow_shift);
                 for (e.kb_patch[0..e.n_kb_patch]) |kp| Emit.patchSleb32(e.buf, kp, kb);
             }
-            const moved = e.hintSectionMulti(code_at, fn_hint_end[0 .. 1 + nc]);
+            const moved = e.hintSectionMulti(code_at, fn_hint_end[0 .. 1 + nc + @as(usize, @intFromBool(use_xfer_helper))]);
             e.roSection();
             e.fnSection(rg.block(0), rg, 0);
             for (rg.op_patch[0..rg.n]) |*at| {
                 if (at.* != 0) at.* += moved;
             }
             return e.pos;
+        }
+
+        fn storeVDirtyIn(e: *Emit, vdirty_in: u8) void {
+            if (vdirty_in == 0) return;
+            if (comptime @hasField(@TypeOf(e.x), "lm")) {
+                const locals_a64 = @import("../a64/jit/locals.zig");
+                for (0..8) |vn| {
+                    if (vdirty_in & (@as(u8, 1) << @intCast(vn)) != 0) {
+                        e.ptrX();
+                        e.get(locals_a64.vregLoc(@intCast(vn)));
+                        e.vop(0x0b); // v128.store
+                        e.uleb(3);
+                        e.uleb(locals_a64.vOff(@intCast(vn)));
+                    }
+                }
+            }
+        }
+
+        /// Pre-prologue `checkedEntry` for a single-member v2 cluster with
+        /// incoming cross-cluster transfers (`cl_in[c] != 0`): on poll/budget/stale
+        /// failure, stores ONLY dirty incoming v128 params (`vdirty_in`) + `x[32]`
+        /// and returns immediately without loading or storing cluster registers.
+        fn checkedEntryPrePrologue(e: *Emit, rg: *Region, m: usize, vdirty_in: u8) void {
+            const b = rg.block(m);
+            const at = blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block);
+            e.getRaw(e.entry32);
+            e.op(W.i32_eqz);
+            e.open(W.@"if", W.void_t);
+
+            I.poll(e);
+            if (!e.no_budget) {
+                e.get(l_jl);
+                e.k64(b.ninsn);
+                e.op(W.i64_lt_u);
+                e.op(W.i32_or);
+            }
+            e.hintUnlikely();
+            e.open(W.@"if", W.void_t);
+            e.statInc(Jx.region_stop);
+            storeVDirtyIn(e, vdirty_in);
+            e.ptrX();
+            e.k64(b.pc);
+            e.mem(W.i64_store, 3, 32 * 8);
+            if (e.no_budget) {
+                e.k64(code_done_stop);
+            } else {
+                e.get(l_jl);
+                e.k64(8);
+                e.op(W.i64_shl);
+                e.k64(code_done_stop);
+                e.op(W.i64_or);
+            }
+            e.op(W.@"return");
+            e.close();
+
+            if (!e.ro_sealed) {
+                e.ptrCpu();
+                e.mem(W.i32_load, 2, at + @offsetOf(Block, "op"));
+                e.op(W.i32_const);
+                rg.op_patch[m] = e.reserve();
+                if (e.ok) Emit.patchSleb32(e.buf, rg.op_patch[m], @bitCast(b.op));
+                e.op(W.i32_ne);
+                const set: u64 = tlb_x_off + 2 * ((b.pc >> 12) % xtlb_sets) * @sizeOf(XTlb) + @offsetOf(XTlb, "gen");
+                e.ptrCpu();
+                e.mem(W.i64_load, 3, at + @offsetOf(Block, "tgen"));
+                e.tee(l_tg);
+                e.ptrCpu();
+                e.mem(W.i64_load, 3, set);
+                e.op(W.i64_ne);
+                e.get(l_tg);
+                e.ptrCpu();
+                e.mem(W.i64_load, 3, set + @sizeOf(XTlb));
+                e.op(W.i64_ne);
+                e.op(W.i32_and);
+                e.op(W.i32_or);
+                e.hintUnlikely();
+                e.open(W.@"if", W.void_t);
+                e.statInc(Jx.region_stale);
+                storeVDirtyIn(e, vdirty_in);
+                e.ptrX();
+                e.k64(b.pc);
+                e.mem(W.i64_store, 3, 32 * 8);
+                if (e.no_budget) {
+                    e.k64(code_done_stop);
+                } else {
+                    e.get(l_jl);
+                    e.k64(8);
+                    e.op(W.i64_shl);
+                    e.k64(code_done_stop);
+                    e.op(W.i64_or);
+                }
+                e.op(W.@"return");
+                e.close();
+            }
+            if (!e.no_budget) {
+                e.get(l_jl);
+                e.k64(b.ninsn);
+                e.op(W.i64_sub);
+                e.set(l_jl);
+            }
+            e.statInc(Jx.region_hops);
+            e.close();
         }
 
         /// Index of the decoded block at pc t that may join b's region: valid under
@@ -6567,35 +6899,109 @@ pub fn Jit(comptime I: type) type {
             }
         }
 
+        /// True iff op `o` at index `ki` in `all` is a synthetic `.goto` appended
+        /// right after `SVC #0` (which emits no code or branch).
+        inline fn isSyntheticSvcGoto(all: anytype, ki: usize) bool {
+            if (ki == 0) return false;
+            const o = all[ki];
+            if (comptime @hasDecl(I, "isSvcOp") and @hasField(@TypeOf(o.h), "goto")) {
+                return o.h == .goto and I.isSvcOp(all[ki - 1]);
+            }
+            return false;
+        }
+
         /// Whether any member in `list` can branch backwards to an earlier member
         /// of the same cluster (targeting `rg.top` via `toMember`). When false,
         /// the cluster is a pure DAG: no dispatch `loop` is needed and every
         /// `checkedEntry` executes at most once (making `l_g` unnecessary).
-        fn clusterHasBackEdge(cpu: *Cpu, rg: *const Region, list: []const u8, v2: bool) bool {
+        fn clusterHasBackEdge(e: *Emit, cpu: *Cpu, rg: *const Region, list: []const u8, v2: bool) bool {
             for (list, 0..) |m, pi| {
                 const b = rg.block(m);
                 const all = I.ops(cpu, b);
                 var u: usize = 0;
                 while (u < all.len and I.supported(all[u])) u += 1;
                 var pc = b.pc;
-                for (all[0..u]) |o| {
-                    if (I.indirect(o) or I.clusterEdges(o, b).all) return true;
-                    for (I.targets(o, b)) |t_opt| if (t_opt) |tpc| {
+                for (all[0..u], 0..) |o, ki| {
+                    if (isSyntheticSvcGoto(all, ki)) {
+                        pc = I.nextPc(o, pc);
+                        continue;
+                    }
+                    if (I.indirect(o) or I.clusterEdges(o, b).all) {
+                        const is_ret30 = (comptime @hasDecl(I, "branch") and @hasDecl(I.branch, "isRetX30")) and I.branch.isRetX30(o);
+                        if (is_ret30) {
+                            for (list[0..pi]) |earlier| {
+                                const is_rs = if (comptime @hasDecl(I, "branch") and @hasDecl(I.branch, "isCallReturnSite"))
+                                    I.branch.isCallReturnSite(rg.block(earlier))
+                                else
+                                    true;
+                                if (is_rs) return true;
+                            }
+                        } else if (pi > 0) {
+                            return true;
+                        }
+                    }
+                    const dt = if (@hasDecl(I, "directTargets")) I.directTargets(o, b) else I.targets(o, b);
+                    for (dt) |t_opt| if (t_opt) |tpc| {
                         if (rg.memberAt(tpc)) |t| {
                             if (v2 and rg.cl[t] != rg.cl[m]) continue;
                             const pt: usize = if (v2) rg.pos[t] else t;
                             if (pt < pi) return true;
                         }
                     };
-                    // A generic op's side-exit (`regionSide(rg, pc +% 4)`) may target an earlier member.
-                    if (rg.memberAt(pc +% 4)) |t| {
-                        if (!v2 or rg.cl[t] == rg.cl[m]) {
-                            const pt: usize = if (v2) rg.pos[t] else t;
-                            if (pt < pi) return true;
+                    // A generic interpreter call's side-exit (`regionSide(rg, pc +% 4)`) may target an earlier member.
+                    const is_gen = if (@hasDecl(I, "isGenericFallback")) I.isGenericFallback(e, o) else true;
+                    if (is_gen) {
+                        if (rg.memberAt(pc +% 4)) |t| {
+                            if (!v2 or rg.cl[t] == rg.cl[m]) {
+                                const pt: usize = if (v2) rg.pos[t] else t;
+                                if (pt < pi) return true;
+                            }
                         }
                     }
                     pc = I.nextPc(o, pc);
                 }
+            }
+            return false;
+        }
+
+        /// True iff member `m` actually emits a live intra-member back-edge
+        /// (`br` targeting `rg.self`). Only then does `emitMember` open a Wasm
+        /// `loop`; acyclic members emit flat code with zero phantom `loop`s.
+        fn memberHasSelfBackEdge(e: *Emit, cpu: *Cpu, rg: *const Region, m: usize) bool {
+            const b = rg.block(m);
+            const all = I.ops(cpu, b);
+            var u: usize = 0;
+            while (u < all.len and I.supported(all[u])) u += 1;
+            if (u == all.len and u > 0 and I.selfLoop(all[u - 1], b)) return true;
+            var pc = b.pc;
+            for (all[0..u], 0..) |o, ki| {
+                if (isSyntheticSvcGoto(all, ki)) {
+                    pc = I.nextPc(o, pc);
+                    continue;
+                }
+                if (I.indirect(o) or I.clusterEdges(o, b).all) {
+                    const is_ret30 = (comptime @hasDecl(I, "branch") and @hasDecl(I.branch, "isRetX30")) and I.branch.isRetX30(o);
+                    if (is_ret30) {
+                        if (rg.ret_block == 0) {
+                            const is_rs = if (comptime @hasDecl(I, "branch") and @hasDecl(I.branch, "isCallReturnSite"))
+                                I.branch.isCallReturnSite(b)
+                            else
+                                true;
+                            if (is_rs) return true;
+                        }
+                    } else if (rg.br_block == 0) {
+                        return true;
+                    }
+                }
+                const dt = if (@hasDecl(I, "directTargets")) I.directTargets(o, b) else I.targets(o, b);
+                for (dt) |t_opt| if (t_opt) |tpc| {
+                    if (tpc == b.pc) return true;
+                };
+                if (pc +% 4 == b.pc) {
+                    const is_gen = if (@hasDecl(I, "isGenericFallback")) I.isGenericFallback(e, o) else true;
+                    if (is_gen) return true;
+                }
+                pc = I.nextPc(o, pc);
             }
             return false;
         }
@@ -6608,7 +7014,7 @@ pub fn Jit(comptime I: type) type {
         fn emitMembers(e: *Emit, cpu: *Cpu, rg: *Region) void {
             var all: [max_members]u8 = undefined;
             for (0..rg.n) |m| all[m] = @intCast(m);
-            const has_back = clusterHasBackEdge(cpu, rg, all[0..rg.n], false);
+            const has_back = clusterHasBackEdge(e, cpu, rg, all[0..rg.n], false);
             // l_g = 1 << m (entered member is checked), entry32 = 2 * m + 1 (native i32).
             // `emitMember` sets l_cur before any checkedEntry or exit can run.
             e.ptrCpu();
@@ -6649,7 +7055,7 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i64_or);
                 e.set(l_next);
             }
-            emitMembersOf(e, cpu, rg, all[0..rg.n], has_back);
+            emitMembersOf(e, cpu, rg, all[0..rg.n], has_back, false);
         }
 
         /// Number of members in `list` whose full-block terminator is a non-RET
@@ -6686,7 +7092,7 @@ pub fn Jit(comptime I: type) type {
         /// on every loop back-edge, on every indirect branch target, and on every
         /// cross-cluster / region entry. Active only when `e.ro_sealed or !a64_multi_cpu`
         /// so writable-code SMP `IC IVAU` coherence checks stay untouched.
-        fn computeSkipPoll(e: *const Emit, cpu: *Cpu, rg: *const Region, list: []const u8) [max_members]bool {
+        fn computeSkipPoll(e: *Emit, cpu: *Cpu, rg: *const Region, list: []const u8) [max_members]bool {
             var skip: [max_members]bool = @splat(false);
             if (!(e.ro_sealed or !a64_multi_cpu) or list.len < 2) return skip;
             var has_non_fwd: [max_members]bool = @splat(false);
@@ -6703,14 +7109,19 @@ pub fn Jit(comptime I: type) type {
                 while (u < all.len and I.supported(all[u])) u += 1;
                 const in_list = !e.v2 or rg.cl[m] == rg.cur_cl;
                 var pc = b.pc;
-                for (all[0..u]) |o| {
+                for (all[0..u], 0..) |o, ki| {
+                    if (isSyntheticSvcGoto(all, ki)) {
+                        pc = I.nextPc(o, pc);
+                        continue;
+                    }
                     if (I.clusterEdges(o, b).all) {
                         any_nonret_ind = true;
                     } else if (I.indirect(o)) {
                         const is_r = (comptime @hasDecl(I, "branch") and @hasDecl(I.branch, "isRetX30")) and I.branch.isRetX30(o);
                         if (is_r) any_ret_ind = true else any_nonret_ind = true;
                     }
-                    for (I.targets(o, b)) |t_opt| if (t_opt) |tpc| {
+                    const dt = if (@hasDecl(I, "directTargets")) I.directTargets(o, b) else I.targets(o, b);
+                    for (dt) |t_opt| if (t_opt) |tpc| {
                         if (rg.memberAt(tpc)) |t| {
                             if (!e.v2 or rg.cl[t] == rg.cur_cl) {
                                 const pt: usize = if (e.v2) rg.pos[t] else t;
@@ -6727,17 +7138,20 @@ pub fn Jit(comptime I: type) type {
                             }
                         }
                     };
-                    if (rg.memberAt(pc +% 4)) |t| {
-                        if (!e.v2 or rg.cl[t] == rg.cur_cl) {
-                            const pt: usize = if (e.v2) rg.pos[t] else t;
-                            if (!in_list) {
-                                has_non_fwd[pt] = true;
-                            } else {
-                                const pm: usize = if (e.v2) rg.pos[m] else m;
-                                if (pm < pt) {
-                                    fwd_pred_mask[pt] |= @as(u32, 1) << @intCast(pm);
-                                } else {
+                    const is_gen = if (@hasDecl(I, "isGenericFallback")) I.isGenericFallback(e, o) else true;
+                    if (is_gen) {
+                        if (rg.memberAt(pc +% 4)) |t| {
+                            if (!e.v2 or rg.cl[t] == rg.cur_cl) {
+                                const pt: usize = if (e.v2) rg.pos[t] else t;
+                                if (!in_list) {
                                     has_non_fwd[pt] = true;
+                                } else {
+                                    const pm: usize = if (e.v2) rg.pos[m] else m;
+                                    if (pm < pt) {
+                                        fwd_pred_mask[pt] |= @as(u32, 1) << @intCast(pm);
+                                    } else {
+                                        has_non_fwd[pt] = true;
+                                    }
                                 }
                             }
                         }
@@ -6782,35 +7196,57 @@ pub fn Jit(comptime I: type) type {
         /// The dispatch loop over the members in `list` (all of a v1 region, or
         /// one v2 cluster, where member list[i] has position i), from `e.entry32`
         /// (native `i32`, zero `i32.wrap_i64` before `br_table`).
-        fn emitMembersOf(e: *Emit, cpu: *Cpu, rg: *Region, list: []const u8, has_back: bool) void {
+        fn emitMembersOf(e: *Emit, cpu: *Cpu, rg: *Region, list: []const u8, has_back: bool, pre_checked_k1: bool) void {
             const k = list.len;
             rg.k = k;
             rg.br_block = 0;
             rg.ret_block = 0;
+            rg.ret_split = 0;
             if (k == 1) {
                 // Single-member v2 cluster: no dispatch loop or br_table needed.
-                // `e.entry32` (param 4) is 1 when entered via `f` (already checked/charged)
-                // and 0 when entered via `transferV2` (needs checkedEntry).
+                // When `pre_checked_k1`, `checkedEntryPrePrologue` already ran (or
+                // `cl_in[c] == 0` so `entry32 == 1` always).
                 const m = list[0];
                 if (@hasDecl(I, "beginCheckedEntry")) I.beginCheckedEntry(e, m);
-                if (e.entry32 != 0) {
-                    e.getRaw(e.entry32);
-                    e.op(W.i32_eqz);
-                } else {
-                    e.get(l_g);
-                    e.op(W.i64_eqz);
+                if (!pre_checked_k1) {
+                    if (e.entry32 != 0) {
+                        e.getRaw(e.entry32);
+                        e.op(W.i32_eqz);
+                    } else {
+                        e.get(l_g);
+                        e.op(W.i64_eqz);
+                    }
+                    e.open(W.@"if", W.void_t);
+                    checkedEntry(e, rg, m, true, false);
+                    e.close();
                 }
-                e.open(W.@"if", W.void_t);
-                checkedEntry(e, rg, m, true, false);
-                e.close();
                 emitMember(e, cpu, rg, m);
                 return;
             }
             const skip_poll = computeSkipPoll(e, cpu, rg, list);
             if (has_back) e.open(W.loop, W.void_t);
             rg.top = e.nest;
-            const use_shared_ret = has_back and (comptime @hasDecl(I, "branch") and @hasDecl(I.branch, "dispatchSharedRet") and @hasDecl(I.branch, "isRetX30") and @hasDecl(I.branch, "hasRetCandidates")) and
+            const can_shared_ret = (comptime @hasDecl(I, "branch") and @hasDecl(I.branch, "dispatchSharedRet") and @hasDecl(I.branch, "isRetX30") and @hasDecl(I.branch, "hasRetCandidates")) and
                 countRetX30(cpu, rg, list) >= 2 and I.branch.hasRetCandidates(rg);
+            const use_shared_ret = has_back and can_shared_ret;
+            var acyclic_ret_split: usize = 0;
+            if (!has_back and can_shared_ret and k >= 3) {
+                var max_ret_pos: usize = 0;
+                var min_rs_pos: usize = k;
+                for (list, 0..) |m, pi| {
+                    const mb = rg.block(m);
+                    const ma = I.ops(cpu, mb);
+                    var mu: usize = 0;
+                    while (mu < ma.len and I.supported(ma[mu])) mu += 1;
+                    if (mu == ma.len and mu > 0 and I.branch.isRetX30(ma[mu - 1])) {
+                        max_ret_pos = pi;
+                    }
+                    if (min_rs_pos == k and I.branch.isCallReturnSite(mb)) {
+                        min_rs_pos = pi;
+                    }
+                }
+                if (min_rs_pos > max_ret_pos) acyclic_ret_split = min_rs_pos;
+            }
             const use_shared_br = has_back and (comptime @hasDecl(I, "branch") and @hasDecl(I.branch, "dispatchSharedBr")) and
                 countNonRetIndirect(cpu, rg, list) >= 2;
             if (use_shared_ret) {
@@ -6868,6 +7304,47 @@ pub fn Jit(comptime I: type) type {
                     e.close();
                     emitMember(e, cpu, rg, m);
                 }
+            } else if (acyclic_ret_split != 0) {
+                const s = acyclic_ret_split;
+                for (0..2 * (k - s)) |_| e.open(W.block, W.void_t);
+                e.open(W.block, W.void_t); // acyclic `$shared_ret`
+                rg.ret_block = e.nest;
+                rg.ret_split = s;
+                for (0..2 * s) |_| e.open(W.block, W.void_t);
+                if (e.entry32 != 0) {
+                    e.getRaw(e.entry32);
+                } else {
+                    e.get(l_next);
+                    e.op(W.i32_wrap);
+                }
+                e.op(W.br_table);
+                e.uleb(2 * k);
+                for (0..2 * k) |i| e.uleb(if (i < 2 * s) i else i + 1);
+                e.uleb(if (s < k) 2 * k else 2 * k - 1);
+                for (list[0..s], 0..) |m, pi| {
+                    e.close();
+                    if (@hasDecl(I, "beginCheckedEntry")) I.beginCheckedEntry(e, m);
+                    checkedEntry(e, rg, m, true, skip_poll[pi]);
+                    e.close();
+                    emitMember(e, cpu, rg, m);
+                }
+                e.close(); // closes acyclic `$shared_ret`
+                rg.ret_block = 0;
+                rg.cur = std.math.maxInt(usize);
+                I.beginMember(e, &.{});
+                if (comptime @hasDecl(I, "branch") and @hasDecl(I.branch, "dispatchSharedRet")) {
+                    I.branch.dispatchSharedRet(e, rg);
+                }
+                e.statInc(Jx.region_out);
+                e.brExit();
+                for (list[s..k], s..) |m, pi| {
+                    e.close();
+                    if (@hasDecl(I, "beginCheckedEntry")) I.beginCheckedEntry(e, m);
+                    checkedEntry(e, rg, m, true, skip_poll[pi]);
+                    e.close();
+                    emitMember(e, cpu, rg, m);
+                }
+                rg.ret_split = 0;
             } else {
                 for (0..2 * k) |_| e.open(W.block, W.void_t);
                 if (e.entry32 != 0) {
@@ -6924,12 +7401,18 @@ pub fn Jit(comptime I: type) type {
             e.k64(blocks_off + @as(u64, rg.idx[m]) * @sizeOf(Block));
             e.set(l_cur);
             if (@hasDecl(I, "fpEntry")) I.fpEntry(e, b, all[0..u]);
-            // A self-loop (a guest: its home is a module of its own) branches
-            // back to its start through `backEdge`, as in that module.
+            // A self-loop (or member with a real intra-member back-edge) branches
+            // back to its start through `rg.self`; acyclic members emit flat code
+            // with ZERO phantom `loop` wrappers.
             const self_loop = u == all.len and I.selfLoop(all[all.len - 1], b);
+            const need_member_loop = memberHasSelfBackEdge(e, cpu, rg, m);
             if (self_loop and @hasDecl(I, "loopPreheader")) I.loopPreheader(e, b, all[0..u]);
-            e.open(W.loop, W.void_t);
-            rg.self = e.nest;
+            if (need_member_loop) {
+                e.open(W.loop, W.void_t);
+                rg.self = e.nest;
+            } else {
+                rg.self = 0;
+            }
             if (self_loop and @hasDecl(I, "loopHead")) I.loopHead(e, b);
             if (@hasDecl(I, "emitBody")) {
                 I.emitBody(e, b, all[0..u], self_loop, u == all.len);
@@ -6956,7 +7439,7 @@ pub fn Jit(comptime I: type) type {
                     }
                 }
             }
-            e.close();
+            if (need_member_loop) e.close();
         }
 
         /// Member m's checked entry (see above): checks, charge, then fall through
@@ -7356,7 +7839,7 @@ pub fn Jit(comptime I: type) type {
             }
             const fn_bytes = e.buf[fn_start..fn_end];
 
-            // 1) Parse old local declarations and construct exact local-index remap table.
+            // 1) Parse old local declarations (recording exact valtypes per old index).
             const old_nparams: u32 = 4 + @as(u32, cfg.kv);
             const new_nparams: u32 = (if (cfg.v2_priv) @as(u32, 5) else @as(u32, 4)) + @as(u32, cfg.kv);
             var lp: usize = 0;
@@ -7369,53 +7852,30 @@ pub fn Jit(comptime I: type) type {
                 return;
             }
 
-            var remap: [512]u16 = undefined;
-            for (0..4) |i| remap[i] = @intCast(i);
-            for (0..cfg.kv) |i| remap[4 + i] = @intCast((if (cfg.v2_priv) @as(usize, 5) else @as(usize, 4)) + i);
-
-            var new_grp_cnt: [18]u32 = undefined;
-            var new_grp_ty: [18]u8 = undefined;
-            var new_ng: usize = 0;
+            var old_ty: [512]u8 = undefined;
             var old_idx: u32 = old_nparams;
-            var next_new: u32 = new_nparams;
             for (0..@intCast(old_ng)) |_| {
                 const cnt: u32 = @truncate(finReadUleb(fn_bytes, &lp, fn_len) orelse {
                     if (cfg.v2_priv) e.ok = false;
                     return;
                 });
-                if (lp >= fn_len or old_idx + cnt > remap.len) {
+                if (lp >= fn_len or old_idx + cnt > old_ty.len) {
                     if (cfg.v2_priv) e.ok = false;
                     return;
                 }
                 const ty = fn_bytes[lp];
                 lp += 1;
-                var kept: u32 = 0;
                 for (0..cnt) |_| {
-                    if (cfg.priv_mem32 and old_idx == cfg.orig_x32) {
-                        remap[old_idx] = 0;
-                    } else if (cfg.priv_mem32 and old_idx == cfg.orig_cpu32) {
-                        remap[old_idx] = 1;
-                    } else if (cfg.priv_mem32 and old_idx == cfg.orig_irq32) {
-                        remap[old_idx] = 2;
-                    } else if (cfg.v2_priv and old_idx == cfg.orig_entry) {
-                        remap[old_idx] = 4;
-                    } else {
-                        remap[old_idx] = @intCast(next_new);
-                        next_new += 1;
-                        kept += 1;
-                    }
+                    old_ty[old_idx] = ty;
                     old_idx += 1;
-                }
-                if (kept > 0) {
-                    new_grp_cnt[new_ng] = kept;
-                    new_grp_ty[new_ng] = ty;
-                    new_ng += 1;
                 }
             }
             const code_start = lp;
             const total_old = old_idx;
 
-            // 2) Scan instruction stream to locate `$exit`, epoch loads, call_indirect, and dead brs.
+            // 2) Scan instruction stream to locate `$exit`, live local bitset (`used_loc`),
+            //    0-backedge phantom `loop`s, epoch loads, call_indirect, and dead brs.
+            var used_loc: [8]u64 = @splat(0);
             var exit_open: usize = 0;
             var ep_cnt: usize = 0;
             var ep_in_loop = false;
@@ -7424,11 +7884,15 @@ pub fn Jit(comptime I: type) type {
             var has_call_indirect = false;
             var dead_br_cnt: usize = 0;
             var ext_cnt: usize = 0;
-            var uleb_grow: usize = 0;
+            var hi_loc_refs: usize = 0;
+            var phantom_loop_starts: [32]u16 = undefined;
+            var n_phantom_loops: usize = 0;
 
             var nest: u32 = 0;
             var loop_depth: u32 = 0;
             var is_loop_stk: [96]bool = @splat(false);
+            var loop_start_stk: [96]u16 = @splat(0);
+            var loop_br_stk: [96]bool = @splat(false);
             var prev_uncond = false;
             var sp: usize = code_start;
             while (sp < fn_len) {
@@ -7463,7 +7927,9 @@ pub fn Jit(comptime I: type) type {
                             exit_open = insn.start;
                         }
                         if (nest < is_loop_stk.len) {
-                            is_loop_stk[nest] = (insn.op == W.loop);
+                            is_loop_stk[nest] = (insn.op == W.loop and insn.imm2 == W.void_t);
+                            loop_start_stk[nest] = insn.start;
+                            loop_br_stk[nest] = false;
                             if (insn.op == W.loop) loop_depth += 1;
                         }
                         nest += 1;
@@ -7471,7 +7937,38 @@ pub fn Jit(comptime I: type) type {
                     W.end => {
                         if (nest > 0) {
                             nest -= 1;
-                            if (nest < is_loop_stk.len and is_loop_stk[nest]) loop_depth -= 1;
+                            if (nest < is_loop_stk.len and is_loop_stk[nest]) {
+                                loop_depth -= 1;
+                                if (!loop_br_stk[nest] and n_phantom_loops < phantom_loop_starts.len) {
+                                    phantom_loop_starts[n_phantom_loops] = loop_start_stk[nest];
+                                    n_phantom_loops += 1;
+                                }
+                            }
+                        }
+                    },
+                    W.br, W.br_if => {
+                        const d: u32 = @truncate(@as(u64, @bitCast(insn.val)));
+                        if (d < nest) {
+                            const tf = nest - 1 - d;
+                            if (tf < loop_br_stk.len) loop_br_stk[tf] = true;
+                        }
+                    },
+                    W.br_table => {
+                        var tp: usize = insn.start + 1;
+                        const cnt = finReadUleb(fn_bytes, &tp, insn.end) orelse {
+                            if (cfg.v2_priv) e.ok = false;
+                            return;
+                        };
+                        var ti: u64 = 0;
+                        while (ti <= cnt) : (ti += 1) {
+                            const d: u32 = @truncate(finReadUleb(fn_bytes, &tp, insn.end) orelse {
+                                if (cfg.v2_priv) e.ok = false;
+                                return;
+                            });
+                            if (d < nest) {
+                                const tf = nest - 1 - d;
+                                if (tf < loop_br_stk.len) loop_br_stk[tf] = true;
+                            }
                         }
                     },
                     0x11 => has_call_indirect = true,
@@ -7481,13 +7978,11 @@ pub fn Jit(comptime I: type) type {
                             if (cfg.v2_priv) e.ok = false;
                             return;
                         }
+                        used_loc[oi >> 6] |= @as(u64, 1) << @intCast(oi & 63);
                         if (cfg.priv_mem32 and insn.op == W.local_get and oi <= 2) {
                             ext_cnt += 1;
-                        } else {
-                            const ni: u32 = remap[oi];
-                            const dl = finUlebLen(ni);
-                            const ol = finUlebLen(oi);
-                            if (dl > ol) uleb_grow += dl - ol;
+                        } else if (oi >= 120 and oi < 128) {
+                            hi_loc_refs += 1;
                         }
                     },
                     else => {},
@@ -7495,27 +7990,79 @@ pub fn Jit(comptime I: type) type {
                 prev_uncond = (insn.op == W.br or insn.op == W.br_table or insn.op == W.@"return" or insn.op == W.return_call or insn.op == 0x13);
             }
 
+            // If any epoch sequence matched on `!priv_mem32` with `orig_cpu32`, either the
+            // hoisted prologue load or the inline sequence will read `orig_cpu32`.
+            if ((ep_cnt > 0 or se_cnt > 0) and !cfg.priv_mem32 and cfg.orig_cpu32 != 0xffff and cfg.orig_cpu32 < total_old) {
+                used_loc[cfg.orig_cpu32 >> 6] |= @as(u64, 1) << @intCast(cfg.orig_cpu32 & 63);
+            }
+
+            // 2.5) Build compacted local remap table (0 unused declared locals!).
+            var remap: [512]u16 = @splat(0xffff);
+            for (0..4) |i| remap[i] = @intCast(i);
+            for (0..cfg.kv) |i| remap[4 + i] = @intCast((if (cfg.v2_priv) @as(usize, 5) else @as(usize, 4)) + i);
+
+            var new_grp_cnt: [18]u32 = undefined;
+            var new_grp_ty: [18]u8 = undefined;
+            var new_ng: usize = 0;
+            var next_new: u32 = new_nparams;
+            var dead_local_cnt: u32 = 0;
+            for (old_nparams..total_old) |oi_u| {
+                const oi: u32 = @intCast(oi_u);
+                if (cfg.priv_mem32 and oi == cfg.orig_x32) {
+                    remap[oi] = 0;
+                } else if (cfg.priv_mem32 and oi == cfg.orig_cpu32) {
+                    remap[oi] = 1;
+                } else if (cfg.priv_mem32 and oi == cfg.orig_irq32) {
+                    remap[oi] = 2;
+                } else if (cfg.v2_priv and oi == cfg.orig_entry) {
+                    remap[oi] = 4;
+                } else if (((used_loc[oi >> 6] >> @intCast(oi & 63)) & 1) == 0) {
+                    dead_local_cnt += 1;
+                } else {
+                    remap[oi] = @intCast(next_new);
+                    next_new += 1;
+                    const ty = old_ty[oi];
+                    if (new_ng > 0 and new_grp_ty[new_ng - 1] == ty) {
+                        new_grp_cnt[new_ng - 1] += 1;
+                    } else {
+                        new_grp_cnt[new_ng] = 1;
+                        new_grp_ty[new_ng] = ty;
+                        new_ng += 1;
+                    }
+                }
+            }
+
             const do_ep = exit_open != 0 and (ep_cnt >= 2 or (ep_cnt == 1 and ep_in_loop));
             const do_se = exit_open != 0 and !has_call_indirect and (se_cnt >= 2 or (se_cnt == 1 and se_in_loop));
-            if (!cfg.v2_priv and !do_ep and !do_se and dead_br_cnt == 0) return;
+            if (!cfg.v2_priv and !do_ep and !do_se and dead_br_cnt == 0 and dead_local_cnt == 0 and n_phantom_loops == 0) return;
 
             var l_ep: u16 = 0xffff;
             if (do_ep) {
                 l_ep = @intCast(next_new);
                 next_new += 1;
-                new_grp_cnt[new_ng] = 1;
-                new_grp_ty[new_ng] = if (e.mem32) W.i32_t else W.i64_t;
-                new_ng += 1;
+                const ep_ty: u8 = if (e.mem32) W.i32_t else W.i64_t;
+                if (new_ng > 0 and new_grp_ty[new_ng - 1] == ep_ty) {
+                    new_grp_cnt[new_ng - 1] += 1;
+                } else {
+                    new_grp_cnt[new_ng] = 1;
+                    new_grp_ty[new_ng] = ep_ty;
+                    new_ng += 1;
+                }
             }
             var l_se: u16 = 0xffff;
             if (do_se) {
                 l_se = @intCast(next_new);
                 next_new += 1;
-                new_grp_cnt[new_ng] = 1;
-                new_grp_ty[new_ng] = W.i64_t;
-                new_ng += 1;
+                if (new_ng > 0 and new_grp_ty[new_ng - 1] == W.i64_t) {
+                    new_grp_cnt[new_ng - 1] += 1;
+                } else {
+                    new_grp_cnt[new_ng] = 1;
+                    new_grp_ty[new_ng] = W.i64_t;
+                    new_ng += 1;
+                }
             }
 
+            const uleb_grow: usize = if (new_nparams > old_nparams and dead_local_cnt == 0) hi_loc_refs else 0;
             // 3) Verify tail slack and shift original bytes right for left-to-right rewrite.
             const max_grow: usize = 24 + (if (do_ep) @as(usize, 20) else 0) + (if (do_se) @as(usize, 20) else 0) + ext_cnt + uleb_grow + 16;
             const free_tail = hints_start - fn_end;
@@ -7542,6 +8089,8 @@ pub fn Jit(comptime I: type) type {
             var hint_idx: usize = e.fn_hint_start;
             var op_patched: u32 = 0;
             var kb_patched: u32 = 0;
+            var rw_nest: u32 = 0;
+            var rw_phantom_stk: [96]bool = @splat(false);
             var rp: usize = code_start;
             prev_uncond = false;
             while (rp < fn_len) {
@@ -7672,6 +8221,70 @@ pub fn Jit(comptime I: type) type {
                             kb_p.* = out + 1;
                             kb_patched |= bit;
                         }
+                    }
+                }
+
+                if (n_phantom_loops > 0) {
+                    if (insn.op == W.block or insn.op == W.loop or insn.op == W.@"if") {
+                        var is_ph = false;
+                        if (insn.op == W.loop) {
+                            for (phantom_loop_starts[0..n_phantom_loops]) |ps| {
+                                if (ps == old_rel) {
+                                    is_ph = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (rw_nest < rw_phantom_stk.len) rw_phantom_stk[rw_nest] = is_ph;
+                        rw_nest += 1;
+                        if (is_ph) {
+                            prev_uncond = false;
+                            continue;
+                        }
+                    } else if (insn.op == W.end) {
+                        var is_ph = false;
+                        if (rw_nest > 0) {
+                            rw_nest -= 1;
+                            if (rw_nest < rw_phantom_stk.len) is_ph = rw_phantom_stk[rw_nest];
+                        }
+                        if (is_ph) {
+                            prev_uncond = false;
+                            continue;
+                        }
+                    } else if (insn.op == W.br or insn.op == W.br_if) {
+                        const d: u32 = @truncate(@as(u64, @bitCast(insn.val)));
+                        var rem: u32 = 0;
+                        const lo: u32 = if (d < rw_nest) rw_nest - d else 0;
+                        var fi: u32 = lo;
+                        while (fi < rw_nest and fi < rw_phantom_stk.len) : (fi += 1) {
+                            if (rw_phantom_stk[fi]) rem += 1;
+                        }
+                        e.buf[out] = insn.op;
+                        out += 1;
+                        finWriteUleb(e.buf, &out, d - rem);
+                        prev_uncond = (insn.op == W.br);
+                        std.debug.assert(out <= src_start + rp);
+                        continue;
+                    } else if (insn.op == W.br_table) {
+                        var tp: usize = insn.start + 1;
+                        const cnt = finReadUleb(e.buf[src_start..src_end], &tp, insn.end).?;
+                        e.buf[out] = W.br_table;
+                        out += 1;
+                        finWriteUleb(e.buf, &out, cnt);
+                        var ti: u64 = 0;
+                        while (ti <= cnt) : (ti += 1) {
+                            const d: u32 = @truncate(finReadUleb(e.buf[src_start..src_end], &tp, insn.end).?);
+                            var rem: u32 = 0;
+                            const lo: u32 = if (d < rw_nest) rw_nest - d else 0;
+                            var fi: u32 = lo;
+                            while (fi < rw_nest and fi < rw_phantom_stk.len) : (fi += 1) {
+                                if (rw_phantom_stk[fi]) rem += 1;
+                            }
+                            finWriteUleb(e.buf, &out, d - rem);
+                        }
+                        prev_uncond = true;
+                        std.debug.assert(out <= src_start + rp);
+                        continue;
                     }
                 }
 
