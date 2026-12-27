@@ -38,6 +38,8 @@ pub const Hook = struct {
     /// js/core/jit.ts does while too many freed modules are uncollected.
     refuse: u32 = 0,
     requests: u32 = 0,
+    /// Optional return value override for `kw_host_jit_compile` (e.g. `jc.compile_ret_no_inline`).
+    result: ?*const fn (req: u32) i32 = null,
 };
 pub var hook: Hook = .{};
 
@@ -46,6 +48,11 @@ pub var hook: Hook = .{};
 pub fn compileRefuse() bool {
     hook.requests += 1;
     return hook.requests == hook.refuse;
+}
+
+pub fn compileResult() i32 {
+    if (hook.result) |f| return f(hook.requests);
+    return 0;
 }
 
 pub fn compileHook() void {
@@ -1522,6 +1529,148 @@ test "a64 jit: a region whose grown module the host refuses keeps its code, clos
             if (x.pc == pc) found = x.jx.st >= jc.compiled;
         }
         try t.expect(found);
+    }
+}
+
+test "a64 jit: compile_ret_no_inline slot is never absorbed by noteExit or expandRegion" {
+    if (!jc.enabled) return error.SkipZigTest;
+    // 1) `noteExit` / `noteHot` (with `grow_threshold = 1`, both chained and
+    //    unchained) must NOT absorb a `compile_ret_no_inline` target slot into
+    //    the caller's region, and the `no_inline` return bit alone must not
+    //    perturb `st.threshold`.
+    {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        // Only 2 blocks total: caller (0x10000) -> callee (0x20000) -> caller (0x10000).
+        // Page 0 (0x10000): add x1, x1, #1; b 0x20000
+        // Page 1 (0x20000): add x0, x0, #7; b 0x10000
+        const caller = [_]u32{
+            0x9100_0421, // 0x10000: add x1, x1, #1
+            0x1400_3fff, // 0x10004: b 0x20000
+        };
+        const callee = [_]u32{
+            0x9100_1c00, // 0x20000: add x0, x0, #7
+            0x17ff_bfff, // 0x20004: b 0x10000
+        };
+        for (&ms) |*m| {
+            m.code(0x10000, &caller);
+            m.code(0x20000, &callee);
+        }
+        const orig_thresh = ms[0].cpu.priv.jit.threshold;
+        ms[0].cpu.priv.jit.grow_threshold = 1;
+
+        // First compile (req == 1) is the callee at 0x20000: return `compile_ret_no_inline`.
+        hook = .{
+            .result = struct {
+                fn f(req: u32) i32 {
+                    return if (req == 1) jc.compile_ret_no_inline else 0;
+                }
+            }.f,
+        };
+        defer hook = .{};
+
+        // Pre-compile callee (req 1 -> no_inline external AOT slot) with budget = 2.
+        for (&ms) |*m| {
+            m.regs = .{ .pc = 0x20000 };
+            m.regs.x[0] = 0;
+            m.regs.x[1] = 0;
+        }
+        try t.expectEqual(@as(u32, mach.EV_BUDGET), ms[0].run(2));
+        try t.expectEqual(@as(u32, mach.EV_BUDGET), ms[1].runRef(2));
+        try t.expectEqual(@as(u64, 7), ms[0].regs.x[0]);
+        try t.expectEqual(orig_thresh, ms[0].cpu.priv.jit.threshold);
+
+        const callee_blk = try ms[0].cpu.lookupIn(tier.Blocks, 0x20000);
+        try t.expect(jc.isNoInlineBlock(ms[0].cpu, callee_blk));
+        const callee_slot = jc.slotIndex(callee_blk);
+
+        // Run 500 ping-pong iterations (2000 insns) between caller (0x10000) and
+        // no_inline callee (0x20000).
+        try t.expectEqual(@as(u32, mach.EV_BUDGET), ms[0].run(2000));
+        try t.expectEqual(@as(u32, mach.EV_BUDGET), ms[1].runRef(2000));
+        try t.expectEqual(ms[1].regs.x[0], ms[0].regs.x[0]);
+        try t.expectEqual(ms[1].regs.x[1], ms[0].regs.x[1]);
+        try t.expectEqual(@as(u64, 501 * 7), ms[0].regs.x[0]);
+
+        const st = jitStats(&ms[0]);
+        try t.expectEqual(@as(u64, 0), st.exit_grows);
+        try t.expectEqual(callee_slot, jc.slotIndex(callee_blk));
+        for (jc.pool(ms[0].cpu), 0..) |pe, pi| {
+            if (pe.owner == 0 or pi == callee_slot) continue;
+            for (pe.members) |mb| {
+                if (mb == 0) continue;
+                try t.expect(ms[0].cpu.blocks()[mb - 1].pc != 0x20000);
+            }
+        }
+    }
+
+    // 2) `expandRegion` (RO-sealed small leaf BL callee inlining) must also
+    //    refuse to pull a `compile_ret_no_inline` callee into the caller's region.
+    {
+        var ms: [2]Machine = .{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        const caller = [_]u32{
+            0x9400_4000, // 0x10000: bl 0x20000
+            0xf100_0421, // 0x10004: subs x1, x1, #1
+            0x54ff_ffc1, // 0x10008: b.ne 0x10000
+            svc, // 0x1000c: svc #0
+        };
+        const callee = [_]u32{
+            0x9100_1c00, // 0x20000: add x0, x0, #7
+            0xd65f_03c0, // 0x20004: ret
+        };
+        const stop_stub = [_]u32{svc}; // 0x30000: svc #0 (separate page for callee pre-compile)
+        for (&ms) |*m| {
+            m.code(0x10000, &caller);
+            m.code(0x20000, &callee);
+            m.code(0x30000, &stop_stub);
+        }
+        const orig_caps = ms[0].cpu.priv.jit.caps;
+        jc.applyCaps(ms[0].cpu, (orig_caps | jc.cap_ro_zero_smc) & ~jc.cap_fast_jit);
+        defer jc.applyCaps(ms[0].cpu, orig_caps);
+        ms[0].cpu.priv.jit.grow_threshold = 1;
+
+        hook = .{
+            .result = struct {
+                fn f(req: u32) i32 {
+                    return if (req == 1) jc.compile_ret_no_inline else 0;
+                }
+            }.f,
+        };
+        defer hook = .{};
+
+        for (&ms) |*m| {
+            m.regs = .{ .pc = 0x20000 };
+            m.regs.x[0] = 0;
+            m.regs.x[30] = 0x30000;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[0].run(1000));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[1].runRef(1000));
+        const callee_blk = try ms[0].cpu.lookupIn(tier.Blocks, 0x20000);
+        try t.expect(jc.isNoInlineBlock(ms[0].cpu, callee_blk));
+        const callee_slot = jc.slotIndex(callee_blk);
+
+        for (&ms) |*m| {
+            m.regs = .{ .pc = 0x10000 };
+            m.regs.x[0] = 0;
+            m.regs.x[1] = 100;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[0].run(100_000));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[1].runRef(100_000));
+        try t.expectEqual(@as(u64, 100 * 7), ms[0].regs.x[0]);
+        try t.expectEqual(ms[1].regs.x[0], ms[0].regs.x[0]);
+
+        const st = jitStats(&ms[0]);
+        try t.expectEqual(@as(u32, 0), st.ro_guest_slots);
+        try t.expectEqual(@as(u64, 0), st.exit_grows);
+        try t.expectEqual(callee_slot, jc.slotIndex(callee_blk));
+        for (jc.pool(ms[0].cpu), 0..) |pe, pi| {
+            if (pe.owner == 0 or pi == callee_slot) continue;
+            for (pe.members) |mb| {
+                if (mb == 0) continue;
+                try t.expect(ms[0].cpu.blocks()[mb - 1].pc != 0x20000);
+            }
+        }
     }
 }
 
