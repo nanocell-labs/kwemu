@@ -1,6 +1,6 @@
 .{
     .name = .kwemu,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0x6008b0f61488c0d2,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{},
