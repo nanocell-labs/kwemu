@@ -273,8 +273,11 @@ void kw_host_reset(struct kw_cpu *cpu);
  * src/emu/jitcore.zig). A library built with it imports these from wasm
  * module "unkernel" (see src/emu/jitcore.zig for their contract):
  *   uint32_t kw_host_jit_caps(void);
+ *     (bit 20 = CAP_NO_WARM: host compiles eagerly and never calls f(0,0,0,0)
+ *     to warm up, allowing kwemu to omit the dead `if (cpu == 0)` warmup shim)
  *   int32_t kw_host_jit_compile(const uint8_t *module, size_t len, uint32_t slot,
  *                               uint32_t flags);
+ *     flags bit 0 = compile_warm (clear when host advertises CAP_NO_WARM).
  *     returns < 0 on failure, >= 0 on success: low bits 0..7 = optional compile
  *     cost shift, bit 8 (0x100) = external AOT/intrinsic slot (keep closed and
  *     never inline/absorb this slot's blocks into other regions).
