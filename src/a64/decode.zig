@@ -90,20 +90,30 @@ fn routeSimdFp(inst: u32) Group {
     return .simd_arith;
 }
 
+fn execUnallocated(s: c.St, inst: u32) c.Error!c.Exit {
+    return c.ill(s, inst);
+}
+
+const GroupExec = *const fn (c.St, u32) c.Error!c.Exit;
+
+const exec_table: [@typeInfo(Group).@"enum".fields.len]GroupExec = blk: {
+    var t: [@typeInfo(Group).@"enum".fields.len]GroupExec = undefined;
+    t[@intFromEnum(Group.unallocated)] = &execUnallocated;
+    t[@intFromEnum(Group.dp_imm)] = &dp_imm.exec;
+    t[@intFromEnum(Group.branch)] = &branch.exec;
+    t[@intFromEnum(Group.ldst)] = &ldst.exec;
+    t[@intFromEnum(Group.simd_ldst)] = &simd_ldst.exec;
+    t[@intFromEnum(Group.dp_reg)] = &dp_reg.exec;
+    t[@intFromEnum(Group.fp)] = &fp.exec;
+    t[@intFromEnum(Group.simd_move)] = &simd_move.exec;
+    t[@intFromEnum(Group.simd_arith)] = &simd_arith.exec;
+    t[@intFromEnum(Group.crypto)] = &crypto.exec;
+    break :blk t;
+};
+
 /// Execute one fetched instruction at s.r.pc.
 pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
-    const e = switch (route(inst)) {
-        .unallocated => return c.ill(s, inst),
-        .dp_imm => try dp_imm.exec(s, inst),
-        .branch => try branch.exec(s, inst),
-        .ldst => try ldst.exec(s, inst),
-        .simd_ldst => try simd_ldst.exec(s, inst),
-        .dp_reg => try dp_reg.exec(s, inst),
-        .fp => try fp.exec(s, inst),
-        .simd_move => try simd_move.exec(s, inst),
-        .simd_arith => try simd_arith.exec(s, inst),
-        .crypto => try crypto.exec(s, inst),
-    };
+    const e = try exec_table[@intFromEnum(route(inst))](s, inst);
     if (e == .next) s.r.pc +%= 4;
     return e;
 }
