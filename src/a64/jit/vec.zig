@@ -312,6 +312,7 @@ const v128_or = 0x50;
 const v128_xor = 0x51;
 const v128_bitselect = 0x52;
 const v128_any_true = 0x53;
+const op_all_true = [4]u16{ 0x63, 0x83, 0xa3, 0xc3 };
 const i8x16_popcnt = 0x62;
 const i8x16_swizzle = 0x0e;
 const i8x16_relaxed_swizzle: u16 = 0x100;
@@ -2132,6 +2133,226 @@ fn swizzleIdxInRange(e: *const Emit, at: At, idx_reg: u8) bool {
     }
     return false;
 }
+
+fn isMinMaxCode(code: u16, z: u2) bool {
+    return code == op_min_u[z] or code == op_max_u[z] or code == op_min_s[z] or code == op_max_s[z];
+}
+
+/// Largest lane size `z` (0..3) at which every `(1 << z)`-byte lane of `k`
+/// is strictly all-0s or all-1s, or `null` if some byte is neither `0x00`
+/// nor `0xff`.
+fn constMaskSize(k: u64) ?u2 {
+    if (k == 0 or k == ~@as(u64, 0)) return 3;
+    const lo32: u32 = @truncate(k);
+    const hi32: u32 = @truncate(k >> 32);
+    if ((lo32 == 0 or lo32 == 0xffff_ffff) and (hi32 == 0 or hi32 == 0xffff_ffff)) return 2;
+    var ok16 = true;
+    for (0..4) |i| {
+        const h: u16 = @truncate(k >> @intCast(i * 16));
+        if (h != 0 and h != 0xffff) {
+            ok16 = false;
+            break;
+        }
+    }
+    if (ok16) return 1;
+    for (0..8) |i| {
+        const b: u8 = @truncate(k >> @intCast(i * 8));
+        if (b != 0 and b != 0xff) return null;
+    }
+    return 0;
+}
+
+fn clearMaskBits(masks: *[32]?u2, vwrite: u32) void {
+    var m = vwrite;
+    while (m != 0) {
+        const r: u5 = @intCast(@ctz(m));
+        masks[r] = null;
+        m &= m - 1;
+    }
+}
+
+/// If `reg` is statically proven at `at.k` to hold a lane-mask across all 128
+/// bits (every lane of size `1 << mz` bytes is strictly `0` or all-1s `~0`),
+/// return `mz`. Tracks compare producers (`cmeq`/`cmgt`/`cmge`/`cmhi`/`cmhs`/
+/// `cmtst`/`cmz`/`fcmeq`/`fcmgt`/`fcmge`/`facge`/`facgt`) and mask-preserving
+/// bitwise/vector ops (`and`/`bic`/`orr`/`orn`/`eor`/`not`/`movi`/`bsl`/
+/// `min`/`max`/`minp`/`maxp`/`shuf`/`immlog`) since the last branch in the
+/// current straight-line member.
+fn acrossMaskSize(e: *const Emit, at: At, reg: u8) ?u2 {
+    if (at.k == 0 or at.k > e.x.member.len) return null;
+    const gen = @import("generic.zig");
+    var start: usize = at.k;
+    const floor: usize = if (at.k > 32) at.k - 32 else 0;
+    while (start > floor) {
+        if (jit.family(e.x.member[start - 1].h) == .branch) break;
+        start -= 1;
+    }
+    var masks: [32]?u2 = @splat(null);
+    for (e.x.member[start..at.k]) |o| {
+        const fam = jit.family(o.h);
+        if (fam == .branch) {
+            masks = @splat(null);
+            continue;
+        }
+        if (fam != .none) {
+            clearMaskBits(&masks, jit.usage(o).vwrite);
+            continue;
+        }
+        if (gen.decode(o.aux())) |f| {
+            const mn = masks[f.n & 31];
+            const mm = masks[f.m & 31];
+            clearMaskBits(&masks, gen.usage(f).vwrite);
+            switch (f.kind) {
+                .movi => masks[f.d & 31] = constMaskSize(f.k),
+                .logic => {
+                    if (f.n == f.m) {
+                        masks[f.d & 31] = switch (f.op) {
+                            0, 2 => mn, // AND/ORR Vn, Vn (MOV)
+                            else => 3, // BIC/EOR Vn, Vn = 0; ORN Vn, Vn = ~0
+                        };
+                    } else if (mn != null and mm != null) {
+                        masks[f.d & 31] = @min(mn.?, mm.?);
+                    }
+                },
+                else => {},
+            }
+            continue;
+        }
+        const w = decode(@truncate(o.aux())) orelse {
+            masks = @splat(null);
+            continue;
+        };
+        if (!enabled(@constCast(e), w)) {
+            masks = @splat(null);
+            continue;
+        }
+        const mn = masks[w.n & 31];
+        const mm = masks[w.m & 31];
+        const md = masks[w.d & 31];
+        clearMaskBits(&masks, usage(w).vwrite);
+        const dst = w.d & 31;
+        switch (w.k) {
+            .cmtst, .cmhu64, .cmz, .fp_cmp, .fp_cmp0 => masks[dst] = w.size,
+            .bin => {
+                if (isCmpBinCode(w.code, w.size)) {
+                    masks[dst] = w.size;
+                } else if (!w.bc and isMinMaxCode(w.code, w.size) and mn != null and mm != null) {
+                    masks[dst] = @min(mn.?, mm.?);
+                }
+            },
+            .un => if (w.code == 0) {
+                masks[dst] = mn; // NOT / MVN
+            },
+            .pair => if (isMinMaxCode(w.code, w.size) and mn != null and mm != null) {
+                masks[dst] = @min(@min(mn.?, mm.?), w.size);
+            },
+            .bsl => if (mn != null and mm != null and md != null) {
+                masks[dst] = @min(mn.?, @min(mm.?, md.?));
+            },
+            .shuf => {
+                const ok = switch (w.x) {
+                    0 => mn != null and mm != null,
+                    1, 3 => mn != null,
+                    else => md != null and mn != null,
+                };
+                if (ok) masks[dst] = 0;
+            },
+            .immlog => if (md != null) {
+                if (constMaskSize(w.imm)) |mc| masks[dst] = @min(md.?, mc);
+            },
+            .across => if (isMinMaxCode(w.code, w.size) and mn != null and mn.? >= w.size) {
+                masks[dst] = w.size;
+            },
+            else => {},
+        }
+    }
+    return masks[reg & 31];
+}
+
+/// True iff `Vd` of an unsigned `umaxv`/`uminv` at `at.k` is ONLY tested for
+/// zero/non-zero and neither `Vd` nor its scalar extract is ever observed on a
+/// non-zero path (nor exposed to any possible trap/exit before overwrite).
+fn acrossZeroTestOnly(e: *const Emit, v: V, at: At, lane_mask: u64) bool {
+    if (at.k + 1 >= e.x.member.len) return false;
+    const gen = @import("generic.zig");
+    const vd = v.d & 31;
+    const vbit = @as(u32, 1) << @intCast(vd);
+    const o1 = e.x.member[at.k + 1];
+
+    // Pattern C2: `umaxv`/`uminv` immediately followed by `cmeq Vd, Vd, #0`
+    // (lane size >= v.size), which only depends on `Vd == 0` and overwrites Vd.
+    if (jit.family(o1.h) == .none and gen.decode(o1.aux()) == null) {
+        if (decode(@truncate(o1.aux()))) |w1| {
+            if (enabled(@constCast(e), w1) and w1.k == .cmz and w1.code == op_eq[w1.size] and
+                (w1.n & 31) == vd and (w1.d & 31) == vd and w1.size >= v.size)
+            {
+                return true;
+            }
+        }
+    }
+
+    // Pattern C1: `umaxv`/`uminv` -> `fmov`/`umov Wd, Vd` -> `cbz_x Wd, target`
+    // (taken iff 0 -> both Vd=0 and Wd=0 are bit-exact!) -> straight-line kill
+    // of both Vd and Wd before any read, branch, memory op, or trap/call.
+    if (at.k + 3 >= e.x.member.len) return false;
+    if (jit.family(o1.h) != .none) return false;
+    const f1 = gen.decode(o1.aux()) orelse return false;
+    if (f1.kind != .to_x or (f1.n & 31) != vd or f1.h != 0 or f1.shift != 0 or f1.mask < lane_mask or f1.d >= 31) {
+        return false;
+    }
+    const o2 = e.x.member[at.k + 2];
+    if (o2.h != .cbz_x or o2.d != 0 or o2.a != f1.d) return false;
+
+    const wbit = @as(u32, 1) << @intCast(f1.d);
+    var need_vd = true;
+    var need_wd = true;
+    for (e.x.member[at.k + 3 ..]) |ok| {
+        const fam = jit.family(ok.h);
+        switch (fam) {
+            .alu, .bits => {},
+            .none => {
+                if (gen.decode(ok.aux())) |fk| {
+                    switch (fk.kind) {
+                        .to_x, .from_x, .ins64, .movi, .logic, .dup, .mrs_k, .fmov1, .fimm => {},
+                        else => return false,
+                    }
+                } else if (decode(@truncate(ok.aux()))) |wk| {
+                    if (!enabled(@constCast(e), wk)) return false;
+                    switch (wk.k) {
+                        .bin, .mla, .cmtst, .cmhu64, .bsl, .un, .cmz, .shift, .sra, .ins_shift, .shll, .narrow, .shuf, .tbl, .across, .pair, .paird, .dot, .long, .immlog, .smov, .insx, .addlv, .addlp, .abd, .abdl, .halve, .clz, .rbit, .pmul, .rshr, .rsra, .rshrn, .hnarrow, .mul8, .urhadd32, .shlreg_bh, .shlreg, .rshlreg => {},
+                        else => return false,
+                    }
+                } else return false;
+            },
+            else => return false,
+        }
+        const u = jit.usage(ok);
+        if (need_vd and (u.vread & vbit) != 0) return false;
+        if (need_wd and (u.read & wbit) != 0) return false;
+        if ((u.vwrite & vbit) != 0) need_vd = false;
+        if ((u.write & wbit) != 0) need_wd = false;
+        if (!need_vd and !need_wd) return true;
+    }
+    return false;
+}
+
+/// Emit `Vd = select(mask, 0, any_true / all_true(active_lanes(Vn)))` with
+/// upper bits of `Vd` zeroed (9 Wasm ops, 0 `i8x16.shuffle`, 0 scratch locals).
+fn emitAcrossBool(e: *Emit, v: V, mask: u64, is_any: bool) void {
+    e.k32(0);
+    e.vop(i32x4_splat);
+    e.k32(@bitCast(@as(u32, @truncate(mask))));
+    e.k32(0);
+    get(e, v.n);
+    if (!v.q) {
+        e.k64(if (is_any) 0 else @bitCast(@as(i64, -1)));
+        e.vlane(i64x2_replace, 1);
+    }
+    vop(e, if (is_any) v128_any_true else op_all_true[v.size]);
+    e.op(W.select);
+    e.vlane(i32x4_replace, 0);
+    cm.setV(e, v.d);
+}
 /// Rotate every 32-bit (64-bit) lane of the v128 in local l right by k.
 fn ror(e: *Emit, l: u32, k: u8, wide: bool) void {
     const w: u8 = if (wide) 64 else 32;
@@ -2379,6 +2600,18 @@ pub fn emit(e: *Emit, v: V, at: At) void {
         },
         .across => {
             const mask: u64 = (@as(u64, 1) << (@as(u6, 8) << v.size)) - 1;
+            const is_umax = v.code == op_max_u[v.size];
+            const is_umin = v.code == op_min_u[v.size];
+            const is_smin = v.code == op_min_s[v.size];
+            const is_smax = v.code == op_max_s[v.size];
+            if (is_umax or is_umin or is_smin or is_smax) {
+                const is_any = is_umax or is_smin;
+                const mask_exact = if (acrossMaskSize(e, at, v.n)) |mz| mz >= v.size else false;
+                if (mask_exact or ((is_umax or is_umin) and acrossZeroTestOnly(e, v, at, mask))) {
+                    emitAcrossBool(e, v, mask, is_any);
+                    return;
+                }
+            }
             if (v.code == op_add[v.size] and v.size < 2) {
                 // ADDV on B/H lanes: pairwise extending adds wrap identically mod 2^(8<<size).
                 get(e, v.n);
@@ -8770,5 +9003,409 @@ test "a64 jit vec: FEAT_FCMA (FCADD & FCMLA vector & by-element) differential pa
             try t.expectEqual(ms[1].regs.v[0], ms[0].regs.v[0]);
             try t.expectEqual(ms[1].regs.fpsr, ms[0].regs.fpsr);
         }
+    }
+}
+
+test "a64 jit vec: umaxv/uminv/smaxv/sminv any_true/all_true fast-path structural bytecode" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const t = std.testing;
+    const mach = @import("../machine.zig");
+    var m = try mach.Machine.init(t.allocator);
+    defer m.deinit();
+    const buf = &m.cpu.priv.jit.buf;
+    const block = std.mem.zeroes(kwemu.Block);
+
+    const saved_simd = jc.simd_ok;
+    const saved_fma = jc.fma_ok;
+    defer {
+        jc.simd_ok = saved_simd;
+        jc.fma_ok = saved_fma;
+    }
+    jc.simd_ok = true;
+
+    const mkGen = struct {
+        fn f(raw: u32) ops.Op {
+            return .{
+                .h = .generic,
+                .d = @truncate(raw),
+                .e = @truncate(raw >> 8),
+                .f = @truncate(raw >> 16),
+                .g = @truncate(raw >> 24),
+            };
+        }
+    }.f;
+    const hasSub = struct {
+        fn f(hay: []const u8, needle: []const u8) bool {
+            return std.mem.indexOf(u8, hay, needle) != null;
+        }
+    }.f;
+    const countSub = struct {
+        fn f(hay: []const u8, needle: []const u8) usize {
+            var cnt: usize = 0;
+            var pos: usize = 0;
+            while (std.mem.indexOfPos(u8, hay, pos, needle)) |idx| {
+                cnt += 1;
+                pos = idx + needle.len;
+            }
+            return cnt;
+        }
+    }.f;
+
+    const cmeq_16b: u32 = 0x6e21_8c00; // cmeq v0.16b, v0.16b, v1.16b
+    const cmeq_8b: u32 = 0x2e21_8c00; // cmeq v0.8b, v0.8b, v1.8b
+    const cmeq_8h: u32 = 0x6e61_8c00; // cmeq v0.8h, v0.8h, v1.8h
+    const cmeq_4h: u32 = 0x2e61_8c00; // cmeq v0.4h, v0.4h, v1.4h
+    const cmeq_4s: u32 = 0x6ea1_8c00; // cmeq v0.4s, v0.4s, v1.4s
+    const cmeq_v3_16b: u32 = 0x6e22_8c63; // cmeq v3.16b, v3.16b, v2.16b
+    const orr_v0_v3: u32 = 0x4ea3_1c00; // orr v0.16b, v0.16b, v3.16b
+    const not_v0: u32 = 0x6e20_5800; // not v0.16b, v0.16b
+
+    const umaxv_16b: u32 = 0x6e30_a800; // umaxv b0, v0.16b
+    const umaxv_8b: u32 = 0x2e30_a800; // umaxv b0, v0.8b
+    const umaxv_8h: u32 = 0x6e70_a800; // umaxv h0, v0.8h
+    const umaxv_4h: u32 = 0x2e70_a800; // umaxv h0, v0.4h
+    const umaxv_4s: u32 = 0x6eb0_a800; // umaxv s0, v0.4s
+    const uminv_16b: u32 = 0x6e31_a800; // uminv b0, v0.16b
+    const uminv_8b: u32 = 0x2e31_a800; // uminv b0, v0.8b
+    const uminv_8h: u32 = 0x6e71_a800; // uminv h0, v0.8h
+    const uminv_4h: u32 = 0x2e71_a800; // uminv h0, v0.4h
+    const uminv_4s: u32 = 0x6eb1_a800; // uminv s0, v0.4s
+    const sminv_16b: u32 = 0x4e31_a800; // sminv b0, v0.16b
+    const smaxv_16b: u32 = 0x4e30_a800; // smaxv b0, v0.16b
+
+    const v_umaxv_16b = decode(umaxv_16b).?;
+    const v_uminv_16b = decode(uminv_16b).?;
+
+    // Baseline non-mask umaxv.16b MUST emit 4 i8x16.shuffle ops and NO v128.any_true.
+    var baseline_bytes: usize = 0;
+    {
+        var e: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+        emit(&e, v_umaxv_16b, .{ .k = 0, .pc = 0, .b = &block, .self_loop = false });
+        baseline_bytes = e.pos;
+        try t.expectEqual(@as(usize, 4), countSub(buf[0..e.pos], &.{ 0xfd, 0x0d }));
+        try t.expect(!hasSub(buf[0..e.pos], &.{ 0xfd, 0x53 }));
+    }
+
+    // Fast-path works regardless of Relaxed-SIMD (`fma_ok` true or false).
+    for ([_]bool{ false, true }) |fma| {
+        jc.fma_ok = fma;
+
+        // 1. cmeq.16b + umaxv.16b -> v128.any_true (0xfd, 0x53), ZERO i8x16.shuffle!
+        {
+            const seq = [_]ops.Op{ mkGen(cmeq_16b), mkGen(umaxv_16b) };
+            var e: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e.x.member = &seq;
+            emit(&e, v_umaxv_16b, .{ .k = 1, .pc = 4, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..e.pos], &.{ 0xfd, 0x53 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..e.pos], &.{ 0xfd, 0x0d }));
+            try t.expect(e.pos * 4 < baseline_bytes); // >4x bytecode reduction!
+        }
+
+        // 2. cmeq.16b + uminv.16b -> i8x16.all_true (0xfd, 0x63), ZERO i8x16.shuffle!
+        {
+            const seq = [_]ops.Op{ mkGen(cmeq_16b), mkGen(uminv_16b) };
+            var e: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e.x.member = &seq;
+            emit(&e, v_uminv_16b, .{ .k = 1, .pc = 4, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..e.pos], &.{ 0xfd, 0x63 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..e.pos], &.{ 0xfd, 0x0d }));
+        }
+
+        // 3. cmeq.8h + umaxv/uminv.8h -> v128.any_true / i16x8.all_true (0xfd, 0x83, 0x01), ZERO shuffles!
+        {
+            const seq_max = [_]ops.Op{ mkGen(cmeq_8h), mkGen(umaxv_8h) };
+            var em: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            em.x.member = &seq_max;
+            emit(&em, decode(umaxv_8h).?, .{ .k = 1, .pc = 4, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..em.pos], &.{ 0xfd, 0x53 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..em.pos], &.{ 0xfd, 0x0d }));
+
+            const seq = [_]ops.Op{ mkGen(cmeq_8h), mkGen(uminv_8h) };
+            var e: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e.x.member = &seq;
+            emit(&e, decode(uminv_8h).?, .{ .k = 1, .pc = 4, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..e.pos], &.{ 0xfd, 0x83, 0x01 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..e.pos], &.{ 0xfd, 0x0d }));
+        }
+
+        // 4. cmeq.4s + uminv.4s -> i32x4.all_true (0xfd, 0xa3, 0x01), ZERO i8x16.shuffle!
+        {
+            const seq = [_]ops.Op{ mkGen(cmeq_4s), mkGen(uminv_4s) };
+            var e: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e.x.member = &seq;
+            emit(&e, decode(uminv_4s).?, .{ .k = 1, .pc = 4, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..e.pos], &.{ 0xfd, 0xa3, 0x01 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..e.pos], &.{ 0xfd, 0x0d }));
+        }
+
+        // 5. Q=0 forms: cmeq.8b + umaxv/uminv.8b and cmeq.4h + umaxv/uminv.4h, ZERO shuffles!
+        {
+            const seq_8b = [_]ops.Op{ mkGen(cmeq_8b), mkGen(umaxv_8b) };
+            var e1: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e1.x.member = &seq_8b;
+            emit(&e1, decode(umaxv_8b).?, .{ .k = 1, .pc = 4, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..e1.pos], &.{ 0x42, 0x00, 0xfd, 0x1e, 0x01 }));
+            try t.expect(hasSub(buf[0..e1.pos], &.{ 0xfd, 0x53 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..e1.pos], &.{ 0xfd, 0x0d }));
+
+            const seq_8b_min = [_]ops.Op{ mkGen(cmeq_8b), mkGen(uminv_8b) };
+            var e1m: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e1m.x.member = &seq_8b_min;
+            emit(&e1m, decode(uminv_8b).?, .{ .k = 1, .pc = 4, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..e1m.pos], &.{ 0x42, 0x7f, 0xfd, 0x1e, 0x01 }));
+            try t.expect(hasSub(buf[0..e1m.pos], &.{ 0xfd, 0x63 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..e1m.pos], &.{ 0xfd, 0x0d }));
+
+            const seq_4h_max = [_]ops.Op{ mkGen(cmeq_4h), mkGen(umaxv_4h) };
+            var e2m: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e2m.x.member = &seq_4h_max;
+            emit(&e2m, decode(umaxv_4h).?, .{ .k = 1, .pc = 4, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..e2m.pos], &.{ 0x42, 0x00, 0xfd, 0x1e, 0x01 }));
+            try t.expect(hasSub(buf[0..e2m.pos], &.{ 0xfd, 0x53 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..e2m.pos], &.{ 0xfd, 0x0d }));
+
+            const seq_4h = [_]ops.Op{ mkGen(cmeq_4h), mkGen(uminv_4h) };
+            var e2: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e2.x.member = &seq_4h;
+            emit(&e2, decode(uminv_4h).?, .{ .k = 1, .pc = 4, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..e2.pos], &.{ 0x42, 0x7f, 0xfd, 0x1e, 0x01 }));
+            try t.expect(hasSub(buf[0..e2.pos], &.{ 0xfd, 0x83, 0x01 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..e2.pos], &.{ 0xfd, 0x0d }));
+        }
+
+        // 6. Bitwise chain: cmeq + cmeq + orr + not + umaxv/sminv/smaxv -> fast-path!
+        {
+            const seq = [_]ops.Op{ mkGen(cmeq_16b), mkGen(cmeq_v3_16b), mkGen(orr_v0_v3), mkGen(not_v0), mkGen(umaxv_16b) };
+            var e: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e.x.member = &seq;
+            emit(&e, v_umaxv_16b, .{ .k = 4, .pc = 16, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..e.pos], &.{ 0xfd, 0x53 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..e.pos], &.{ 0xfd, 0x0d }));
+
+            var e_smin: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e_smin.x.member = &seq;
+            emit(&e_smin, decode(sminv_16b).?, .{ .k = 4, .pc = 16, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..e_smin.pos], &.{ 0xfd, 0x53 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..e_smin.pos], &.{ 0xfd, 0x0d }));
+
+            var e_smax: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e_smax.x.member = &seq;
+            emit(&e_smax, decode(smaxv_16b).?, .{ .k = 4, .pc = 16, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..e_smax.pos], &.{ 0xfd, 0x63 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..e_smax.pos], &.{ 0xfd, 0x0d }));
+        }
+
+        // 7. Narrowing vs widening lane-size safety:
+        //    cmeq.4s -> umaxv.16b is SAFE (every 32b mask lane is uniform across 8b sub-lanes).
+        //    cmeq.16b -> umaxv.4s is UNSAFE (0x0000_00ff != 0xffff_ffff) -> MUST fall back!
+        {
+            const seq_ok = [_]ops.Op{ mkGen(cmeq_4s), mkGen(umaxv_16b) };
+            var e_ok: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e_ok.x.member = &seq_ok;
+            emit(&e_ok, v_umaxv_16b, .{ .k = 1, .pc = 4, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..e_ok.pos], &.{ 0xfd, 0x53 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..e_ok.pos], &.{ 0xfd, 0x0d }));
+
+            const seq_bad = [_]ops.Op{ mkGen(cmeq_16b), mkGen(umaxv_4s) };
+            var e_bad: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e_bad.x.member = &seq_bad;
+            emit(&e_bad, decode(umaxv_4s).?, .{ .k = 1, .pc = 4, .b = &block, .self_loop = false });
+            try t.expect(!hasSub(buf[0..e_bad.pos], &.{ 0xfd, 0x53 }));
+            try t.expect(countSub(buf[0..e_bad.pos], &.{ 0xfd, 0x0d }) > 0);
+        }
+
+        // 8. Case C: non-mask umaxv/uminv feeding zero-test only (cmeq #0 or fmov+cbz_x+kill),
+        //    and negative test: fmov+cbnz_x MUST fall back to preserve exact non-zero value!
+        {
+            const cmeq0_16b: u32 = 0x4e20_9800; // cmeq v0.16b, v0.16b, #0
+            const seq_c2 = [_]ops.Op{ mkGen(umaxv_16b), mkGen(cmeq0_16b) };
+            var e_c2: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e_c2.x.member = &seq_c2;
+            emit(&e_c2, v_umaxv_16b, .{ .k = 0, .pc = 0, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..e_c2.pos], &.{ 0xfd, 0x53 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..e_c2.pos], &.{ 0xfd, 0x0d }));
+
+            const fmov_w0_s0: u32 = 0x1e26_0000;
+            const movi_v0_0: u32 = 0x4f00_0400;
+            const cbz_x_w0: ops.Op = .{ .h = .cbz_x, .a = 0, .d = 0, .e = 32 };
+            const cbnz_x_w0: ops.Op = .{ .h = .cbz_x, .a = 0, .d = 1, .e = 32 };
+            const mov_w0_k: ops.Op = .{ .h = .movi, .a = 0, .imm = 42 };
+
+            const seq_c1 = [_]ops.Op{ mkGen(umaxv_16b), mkGen(fmov_w0_s0), cbz_x_w0, mkGen(movi_v0_0), mov_w0_k };
+            var e_c1: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e_c1.x.member = &seq_c1;
+            emit(&e_c1, v_umaxv_16b, .{ .k = 0, .pc = 0, .b = &block, .self_loop = false });
+            try t.expect(hasSub(buf[0..e_c1.pos], &.{ 0xfd, 0x53 }));
+            try t.expectEqual(@as(usize, 0), countSub(buf[0..e_c1.pos], &.{ 0xfd, 0x0d }));
+
+            const seq_cbnz = [_]ops.Op{ mkGen(umaxv_16b), mkGen(fmov_w0_s0), cbnz_x_w0, mkGen(movi_v0_0), mov_w0_k };
+            var e_neg: Emit = .{ .buf = buf, .mem32 = false, .simd = true };
+            e_neg.x.member = &seq_cbnz;
+            emit(&e_neg, v_umaxv_16b, .{ .k = 0, .pc = 0, .b = &block, .self_loop = false });
+            try t.expect(!hasSub(buf[0..e_neg.pos], &.{ 0xfd, 0x53 }));
+            try t.expectEqual(@as(usize, 4), countSub(buf[0..e_neg.pos], &.{ 0xfd, 0x0d }));
+        }
+    }
+}
+
+test "a64 jit vec: umaxv/uminv/smaxv/sminv differential parity (compare masks, bitwise chains, Q=0, fallback, zero-test)" {
+    const t = std.testing;
+    const mach = @import("../machine.zig");
+    var m_jit = try mach.Machine.init(t.allocator);
+    defer m_jit.deinit();
+    var m_ref = try mach.Machine.init(t.allocator);
+    defer m_ref.deinit();
+    if (jc.enabled) m_ref.cpu.priv.jit.threshold = jc.never;
+
+    const saved_simd = jc.simd_ok;
+    defer jc.simd_ok = saved_simd;
+    jc.simd_ok = true;
+
+    // 1. Compare producers + bitwise mask chains + all 5 shapes (16b, 8b, 8h, 4h, 4s)
+    //    for umaxv, uminv, sminv, smaxv, plus lane-size mismatch fallback & arbitrary fallback.
+    const prog = [_]u32{
+        // cmeq.16b -> umaxv/uminv/sminv/smaxv (.16b & .8b with potentially non-zero hi64!)
+        0x6e22_8c20, // cmeq v0.16b, v1.16b, v2.16b
+        0x6e30_a804, // umaxv b4, v0.16b
+        0x6e31_a805, // uminv b5, v0.16b
+        0x4e31_a806, // sminv b6, v0.16b
+        0x4e30_a807, // smaxv b7, v0.16b
+        0x2e30_a808, // umaxv b8, v0.8b (hi64 of v0 may be non-zero!)
+        0x2e31_a809, // uminv b9, v0.8b (hi64 of v0 may be zero while lo64 all-1s!)
+        // Widening mismatch: cmeq.16b -> umaxv.4s / uminv.4s (MUST fall back!)
+        0x6eb0_a80a, // umaxv s10, v0.4s
+        0x6eb1_a80b, // uminv s11, v0.4s
+        // cmgt.8h -> umaxv/uminv (.8h & .4h)
+        0x4e62_342c, // cmgt v12.8h, v1.8h, v2.8h
+        0x6e70_a98d, // umaxv h13, v12.8h
+        0x6e71_a98e, // uminv h14, v12.8h
+        0x2e70_a98f, // umaxv h15, v12.4h
+        0x2e71_a990, // uminv h16, v12.4h
+        // cmhs.4s -> umaxv/uminv (.4s & narrowing .16b)
+        0x6ea2_3c31, // cmhs v17.4s, v1.4s, v2.4s
+        0x6eb0_aa32, // umaxv s18, v17.4s
+        0x6eb1_aa33, // uminv s19, v17.4s
+        0x6e30_aa34, // umaxv b20, v17.16b (narrowing mask -> fast-path!)
+        // cmtst.16b + bitwise orr/and/bic/not + umaxp -> umaxv/uminv
+        0x4e22_8c35, // cmtst v21.16b, v1.16b, v2.16b
+        0x4ea0_1eb5, // orr v21.16b, v21.16b, v0.16b
+        0x6e20_5ab6, // not v22.16b, v21.16b
+        0x4e75_1ec0, // bic v0.16b, v22.16b, v21.16b
+        0x6e35_a6d7, // umaxp v23.16b, v22.16b, v21.16b
+        0x6e30_aaf8, // umaxv b24, v23.16b
+        0x6e31_aaf9, // uminv b25, v23.16b
+        // Non-mask arbitrary inputs v1 -> umaxv/uminv/smaxv/sminv (MUST produce exact values!)
+        0x6e30_a83a, // umaxv b26, v1.16b
+        0x6e31_a83b, // uminv b27, v1.16b
+        0x4e30_a83c, // smaxv b28, v1.16b
+        0x4e31_a83d, // sminv b29, v1.16b
+        // Case C2: non-mask umaxv + cmeq #0
+        0x6e30_a83e, // umaxv b30, v1.16b
+        0x4e20_9bde, // cmeq v30.16b, v30.16b, #0
+        // FP compare mask: fcmeq.4s -> umaxv.4s / uminv.4s
+        0x4e22_e43f, // fcmeq v31.4s, v1.4s, v2.4s
+        0x6eb0_abff, // umaxv s31, v31.4s
+        mach.svc0,
+    };
+
+    const cases = [_][2]u128{
+        // All equal (all-1s mask)
+        .{ 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10 },
+        // None equal (all-0s mask)
+        .{ 0x0001_0203_0405_0607_0809_0a0b_0c0d_0e0f, 0xfffe_fdfc_fbfa_f9f8_f7f6_f5f4_f3f2_f1f0 },
+        // Single byte match at lane 0 only
+        .{ 0x0001_0203_0405_0607_0809_0a0b_0c0d_0e42, 0xfffe_fdfc_fbfa_f9f8_f7f6_f5f4_f3f2_f142 },
+        // Single byte match at lane 15 only (lo64 = all 0, hi64 has hit -> tests Q=0 8b!)
+        .{ 0x4201_0203_0405_0607_0809_0a0b_0c0d_0e0f, 0x42fe_fdfc_fbfa_f9f8_f7f6_f5f4_f3f2_f1f0 },
+        // lo64 all-equal, hi64 all-unequal (tests Q=0 uminv.8b / uminv.4h!)
+        .{ 0x1111_2222_3333_4444_aaaa_bbbb_cccc_dddd, 0x5555_6666_7777_8888_aaaa_bbbb_cccc_dddd },
+        // Edge values 0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff
+        .{ 0x0001_7f80_feff_0001_7f80_feff_0100_807f, 0x0000_7f80_0000_0001_0000_feff_0000_807f },
+        // All zeros (arbitrary non-mask Case C2 zero path!)
+        .{ 0, 0 },
+        // Single 0x01 byte in high half (arbitrary non-mask Case C2 non-zero path!)
+        .{ @as(u128, 1) << 120, 0 },
+        // Single 0x80 byte (signed min vs unsigned max!)
+        .{ @as(u128, 0x80) << 24, 0 },
+    };
+
+    for (cases) |tc| {
+        m_jit.code(kt.code_va, &prog);
+        m_ref.code(kt.code_va, &prog);
+        for ([_]*mach.Machine{ &m_jit, &m_ref }) |mc| {
+            mc.regs.pc = kt.code_va;
+            mc.regs.fpcr = 0;
+            mc.regs.fpsr = 0;
+            mc.regs.v[1] = tc[0];
+            mc.regs.v[2] = tc[1];
+            // Pre-fill destinations with dirty non-zero values to verify upper-bit zeroing!
+            for (0..32) |r| {
+                if (r != 1 and r != 2) mc.regs.v[r] = 0xdead_beef_cafe_babe_a5a5_5a5a_f0f0_0f0f;
+            }
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m_jit.run(100));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m_ref.run(100));
+        for (0..32) |r| try t.expectEqual(m_ref.regs.v[r], m_jit.regs.v[r]);
+        try t.expectEqual(m_ref.regs.fpsr, m_jit.regs.fpsr);
+    }
+
+    // 2. Case C1 differential test (non-mask umaxv + fmov w0, s0 + cbz w0, +16 + kill v0 & w0)
+    //    verifying BOTH taken (zero) and fallthrough (non-zero) paths!
+    const prog_c1 = [_]u32{
+        0x6e30_a820, // umaxv b0, v1.16b
+        0x1e26_0000, // fmov w0, s0
+        0x3400_0080, // cbz w0, +16 (to svc #0 at offset +16)
+        0x4f00_0400, // movi v0.16b, #0 (kills v0)
+        0x5280_0840, // movz w0, #0x42 (kills w0)
+        0x9100_0421, // add x1, x1, #1
+        mach.svc0, // target of cbz
+    };
+    for ([_]u128{ 0, 1, 0x80, @as(u128, 0x7f) << 120, 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff }) |v1| {
+        m_jit.code(kt.code_va, &prog_c1);
+        m_ref.code(kt.code_va, &prog_c1);
+        for ([_]*mach.Machine{ &m_jit, &m_ref }) |mc| {
+            mc.regs.pc = kt.code_va;
+            mc.regs.x[0] = 0x1234_5678;
+            mc.regs.x[1] = 10;
+            mc.regs.v[0] = 0xdead_beef_cafe_babe_1122_3344_5566_7788;
+            mc.regs.v[1] = v1;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m_jit.run(100));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m_ref.run(100));
+        try t.expectEqual(m_ref.regs.x[0], m_jit.regs.x[0]);
+        try t.expectEqual(m_ref.regs.x[1], m_jit.regs.x[1]);
+        try t.expectEqual(m_ref.regs.v[0], m_jit.regs.v[0]);
+        try t.expectEqual(m_ref.regs.v[1], m_jit.regs.v[1]);
+    }
+
+    // 3. Real NEON memchr loop pattern (cmeq + umaxv + fmov + cbz loop) verifying exact
+    //    execution across hot JIT compilation (threshold reached)!
+    const prog_loop = [_]u32{
+        0x6e22_8c20, // cmeq v0.16b, v1.16b, v2.16b
+        0x6e30_a800, // umaxv b0, v0.16b
+        0x1e26_0000, // fmov w0, s0
+        0xf100_0463, // subs x3, x3, #1
+        0x54ff_ff81, // b.ne -16 (loop back to cmeq)
+        mach.svc0,
+    };
+    for ([_]u128{
+        0x0000_0000_0000_0000_0000_0000_0000_0000,
+        0x0000_0000_0000_0000_0000_0000_0000_005a,
+        0x5a00_0000_0000_0000_0000_0000_0000_0000,
+    }) |v1| {
+        m_jit.code(kt.code_va, &prog_loop);
+        m_ref.code(kt.code_va, &prog_loop);
+        for ([_]*mach.Machine{ &m_jit, &m_ref }) |mc| {
+            mc.regs.pc = kt.code_va;
+            mc.regs.x[0] = 0xbeef;
+            mc.regs.x[3] = 200; // exceed JIT compile threshold
+            mc.regs.v[0] = 0xaaaa_bbbb_cccc_dddd_1111_2222_3333_4444;
+            mc.regs.v[1] = v1;
+            mc.regs.v[2] = 0x5a5a_5a5a_5a5a_5a5a_5a5a_5a5a_5a5a_5a5a;
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m_jit.run(5000));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m_ref.run(5000));
+        try t.expectEqual(m_ref.regs.x[0], m_jit.regs.x[0]);
+        try t.expectEqual(m_ref.regs.v[0], m_jit.regs.v[0]);
     }
 }
