@@ -303,8 +303,24 @@ pub fn selfLoop(last: Op, b: *const Block) bool {
 }
 
 /// True when op `o` is an inline `SVC #0` (generic.zig `.svc`).
+pub fn isSvcOp(o: Op) bool {
+    return isSvc(o);
+}
+
+/// True when op `o` is an inline `SVC #0` (generic.zig `.svc`).
 fn isSvc(o: Op) bool {
     return o.h == .generic and (o.aux() & 0xffe0_001f) == 0xd400_0001;
+}
+
+/// Actual intra-region branch targets emitted via `toMember`/`regionSide`
+/// (unlike `targets`, excludes `bl_f`, `svc`, `blr`, and `bl`'s return site
+/// `b.end_pc` which never emit a direct intra-region jump).
+pub fn directTargets(o: Op, b: *const Block) [2]?u64 {
+    return switch (o.h) {
+        .bcond_x, .cbz_x, .tbz_x, .b, .bl, .goto => .{ o.imm, null },
+        .bcond, .cbz, .tbz => .{ o.imm, b.end_pc },
+        else => .{ null, null },
+    };
 }
 
 /// Where op o of block b may continue that could join b's region: branch
