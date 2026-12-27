@@ -806,6 +806,48 @@ pub fn clearRas(cpu: *Cpu) void {
     }
 }
 
+/// Drop `State.ras` entries whose target virtual page lies in `[first, last]`.
+pub fn dropRasByVpnRange(cpu: *Cpu, first: u64, last: u64) void {
+    const rs = &cpu.priv.jit.ras;
+    inline for (0..4) |k| {
+        const pc = rs[k].pc;
+        if (pc != 1) {
+            const vpn = pc >> 12;
+            if (vpn >= first and vpn <= last) {
+                rs[k].pc = 1;
+                rs[k].info = 0;
+            }
+        }
+    }
+}
+
+/// Drop `State.ras` entries whose target block lives on physical `host_page`.
+pub fn dropRasByHostPage(cpu: *Cpu, host_page: u64) void {
+    const rs = &cpu.priv.jit.ras;
+    const cpu_addr = @intFromPtr(cpu);
+    inline for (0..4) |k| {
+        const pc = rs[k].pc;
+        if (pc != 1 and rs[k].info != 0) {
+            const b: *const Block = @ptrFromInt(cpu_addr + (rs[k].info & 0xffffff));
+            if (b.pc != pc or (b.host & ~@as(u64, 4095)) == host_page) {
+                rs[k].pc = 1;
+                rs[k].info = 0;
+            }
+        }
+    }
+}
+
+/// Drop any `State.ras` entry targeting `pc`.
+pub fn dropRasPc(cpu: *Cpu, pc: u64) void {
+    const rs = &cpu.priv.jit.ras;
+    inline for (0..4) |k| {
+        if (rs[k].pc == pc) {
+            rs[k].pc = 1;
+            rs[k].info = 0;
+        }
+    }
+}
+
 pub fn clearXfer(cpu: *Cpu) void {
     clearRas(cpu);
     const st = &cpu.priv.jit;
@@ -1039,9 +1081,13 @@ noinline fn dropMember(cpu: *Cpu, b: *Block, why: Why) void {
     const i = b.jx.st & slot_mask;
     const me = blockIndex(cpu, b) + 1;
     b.jx.st = never;
-    // RO-sealed regions omit `blocks[m].op` checks in `checkedEntry`, so if any
-    // member is dropped or evicted, free the whole slot immediately.
-    if (pool(cpu)[i].page & page_ro_sealed == 0) {
+    // RO-sealed regions omit `blocks[m].op` checks in `checkedEntry`, and
+    // regions with `emitRasPush` (`page_has_ras`) bake home return-site
+    // `boff`s into compiled callers for unchecked `State.ras` re-entry.
+    // If any member is dropped or evicted, free the whole slot immediately so
+    // no surviving caller can push a stale `boff` whose `jx.st >> 16` now
+    // dispatches to the wrong member.
+    if (pool(cpu)[i].page & (page_ro_sealed | page_has_ras) == 0) {
         for (pool(cpu)[i].members) |m| {
             if (m != 0 and m != me and slotOf(&cpu.blocks()[m - 1]) == i + 1) return;
         }
@@ -1924,7 +1970,8 @@ const page_ro_has_guest: u64 = 1 << 60;
 const page_no_hw_mmu: u64 = 1 << 59;
 const page_hw_exact: u64 = 1 << 58;
 const page_no_inline: u64 = 1 << 57;
-const page_flags_mask: u64 = page_closed | page_ro_sealed | page_ro_cross | page_ro_has_guest | page_no_hw_mmu | page_hw_exact | page_no_inline;
+const page_has_ras: u64 = 1 << 56;
+const page_flags_mask: u64 = page_closed | page_ro_sealed | page_ro_cross | page_ro_has_guest | page_no_hw_mmu | page_hw_exact | page_no_inline | page_has_ras;
 
 pub inline fn isNoInlineBlock(cpu: *const Cpu, b: *const Block) bool {
     if (b.jx.st < compiled) return false;
@@ -2093,6 +2140,9 @@ pub fn Jit(comptime I: type) type {
             entry32: u32 = 0,
             /// True for this module/region iff `ro_zero_smc` and every member block is RO-sealed.
             ro_sealed: bool = false,
+            /// True if this module emitted at least one `emitRasPush` (bakes a home
+            /// return-site `boff` for unchecked `State.ras` re-entry; sets `page_has_ras`).
+            has_ras_push: bool = false,
             /// The module's register usage (what its prologue loads), from
             /// before the prologue on.
             use: ?*const Use = null,
@@ -3512,9 +3562,35 @@ pub fn Jit(comptime I: type) type {
                 const boff: u64 = blocks_off + @as(u64, rg.idx[ret_m]) * @sizeOf(Block);
                 if (boff >= (1 << 24) or ret_b.ninsn >= 256) return;
                 const info_lo: u64 = boff | (@as(u64, ret_b.ninsn) << 24);
+                e.has_ras_push = true;
                 const ras_idx_off = jit_off + @offsetOf(State, "ras_idx");
                 const ras_off = jit_off + @offsetOf(State, "ras");
                 const cur_slot_off = jit_off + @offsetOf(State, "cur_slot");
+
+                if (!e.ro_sealed) {
+                    // Non-RO-sealed regions may have `ret_b` invalidated by fine-grained
+                    // SMC (`b.tgen = 0`), page retire (`retireExecPage`/`unmarkPage`), or
+                    // `tlb_x` eviction while the caller block stays valid. Verify `ret_b`
+                    // is still valid under a live exec-TLB entry before pushing it for
+                    // unchecked RAS re-entry.
+                    const xset: u64 = tlb_x_off + 2 * ((ret_pc >> 12) % xtlb_sets) * @sizeOf(XTlb) + @offsetOf(XTlb, "gen");
+                    e.ptrCpu();
+                    e.mem(W.i64_load, 3, boff + @offsetOf(Block, "tgen"));
+                    e.tee(I.l_va);
+                    e.op(W.i64_eqz);
+                    e.op(W.i32_eqz);
+                    e.get(I.l_va);
+                    e.ptrCpu();
+                    e.mem(W.i64_load, 3, xset);
+                    e.op(W.i64_eq);
+                    e.get(I.l_va);
+                    e.ptrCpu();
+                    e.mem(W.i64_load, 3, xset + @sizeOf(XTlb));
+                    e.op(W.i64_eq);
+                    e.op(W.i32_or);
+                    e.op(W.i32_and);
+                    e.open(W.@"if", W.void_t);
+                }
 
                 if (e.hasPtrs()) {
                     const re = I.lE32();
@@ -3580,6 +3656,7 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i64_or);
                     e.mem(W.i64_store, 3, ras_off + 8);
                 }
+                if (!e.ro_sealed) e.close();
             }
 
             pub fn chainOut(e: *Emit, side_ninsn: ?u64, can_grow: bool, has_ret: bool) void {
@@ -4391,6 +4468,7 @@ pub fn Jit(comptime I: type) type {
             if (rg.n >= @min(st.region_max, max_members)) closed = true;
             const em_ptr = @as(*const Emit, @ptrCast(&cpu.priv.emit));
             const em_ro = em_ptr.ro_sealed;
+            const em_has_ras = em_ptr.has_ras_push;
             const em_no_hw = !em_ptr.hw_mmu;
             const em_hw_exact = em_ptr.hw_mmu_exact;
             const ro_cross = em_ro and rg.n > 1 and regionCrossPage(rg);
@@ -4415,7 +4493,8 @@ pub fn Jit(comptime I: type) type {
                 (if (ro_guest) page_ro_has_guest else 0) |
                 (if (em_no_hw) page_no_hw_mmu else 0) |
                 (if (em_hw_exact) page_hw_exact else 0) |
-                (if (no_inline) page_no_inline else 0);
+                (if (no_inline) page_no_inline else 0) |
+                (if (em_has_ras) page_has_ras else 0);
             if (ro_guest) st.ro_guest_slots += 1;
             st.slot_ref[i] = 1;
             st.members_total += rg.n;

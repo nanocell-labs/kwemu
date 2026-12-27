@@ -1713,3 +1713,210 @@ test "a64 jit branch: Software RAS multi-function recursion, BLR, adversarial X3
         try tt.expectEqual(@as(u64, 307), T.regs.x[0]);
     }
 }
+
+test "a64 jit branch: Software RAS invalidation on dropMember, fine-grained SMC, and tlb_x eviction" {
+    var p = try Pair.init();
+    defer p.deinit();
+    const T = &p.m[0];
+    // Map both pages as R|W|X (non-RO-sealed) so dropMember partial-slot
+    // survival and fine-grained 64-byte cache-line SMC are both exercised, and
+    // page 1 is not absorbed into page 0 via RO-sealed leaf guest inlining.
+    for (&p.m) |*m| {
+        m.map(0x10000, m.frame(), R | Wr | X);
+        m.map(0x20000, m.frame(), R | Wr | X);
+        if (jc.enabled) m.cpu.priv.jit.grow_threshold = 1_000_000;
+    }
+
+    // 1) Exact Debian trixie crash mechanism: `dropMember` partial-slot survival.
+    //    Page 0 (0x10000):
+    //      0x10000 (member 0 sentinel): movz x0, #0xdead; cbz x1, 0x1000c; svc #0
+    //      0x1000c (caller A):          movz x0, #0; bl 0x20000
+    //      0x10014 (home return B):     add x0, x0, #100; svc #0
+    //    Page 1 (0x20000, compiled FIRST into its own separate slot):
+    //      0x20000: add x0, x0, #7; ret
+    //      0x20008: svc #0 (standalone warmup return target)
+    {
+        const page0 = [_]u32{
+            movz(0, 0xdead), // 0x10000
+            encCbz(true, false, 1, 0x10004, 0x1000c), // 0x10004
+            svc, // 0x10008
+            movz(0, 0), // 0x1000c (caller A)
+            encBl(0x10010, 0x20000), // 0x10010
+            0x9101_9000, // 0x10014: add x0, x0, #100 (home return B)
+            svc, // 0x10018
+        };
+        const page1 = [_]u32{
+            0x9100_1c00, // 0x20000: add x0, x0, #7
+            encRet(30), // 0x20004: ret
+            svc, // 0x20008: svc #0
+        };
+        p.load(&page0, &page1);
+        // Compile callee 0x20000 FIRST into its own separate slot so page 0's
+        // region cannot absorb it and MUST emit a cross-region BL + `emitRasPush`!
+        var r_callee: Regs = .{ .pc = 0x20000 };
+        r_callee.x[30] = 0x20008;
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r_callee, 10_000));
+        try tt.expectEqual(@as(u64, 7), T.regs.x[0]);
+
+        // Decode all blocks on page 0 first, then allow compilation so 0x10000,
+        // 0x1000c, and 0x10014 form one multi-member region in slot S (separate from 0x20000).
+        if (jc.enabled) T.cpu.priv.jit.threshold = 100;
+        var r: Regs = .{ .pc = 0x10000 };
+        r.x[1] = 0;
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r, 10_000));
+        try tt.expectEqual(@as(u64, 107), T.regs.x[0]);
+        if (jc.enabled) {
+            T.cpu.priv.jit.threshold = 1;
+            for (T.cpu.blocks()) |*b| {
+                if (b.pc != std.math.maxInt(u64) and b.jx.st < jc.compiled) b.jx.st = 1;
+            }
+        }
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r, 10_000));
+        try tt.expectEqual(@as(u64, 107), T.regs.x[0]);
+
+        var slot_a_after_drop: u32 = 0;
+        if (jc.enabled) {
+            const bA = try T.cpu.lookupIn(tier.Blocks, 0x1000c);
+            const bB = try T.cpu.lookupIn(tier.Blocks, 0x10014);
+            const bC = try T.cpu.lookupIn(tier.Blocks, 0x20000);
+            try tt.expect(jc.slotOf(bA) != 0);
+            try tt.expectEqual(jc.slotOf(bA), jc.slotOf(bB));
+            try tt.expect(jc.slotOf(bC) != 0);
+            try tt.expect(jc.slotOf(bC) != jc.slotOf(bA));
+            try tt.expect(jc.memberOf(bB) != 0);
+            // Simulate 4-way block-cache eviction of ONLY return site B while A stays live!
+            jc.drop(T.cpu, bB);
+            slot_a_after_drop = jc.slotOf(bA);
+        }
+
+        // Re-enter caller A with x1 = 1: if slot S survived with an active
+        // `emitRasPush`, caller A pushes stale `boff(bB)` (whose `jx.st == never`
+        // => member 0), and `RET X30` jumps into member 0 (`x0 = 0xdead`) instead
+        // of `0x10014` (`x0 = 107`)!
+        var r2: Regs = .{ .pc = 0x1000c };
+        r2.x[1] = 1;
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r2, 10_000));
+        try tt.expectEqual(@as(u64, 107), T.regs.x[0]);
+        if (jc.enabled and T.cpu.priv.jit.chain) {
+            // Slot holding A MUST have been freed because it emitted `emitRasPush`.
+            try tt.expectEqual(@as(u32, 0), slot_a_after_drop);
+        }
+    }
+
+    // 2) Fine-grained 64-byte cache-line SMC on return site B (cache line 1, 0x10040)
+    //    while caller A (cache line 0, 0x10038..0x1003f) stays unmodified in slot S:
+    //      2a: SMC on 0x10040 BEFORE caller A executes BL (B.tgen == 0, A.tgen valid).
+    //      2b: SMC on 0x10040 INSIDE callee BETWEEN BL (RAS push) and RET X30 (RAS pop).
+    {
+        var page0: [0x20]u32 = @splat(svc);
+        // 0x10000: conditional jump to caller A (0x10038) so `tier.zig` keeps
+        // 0x10000 and 0x10038 as distinct blocks in region S (unconditional `B`
+        // would be followed as `b_f` into block 0x10000).
+        page0[0] = encCbz(true, false, 1, 0x10000, 0x10038);
+        // 0x10038 (line 0): movz x0, #0; bl 0x20000 -> return site is 0x10040 (line 1!)
+        page0[0x38 / 4] = movz(0, 0);
+        page0[0x3c / 4] = encBl(0x1003c, 0x20000);
+        // 0x10040 (line 1): add x0, x0, #1; svc #0
+        page0[0x40 / 4] = 0x9100_0400; // add x0, x0, #1
+        page0[0x44 / 4] = svc;
+        // 0x10060 (line 1): guest SMC helper: str w2, [x3]; ic ivau, x3; svc #0
+        page0[0x60 / 4] = 0xb900_0062; // str w2, [x3]
+        page0[0x64 / 4] = 0xd50b_7523; // ic ivau, x3
+        page0[0x68 / 4] = svc;
+
+        const page1 = [_]u32{
+            // 0x20000: if x4 != 0, patch [x3] = w2 + ic ivau x3 before returning!
+            encCbz(true, false, 4, 0x20000, 0x20010), // cbz x4, 0x20010
+            0xb900_0062, // 0x20004: str w2, [x3]
+            0xd50b_7523, // 0x20008: ic ivau, x3
+            encRet(30), // 0x2000c: ret
+            0x9100_1c00, // 0x20010: add x0, x0, #7
+            encRet(30), // 0x20014: ret
+            svc, // 0x20018: standalone warmup return target
+        };
+        p.load(&page0, &page1);
+        // Compile callee 0x20000 FIRST into its own separate slot!
+        var r_c2: Regs = .{ .pc = 0x20000 };
+        r_c2.x[30] = 0x20018;
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r_c2, 10_000));
+        try tt.expectEqual(@as(u64, 7), T.regs.x[0]);
+
+        if (jc.enabled) T.cpu.priv.jit.threshold = 100;
+        const r: Regs = .{ .pc = 0x10000 };
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r, 10_000));
+        try tt.expectEqual(@as(u64, 8), T.regs.x[0]);
+        if (jc.enabled) {
+            T.cpu.priv.jit.threshold = 1;
+            for (T.cpu.blocks()) |*b| {
+                if (b.pc != std.math.maxInt(u64) and b.jx.st < jc.compiled) b.jx.st = 1;
+            }
+        }
+        // Compile region S containing 0x10000, 0x10038 (line 0), and 0x10040 (line 1),
+        // separate from callee 0x20000.
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r, 10_000));
+        try tt.expectEqual(@as(u64, 8), T.regs.x[0]);
+        if (jc.enabled) {
+            const bA = try T.cpu.lookupIn(tier.Blocks, 0x10038);
+            const bB = try T.cpu.lookupIn(tier.Blocks, 0x10040);
+            const bC = try T.cpu.lookupIn(tier.Blocks, 0x20000);
+            try tt.expect(jc.slotOf(bA) != 0);
+            try tt.expectEqual(jc.slotOf(bA), jc.slotOf(bB));
+            try tt.expect(jc.slotOf(bC) != jc.slotOf(bA));
+        }
+
+        // 2a: Modify ONLY 0x10040 (line 1) to `add x0, x0, #77` via guest store + IC IVAU.
+        var r_smc: Regs = .{ .pc = 0x10060 };
+        r_smc.x[2] = 0x9101_3400; // add x0, x0, #77
+        r_smc.x[3] = 0x10040;
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r_smc, 10_000));
+
+        // Call via untouched line 0 (0x10038) -> 0x20000 -> RET X30 -> 0x10040.
+        // Must see new `add x0, x0, #77` (7 + 77 = 84), NOT stale `add x0, x0, #1` (8)!
+        const r_call: Regs = .{ .pc = 0x10038 };
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r_call, 10_000));
+        try tt.expectEqual(@as(u64, 84), T.regs.x[0]);
+
+        // Warm up again so the recompiled region S2 has 0x10038 + updated 0x10040.
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r, 10_000));
+        try tt.expectEqual(@as(u64, 84), T.regs.x[0]);
+
+        // 2b: Now callee ITSELF modifies 0x10040 to `add x0, x0, #99` AFTER A pushed
+        //     0x10040 onto State.ras, then executes RET X30!
+        var r_mid: Regs = .{ .pc = 0x10038 };
+        r_mid.x[2] = 0x9101_8c00; // add x0, x0, #99
+        r_mid.x[3] = 0x10040;
+        r_mid.x[4] = 1;
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r_mid, 10_000));
+        try tt.expectEqual(@as(u64, 99), T.regs.x[0]);
+    }
+
+    // 3) `tlb_x` 2-way conflict eviction drops matching `State.ras` entry even when
+    //    `xfer_log_n == 0` (`xferHasPage` is false).
+    if (jc.enabled) {
+        const xtlb_sets: u64 = T.cpu.priv.tlb_x.len / 2;
+        const va_evict1 = 0x10000 + xtlb_sets * 4096;
+        const va_evict2 = 0x10000 + 2 * xtlb_sets * 4096;
+        for (&p.m) |*m| {
+            m.map(va_evict1, m.frame(), R | X);
+            m.map(va_evict2, m.frame(), R | X);
+            const w1: []align(1) u32 = std.mem.bytesAsSlice(u32, m.at(va_evict1)[0..4096]);
+            const w2: []align(1) u32 = std.mem.bytesAsSlice(u32, m.at(va_evict2)[0..4096]);
+            @memset(w1, svc);
+            @memset(w2, svc);
+            w1[0] = encB(va_evict1, va_evict2);
+            w2[0] = svc;
+        }
+        // Put 0x10000 into tlb_x, clear xfer (so xferHasPage(0x10) == false),
+        // then seed a RAS entry targeting 0x10014.
+        _ = try T.cpu.lookupIn(tier.Blocks, 0x10000);
+        jc.clearXfer(T.cpu);
+        T.cpu.priv.jit.ras[0] = .{ .pc = 0x10014, .info = 0x1234 };
+        T.cpu.priv.jit.ras_idx = 1;
+        // Execute two colliding exec pages -> evicts 0x10000 from tlb_x set!
+        const r_ev: Regs = .{ .pc = va_evict1 };
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r_ev, 1000));
+        // The RAS entry targeting evicted VPN 0x10 MUST be invalidated!
+        try tt.expectEqual(@as(u64, 1), T.cpu.priv.jit.ras[0].pc);
+        try tt.expectEqual(@as(u64, 0), T.cpu.priv.jit.ras[0].info);
+    }
+}

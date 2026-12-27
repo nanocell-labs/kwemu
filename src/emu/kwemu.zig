@@ -746,6 +746,7 @@ pub const Cpu = extern struct {
     /// preserving hot RO-runtime transfer entries on unrelated pages).
     fn dropXferByVpnRange(self: *Cpu, first: u64, last: u64) void {
         if (!jc.enabled) return;
+        jc.dropRasByVpnRange(self, first, last);
         const st = &self.priv.jit;
         const n = st.xfer_log_n;
         if (n == 0) return;
@@ -781,6 +782,7 @@ pub const Cpu = extern struct {
     /// and `upgradeRoToSmcPfn`, keeping unrelated RO-runtime entries hot).
     fn dropXferByHostPage(self: *Cpu, host_page: u64) void {
         if (!jc.enabled) return;
+        jc.dropRasByHostPage(self, host_page);
         const st = &self.priv.jit;
         const n = st.xfer_log_n;
         if (n == 0) return;
@@ -1357,9 +1359,11 @@ pub const Cpu = extern struct {
         self.hwWritePerms(va_base, info.host_base, info.sub_perm, @intCast(g >> page_shift));
     }
 
-    /// Drop a single target `pc` from `State.xfer` in O(1) (2-way lookup).
+    /// Drop a single target `pc` from `State.xfer` and `State.ras` in O(1).
     inline fn dropXferPc(self: *Cpu, pc: u64) void {
-        if (!jc.enabled or self.priv.jit.xfer_log_n == 0) return;
+        if (!jc.enabled) return;
+        jc.dropRasPc(self, pc);
+        if (self.priv.jit.xfer_log_n == 0) return;
         const s = jc.xferSet(pc);
         const epc: u64 = if (s == 0) std.math.maxInt(u64) ^ 4 else std.math.maxInt(u64);
         const set = &self.priv.jit.xfer[s];
@@ -1561,8 +1565,12 @@ pub const Cpu = extern struct {
             .exec => {
                 const x = self.priv.tlb_x[2 * i ..][0..2];
                 if (x[0].tag != invalid_tag) {
-                    if (jc.enabled and x[1].tag != invalid_tag and jc.xferHasPage(self, x[1].tag)) {
-                        self.dropXferByVpnRange(x[1].tag, x[1].tag);
+                    if (jc.enabled and x[1].tag != invalid_tag) {
+                        if (jc.xferHasPage(self, x[1].tag)) {
+                            self.dropXferByVpnRange(x[1].tag, x[1].tag);
+                        } else {
+                            jc.dropRasByVpnRange(self, x[1].tag, x[1].tag);
+                        }
                     }
                     x[1] = x[0];
                 } else if (x[1].tag == invalid_tag) {
