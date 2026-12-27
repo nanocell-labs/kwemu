@@ -314,8 +314,8 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region) void {
             // Non-RET indirect branches target all members; RET only targets call
             // return sites (`branch.memberTail`), and a generic call's `regionSide`
             // only targets `pc + 4`.
-            if (op.h == .blr or (op.h == .br and op.d == 0)) return;
-            if (op.h == .br and op.d != 0) {
+            if (op.h == .blr or (op.h == .br and !jit.branch.isRetX30(op))) return;
+            if (jit.branch.isRetX30(op)) {
                 for (0..n) |t| if (t != m and jit.branch.isCallReturnSite(rg.block(t))) {
                     sites[t] +|= 2;
                 };

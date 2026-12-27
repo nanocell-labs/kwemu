@@ -457,9 +457,10 @@ pub const State = if (enabled) extern struct {
     /// Pool entry of the module that runs (or ran last), with bit 15
     /// (`slot_closed_bit`) set if its region is closed: set by `enter` and
     /// by `chainOut`. The v1 loop in `enter` reads it to call the next module,
-    /// and `noteExit` uses it to identify the last one.
+    /// and `noteExit` uses it to identify the last one. Immediately followed
+    /// by `cur_tidx` so the 32-bit word at `cur_slot` equals `Xfer.info >> 32`.
     cur_slot: u16,
-    _pad_cur_slot: u16,
+    cur_tidx: u16,
     /// Dirty set count in `xfer` (0 = empty, <= xfer_log_cap = listed in `xfer_log`, > = full clear).
     xfer_log_n: u32,
     /// cap_chain is usable: compiled code looks up the next module.
@@ -471,6 +472,13 @@ pub const State = if (enabled) extern struct {
     /// 1024-bit VPN Bloom filter of pages present in `xfer` (lets `flushRange`
     /// skip `clearXfer` for data/heap/stack pages).
     xfer_pages: [16]u64,
+    /// 4-entry software Return Address Stack (RAS) ring (64 B = 1 cache line)
+    /// feeding `chainOut`'s `return_call_indirect` on `RET X30` exits.
+    /// `ras_idx` holds the next-write slot in `0..3`; top-of-stack is
+    /// `(ras_idx -% 1) & 3`. Cleared (`pc = 1, info = 0`) on every invalidation.
+    ras_idx: u32,
+    _pad_ras: u32,
+    ras: [4]Xfer,
     /// Set by `enter`: the entered block; on return, the block the result
     /// code refers to (a region stores the member it left from).
     cur: u64,
@@ -784,7 +792,18 @@ pub inline fn xferHasPage(cpu: *const Cpu, vpn: u64) bool {
     return (st.xfer_pages[@intCast((vpn >> 6) & 15)] & (@as(u64, 1) << @intCast(vpn & 63))) != 0;
 }
 
+pub fn clearRas(cpu: *Cpu) void {
+    const st = &cpu.priv.jit;
+    st.ras_idx = 0;
+    const rs: [*]volatile Xfer = &st.ras;
+    for (0..4) |i| {
+        rs[i].pc = 1;
+        rs[i].info = 0;
+    }
+}
+
 pub fn clearXfer(cpu: *Cpu) void {
+    clearRas(cpu);
     const st = &cpu.priv.jit;
     const n = st.xfer_log_n;
     if (n == 0) return;
@@ -814,6 +833,13 @@ inline fn dropXfer(cpu: *Cpu, pc: u64) void {
         const set = &cpu.priv.jit.xfer[s];
         if (set[0].pc == pc) set[0].pc = epc;
         if (set[1].pc == pc) set[1].pc = epc;
+        const rs = &cpu.priv.jit.ras;
+        inline for (0..4) |k| {
+            if (rs[k].pc == pc) {
+                rs[k].pc = 1;
+                rs[k].info = 0;
+            }
+        }
     }
 }
 
@@ -963,6 +989,7 @@ fn freeSlot(cpu: *Cpu, i: usize, why: Why) void {
     pool(cpu)[i].page = 0;
     pool(cpu)[i].owner = 0;
     st.slot_ref[i] = 0;
+    clearRas(cpu);
     kw_host_jit_free(tableSlot(i));
     st.frees += 1;
 }
@@ -1159,6 +1186,7 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     st.entries += 1;
     st.cur = @intFromPtr(b);
     st.cur_slot = @intCast(slot_tag);
+    st.cur_tidx = @intCast(tidx & 0xffff);
     const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&st.zero);
     var next = slot;
     var budget = jl;
@@ -1181,6 +1209,7 @@ pub noinline fn enterXfer(cpu: *Cpu, b: *Block, slot_tag: u32, x: [*]u64, jl: u6
     st.entries += 1;
     st.cur = @intFromPtr(b);
     st.cur_slot = @intCast(slot_tag);
+    st.cur_tidx = @intCast(tableSlot(slot) & 0xffff);
     const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&st.zero);
     var next = slot;
     var budget = jl;
@@ -1841,6 +1870,9 @@ pub const Region = struct {
     /// i32.const in `checkedEntry`, patched after `tenure` succeeds (0 when
     /// `checkedEntry` omitted the op check under `CAP_RO_ZERO_SMC`).
     op_patch: [max_members]usize = @splat(0),
+    /// Pool entry being grown/replaced by `install`, if any (used by
+    /// `isHomeMember` to identify members that will live at home in this slot).
+    grow_slot: ?u32 = null,
 
     pub fn block(rg: *const Region, m: usize) *const Block {
         return &rg.cpu.blocks()[rg.idx[m]];
@@ -1851,6 +1883,12 @@ pub const Region = struct {
             if (rg.block(m).pc == pc) return m;
         }
         return null;
+    }
+    /// True iff member `m` will be a home member of the newly installed slot
+    /// (so `cur.jx.st >> 16` will match `m` on re-entry into this module).
+    pub fn isHomeMember(rg: *const Region, m: usize) bool {
+        const x = rg.block(m);
+        return x.jx.st < compiled or (rg.grow_slot != null and slotOf(x) == rg.grow_slot.? + 1);
     }
 };
 
@@ -3481,7 +3519,92 @@ pub fn Jit(comptime I: type) type {
             /// one block, whose side exits return code_side + k: refund the
             /// rest of the block here first (as `run` would), as a region's
             /// side exits do.
-            pub fn chainOut(e: *Emit, side_ninsn: ?u64, can_grow: bool) void {
+            /// Push a home return site (`ret_pc`, packed with the running module's
+            /// `(cur_tidx << 16) | cur_slot`) onto the 4-entry L1-hot Software RAS
+            /// ring (`State.ras`) right before a cross-region `BL` or `BLR`.
+            pub fn emitRasPush(e: *Emit, rg: *const Region, ret_pc: u64) void {
+                comptime {
+                    std.debug.assert(@offsetOf(State, "cur_slot") % 4 == 0);
+                    std.debug.assert(@offsetOf(State, "cur_tidx") == @offsetOf(State, "cur_slot") + 2);
+                }
+                if (!e.chain) return;
+                const ret_m = rg.memberAt(ret_pc) orelse return;
+                if (!rg.isHomeMember(ret_m)) return;
+                const ret_b = rg.block(ret_m);
+                const boff: u64 = blocks_off + @as(u64, rg.idx[ret_m]) * @sizeOf(Block);
+                if (boff >= (1 << 24) or ret_b.ninsn >= 256) return;
+                const info_lo: u64 = boff | (@as(u64, ret_b.ninsn) << 24);
+                const ras_idx_off = jit_off + @offsetOf(State, "ras_idx");
+                const ras_off = jit_off + @offsetOf(State, "ras");
+                const cur_slot_off = jit_off + @offsetOf(State, "cur_slot");
+
+                if (e.hasPtrs()) {
+                    const re = I.lE32();
+                    e.ptrCpu();
+                    e.ptrCpu();
+                    e.mem(W.i32_load, 2, ras_idx_off);
+                    e.tee(re);
+                    e.k32(1);
+                    e.op(W.i32_add);
+                    e.k32(3);
+                    e.op(W.i32_and);
+                    e.mem(W.i32_store, 2, ras_idx_off);
+
+                    e.get(re);
+                    e.k32(3);
+                    e.op(W.i32_and);
+                    e.k32(4);
+                    e.op(W.i32_shl);
+                    e.ptrCpu();
+                    e.op(W.i32_add);
+                    e.tee(re);
+                    e.k64(ret_pc);
+                    e.mem(W.i64_store, 3, ras_off);
+
+                    e.get(re);
+                    e.ptrCpu();
+                    e.mem(W.i64_load32_u, 2, cur_slot_off);
+                    e.k64(32);
+                    e.op(W.i64_shl);
+                    e.k64(info_lo);
+                    e.op(W.i64_or);
+                    e.mem(W.i64_store, 3, ras_off + 8);
+                } else {
+                    e.ptrCpu();
+                    e.ptrCpu();
+                    e.mem(W.i64_load32_u, 2, ras_idx_off);
+                    e.tee(I.l_va);
+                    e.k64(1);
+                    e.op(W.i64_add);
+                    e.k64(3);
+                    e.op(W.i64_and);
+                    e.mem(W.i64_store32, 2, ras_idx_off);
+
+                    e.get(l_cpu);
+                    e.get(I.l_va);
+                    e.k64(3);
+                    e.op(W.i64_and);
+                    e.k64(4);
+                    e.op(W.i64_shl);
+                    e.op(W.i64_add);
+                    e.tee(I.l_e);
+                    e.addr();
+                    e.k64(ret_pc);
+                    e.mem(W.i64_store, 3, ras_off);
+
+                    e.get(I.l_e);
+                    e.addr();
+                    e.ptrCpu();
+                    e.mem(W.i64_load32_u, 2, cur_slot_off);
+                    e.k64(32);
+                    e.op(W.i64_shl);
+                    e.k64(info_lo);
+                    e.op(W.i64_or);
+                    e.mem(W.i64_store, 3, ras_off + 8);
+                }
+            }
+
+            pub fn chainOut(e: *Emit, side_ninsn: ?u64, can_grow: bool, has_ret: bool) void {
                 if (!e.chain) return;
                 if (side_ninsn) |ni| {
                     e.get(I.l_code);
@@ -3513,6 +3636,82 @@ pub fn Jit(comptime I: type) type {
                 e.hintUnlikely();
                 e.op(W.br_if);
                 e.uleb(0);
+                // When this module/cluster can exit via `RET X30`, probe the 1-cache-line
+                // 4-entry Software RAS ring first so cross-region `BL`/`BLR` -> `RET X30`
+                // hits even on cold return sites and skips the 64 KiB `xfer` hash probe.
+                if (has_ret) {
+                    const ras_idx_off = jit_off + @offsetOf(State, "ras_idx");
+                    const ras_off = jit_off + @offsetOf(State, "ras");
+                    e.open(W.block, W.void_t); // $got_lt
+                    if (e.hasPtrs()) {
+                        const re = I.lE32();
+                        e.ptrCpu();
+                        e.mem(W.i32_load, 2, ras_idx_off);
+                        e.k32(1);
+                        e.op(W.i32_sub);
+                        e.k32(3);
+                        e.op(W.i32_and);
+                        e.tee(re);
+                        e.op(W.i64_ext_u);
+                        e.set(I.l_va);
+                        e.get(re);
+                        e.k32(4);
+                        e.op(W.i32_shl);
+                        e.ptrCpu();
+                        e.op(W.i32_add);
+                        e.tee(re);
+                        e.mem(W.i64_load, 3, ras_off);
+                        e.get(I.l_npc);
+                        e.op(W.i64_eq);
+                        e.open(W.@"if", W.void_t);
+                        e.get(re);
+                        e.mem(W.i64_load, 3, ras_off + 8);
+                        e.tee(lt);
+                        e.k64(0);
+                        e.op(W.i64_ne);
+                        e.open(W.@"if", W.void_t);
+                        e.ptrCpu();
+                        e.get(I.l_va);
+                        e.mem(W.i64_store32, 2, ras_idx_off);
+                        e.op(W.br);
+                        e.uleb(2);
+                        e.close();
+                        e.close();
+                    } else {
+                        e.ptrCpu();
+                        e.mem(W.i64_load32_u, 2, ras_idx_off);
+                        e.k64(1);
+                        e.op(W.i64_sub);
+                        e.k64(3);
+                        e.op(W.i64_and);
+                        e.tee(I.l_va);
+                        e.k64(4);
+                        e.op(W.i64_shl);
+                        e.get(l_cpu);
+                        e.op(W.i64_add);
+                        e.tee(I.l_e);
+                        e.addr();
+                        e.mem(W.i64_load, 3, ras_off);
+                        e.get(I.l_npc);
+                        e.op(W.i64_eq);
+                        e.open(W.@"if", W.void_t);
+                        e.get(I.l_e);
+                        e.addr();
+                        e.mem(W.i64_load, 3, ras_off + 8);
+                        e.tee(lt);
+                        e.k64(0);
+                        e.op(W.i64_ne);
+                        e.open(W.@"if", W.void_t);
+                        e.ptrCpu();
+                        e.get(I.l_va);
+                        e.mem(W.i64_store32, 2, ras_idx_off);
+                        e.op(W.br);
+                        e.uleb(2);
+                        e.close();
+                        e.close();
+                    }
+                }
+                const miss_depth: u64 = if (has_ret) 2 else 1;
                 // 2-way MRU transfer cache probe (populated by `enter`,
                 // invalidated on TLB flush / slot free / code invalidation).
                 // Way-0 hit is the MRU straight-line fast path; way-0 miss is hinted unlikely.
@@ -3548,7 +3747,7 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i64_ne);
                     e.hintUnlikely();
                     e.op(W.br_if);
-                    e.uleb(1); // miss -> leave (return to run, populates xfer)
+                    e.uleb(miss_depth); // miss -> leave (return to run, populates xfer)
                     e.get(xe);
                     e.mem(W.i64_load, 3, xbase + 24);
                     e.op(W.@"else");
@@ -3583,7 +3782,7 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.i64_ne);
                     e.hintUnlikely();
                     e.op(W.br_if);
-                    e.uleb(1); // miss -> leave (return to run, populates xfer)
+                    e.uleb(miss_depth); // miss -> leave (return to run, populates xfer)
                     e.get(I.l_e);
                     e.addr();
                     e.mem(W.i64_load, 3, xfer_off + 24);
@@ -3594,6 +3793,7 @@ pub fn Jit(comptime I: type) type {
                     e.close();
                     e.set(lt);
                 }
+                if (has_ret) e.close(); // $got_lt
                 // Hit: lt holds packed target info (boff:24 | ninsn:8 | slot:16 | tidx:16)
                 if (!e.no_budget) {
                     e.get(lt);
@@ -3712,7 +3912,7 @@ pub fn Jit(comptime I: type) type {
                 e.get(lt);
                 e.k64(32);
                 e.op(W.i64_shr_u);
-                e.mem(W.i64_store16, 1, jit_off + @offsetOf(State, "cur_slot"));
+                e.mem(W.i64_store32, 2, jit_off + @offsetOf(State, "cur_slot"));
                 // Branchless second-chance clock mark: slot_ref[(lt >> 32) & cur_slot_mask] = 1
                 const slot_ref_off = jit_off + @offsetOf(State, "slot_ref");
                 e.ptrCpu();
@@ -4086,6 +4286,7 @@ pub fn Jit(comptime I: type) type {
                 const saved_idx = rg.idx;
                 len = while (true) {
                     var work_rg = rg.*;
+                    work_rg.grow_slot = grow;
                     if (work_rg.n > 1) orderRegionRpo(cpu, &work_rg);
                     const b0 = if (work_rg.n > 1) work_rg.block(0) else b;
                     if (emitModuleClosed(cpu, b0, if (work_rg.n > 1) &work_rg else null, &limit, closed)) |n| {
@@ -4620,6 +4821,18 @@ pub fn Jit(comptime I: type) type {
             return hwMmuDisabled(cpu, b.pc);
         }
 
+        fn blockHasRetX30(cpu: *Cpu, b: *const Block, max_u: usize) bool {
+            const all = I.ops(cpu, b);
+            var u: usize = 0;
+            while (u < all.len and u < max_u and I.supported(all[u])) u += 1;
+            if (u != all.len or u == 0) return false;
+            const last = all[u - 1];
+            if (comptime @hasField(@TypeOf(last.h), "br")) {
+                return last.h == .br and last.d != 0 and last.b == 30;
+            }
+            return false;
+        }
+
         fn emitModuleClosed(cpu: *Cpu, b: *const Block, rg: ?*Region, limit: *usize, closed: bool) Error!usize {
             const all = I.ops(cpu, b);
             var u: usize = 0;
@@ -4750,8 +4963,19 @@ pub fn Jit(comptime I: type) type {
             e.close();
 
             // epilogue: write back registers, chain if possible, else store pc/cur and return
+            var has_ret = false;
+            if (rg) |r| {
+                for (0..r.n) |m| {
+                    if (blockHasRetX30(cpu, r.block(m), r.block(m).n)) {
+                        has_ret = true;
+                        break;
+                    }
+                }
+            } else {
+                has_ret = blockHasRetX30(cpu, b, u);
+            }
             I.epilogue(e, use);
-            e.chainOut(if (rg == null) b.ninsn else null, can_grow);
+            e.chainOut(if (rg == null) b.ninsn else null, can_grow, has_ret);
             e.ptrX();
             e.get(I.l_npc);
             e.mem(W.i64_store, 3, 32 * 8);
@@ -5238,7 +5462,7 @@ pub fn Jit(comptime I: type) type {
                     if (ed.all) {
                         cl_out[mc] |= all_cl_mask & ~(@as(u32, 1) << @intCast(mc));
                     } else if (I.indirect(o)) {
-                        const is_ret = if (comptime @hasField(@TypeOf(o.h), "br")) (o.h == .br and o.d == 1) else false;
+                        const is_ret = if (comptime @hasField(@TypeOf(o.h), "br")) (o.h == .br and o.d == 1 and o.b == 30) else false;
                         const targets_m = if (is_ret) ret_site_cl_mask else all_cl_mask;
                         cl_out[mc] |= targets_m & ~(@as(u32, 1) << @intCast(mc));
                     } else {
@@ -5522,7 +5746,14 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.@"return");
                     e.close();
                 }
-                e.chainOut(null, !closed);
+                var cl_has_ret = false;
+                for (list[0..k]) |m| {
+                    if (blockHasRetX30(cpu, rg.block(m), rg.block(m).n)) {
+                        cl_has_ret = true;
+                        break;
+                    }
+                }
+                e.chainOut(null, !closed, cl_has_ret);
                 e.ptrX();
                 e.get(I.l_npc);
                 e.mem(W.i64_store, 3, 32 * 8);

@@ -759,8 +759,8 @@ fn computeV2SingleDead(e: *Emit, cpu: *Cpu, rg: *const jc.Region, cl: u8) u32 {
             // Non-RET indirect branches target all members; RET only targets call
             // return sites (`branch.memberTail`), and a generic call's `regionSide`
             // only targets `pc + 4`.
-            if (o.h == .blr or (o.h == .br and o.d == 0)) return 0;
-            if (o.h == .br and o.d != 0) {
+            if (o.h == .blr or (o.h == .br and !branch.isRetX30(o))) return 0;
+            if (branch.isRetX30(o)) {
                 for (0..rg.n) |t| if (t != m and branch.isCallReturnSite(rg.block(t))) {
                     in_cnt[t] +|= 2;
                 };

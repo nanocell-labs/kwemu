@@ -2048,7 +2048,7 @@ const LiftState = struct {
                 _ = self.ir.append(.{
                     .op = .term_goto,
                     .ty = .void,
-                    .fl = .{ .side_fx = true, .sub = self.self_loop },
+                    .fl = .{ .side_fx = true, .sub = self.self_loop, .w32 = o.h == .bl },
                     .aux = @intCast(k),
                     .b = live_f,
                     .aux16 = self.ir.addImm(o.imm),
@@ -2064,7 +2064,7 @@ const LiftState = struct {
                 _ = self.ir.append(.{
                     .op = .term_indirect,
                     .ty = .void,
-                    .fl = .{ .side_fx = true, .w32 = o.h == .blr, .signed = o.h == .br and o.d != 0 },
+                    .fl = .{ .side_fx = true, .w32 = o.h == .blr, .signed = jit.branch.isRetX30(o) },
                     .aux = @intCast(k),
                     .a = target,
                     .b = live_f,
@@ -3985,6 +3985,7 @@ const LowerState = struct {
                         e.toMember(rg, t);
                     } else {
                         self.syncFlagsForExit(inst.b);
+                        if (inst.fl.w32) e.emitRasPush(rg, self.b.end_pc);
                         e.exit(target, jc.code_done);
                     }
                 } else {
@@ -4112,6 +4113,9 @@ const LowerState = struct {
                 e.get(cm.l_npc);
                 e.op(W.i64_and);
                 e.set(cm.l_npc);
+                if (inst.fl.w32) {
+                    if (e.rg) |rg| e.emitRasPush(rg, self.b.end_pc);
+                }
                 e.k64(jc.code_done);
                 e.set(cm.l_code);
                 alu.exactNow(e);
