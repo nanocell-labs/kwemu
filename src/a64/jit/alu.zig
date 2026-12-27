@@ -2505,11 +2505,12 @@ fn probeImmutableRoPage(cpu: *const kwemu.Cpu, va: u64) ?u64 {
     return host_page;
 }
 
-fn isModuleSealedPage(e: *const Emit, b: *const kwemu.Block, host_page: u64) bool {
-    if ((b.host & ~@as(u64, 4095)) == host_page) return true;
+fn isModuleSealedPage(e: *const Emit, b: *const kwemu.Block, vpn: u64, host_page: u64) bool {
+    if ((b.pc >> 12) == vpn and (b.host & ~@as(u64, 4095)) == host_page) return true;
     if (e.rg) |rg| {
         for (0..rg.n) |m| {
-            if ((rg.block(m).host & ~@as(u64, 4095)) == host_page) return true;
+            const mb = rg.block(m);
+            if ((mb.pc >> 12) == vpn and (mb.host & ~@as(u64, 4095)) == host_page) return true;
         }
     }
     return false;
@@ -2659,8 +2660,8 @@ pub fn planRoFolds(e: *Emit, b: *const kwemu.Block, member_ops: []const Op, out:
                     };
                     if ((va & 4095) + bytes > 4096) break :blk_fold; // never straddle page
                     const host_page = probeImmutableRoPage(cpu, va) orelse break :blk_fold;
-                    const same_page = isModuleSealedPage(e, b, host_page);
                     const vpn = va >> 12;
+                    const same_page = isModuleSealedPage(e, b, vpn, host_page);
                     const d: u16 = @intCast(kwemu.dtlbIdx(vpn));
                     const expected_add = host_page -% (vpn << 12);
                     if (!same_page) {
