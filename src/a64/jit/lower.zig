@@ -4991,8 +4991,20 @@ const LowerState = struct {
         if (mask == 0) return e.k32(0);
         const f = self.ir.insts[fv];
         if (f.op == .flags_ccmp) {
+            const def_bit = (mask >> @intCast(f.aux)) & 1;
+            if (self.ir.zmask[f.a] <= 1) {
+                self.emitTestCond(f.b, mask, false);
+                self.peekVal(f.a);
+                if (def_bit == 0) {
+                    e.op(W.i32_and);
+                } else {
+                    e.op(W.i32_eqz);
+                    e.op(W.i32_or);
+                }
+                return;
+            }
             self.emitTestCond(f.b, mask, truthy_only);
-            e.k32(@intCast((mask >> @intCast(f.aux)) & 1));
+            e.k32(@intCast(def_bit));
             self.peekVal(f.a);
             e.op(W.select);
             return;

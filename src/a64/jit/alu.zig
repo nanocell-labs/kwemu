@@ -358,8 +358,8 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region) void {
     e.x.alu_rg.single_dead = mask;
 }
 
-fn canFuseCmpCsel(cmp_op: Op, csel_op: Op) bool {
-    const mask: u16 = @truncate(csel_op.imm);
+fn canFuseCmpMask(cmp_op: Op, mask: u16) bool {
+    if (mask == 0 or mask == 0xffff) return true;
     const c = condOf(mask) orelse return false;
     return switch (cmp_op.h) {
         .adds_i => cmp_op.f == 0 and cmp_op.e != 0 and (c >> 1 != 3) and (c >> 1 != 2 or (~cmp_op.imm) == 0),
@@ -368,6 +368,40 @@ fn canFuseCmpCsel(cmp_op: Op, csel_op: Op) bool {
         .ands_r => cmp_op.g & 2 == 0,
         else => false,
     };
+}
+
+fn canFuseCmpCsel(cmp_op: Op, csel_op: Op) bool {
+    return canFuseCmpMask(cmp_op, @truncate(csel_op.imm));
+}
+
+fn canFuseCcmpInner(ccmp_op: Op, mask: u16) bool {
+    if (mask == 0 or mask == 0xffff) return true;
+    const c = condOf(mask) orelse return false;
+    const sub = ccmp_op.imm & (1 << 20) != 0;
+    const imm5 = (ccmp_op.imm >> 24) & 31;
+    const b_zero = ccmp_op.c == ops.zr and imm5 == 0;
+    if (sub) {
+        return (c >> 1 != 3) and (c >> 1 != 2 or b_zero);
+    }
+    // CCMN immediate (`c == ops.zr`): all compares except MI/PL for imm5 != 0 and VS/VC.
+    if (ccmp_op.c != ops.zr) return false;
+    if (b_zero) return true;
+    return (c >> 1 != 2) and (c >> 1 != 3);
+}
+
+fn canFuseCcmpChain(chain: []const Op, target_mask: u16) bool {
+    if (chain.len == 0) return false;
+    if (chain.len == 1) return canFuseCmpMask(chain[0], target_mask);
+    const last = chain[chain.len - 1];
+    if (last.h != .ccmp) return false;
+    if (target_mask == 0 or target_mask == 0xffff) return true;
+    const outer_mask: u16 = @truncate(last.imm);
+    if (outer_mask == 0) return true;
+    if (!canFuseCcmpInner(last, target_mask)) return false;
+    if (outer_mask == 0xffff) return true;
+    const def: u4 = @intCast((last.imm >> 16) & 15);
+    const def_bit = (target_mask >> def) & 1;
+    return canFuseCcmpChain(chain[0 .. chain.len - 1], if (def_bit == 0) outer_mask else ~outer_mask);
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
@@ -380,8 +414,9 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
     var written = false;
     var last_k: ?usize = null;
     // If op k+1 is a fusable `.csel` whose flags are completely dead after it,
-    // record its index so an immediately preceding `CMP`/`TST` at op k fuses.
+    // record its index so an immediately preceding `CMP`/`TST` (+ `CCMP*` chain) fuses.
     var fuse_csel_k: usize = std.math.maxInt(usize);
+    var csel_dead_after: u64 = 0;
     var k = o.len;
     while (k > 0) {
         k -= 1;
@@ -413,6 +448,7 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
                 if (o[k].a == ops.zr or mask == 0 or mask == 0xffff or (!inc and !inv and o[k].b == o[k].c)) continue;
                 if (dead_after and condOf(mask) != null) {
                     fuse_csel_k = k;
+                    csel_dead_after |= @as(u64, 1) << @intCast(k);
                 }
                 if (mask == cond_masks[2] or mask == cond_masks[3]) {
                     live_c = true;
@@ -597,6 +633,27 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
                     };
                     if (has_dead_target) x.last = 0;
                 }
+            }
+        }
+    }
+    // Multi-step `CMP/TST + CCMP* + CSEL` dead-flags chain folding on the direct
+    // `alu.emit` path: when a live `CMP`/`TST` is immediately followed by 1+ `.ccmp`
+    // ops and a dead-flags `.csel`, skip emitting all producers in `s..c-1` and
+    // emit a pure branchless `i32` boolean chain directly in `emitCselCond`.
+    if (csel_dead_after != 0) {
+        var ci: usize = 2;
+        const max_ci = @min(o.len, 64);
+        while (ci < max_ci) : (ci += 1) {
+            if ((csel_dead_after & (@as(u64, 1) << @intCast(ci))) == 0) continue;
+            if (o[ci - 1].h != .ccmp) continue;
+            var s: usize = ci - 1;
+            while (s > 0 and o[s - 1].h == .ccmp) s -= 1;
+            if (s == 0) continue;
+            s -= 1;
+            if ((x.dead & (@as(u64, 1) << @intCast(s))) != 0) continue;
+            const csel_mask: u16 = @truncate(o[ci].imm);
+            if (canFuseCcmpChain(o[s..ci], csel_mask)) {
+                for (s..ci) |j| x.fuse_cmp_csel |= @as(u64, 1) << @intCast(j);
             }
         }
     }
@@ -1022,10 +1079,15 @@ pub fn cond(e: *Emit, mask: u16) void {
     }
     inner(e, c);
     if (x.ccmp) {
-        e.k32(@intCast((mask >> x.def) & 1));
-        e.get(l_fc);
-        e.op(W.i32_wrap);
-        e.op(W.select);
+        if ((mask >> x.def) & 1 == 0) {
+            e.get(l_fc);
+            e.op(W.i32_wrap);
+            e.op(W.i32_and);
+        } else {
+            e.get(l_fc);
+            e.op(W.i64_eqz);
+            e.op(W.i32_or);
+        }
     }
 }
 
@@ -1276,6 +1338,7 @@ fn constCondAt(e: *const Emit, at: At, mask: u16) ?bool {
     const pos = c & 1 == 0;
     if (at.k > 0 and isFuseCmpCselK(e, at.k - 1) and at.k <= e.x.member.len) {
         const p = e.x.member[at.k - 1];
+        if (p.h == .ccmp) return null;
         switch (p.h) {
             .ands_i, .ands_r => {
                 if (c >> 1 == 1 or c >> 1 == 3 or c >> 1 == 4) return !pos;
@@ -1306,117 +1369,255 @@ fn constCondAt(e: *const Emit, at: At, mask: u16) ?bool {
     };
 }
 
+/// Emit direct stack-based `i32` condition for a single flag-only `CMP`/`TST` op `p`.
+fn emitDirectCmpCond(e: *Emit, p: Op, mask: u16) void {
+    if (mask == 0xffff) return e.k32(1);
+    if (mask == 0) return e.k32(0);
+    const c = condOf(mask).?;
+    const pos = c & 1 == 0;
+    switch (p.h) {
+        .adds_i, .adds_rr, .addsubs_r => {
+            const w32 = if (p.h == .adds_i) p.d == 32 else p.g & 8 != 0;
+            const bk: ?u64 = if (p.h == .adds_i) ~p.imm else if (p.c == ops.zr) 0 else null;
+            if (w32) {
+                const bk32: ?u32 = if (bk) |kv| @truncate(if (p.h == .adds_i) kv >> 32 else kv) else null;
+                if (bk32 != null and bk32.? == 0) {
+                    if (c >> 1 == 1) return e.k32(@intFromBool(pos));
+                    if (c == 0 or c == 9) {
+                        lo32(e, p.b);
+                        return e.op(W.i32_eqz);
+                    }
+                    lo32(e, p.b);
+                    e.k32(0);
+                    return e.op(switch (c) {
+                        4 => i32_lt_s,
+                        5 => W.i32_ge_s,
+                        else => cmp32Op(c),
+                    });
+                }
+                lo32(e, p.b);
+                if (bk32) |kv| {
+                    e.k32(@bitCast(kv));
+                } else if (p.h == .adds_rr) {
+                    lo32(e, p.c);
+                } else {
+                    op2(e, p.c, p.d, p.e, p.imm);
+                    e.op(W.i32_wrap);
+                }
+                return e.op(cmp32Op(c));
+            }
+            if (bk != null and bk.? == 0) {
+                if (c >> 1 == 1) return e.k32(@intFromBool(pos));
+                if (c == 0 or c == 9) {
+                    cm.get(e, p.b);
+                    return e.op(W.i64_eqz);
+                }
+                cm.get(e, p.b);
+                e.k64(0);
+                return e.op(switch (c) {
+                    4 => W.i64_lt_s,
+                    5 => W.i64_ge_s,
+                    else => cmp64Op(c),
+                });
+            }
+            cm.get(e, p.b);
+            if (bk) |kv| {
+                e.k64(kv);
+            } else if (p.h == .adds_rr) {
+                cm.get(e, p.c);
+            } else {
+                op2(e, p.c, p.d, p.e, p.imm);
+            }
+            return e.op(cmp64Op(c));
+        },
+        .ands_i, .ands_r => {
+            if (c >> 1 == 1 or c >> 1 == 3 or c >> 1 == 4) return e.k32(@intFromBool(!pos));
+            const w32 = if (p.h == .ands_i) p.d == 32 else p.g & 8 != 0;
+            if (w32) {
+                lo32(e, p.b);
+                if (p.h == .ands_i) {
+                    e.k32(@bitCast(@as(u32, @truncate(p.imm))));
+                } else {
+                    op2(e, p.c, p.d, p.e, p.imm);
+                    e.op(W.i32_wrap);
+                    if (p.g & 4 != 0) {
+                        e.k32(-1);
+                        e.op(W.i32_xor);
+                    }
+                }
+                e.op(W.i32_and);
+                if (c == 0) return e.op(W.i32_eqz);
+                e.k32(0);
+                return e.op(switch (c) {
+                    1 => W.i32_ne,
+                    4, 11 => i32_lt_s,
+                    5, 10 => W.i32_ge_s,
+                    12 => i32_gt_s,
+                    13 => i32_le_s,
+                    else => unreachable,
+                });
+            }
+            cm.get(e, p.b);
+            if (p.h == .ands_i) {
+                e.k64(p.imm);
+            } else {
+                op2(e, p.c, p.d, p.e, p.imm);
+                if (p.g & 4 != 0) not(e);
+            }
+            e.op(W.i64_and);
+            if (c == 0) return e.op(W.i64_eqz);
+            e.k64(0);
+            return e.op(switch (c) {
+                1 => W.i64_ne,
+                4, 11 => W.i64_lt_s,
+                5, 10 => W.i64_ge_s,
+                12 => W.i64_gt_s,
+                13 => W.i64_le_s,
+                else => unreachable,
+            });
+        },
+        else => unreachable,
+    }
+}
+
+/// Emit direct stack-based `i32` condition for the inner compare of a `.ccmp` op.
+fn emitDirectCcmpInner(e: *Emit, o: Op, mask: u16) void {
+    if (mask == 0xffff) return e.k32(1);
+    if (mask == 0) return e.k32(0);
+    const c = condOf(mask).?;
+    const pos = c & 1 == 0;
+    const w32 = o.d == 32;
+    const sub = o.imm & (1 << 20) != 0;
+    const imm5: u64 = (o.imm >> 24) & 31;
+    const b_zero = o.c == ops.zr and imm5 == 0;
+    if (sub) {
+        if (b_zero) {
+            if (c >> 1 == 1) return e.k32(@intFromBool(pos));
+            if (w32) {
+                if (c == 0 or c == 9) {
+                    lo32(e, o.b);
+                    return e.op(W.i32_eqz);
+                }
+                lo32(e, o.b);
+                e.k32(0);
+                return e.op(switch (c) {
+                    4 => i32_lt_s,
+                    5 => W.i32_ge_s,
+                    else => cmp32Op(c),
+                });
+            }
+            if (c == 0 or c == 9) {
+                cm.get(e, o.b);
+                return e.op(W.i64_eqz);
+            }
+            cm.get(e, o.b);
+            e.k64(0);
+            return e.op(switch (c) {
+                4 => W.i64_lt_s,
+                5 => W.i64_ge_s,
+                else => cmp64Op(c),
+            });
+        }
+        if (w32) {
+            lo32(e, o.b);
+            if (o.c == ops.zr) {
+                e.k32(@intCast(imm5));
+            } else {
+                lo32(e, o.c);
+                if (imm5 != 0) {
+                    e.k32(@intCast(imm5));
+                    e.op(W.i32_add);
+                }
+            }
+            return e.op(cmp32Op(c));
+        }
+        cm.get(e, o.b);
+        if (o.c == ops.zr) {
+            e.k64(imm5);
+        } else {
+            cm.get(e, o.c);
+            if (imm5 != 0) {
+                e.k64(imm5);
+                e.op(W.i64_add);
+            }
+        }
+        return e.op(cmp64Op(c));
+    }
+    // CCMN with immediate `#imm5` (`o.c == ops.zr`).
+    if (b_zero) {
+        if (c >> 1 == 1 or c >> 1 == 3 or c >> 1 == 4) return e.k32(@intFromBool(!pos));
+        if (w32) {
+            lo32(e, o.b);
+            if (c == 0) return e.op(W.i32_eqz);
+            e.k32(0);
+            return e.op(switch (c) {
+                1 => W.i32_ne,
+                4, 11 => i32_lt_s,
+                5, 10 => W.i32_ge_s,
+                12 => i32_gt_s,
+                13 => i32_le_s,
+                else => unreachable,
+            });
+        }
+        cm.get(e, o.b);
+        if (c == 0) return e.op(W.i64_eqz);
+        e.k64(0);
+        return e.op(switch (c) {
+            1 => W.i64_ne,
+            4, 11 => W.i64_lt_s,
+            5, 10 => W.i64_ge_s,
+            12 => W.i64_gt_s,
+            13 => W.i64_le_s,
+            else => unreachable,
+        });
+    }
+    if (w32) {
+        lo32(e, o.b);
+        e.k32(@bitCast(0 -% @as(u32, @truncate(imm5))));
+        return e.op(cmp32Op(c));
+    }
+    cm.get(e, o.b);
+    e.k64(0 -% imm5);
+    return e.op(cmp64Op(c));
+}
+
+/// Emit a pure branchless `i32` boolean chain for `CMP/TST + CCMP*` directly on
+/// the Wasm stack without touching `l_fa`/`l_fb`/`l_fr`/`l_fc`.
+fn emitCcmpChainCond(e: *Emit, chain: []const Op, target_mask: u16) void {
+    if (chain.len == 1) return emitDirectCmpCond(e, chain[0], target_mask);
+    const last = chain[chain.len - 1];
+    if (target_mask == 0xffff) return e.k32(1);
+    if (target_mask == 0) return e.k32(0);
+    const outer_mask: u16 = @truncate(last.imm);
+    const def: u4 = @intCast((last.imm >> 16) & 15);
+    const def_bit: i32 = @intCast((target_mask >> def) & 1);
+    if (outer_mask == 0) return e.k32(def_bit);
+    if (outer_mask == 0xffff) return emitDirectCcmpInner(e, last, target_mask);
+    if (def_bit == 0) {
+        emitCcmpChainCond(e, chain[0 .. chain.len - 1], outer_mask);
+        emitDirectCcmpInner(e, last, target_mask);
+        e.op(W.i32_and);
+    } else {
+        emitCcmpChainCond(e, chain[0 .. chain.len - 1], ~outer_mask);
+        emitDirectCcmpInner(e, last, target_mask);
+        e.op(W.i32_or);
+    }
+}
+
 /// Push an i32 (0/1) condition for `.csel` at `at`, fusing an immediately
-/// preceding flag-only `CMP`/`TST` directly onto the stack (including native
-/// 32-bit `i32` comparisons for `W` forms and shifted-register operands!).
+/// preceding flag-only `CMP`/`TST` (or multi-step `CMP/TST + CCMP*` chain)
+/// directly onto the stack (including native 32-bit `i32` comparisons for `W`
+/// forms and shifted-register operands!).
 fn emitCselCond(e: *Emit, at: At, mask: u16) void {
     if (at.k > 0 and isFuseCmpCselK(e, at.k - 1) and at.k <= e.x.member.len) {
         const p = e.x.member[at.k - 1];
-        const c = condOf(mask).?;
-        const pos = c & 1 == 0;
-        switch (p.h) {
-            .adds_i, .adds_rr, .addsubs_r => {
-                const w32 = if (p.h == .adds_i) p.d == 32 else p.g & 8 != 0;
-                const bk: ?u64 = if (p.h == .adds_i) ~p.imm else if (p.c == ops.zr) 0 else null;
-                if (w32) {
-                    const bk32: ?u32 = if (bk) |kv| @truncate(if (p.h == .adds_i) kv >> 32 else kv) else null;
-                    if (bk32 != null and bk32.? == 0) {
-                        if (c >> 1 == 1) return e.k32(@intFromBool(pos));
-                        if (c == 0 or c == 9) {
-                            lo32(e, p.b);
-                            return e.op(W.i32_eqz);
-                        }
-                        lo32(e, p.b);
-                        e.k32(0);
-                        return e.op(switch (c) {
-                            4 => i32_lt_s, // MI: N == 1 (w <s 0)
-                            5 => W.i32_ge_s, // PL: N == 0 (w >=s 0)
-                            else => cmp32Op(c),
-                        });
-                    }
-                    lo32(e, p.b);
-                    if (bk32) |kv| {
-                        e.k32(@bitCast(kv));
-                    } else if (p.h == .adds_rr) {
-                        lo32(e, p.c);
-                    } else {
-                        op2(e, p.c, p.d, p.e, p.imm);
-                        e.op(W.i32_wrap);
-                    }
-                    return e.op(cmp32Op(c));
-                }
-                if (bk != null and bk.? == 0) {
-                    if (c >> 1 == 1) return e.k32(@intFromBool(pos));
-                    if (c == 0 or c == 9) {
-                        cm.get(e, p.b);
-                        return e.op(W.i64_eqz);
-                    }
-                    cm.get(e, p.b);
-                    e.k64(0);
-                    return e.op(switch (c) {
-                        4 => W.i64_lt_s, // MI: N == 1 (x <s 0)
-                        5 => W.i64_ge_s, // PL: N == 0 (x >=s 0)
-                        else => cmp64Op(c),
-                    });
-                }
-                cm.get(e, p.b);
-                if (bk) |kv| {
-                    e.k64(kv);
-                } else if (p.h == .adds_rr) {
-                    cm.get(e, p.c);
-                } else {
-                    op2(e, p.c, p.d, p.e, p.imm);
-                }
-                return e.op(cmp64Op(c));
-            },
-            .ands_i, .ands_r => {
-                if (c >> 1 == 1 or c >> 1 == 3 or c >> 1 == 4) return e.k32(@intFromBool(!pos));
-                const w32 = if (p.h == .ands_i) p.d == 32 else p.g & 8 != 0;
-                if (w32) {
-                    lo32(e, p.b);
-                    if (p.h == .ands_i) {
-                        e.k32(@bitCast(@as(u32, @truncate(p.imm))));
-                    } else {
-                        op2(e, p.c, p.d, p.e, p.imm);
-                        e.op(W.i32_wrap);
-                        if (p.g & 4 != 0) {
-                            e.k32(-1);
-                            e.op(W.i32_xor);
-                        }
-                    }
-                    e.op(W.i32_and);
-                    if (c == 0) return e.op(W.i32_eqz);
-                    e.k32(0);
-                    return e.op(switch (c) {
-                        1 => W.i32_ne,
-                        4, 11 => i32_lt_s,
-                        5, 10 => W.i32_ge_s,
-                        12 => i32_gt_s,
-                        13 => i32_le_s,
-                        else => unreachable,
-                    });
-                }
-                cm.get(e, p.b);
-                if (p.h == .ands_i) {
-                    e.k64(p.imm);
-                } else {
-                    op2(e, p.c, p.d, p.e, p.imm);
-                    if (p.g & 4 != 0) not(e);
-                }
-                e.op(W.i64_and);
-                if (c == 0) return e.op(W.i64_eqz);
-                e.k64(0);
-                return e.op(switch (c) {
-                    1 => W.i64_ne,
-                    4, 11 => W.i64_lt_s,
-                    5, 10 => W.i64_ge_s,
-                    12 => W.i64_gt_s,
-                    13 => W.i64_le_s,
-                    else => unreachable,
-                });
-            },
-            else => unreachable,
+        if (p.h == .ccmp) {
+            var s: usize = at.k - 1;
+            while (s > 0 and isFuseCmpCselK(e, s - 1) and e.x.member[s - 1].h == .ccmp) s -= 1;
+            std.debug.assert(s > 0 and isFuseCmpCselK(e, s - 1));
+            return emitCcmpChainCond(e, e.x.member[s - 1 .. at.k], mask);
         }
+        return emitDirectCmpCond(e, p, mask);
     }
     cond(e, mask);
 }
@@ -1860,7 +2061,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         .ccmp => {
             // if cond: flags of (b << d) - ((c + imm5) << d) (or +), else the
             // default; imm: 0..15 mask, 16..19 default, 20 SUB, 24..28 imm5
-            if (isDead(e, at)) return;
+            if (isDead(e, at) or isFuseCmpCsel(e, at)) return;
             const cw: u6 = @intCast(o.d);
             const sub = o.imm & (1 << 20) != 0;
             const imm5 = (o.imm >> 24) & 31;
@@ -3697,4 +3898,127 @@ test "a64 jit alu: rodata constant folding & mprotect/RW invalidation safety" {
     try t.expectEqual(@as(u64, 0xdead_beef_1234_5678), m.regs.x[0]);
     try t.expectEqual(@as(u64, 0x5566_7788), m.regs.x[1]);
     try t.expectEqual(@as(u64, 0xfeed_face_cafe_babe), m.regs.x[2]);
+}
+
+test "a64 jit alu: multi-step CMP + CCMP* + B.cond / CSEL randomized differential fuzz (10,000+ cases)" {
+    const t = std.testing;
+    const mach = @import("../machine.zig");
+    const svc0 = mach.svc0;
+    const code_va: u64 = 0x10000;
+
+    var ms: [2]mach.Machine = .{ try mach.Machine.init(t.allocator), try mach.Machine.init(t.allocator) };
+    defer for (&ms) |*m| m.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0xCC39_2026_0200);
+    const r = prng.random();
+
+    const edges = [_]u64{
+        0,
+        1,
+        2,
+        3,
+        7,
+        31,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_fffe,
+        0xffff_ffff,
+        0x0000_0001_0000_0000,
+        0x7fff_ffff_ffff_ffff,
+        0x8000_0000_0000_0000,
+        0xffff_ffff_ffff_fffe,
+        0xffff_ffff_ffff_ffff,
+    };
+
+    // 400 randomized 2-, 3-, and 4-step chains * 32 randomized/boundary input
+    // vectors each = 12,800 differential JIT-vs-interpreter evaluations!
+    // Covers ALL 16 condition codes, ALL 16 nzcv_imm defaults (0..15),
+    // 32-bit (W) and 64-bit (X), CCMP/CCMN (reg & imm), dead-flags CSEL
+    // (overwritten by trailing CMP) and live-flags B.cond (checking final NZCV!).
+    const n_progs: usize = 400;
+    const n_inputs: usize = 32;
+    for (0..n_progs) |pi| {
+        var prog: [16]u32 = undefined;
+        var len: usize = 0;
+
+        // Head compare: CMP/CMN (imm or reg) or TST (imm), W or X
+        const sf0: u32 = @as(u32, r.uintLessThan(u32, 2)) << 31;
+        const rn0: u32 = r.uintLessThan(u32, 4);
+        const rm0: u32 = r.uintLessThan(u32, 4);
+        switch (r.uintLessThan(u32, 4)) {
+            0 => prog[len] = sf0 | 0x7100_001f | (r.uintLessThan(u32, 32) << 10) | (rn0 << 5), // cmp Rn, #imm
+            1 => prog[len] = sf0 | 0x3100_001f | (r.uintLessThan(u32, 32) << 10) | (rn0 << 5), // cmn Rn, #imm
+            2 => prog[len] = sf0 | 0x6b00_001f | (rm0 << 16) | (rn0 << 5), // cmp Rn, Rm
+            else => prog[len] = sf0 | 0x6a00_001f | (rm0 << 16) | (rn0 << 5), // tst Rn, Rm
+        }
+        len += 1;
+
+        // 1 to 3 consecutive CCMP / CCMN instructions (reg or imm5, W or X, any cond 0..15, any nzcv 0..15)
+        const n_ccmp: usize = 1 + (pi % 3);
+        for (0..n_ccmp) |_| {
+            const sf: u32 = @as(u32, r.uintLessThan(u32, 2)) << 31;
+            const op_sub: u32 = @as(u32, r.uintLessThan(u32, 2)) << 30; // 1=CCMP, 0=CCMN
+            const is_imm: u32 = @as(u32, r.uintLessThan(u32, 2)) << 11;
+            const rn: u32 = r.uintLessThan(u32, 4);
+            const rm_or_imm5: u32 = if (is_imm != 0) r.uintLessThan(u32, 32) else r.uintLessThan(u32, 4);
+            const cnd: u32 = r.uintLessThan(u32, 16);
+            const nzcv_imm: u32 = r.uintLessThan(u32, 16);
+            prog[len] = sf | op_sub | 0x3a40_0000 | (rm_or_imm5 << 16) | (cnd << 12) | is_imm | (rn << 5) | nzcv_imm;
+            len += 1;
+        }
+
+        const final_cnd: u32 = r.uintLessThan(u32, 16);
+        const mode = pi % 3;
+        if (mode == 0) {
+            // Dead-flags CSEL/CSET followed by flag overwrite (`cmp x0, x1`) + svc:
+            // triggers full dead-flags chain folding in both `opt.zig` and `alu.zig`!
+            const sf_c: u32 = @as(u32, r.uintLessThan(u32, 2)) << 31;
+            const inc_bit: u32 = @as(u32, r.uintLessThan(u32, 2)) << 10;
+            const inv_bit: u32 = @as(u32, r.uintLessThan(u32, 2)) << 30;
+            prog[len] = sf_c | inv_bit | 0x1a80_0000 | (5 << 16) | (final_cnd << 12) | inc_bit | (4 << 5) | 6;
+            len += 1;
+            prog[len] = 0xeb01_001f; // cmp x0, x1 (kills CCMP flags!)
+            len += 1;
+            prog[len] = svc0;
+            len += 1;
+        } else if (mode == 1) {
+            // Live-flags CSEL followed directly by svc (must preserve exact architectural NZCV!).
+            prog[len] = 0x9a85_0086 | (final_cnd << 12); // csel x6, x4, x5, final_cnd
+            len += 1;
+            prog[len] = svc0;
+            len += 1;
+        } else {
+            // Live-flags B.cond over `movz x6, #1` + svc (tests both branch decision AND exact NZCV at exit!).
+            prog[len] = 0x5400_0040 | final_cnd; // b.cond +8 (skip movz)
+            len += 1;
+            prog[len] = 0xd280_0026; // movz x6, #1
+            len += 1;
+            prog[len] = svc0;
+            len += 1;
+        }
+
+        for (&ms) |*m| m.code(code_va, prog[0..len]);
+
+        for (0..n_inputs) |ii| {
+            var regs = std.mem.zeroes(mach.Regs);
+            regs.pc = code_va;
+            for (0..4) |reg_i| {
+                regs.x[reg_i] = if (ii < 16 or r.uintLessThan(u32, 3) != 0)
+                    edges[r.uintLessThan(usize, edges.len)]
+                else
+                    r.int(u64);
+            }
+            regs.x[4] = 0x1111_2222_3333_4444;
+            regs.x[5] = 0xaaaa_bbbb_cccc_dddd;
+            regs.x[6] = 0;
+            regs.nzcv = (@as(u32, r.uintLessThan(u32, 16))) << 28;
+            ms[0].regs = regs;
+            ms[1].regs = regs;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[0].run(100));
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), ms[1].runRef(100));
+            try t.expectEqual(ms[1].regs.x[6], ms[0].regs.x[6]);
+            try t.expectEqual(ms[1].regs.nzcv, ms[0].regs.nzcv);
+            try t.expectEqual(ms[1].regs.pc, ms[0].regs.pc);
+        }
+    }
 }
