@@ -274,6 +274,9 @@ void kw_host_reset(struct kw_cpu *cpu);
  *   uint32_t kw_host_jit_caps(void);
  *   int32_t kw_host_jit_compile(const uint8_t *module, size_t len, uint32_t slot,
  *                               uint32_t flags);
+ *     returns < 0 on failure, >= 0 on success: low bits 0..7 = optional compile
+ *     cost shift, bit 8 (0x100) = external AOT/intrinsic slot (keep closed and
+ *     never inline/absorb this slot's blocks into other regions).
  *   void kw_host_jit_free(uint32_t slot);
  */
 

@@ -34,11 +34,14 @@
 //!       and env.table where bit 4 of the caps says so, and exporting
 //!       function "f") and install "f" into table slot `slot`.
 //!       0 = installed, < 0 = failed (the slot is left as it was), > 0 =
-//!       installed, and the host's compiles cost so much that the compile
-//!       threshold should be the built-in one times 2^(result - 1), at most
-//!       2^`max_cost_shift` (`costShift`; 1 = the built-in one again). flags
-//!       bit 0 (`compile_warm`): f(x, 0, irqp, jl) returns 0 at once, so the
-//!       host may call it to make a lazy engine compile f inside the call.
+//!       installed; low bits (0..7) report a compile-cost shift (the compile
+//!       threshold becomes the built-in one times 2^(cost - 1), at most
+//!       2^`max_cost_shift`, `costShift`; 1 = the built-in one again), and bit
+//!       8 (`compile_ret_no_inline` = 0x100) marks an externally-owned AOT /
+//!       intrinsic slot that stays closed and is never inlined/absorbed as a
+//!       guest member by other regions (`noteExit`/`hotGuest`/`expandRegion`).
+//!       flags bit 0 (`compile_warm`): f(x, 0, irqp, jl) returns 0 at once, so
+//!       the host may call it to make a lazy engine compile f inside the call.
 //!   kw_host_jit_free(slot: u32)
 //!       Put the slot's original function back and drop the module.
 //!
@@ -405,6 +408,12 @@ extern "unkernel" fn kw_host_jit_compile(ptr: [*]const u8, len: usize, slot: u32
 /// kw_host_jit_compile flags: every module returns 0 at once when called
 /// with cpu = 0 (see `emitModule`).
 const compile_warm: u32 = 1;
+/// kw_host_jit_compile return flag bit (ORed into a non-negative return value,
+/// e.g. `0x100` or `cost_shift | 0x100`): the host installed an externally-owned
+/// AOT / native-intrinsic function into `slot`. Keep `slot` closed and NEVER
+/// absorb/inline its blocks into another region (`noteExit`/`hotGuest`/
+/// `expandRegion`), so callers keep tail-calling the external slot.
+pub const compile_ret_no_inline: i32 = 1 << 8; // 0x100
 extern "unkernel" fn kw_host_jit_free(slot: u32) void;
 extern "unkernel" fn kw_host_jit_mmu(op: u32, a: u64, b: u64, c: u64) i32;
 
@@ -1856,7 +1865,13 @@ const page_ro_cross: u64 = 1 << 61;
 const page_ro_has_guest: u64 = 1 << 60;
 const page_no_hw_mmu: u64 = 1 << 59;
 const page_hw_exact: u64 = 1 << 58;
-const page_flags_mask: u64 = page_closed | page_ro_sealed | page_ro_cross | page_ro_has_guest | page_no_hw_mmu | page_hw_exact;
+const page_no_inline: u64 = 1 << 57;
+const page_flags_mask: u64 = page_closed | page_ro_sealed | page_ro_cross | page_ro_has_guest | page_no_hw_mmu | page_hw_exact | page_no_inline;
+
+pub inline fn isNoInlineBlock(cpu: *const Cpu, b: *const Block) bool {
+    if (b.jx.st < compiled) return false;
+    return (pool(cpu)[b.jx.st & slot_mask].page & page_no_inline) != 0;
+}
 
 /// Invalidate and deopt every compiled pool slot tagged `page_hw_exact`
 /// (e.g. when a coarse host transitions from homogeneous to mixed 4 KiB
@@ -4165,16 +4180,18 @@ pub fn Jit(comptime I: type) type {
                 st.fails += 1;
                 return;
             }
+            const no_inline = (r & compile_ret_no_inline) != 0;
+            const cost_r = r & ~compile_ret_no_inline;
             if (grow) |g| {
                 if (pool(cpu)[g].owner != 0) freeSlot(cpu, g, .exit_grow);
                 st.exit_grows += 1;
             }
-            costShift(st, r);
+            costShift(st, cost_r);
             pool(cpu)[i].owner = rg.idx[0] + 1;
             pool(cpu)[i].fp_level = st.fp_emit_level;
             pool(cpu)[i].fp_miss = 0;
             pool(cpu)[i].span_insns = 0;
-            pool(cpu)[i].fp_up = if (st.fp_emit_can) 0 else fp_no_raise;
+            pool(cpu)[i].fp_up = if (!no_inline and st.fp_emit_can) 0 else fp_no_raise;
             pool(cpu)[i].fp_hold = st.fp_emit_hold;
             pool(cpu)[i].iv_miss = 0;
             pool(cpu)[i].iv_up = 0;
@@ -4182,6 +4199,7 @@ pub fn Jit(comptime I: type) type {
             // A self-loop's own module takes no members either: `findRegion` would
             // otherwise pull it into the next region of its page (kbench fp's dgemm
             // loop: 457 MIPS as a member, 540 on its own).
+            if (no_inline) closed = true;
             if (rg.n == 1 and selfLoop(cpu, b)) closed = true;
             if (rg.n >= @min(st.region_max, max_members)) closed = true;
             const em_ptr = @as(*const Emit, @ptrCast(&cpu.priv.emit));
@@ -4209,7 +4227,8 @@ pub fn Jit(comptime I: type) type {
                 (if (ro_cross) page_ro_cross else 0) |
                 (if (ro_guest) page_ro_has_guest else 0) |
                 (if (em_no_hw) page_no_hw_mmu else 0) |
-                (if (em_hw_exact) page_hw_exact else 0);
+                (if (em_hw_exact) page_hw_exact else 0) |
+                (if (no_inline) page_no_inline else 0);
             if (ro_guest) st.ro_guest_slots += 1;
             st.slot_ref[i] = 1;
             st.members_total += rg.n;
@@ -4235,6 +4254,12 @@ pub fn Jit(comptime I: type) type {
                 return false;
             }
             if (bst & slot_mask == s) return false;
+            // External AOT / native-intrinsic slots (`compile_ret_no_inline`) are never
+            // absorbed into caller regions; clear `hits` so `chainOut` resumes tail-calling.
+            if (pool(cpu)[bst & slot_mask].page & page_no_inline != 0) {
+                b.jx.hits = 0;
+                return false;
+            }
             // noteHot's first test, inline: most such exits leave closed regions.
             if (pool(cpu)[s].page & page_closed != 0) return false;
             return noteHot(cpu, s, b);
@@ -4256,7 +4281,7 @@ pub fn Jit(comptime I: type) type {
             const set = cpu.blockSet(t);
             for (cpu.blocks()[set..][0..kwemu.block_ways], set..) |*c, i| {
                 if (c.pc != t) continue;
-                if (c.jx.st < compiled or !usable(cpu, c) or !current(cpu, c) or selfLoop(cpu, c)) return null;
+                if (c.jx.st < compiled or isNoInlineBlock(cpu, c) or !usable(cpu, c) or !current(cpu, c) or selfLoop(cpu, c)) return null;
                 return @intCast(i);
             }
             return null;
@@ -4373,7 +4398,7 @@ pub fn Jit(comptime I: type) type {
             st.fp_again = 0;
             if (s >= cpu.priv.lay.npool) return; // (the pool never shrinks)
             const p = &pool(cpu)[s];
-            if (p.owner == 0) return;
+            if (p.owner == 0 or (p.page & page_no_inline) != 0) return;
             const old = p.fp_level;
             // (Its blocks were capped, or one was marked `calls`.)
             const lower = p.fp_miss >= fp_miss_limit;
@@ -5621,7 +5646,7 @@ pub fn Jit(comptime I: type) type {
         /// (no `BL`/`BLR`, `<= max_insns`) eligible to join a caller's region as a
         /// guest member (`CAP_RO_ZERO_SMC` tracks `page_ro_has_guest` & `ro_guest_slots`).
         fn isRoLeafCallee(cpu: *Cpu, c: *const Block, max_insns: u8) bool {
-            if (c.jx.st < compiled or c.ninsn == 0 or c.ninsn > max_insns) return false;
+            if (c.jx.st < compiled or isNoInlineBlock(cpu, c) or c.ninsn == 0 or c.ninsn > max_insns) return false;
             if (c.op == kwemu.op_gone or !cpu.isBlockRoSealed(c)) return false;
             const all = I.ops(cpu, c);
             if (all.len == 0 or !I.supported(all[0])) return false;
@@ -5640,7 +5665,7 @@ pub fn Jit(comptime I: type) type {
         /// level-1 callee (`<= ro_mid_max_insns`) that may call at most one small
         /// RO-sealed level-2 leaf callee (`<= ro_leaf2_max_insns`) via direct `BL`.
         fn isRoMidCallee(cpu: *Cpu, b: *const Block, c: *const Block, rg: *const Region) bool {
-            if (c.jx.st < compiled or c.ninsn == 0 or c.ninsn > ro_mid_max_insns) return false;
+            if (c.jx.st < compiled or isNoInlineBlock(cpu, c) or c.ninsn == 0 or c.ninsn > ro_mid_max_insns) return false;
             if (c.op == kwemu.op_gone or !cpu.isBlockRoSealed(c)) return false;
             const all = I.ops(cpu, c);
             if (all.len == 0 or !I.supported(all[0])) return false;

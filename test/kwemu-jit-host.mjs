@@ -39,7 +39,7 @@ import { writeFileSync } from "node:fs";
 export function createJitHost({ available = true, eager = false, mem32 = false, strict = false, table: table_ = true, simd = process.env.KWEMU_JIT_SIMD !== "0", fma = process.env.KWEMU_JIT_FMA !== "0", tail = process.env.KWEMU_JIT_TAIL !== "0", v2 = process.env.KWEMU_JIT_V2 === "1", chain = process.env.KWEMU_JIT_CHAIN === "1", relocatable = process.env.KWEMU_JIT_RELOCATABLE === "1", fastJit = process.env.KWEMU_JIT_FAST_JIT === "1", noBranchHint = process.env.KWEMU_JIT_NO_BRANCH_HINT === "1" } = {}) {
   const fused = simd && fma && fusedFma();
   const wideMul = available && WebAssembly.validate(WIDE_MUL_PROBE);
-  let mem, table, hook, refuse, big = true;
+  let mem, table, hook, refuse, compileResult, big = true;
   const saved = new Map();
   const stats = { compiles: 0, frees: 0, failures: 0, bytes: 0, hints: 0, compileNs: 0n, errors: [] };
   const idx = (slot) => (big ? BigInt(slot) : slot);
@@ -70,7 +70,7 @@ export function createJitHost({ available = true, eager = false, mem32 = false, 
         stats.hints += hints;
         // The unit tests' stand-in for another CPU acting during the compile.
         hook?.();
-        return 0;
+        return compileResult ? compileResult() : 0;
       } catch (e) {
         stats.failures++;
         if (stats.errors.length < 20) stats.errors.push(`compile failed (slot ${slot}, ${Number(len)} bytes): ${e.message}`);
@@ -100,6 +100,7 @@ export function createJitHost({ available = true, eager = false, mem32 = false, 
       big = typeof table?.length === "bigint";
       hook = exports.kwemu_test_compile_hook;
       refuse = exports.kwemu_test_compile_refuse;
+      compileResult = exports.kwemu_test_compile_result;
     },
   };
 }
