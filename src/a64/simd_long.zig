@@ -165,6 +165,7 @@ pub fn indexed(s: c.St, inst: u32, sc: bool) c.Exit {
     const u = c.bit(inst, 29);
     const size: u2 = @intCast(c.bits(inst, 23, 22));
     const opcode = c.bits(inst, 15, 12);
+    if (!sc and u and (opcode & 0b1001) == 0b0001) return fp.fcmlaIndexed(s, inst);
     if (opcode == 0b0001 or opcode == 0b0101 or opcode == 0b1001) return fp.indexed(s, inst);
     if (opcode == 0b1110 and !sc) return dotIndexed(s, inst);
     const Kind = union(enum) { same: si.Op2, long: LOp };

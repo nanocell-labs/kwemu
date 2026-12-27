@@ -874,7 +874,7 @@ fn fpCheckedFast(o: Op) bool {
         else => false,
     };
     if (vec.decode(o.aux())) |v| return switch (v.k) {
-        .fp_bin, .fp_addp, .fp_mla, .fp_minmax, .fp_sqrt, .fp_cmp, .fp_cmp0, .fp_cvtf, .fp_cvtz, .fp_rint, .fp_cvti, .fp_cvtf2, .fp_cvtl, .fp_cvtn, .fp_across => true,
+        .fp_bin, .fp_addp, .fp_mla, .fcadd, .fcmla, .fp_minmax, .fp_sqrt, .fp_cmp, .fp_cmp0, .fp_cvtf, .fp_cvtz, .fp_rint, .fp_cvti, .fp_cvtf2, .fp_cvtl, .fp_cvtn, .fp_across => true,
         else => false,
     };
     return false;

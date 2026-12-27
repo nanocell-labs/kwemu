@@ -604,6 +604,148 @@ pub fn indexed(s: c.St, inst: u32) c.Exit {
     return .next;
 }
 
+/// FCADD (vector, FEAT_FCMA): `0 Q 1 01110 size 0 Rm 111 rot 0 1 Rn Rd`.
+/// Complex addition with rotation: rot=0 (#90): (n_re - m_im, n_im + m_re);
+/// rot=1 (#270): (n_re + m_im, n_im - m_re). `size == 01` also requires FP16;
+/// `size == 11` requires Q = 1.
+pub fn fcadd(s: c.St, inst: u32) c.Exit {
+    if (!c.has(s, .fcma)) return c.ill(s, inst);
+    const q = c.bit(inst, 30);
+    const size = c.bits(inst, 23, 22);
+    const rot270 = c.bit(inst, 12);
+    if (size == 0 or (size == 1 and !c.has(s, .fp16)) or (size == 3 and !q)) return c.ill(s, inst);
+    const n = c.vq(s, c.rn(inst));
+    const m = c.vq(s, c.rm(inst));
+    const d = c.rd(inst);
+    const fc = fpcr(s);
+    var fl: u32 = 0;
+    const r = switch (size) {
+        1 => mapFcadd(u16, n, m, if (q) 8 else 4, rot270, fc, &fl),
+        2 => mapFcadd(u32, n, m, if (q) 4 else 2, rot270, fc, &fl),
+        3 => mapFcadd(u64, n, m, 2, rot270, fc, &fl),
+        else => unreachable,
+    };
+    c.setVq(s, d, r);
+    raise(s, fl);
+    return .next;
+}
+
+fn mapFcadd(comptime B: type, n: u128, m: u128, nl: usize, rot270: bool, fc: u32, fl: *u32) u128 {
+    const a = c.lanes(B, n);
+    const b = c.lanes(B, m);
+    var r: [a.len]B = @splat(0);
+    var p: usize = 0;
+    while (p < nl) : (p += 2) {
+        if (!rot270) {
+            r[p] = fa.add(B, a[p], fa.neg(B, b[p + 1]), fc, fl);
+            r[p + 1] = fa.add(B, a[p + 1], b[p], fc, fl);
+        } else {
+            r[p] = fa.add(B, a[p], b[p + 1], fc, fl);
+            r[p + 1] = fa.add(B, a[p + 1], fa.neg(B, b[p]), fc, fl);
+        }
+    }
+    return c.fromLanes(B, r);
+}
+
+/// FCMLA (vector, FEAT_FCMA): `0 Q 1 01110 size 0 Rm 110 rot<1:0> 1 Rn Rd`.
+/// Complex fused multiply-accumulate with rotation 0/90/180/270 degrees.
+/// `size == 01` also requires FP16; `size == 11` requires Q = 1.
+pub fn fcmla(s: c.St, inst: u32) c.Exit {
+    if (!c.has(s, .fcma)) return c.ill(s, inst);
+    const q = c.bit(inst, 30);
+    const size = c.bits(inst, 23, 22);
+    const rot: u2 = @intCast(c.bits(inst, 12, 11));
+    if (size == 0 or (size == 1 and !c.has(s, .fp16)) or (size == 3 and !q)) return c.ill(s, inst);
+    const n = c.vq(s, c.rn(inst));
+    const m = c.vq(s, c.rm(inst));
+    const d = c.rd(inst);
+    const acc = c.vq(s, d);
+    const fc = fpcr(s);
+    var fl: u32 = 0;
+    const r = switch (size) {
+        1 => mapFcmla(u16, acc, n, m, null, if (q) 8 else 4, rot, fc, &fl),
+        2 => mapFcmla(u32, acc, n, m, null, if (q) 4 else 2, rot, fc, &fl),
+        3 => mapFcmla(u64, acc, n, m, null, 2, rot, fc, &fl),
+        else => unreachable,
+    };
+    c.setVq(s, d, r);
+    raise(s, fl);
+    return .next;
+}
+
+/// FCMLA (by element, FEAT_FCMA): `0 Q 1 01111 size L M Rm 0 rot<1:0> 1 H 0 Rn Rd`.
+/// Valid forms: `4S` (`size == 10, Q == 1, L == 0`, index = H, Vm = M:Rm) and
+/// `4H`/`8H` (`size == 01, M == 0`, index = H:L, Vm = Rm in V0..V15, needs FP16).
+pub fn fcmlaIndexed(s: c.St, inst: u32) c.Exit {
+    if (!c.has(s, .fcma)) return c.ill(s, inst);
+    const q = c.bit(inst, 30);
+    const size = c.bits(inst, 23, 22);
+    const rot: u2 = @intCast(c.bits(inst, 14, 13));
+    const h: usize = @intFromBool(c.bit(inst, 11));
+    const l: usize = @intFromBool(c.bit(inst, 21));
+    const n = c.vq(s, c.rn(inst));
+    const d = c.rd(inst);
+    const acc = c.vq(s, d);
+    const fc = fpcr(s);
+    var fl: u32 = 0;
+    const r = switch (size) {
+        1 => blk: {
+            if (!c.has(s, .fp16) or c.bit(inst, 20)) return c.ill(s, inst);
+            const m = c.vq(s, c.bits(inst, 19, 16));
+            const hm = c.lanes(u64, m);
+            const sel: u64 = 0 -% @as(u64, h);
+            const half = (hm[0] & ~sel) | (hm[1] & sel);
+            const pair32: u32 = @truncate(half >> @intCast(32 * l));
+            const pair: [2]u16 = .{ @truncate(pair32), @truncate(pair32 >> 16) };
+            break :blk mapFcmla(u16, acc, n, 0, pair, if (q) 8 else 4, rot, fc, &fl);
+        },
+        2 => blk: {
+            if (!q or l != 0) return c.ill(s, inst);
+            const m = c.vq(s, c.bits(inst, 20, 16));
+            const hm = c.lanes(u64, m);
+            const sel: u64 = 0 -% @as(u64, h);
+            const pair64 = (hm[0] & ~sel) | (hm[1] & sel);
+            const pair: [2]u32 = .{ @truncate(pair64), @truncate(pair64 >> 32) };
+            break :blk mapFcmla(u32, acc, n, 0, pair, 4, rot, fc, &fl);
+        },
+        else => return c.ill(s, inst),
+    };
+    c.setVq(s, d, r);
+    raise(s, fl);
+    return .next;
+}
+
+fn mapFcmla(comptime B: type, acc_v: u128, n: u128, m: u128, pair_opt: ?[2]B, nl: usize, rot: u2, fc: u32, fl: *u32) u128 {
+    const acc = c.lanes(B, acc_v);
+    const a = c.lanes(B, n);
+    const b = c.lanes(B, m);
+    var r: [a.len]B = @splat(0);
+    var p: usize = 0;
+    while (p < nl) : (p += 2) {
+        const m_re = if (pair_opt) |pr| pr[0] else b[p];
+        const m_im = if (pair_opt) |pr| pr[1] else b[p + 1];
+        switch (rot) {
+            0 => {
+                r[p] = fa.mulAdd(B, acc[p], a[p], m_re, fc, fl);
+                r[p + 1] = fa.mulAdd(B, acc[p + 1], a[p], m_im, fc, fl);
+            },
+            1 => {
+                r[p] = fa.mulAdd(B, acc[p], a[p + 1], fa.neg(B, m_im), fc, fl);
+                r[p + 1] = fa.mulAdd(B, acc[p + 1], a[p + 1], m_re, fc, fl);
+            },
+            2 => {
+                r[p] = fa.mulAdd(B, acc[p], a[p], fa.neg(B, m_re), fc, fl);
+                r[p + 1] = fa.mulAdd(B, acc[p + 1], a[p], fa.neg(B, m_im), fc, fl);
+            },
+            3 => {
+                r[p] = fa.mulAdd(B, acc[p], a[p + 1], m_im, fc, fl);
+                r[p + 1] = fa.mulAdd(B, acc[p + 1], a[p + 1], fa.neg(B, m_re), fc, fl);
+            },
+        }
+    }
+    return c.fromLanes(B, r);
+}
+
 /// By element, half precision: element H:L:M of Vm (Rm, V0..V15).
 fn indexedHalf(s: c.St, inst: u32, op: Bin, sc: bool, q: bool) c.Exit {
     const n = c.vq(s, c.rn(inst));
@@ -765,4 +907,117 @@ test "a64 fp16: half-precision known answers (FMOV, by element, reductions, FZ16
     m.code(0x10000, &.{0x9ee6_0062});
     _ = m.run(1);
     try t.expectEqual(@as(u64, 0xabcd), m.regs.x[2]);
+}
+
+test "a64 fcma: FCADD & FCMLA (vector & by-element) semantics, NaN precedence, ID_AA64ISAR1.FCMA, gating & illegal forms" {
+    const mach = @import("machine.zig");
+    const run = @import("run.zig");
+    var m = try mach.Machine.init(t.allocator);
+    defer m.deinit();
+
+    // 1) ID_AA64ISAR1_EL1.FCMA (bits 19:16) == 1 when enabled, 0 when disabled.
+    const mrs_isar1: u32 = 0xd538_0620; // mrs x0, id_aa64isar1_el1
+    m.code(0x10000, &.{ mrs_isar1, mach.svc0 });
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(@as(u64, 1), (m.regs.x[0] >> 16) & 0xf);
+
+    // 2) Exact FCADD (.2s, .4s, .2d, .4h, .8h) & FCMLA (vector & by-element) arithmetic + NaN precedence.
+    const f2u = struct {
+        fn s(x: f32) u32 {
+            return @bitCast(x);
+        }
+        fn d(x: f64) u64 {
+            return @bitCast(x);
+        }
+    };
+    const pack4s = struct {
+        fn f(a: [4]u32) u128 {
+            return c.fromLanes(u32, a);
+        }
+    }.f;
+    const pack2d = struct {
+        fn f(a: [2]u64) u128 {
+            return c.fromLanes(u64, a);
+        }
+    }.f;
+
+    // FCADD v0.4s, v1.4s, v2.4s, #90: (1+2i) + i*(3+4i) = (-3+5i), pair 2: (10+20i)+i*(5+7i) = (3+25i)
+    m.regs.v[1] = pack4s(.{ f2u.s(1.0), f2u.s(2.0), f2u.s(10.0), f2u.s(20.0) });
+    m.regs.v[2] = pack4s(.{ f2u.s(3.0), f2u.s(4.0), f2u.s(5.0), f2u.s(7.0) });
+    m.code(0x11000, &.{ 0x6e82_e420, mach.svc0 }); // fcadd v0.4s, v1.4s, v2.4s, #90
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(pack4s(.{ f2u.s(-3.0), f2u.s(5.0), f2u.s(3.0), f2u.s(25.0) }), m.regs.v[0]);
+
+    // FCADD v0.2s, v1.2s, v2.2s, #270: (1+2i) - i*(3+4i) = (5-1i), upper 64 bits zeroed!
+    m.regs.v[0] = std.math.maxInt(u128);
+    m.code(0x11000, &.{ 0x2e82_f420, mach.svc0 }); // fcadd v0.2s, v1.2s, v2.2s, #270
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(pack4s(.{ f2u.s(5.0), f2u.s(-1.0), 0, 0 }), m.regs.v[0]);
+
+    // FCADD v0.2d, v1.2d, v2.2d, #90 & #270
+    m.regs.v[1] = pack2d(.{ f2u.d(1.5), f2u.d(-2.5) });
+    m.regs.v[2] = pack2d(.{ f2u.d(4.0), f2u.d(8.0) });
+    m.code(0x11000, &.{ 0x6ec2_e420, mach.svc0 }); // #90 -> (-6.5, 1.5)
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(pack2d(.{ f2u.d(-6.5), f2u.d(1.5) }), m.regs.v[0]);
+
+    // Full complex multiply-accumulate via FCMLA #0 + FCMLA #90:
+    // d=(10+20i), n=(2+3i), m=(5+7i) -> d + n*m = (10 + 10 - 21) + (20 + 14 + 15)i = (-1 + 49i)
+    m.regs.v[0] = pack4s(.{ f2u.s(10.0), f2u.s(20.0), f2u.s(1.0), f2u.s(2.0) });
+    m.regs.v[1] = pack4s(.{ f2u.s(2.0), f2u.s(3.0), f2u.s(4.0), f2u.s(5.0) });
+    m.regs.v[2] = pack4s(.{ f2u.s(5.0), f2u.s(7.0), f2u.s(6.0), f2u.s(8.0) });
+    m.code(0x11000, &.{ 0x6e82_c420, 0x6e82_cc20, mach.svc0 }); // fcmla #0; fcmla #90
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(pack4s(.{ f2u.s(-1.0), f2u.s(49.0), f2u.s(-15.0), f2u.s(64.0) }), m.regs.v[0]);
+
+    // FCMLA by-element .4s with index 1 (v16.s[1] -> upper pair (6+8i)) #0 + #90:
+    m.regs.v[0] = pack4s(.{ f2u.s(0.0), f2u.s(0.0), f2u.s(1.0), f2u.s(2.0) });
+    m.regs.v[1] = pack4s(.{ f2u.s(2.0), f2u.s(3.0), f2u.s(4.0), f2u.s(5.0) });
+    m.regs.v[16] = pack4s(.{ f2u.s(100.0), f2u.s(200.0), f2u.s(6.0), f2u.s(8.0) });
+    // fcmla v0.4s, v1.4s, v16.s[1], #0 (0x6f90_1820); #90 (0x6f90_3820)
+    m.code(0x11000, &.{ 0x6f90_1820, 0x6f90_3820, mach.svc0 });
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    // pair0: (2+3i)*(6+8i) = (-12, 34); pair1: (1+2i)+(4+5i)*(6+8i) = (-15, 64)
+    try t.expectEqual(pack4s(.{ f2u.s(-12.0), f2u.s(34.0), f2u.s(-15.0), f2u.s(64.0) }), m.regs.v[0]);
+
+    // FP16 FCADD .4h #90: (1.0 + 2.0i) + i*(3.0 + 4.0i) = (-3.0 + 5.0i)
+    // f16: 1.0=0x3c00, 2.0=0x4000, 3.0=0x4200, 4.0=0x4400, -3.0=0xc200, 5.0=0x4500
+    m.regs.v[1] = (@as(u128, 0x4000) << 16) | 0x3c00;
+    m.regs.v[2] = (@as(u128, 0x4400) << 16) | 0x4200;
+    m.code(0x11000, &.{ 0x2e42_e420, mach.svc0 }); // fcadd v0.4h, v1.4h, v2.4h, #90
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual((@as(u128, 0x4500) << 16) | 0xc200, m.regs.v[0]);
+
+    // NaN negation & precedence on FCMLA #90 and #180 (matches ARMv8.3-A hardware!)
+    m.regs.v[0] = pack4s(.{ f2u.s(10.0), f2u.s(20.0), f2u.s(10.0), f2u.s(20.0) });
+    m.regs.v[1] = pack4s(.{ 0x7fc0_0001, 0x7fc0_0002, f2u.s(2.0), f2u.s(3.0) });
+    m.regs.v[2] = pack4s(.{ f2u.s(5.0), f2u.s(7.0), 0x7fc0_0003, 0x7fc0_0004 });
+    m.code(0x11000, &.{ 0x6e82_cc20, mach.svc0 }); // fcmla #90
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(pack4s(.{ 0x7fc0_0002, 0x7fc0_0002, 0xffc0_0004, 0x7fc0_0003 }), m.regs.v[0]);
+
+    // 3) Unallocated encodings must raise EV_ILLEGAL even when FCMA + FP16 are enabled.
+    for ([_]u32{
+        0x2ec2_e420, // fcadd .1d (Q=0, size=11)
+        0x2ec2_c420, // fcmla .1d (Q=0, size=11)
+        0x6e02_e420, // fcadd size=00
+        0x6e02_c420, // fcmla size=00
+        0x2f82_1020, // fcmla by-element .2s (Q=0, size=10)
+        0x6fa2_1020, // fcmla by-element .4s with L=1
+        0x6fc2_1020, // fcmla by-element .2d (size=11)
+        0x6f52_1020, // fcmla by-element .8h with M=1
+    }) |w| {
+        m.code(0x12000, &.{w});
+        try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
+    }
+
+    // 4) Disabling FCMA clears ID_AA64ISAR1.FCMA and rejects all FCADD/FCMLA as EV_ILLEGAL.
+    _ = run.setIsa(m.cpu, c.implemented & ~c.featureBit(.fcma));
+    m.code(0x13000, &.{ mrs_isar1, mach.svc0 });
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(@as(u64, 0), (m.regs.x[0] >> 16) & 0xf);
+    for ([_]u32{ 0x6e82_e420, 0x6e82_c420, 0x6f82_1020 }) |w| {
+        m.code(0x13000, &.{w});
+        try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
+    }
 }

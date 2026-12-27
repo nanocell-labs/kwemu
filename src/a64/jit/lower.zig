@@ -430,7 +430,7 @@ fn memberHasFpEntry(e: *Emit, o: []const Op) bool {
                 if (vec.enabled(e, v)) {
                     if (vec.fpCheckable(v)) return true;
                     if (e.x.fp_level == 3) switch (v.k) {
-                        .fp_bin, .fp_mla, .fp_addp, .fp_minmax, .fp_sqrt, .fp_cmp, .fp_cmp0,
+                        .fp_bin, .fp_mla, .fp_addp, .fcadd, .fcmla, .fp_minmax, .fp_sqrt, .fp_cmp, .fp_cmp0,
                         .fp_cvtf, .fp_cvtz, .fp_rint, .fp_cvti, .fp_cvtf2, .fp_cvtl, .fp_cvtn, .fp_across => return true,
                         else => {},
                     };
@@ -2120,7 +2120,7 @@ const LiftState = struct {
                         .sha512h, .sha512h2, .sha512su0, .sha512su1 => true,
                         // Non-exiting AdvSIMD FP ops (slow path calls `jitFp` without touching NZCV or GPRs).
                         .fp_bin, .fp_mla => e.table and (e.x.fp_level == 0 or !vec.fpCheckable(v)),
-                        .fp_addp, .fp_minmax, .fp_sqrt, .fp_cvtf, .fp_cvtz, .fp_rint,
+                        .fp_addp, .fcadd, .fcmla, .fp_minmax, .fp_sqrt, .fp_cvtf, .fp_cvtz, .fp_rint,
                         .fp_cvti, .fp_cvtf2, .fp_cvtl, .fp_cvtn, .fp_across => e.table,
                         else => false,
                     };
