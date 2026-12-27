@@ -238,6 +238,9 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             cm.set(e, 30);
         },
         .b, .bl, .goto => {
+            // `tier.zig` appends a synthetic `.goto` after `SVC #0`, which already
+            // emitted an unconditional `exit(pc + 4, code_syscall); brExit();`.
+            if (o.h == .goto and at.k > 0 and isSvc(jit.ops(e.cpu(), at.b)[at.k - 1])) return;
             if (o.h == .bl) {
                 e.k64(at.b.end_pc);
                 cm.set(e, 30);
@@ -437,12 +440,13 @@ fn dispatchIndirect(e: *Emit, rg: *Region, ret_only: bool) void {
     const max_pc = rg.block(cands[nc - 1]).pc;
     const span = max_pc - min_pc;
 
-    // Dense intra-region jump-table dispatch (`br_table`) for >= 4 aligned
-    // candidates: `rotr64(l_npc - min_pc, shift)` checks BOTH range and
-    // `(1 << shift)` alignment in a single unsigned compare (misaligned or
-    // off-stride PCs rotate nonzero low bits into bits 64-shift..63 and fail
-    // `<= table_len - 1`).
-    if (nc >= 4 and span > 0 and (min_pc & 3) == 0) {
+    // Dense intra-region jump-table dispatch (`br_table`) for >= 6 aligned
+    // candidates with >= 35% table density and at most 64 empty miss holes:
+    // `rotr64(l_npc - min_pc, shift)` checks BOTH range and `(1 << shift)`
+    // alignment in a single unsigned compare (misaligned or off-stride PCs
+    // rotate nonzero low bits into bits 64-shift..63 and fail `<= table_len - 1`).
+    // Sparser or smaller sets fall back to the compact `delta32` binary search.
+    if (nc >= 6 and span > 0 and (min_pc & 3) == 0) {
         var diff_or: u64 = 0;
         var all_aligned = true;
         for (cands[1..nc]) |t| {
@@ -456,6 +460,7 @@ fn dispatchIndirect(e: *Emit, rg: *Region, ret_only: bool) void {
         if (all_aligned and diff_or != 0) {
             const shift: u6 = @min(@as(u6, 6), @as(u6, @intCast(@ctz(diff_or))));
             const table_len: u64 = (span >> shift) + 1;
+            const dense_ok = (@as(u64, nc) * 100 >= table_len * 35) and (table_len - nc <= 64);
             const max_table: u64 = if (ret_only)
                 (if (e.fast_jit) 64 else 256)
             else if (rg.cur >= rg.n)
@@ -473,7 +478,7 @@ fn dispatchIndirect(e: *Emit, rg: *Region, ret_only: bool) void {
                 const budget: u64 = if (e.fast_jit) 512 else 4096;
                 break :blk_cap @max(@as(u64, 64), budget / @max(@as(usize, 1), br_sites));
             };
-            if (table_len <= max_table and e.pos + table_len + nc * 16 + 1024 < jc.buf_size) {
+            if (dense_ok and table_len <= max_table and e.pos + table_len + nc * 16 + 1024 < jc.buf_size) {
                 e.get(cm.l_npc);
                 e.k64(min_pc);
                 e.op(W.i64_sub);
@@ -551,19 +556,40 @@ pub fn dispatchSharedBr(e: *Emit, rg: *Region) void {
     dispatchIndirect(e, rg, false);
 }
 
+/// Shared link-register return (`RET X30`) dispatcher emitted once per
+/// region/cluster when >= 2 `RET X30` sites exist (`emitMembersOf`'s
+/// `$shared_ret`), avoiding copy-pasting the return dispatcher at every `RET`.
+pub fn dispatchSharedRet(e: *Emit, rg: *Region) void {
+    dispatchIndirect(e, rg, true);
+}
+
+/// True iff at least one member in `rg` is a plausible `RET X30` return site.
+pub fn hasRetCandidates(rg: *const Region) bool {
+    for (0..rg.n) |t| {
+        if (isCallReturnSite(rg.block(t))) return true;
+    }
+    return false;
+}
+
 /// After member b's terminator `last`: handle indirect jumps (comparing l_npc
 /// with every member; RET only compares with call return sites) and report
 /// whether `branch.emit` already left on every path (so `emitMember` can omit
 /// the trailing `region_out` + `brExit`).
 pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) bool {
     switch (last.h) {
-        .b, .bl, .goto => return last.imm == b.pc or rg.memberAt(last.imm) != null,
+        .b, .bl, .goto => return last.imm == b.pc or rg.memberAt(last.imm) != null or
+            (last.h == .goto and b.n >= 2 and isSvc(jit.ops(rg.cpu, b)[b.n - 2])),
         .bcond, .cbz, .tbz => {
             if (last.imm == b.pc) return rg.memberAt(b.end_pc) != null;
             return rg.memberAt(last.imm) != null and rg.memberAt(b.end_pc) != null;
         },
         .br => {
             const ret30 = isRetX30(last);
+            if (ret30 and rg.ret_block != 0) {
+                e.op(W.br);
+                e.uleb(e.nest - rg.ret_block);
+                return true;
+            }
             if (!ret30 and rg.br_block != 0) {
                 e.op(W.br);
                 e.uleb(e.nest - rg.br_block);
