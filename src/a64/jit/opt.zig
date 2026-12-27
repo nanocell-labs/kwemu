@@ -308,6 +308,233 @@ fn getOrReuseZero(buf: *IrBuf, fi: Val, w32: bool, zero32: *Val, zero64: *Val) ?
     }
 }
 
+fn canInvertBoolInPlace(buf: *const IrBuf, v: Val, depth: u8) bool {
+    if (depth == 0 or v == no_val or buf.uses[v] != 1) return false;
+    const inst = buf.insts[v];
+    return switch (inst.op) {
+        .cmp32, .cmp64 => true,
+        .eqz32 => buf.zmask[inst.a] <= 1,
+        .and32, .or32 => buf.zmask[inst.a] <= 1 and buf.zmask[inst.b] <= 1 and
+            canInvertBoolInPlace(buf, inst.a, depth - 1) and
+            canInvertBoolInPlace(buf, inst.b, depth - 1),
+        else => false,
+    };
+}
+
+fn invertBoolInPlace(buf: *IrBuf, v: Val) Val {
+    const inst = &buf.insts[v];
+    switch (inst.op) {
+        .cmp32, .cmp64 => {
+            inst.aux = @intFromEnum(@as(Cmp, @enumFromInt(inst.aux)).invert());
+            return v;
+        },
+        .eqz32 => {
+            const x = inst.a;
+            inst.op = .nop;
+            inst.fl = .{};
+            return x;
+        },
+        .and32, .or32 => {
+            const na = invertBoolInPlace(buf, inst.a);
+            const nb = invertBoolInPlace(buf, inst.b);
+            inst.op = if (inst.op == .and32) .or32 else .and32;
+            inst.a = na;
+            inst.b = nb;
+            buf.zmask[v] = 1;
+            return v;
+        },
+        else => unreachable,
+    }
+}
+
+const InnerCond = union(enum) {
+    none,
+    konst: u1,
+    val: Val,
+};
+
+/// Lower `test_cond(inner_fi, mask)` into reusable dead slot(s) `inner_fi`
+/// (and optionally `aux_slot` for `flags_add` non-zero constant negation)
+/// without allocating new IR indices. Preserves SSA order (`inner_fi < aux_slot < i`).
+fn lowerInnerFlagsCond(
+    buf: *IrBuf,
+    inner_fi: Val,
+    aux_slot: ?Val,
+    mask: u16,
+    zero32: *Val,
+    zero64: *Val,
+) InnerCond {
+    if (mask == 0) return .{ .konst = 0 };
+    if (mask == 0xffff) return .{ .konst = 1 };
+    if (evalFlags(buf, inner_fi)) |nzcv| {
+        return .{ .konst = @truncate((mask >> @intCast((nzcv >> 28) & 15)) & 1) };
+    }
+    const cc = condOf(mask) orelse return .none;
+    const f = buf.insts[inner_fi];
+    const sign_bit: u64 = if (f.fl.w32) 0x8000_0000 else (@as(u64, 1) << 63);
+    switch (f.op) {
+        .flags_sub => {
+            const fb_k = buf.constVal(f.b);
+            const fb_zero = if (f.fl.w32) (fb_k != null and @as(u32, @truncate(fb_k.?)) == 0) else (fb_k != null and fb_k.? == 0);
+            const no_ovf = (buf.zmask[f.a] & sign_bit) == 0 and (buf.zmask[f.b] & sign_bit) == 0;
+            if (fb_zero and (cc == 2 or cc == 3 or cc == 6 or cc == 7)) {
+                return .{ .konst = @intFromBool(cc == 2 or cc == 7) };
+            }
+            if (no_ovf and (cc == 6 or cc == 7)) {
+                return .{ .konst = @intFromBool(cc == 7) };
+            }
+            const mapped: ?Cmp = switch (cc) {
+                0 => .eq,
+                1 => .ne,
+                2 => .ge_u,
+                3 => .lt_u,
+                4 => if (fb_zero or no_ovf) .lt_s else null,
+                5 => if (fb_zero or no_ovf) .ge_s else null,
+                8 => .gt_u,
+                9 => .le_u,
+                10 => .ge_s,
+                11 => .lt_s,
+                12 => .gt_s,
+                13 => .le_s,
+                else => null,
+            };
+            const mcc = mapped orelse return .none;
+            buf.insts[inner_fi] = .{
+                .op = if (f.fl.w32) .cmp32 else .cmp64,
+                .ty = .i32,
+                .aux = @intFromEnum(mcc),
+                .a = f.a,
+                .b = f.b,
+            };
+            buf.zmask[inner_fi] = 1;
+            return .{ .val = inner_fi };
+        },
+        .flags_add => {
+            const fb_k = buf.constVal(f.b);
+            const fb_zero = if (f.fl.w32) (fb_k != null and @as(u32, @truncate(fb_k.?)) == 0) else (fb_k != null and fb_k.? == 0);
+            if (fb_zero) {
+                if (cc == 2 or cc == 6 or cc == 8) return .{ .konst = 0 };
+                if (cc == 3 or cc == 7 or cc == 9) return .{ .konst = 1 };
+                if (cc == 0) {
+                    buf.insts[inner_fi] = .{
+                        .op = if (f.fl.w32) .eqz32 else .eqz64,
+                        .ty = .i32,
+                        .a = f.a,
+                    };
+                    buf.zmask[inner_fi] = 1;
+                    return .{ .val = inner_fi };
+                }
+                const mapped: ?Cmp = switch (cc) {
+                    1 => .ne,
+                    4, 11 => .lt_s,
+                    5, 10 => .ge_s,
+                    12 => .gt_s,
+                    13 => .le_s,
+                    else => null,
+                };
+                const mcc = mapped orelse return .none;
+                buf.insts[inner_fi] = .{
+                    .op = if (f.fl.w32) .cmp32 else .cmp64,
+                    .ty = .i32,
+                    .aux = @intFromEnum(mcc),
+                    .a = f.a,
+                    .b = f.b,
+                };
+                buf.zmask[inner_fi] = 1;
+                return .{ .val = inner_fi };
+            }
+            const kv = fb_k orelse return .none;
+            const is_min_s = if (f.fl.w32) (@as(u32, @truncate(kv)) == 0x8000_0000) else (kv == (@as(u64, 1) << 63));
+            if (is_min_s and (cc == 10 or cc == 11 or cc == 12 or cc == 13)) {
+                return .{ .konst = @intFromBool(cc == 11 or cc == 13) };
+            }
+            const cmp_slot = aux_slot orelse return .none;
+            if (!f.fl.w32 and buf.n_imm >= ir_mod.max_imm) return .none;
+            if (cc == 6 or cc == 7) {
+                const pos_v = cc == 6;
+                if (f.fl.w32) {
+                    const ks: i32 = @bitCast(@as(u32, @truncate(kv)));
+                    const bound: i32 = if (ks > 0) (std.math.maxInt(i32) - ks) else (std.math.minInt(i32) - ks);
+                    const mcc: Cmp = if (ks > 0) (if (pos_v) .gt_s else .le_s) else (if (pos_v) .lt_s else .ge_s);
+                    setK32(buf, inner_fi, @bitCast(bound));
+                    buf.insts[cmp_slot] = .{ .op = .cmp32, .ty = .i32, .aux = @intFromEnum(mcc), .a = f.a, .b = inner_fi };
+                } else {
+                    const ks: i64 = @bitCast(kv);
+                    const bound: i64 = if (ks > 0) (std.math.maxInt(i64) - ks) else (std.math.minInt(i64) - ks);
+                    const mcc: Cmp = if (ks > 0) (if (pos_v) .gt_s else .le_s) else (if (pos_v) .lt_s else .ge_s);
+                    setK64(buf, inner_fi, @bitCast(bound));
+                    buf.insts[cmp_slot] = .{ .op = .cmp64, .ty = .i32, .aux = @intFromEnum(mcc), .a = f.a, .b = inner_fi };
+                }
+                buf.zmask[cmp_slot] = 1;
+                return .{ .val = cmp_slot };
+            }
+            const mapped: ?Cmp = switch (cc) {
+                0 => .eq,
+                1 => .ne,
+                2 => .ge_u,
+                3 => .lt_u,
+                8 => .gt_u,
+                9 => .le_u,
+                10 => .ge_s,
+                11 => .lt_s,
+                12 => .gt_s,
+                13 => .le_s,
+                else => null,
+            };
+            const mcc = mapped orelse return .none;
+            if (f.fl.w32) {
+                setK32(buf, inner_fi, 0 -% @as(u32, @truncate(kv)));
+                buf.insts[cmp_slot] = .{ .op = .cmp32, .ty = .i32, .aux = @intFromEnum(mcc), .a = f.a, .b = inner_fi };
+            } else {
+                setK64(buf, inner_fi, 0 -% kv);
+                buf.insts[cmp_slot] = .{ .op = .cmp64, .ty = .i32, .aux = @intFromEnum(mcc), .a = f.a, .b = inner_fi };
+            }
+            buf.zmask[cmp_slot] = 1;
+            return .{ .val = cmp_slot };
+        },
+        .flags_logic => {
+            if (cc == 2 or cc == 6 or cc == 8) return .{ .konst = 0 };
+            if (cc == 3 or cc == 7 or cc == 9) return .{ .konst = 1 };
+            const non_neg = (buf.zmask[f.a] & sign_bit) == 0;
+            if (non_neg) {
+                if (cc == 4 or cc == 11) return .{ .konst = 0 };
+                if (cc == 5 or cc == 10) return .{ .konst = 1 };
+            }
+            if (cc == 0 or (non_neg and cc == 13)) {
+                buf.insts[inner_fi] = .{ .op = if (f.fl.w32) .eqz32 else .eqz64, .ty = .i32, .a = f.a };
+                buf.zmask[inner_fi] = 1;
+                return .{ .val = inner_fi };
+            }
+            if ((cc == 1 or (non_neg and cc == 12)) and f.fl.w32 and (buf.zmask[f.a] & ~@as(u64, 1)) == 0) {
+                buf.insts[inner_fi].op = .nop;
+                buf.insts[inner_fi].fl = .{};
+                return .{ .val = f.a };
+            }
+            const mapped: ?Cmp = switch (cc) {
+                1 => .ne,
+                4, 11 => .lt_s,
+                5, 10 => .ge_s,
+                12 => if (non_neg) .ne else .gt_s,
+                13 => .le_s,
+                else => null,
+            };
+            const mcc = mapped orelse return .none;
+            const z_slot = aux_slot orelse return .none;
+            const zv = getOrReuseZero(buf, z_slot, f.fl.w32, zero32, zero64) orelse return .none;
+            buf.insts[inner_fi] = .{
+                .op = if (f.fl.w32) .cmp32 else .cmp64,
+                .ty = .i32,
+                .aux = @intFromEnum(mcc),
+                .a = f.a,
+                .b = zv,
+            };
+            buf.zmask[inner_fi] = 1;
+            return .{ .val = inner_fi };
+        },
+        else => return .none,
+    }
+}
+
 fn forward(buf: *IrBuf) void {
     const n: usize = buf.len;
     // Reuse `buf.loc` as the alias map during the forward pass (zero extra stack!).
@@ -382,7 +609,8 @@ fn forward(buf: *IrBuf) void {
                 if (bit == 0) zero32 = @intCast(i);
                 continue;
             }
-            // Unwrap `flags_ccmp` when its outer condition is statically true (`!= 0`).
+            // Unwrap `flags_ccmp` when its outer condition is statically known.
+            var ccmp_const_folded = false;
             while (buf.insts[inst.a].op == .flags_ccmp) {
                 const cf = buf.insts[inst.a];
                 if (buf.constVal(cf.a)) |kc| {
@@ -391,8 +619,104 @@ fn forward(buf: *IrBuf) void {
                         buf.uses[inst.a] +|= 1;
                         continue;
                     }
+                    const bit: u32 = (inst.aux16 >> @intCast(cf.aux)) & 1;
+                    setK32(buf, i, bit);
+                    if (bit == 0) zero32 = @intCast(i);
+                    ccmp_const_folded = true;
                 }
                 break;
+            }
+            if (ccmp_const_folded) continue;
+            // Multi-step `CMP + CCMP* + B.cond / CSEL` branchless boolean chain folding:
+            // fold dead `flags_ccmp(outer, inner_f, def)` consumed by `test_cond(..., mask)`
+            // into pure `and32(outer, inner_cond)` (def_bit == 0) or
+            // `or32(!outer, inner_cond)` (def_bit == 1, inverting `outer` in place via
+            // De Morgan when single-use), eliminating all intermediate `flags_ccmp`!
+            {
+                const fi_cc = inst.a;
+                const cf = buf.insts[fi_cc];
+                if (cf.op == .flags_ccmp and buf.uses[fi_cc] == 1 and buf.uses[cf.b] == 1 and buf.zmask[cf.a] <= 1) {
+                    const outer = cf.a;
+                    const inner_fi = cf.b;
+                    const def_bit: u1 = @truncate((inst.aux16 >> @intCast(cf.aux)) & 1);
+                    const can_inv_outer = def_bit == 1 and canInvertBoolInPlace(buf, outer, 8);
+                    const aux_slot: ?Val = if (def_bit == 0 or can_inv_outer) fi_cc else null;
+                    switch (lowerInnerFlagsCond(buf, inner_fi, aux_slot, inst.aux16, &zero32, &zero64)) {
+                        .none => {},
+                        .konst => |ik| {
+                            buf.insts[fi_cc].op = .nop;
+                            buf.insts[fi_cc].fl = .{};
+                            buf.insts[inner_fi].op = .nop;
+                            buf.insts[inner_fi].fl = .{};
+                            if (def_bit == 0) {
+                                if (ik == 0) {
+                                    setK32(buf, i, 0);
+                                    zero32 = @intCast(i);
+                                } else {
+                                    alias[i] = outer;
+                                    inst.op = .nop;
+                                    buf.zmask[i] = 1;
+                                }
+                            } else {
+                                if (ik == 1) {
+                                    setK32(buf, i, 1);
+                                } else if (can_inv_outer) {
+                                    const inv_o = invertBoolInPlace(buf, outer);
+                                    alias[i] = inv_o;
+                                    inst.op = .nop;
+                                    buf.zmask[i] = 1;
+                                } else {
+                                    inst.op = .eqz32;
+                                    inst.aux = 0;
+                                    inst.aux16 = 0;
+                                    inst.a = outer;
+                                    inst.b = no_val;
+                                    buf.zmask[i] = 1;
+                                }
+                            }
+                            continue;
+                        },
+                        .val => |inner_v| {
+                            // `outer` and `inner_v` transfer 1-for-1 from the retired
+                            // `fi_cc` (`flags_ccmp`) to `i`, preserving exact single-use
+                            // counts so downstream steps can De Morgan-invert in place.
+                            if (def_bit == 0) {
+                                if (inner_v != fi_cc) {
+                                    buf.insts[fi_cc].op = .nop;
+                                    buf.insts[fi_cc].fl = .{};
+                                }
+                                inst.op = .and32;
+                                inst.aux = 0;
+                                inst.aux16 = 0;
+                                inst.a = outer;
+                                inst.b = inner_v;
+                                buf.zmask[i] = 1;
+                            } else if (can_inv_outer) {
+                                if (inner_v != fi_cc) {
+                                    buf.insts[fi_cc].op = .nop;
+                                    buf.insts[fi_cc].fl = .{};
+                                }
+                                const inv_o = invertBoolInPlace(buf, outer);
+                                inst.op = .or32;
+                                inst.aux = 0;
+                                inst.aux16 = 0;
+                                inst.a = inv_o;
+                                inst.b = inner_v;
+                                buf.zmask[i] = 1;
+                            } else {
+                                buf.insts[fi_cc] = .{ .op = .eqz32, .ty = .i32, .a = outer };
+                                buf.zmask[fi_cc] = 1;
+                                inst.op = .or32;
+                                inst.aux = 0;
+                                inst.aux16 = 0;
+                                inst.a = fi_cc;
+                                inst.b = inner_v;
+                                buf.zmask[i] = 1;
+                            }
+                            continue;
+                        },
+                    }
+                }
             }
             const fi = inst.a;
             const f = buf.insts[fi];
@@ -5059,4 +5383,78 @@ test "a64 jit ir opt: cold deferred set_x must not coalesce when hot-path overwr
 
     run(&buf);
     try std.testing.expect(buf.loc[sum] != @as(u16, @intCast(cm.local(1))));
+}
+
+test "a64 jit ir opt: multi-step CMP + CCMP + CCMP boolean chain folds to branchless and32/or32" {
+    const eq_m = cond_masks[0];
+    const ne_m = cond_masks[1];
+
+    // 1) `if (x0 == 1 && x1 == 2 && x2 == 3)`:
+    //    cmp x0, #1; ccmp x1, #2, #0, eq; ccmp x2, #3, #0, eq; cset x3, eq
+    {
+        var buf: IrBuf = .{};
+        buf.reset();
+        const x0 = buf.getX(0);
+        const x1 = buf.getX(1);
+        const x2 = buf.getX(2);
+        const f0 = buf.append(.{ .op = .flags_sub, .ty = .flags, .a = x0, .b = buf.k64(1) });
+        const c0 = buf.append(.{ .op = .test_cond, .ty = .i32, .a = f0, .aux16 = eq_m });
+        const f1_in = buf.append(.{ .op = .flags_sub, .ty = .flags, .a = x1, .b = buf.k64(2) });
+        const f1 = buf.append(.{ .op = .flags_ccmp, .ty = .flags, .aux = 0, .a = c0, .b = f1_in });
+        const c1 = buf.append(.{ .op = .test_cond, .ty = .i32, .a = f1, .aux16 = eq_m });
+        const f2_in = buf.append(.{ .op = .flags_sub, .ty = .flags, .a = x2, .b = buf.k64(3) });
+        const f2 = buf.append(.{ .op = .flags_ccmp, .ty = .flags, .aux = 0, .a = c1, .b = f2_in });
+        const c2 = buf.append(.{ .op = .test_cond, .ty = .i32, .a = f2, .aux16 = eq_m });
+        _ = buf.setX(3, buf.un(.zext32, .i64, c2));
+        run(&buf);
+
+        var n_and: usize = 0;
+        var n_cmp: usize = 0;
+        for (buf.insts[0..buf.len]) |in| {
+            if (in.fl.dead or in.op == .nop) continue;
+            try std.testing.expect(in.op != .flags_ccmp);
+            try std.testing.expect(in.op != .flags_sub);
+            try std.testing.expect(in.op != .test_cond);
+            if (in.op == .and32) n_and += 1;
+            if (in.op == .cmp64) n_cmp += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), n_and);
+        try std.testing.expectEqual(@as(usize, 3), n_cmp);
+    }
+
+    // 2) `if (x0 == 1 || x1 == 2 || x2 == 3)`:
+    //    cmp x0, #1; ccmp x1, #2, #4, ne; ccmp x2, #3, #4, ne; cset x3, eq
+    //    De Morgan inverts `and32(ne, ne)` in place to `or32(eq, eq)`, yielding
+    //    `or32(or32(x0 == 1, x1 == 2), x2 == 3)` with ZERO `eqz32` and ZERO `flags_ccmp`!
+    {
+        var buf: IrBuf = .{};
+        buf.reset();
+        const x0 = buf.getX(0);
+        const x1 = buf.getX(1);
+        const x2 = buf.getX(2);
+        const f0 = buf.append(.{ .op = .flags_sub, .ty = .flags, .a = x0, .b = buf.k64(1) });
+        const c0 = buf.append(.{ .op = .test_cond, .ty = .i32, .a = f0, .aux16 = ne_m });
+        const f1_in = buf.append(.{ .op = .flags_sub, .ty = .flags, .a = x1, .b = buf.k64(2) });
+        const f1 = buf.append(.{ .op = .flags_ccmp, .ty = .flags, .aux = 4, .a = c0, .b = f1_in });
+        const c1 = buf.append(.{ .op = .test_cond, .ty = .i32, .a = f1, .aux16 = ne_m });
+        const f2_in = buf.append(.{ .op = .flags_sub, .ty = .flags, .a = x2, .b = buf.k64(3) });
+        const f2 = buf.append(.{ .op = .flags_ccmp, .ty = .flags, .aux = 4, .a = c1, .b = f2_in });
+        const c2 = buf.append(.{ .op = .test_cond, .ty = .i32, .a = f2, .aux16 = eq_m });
+        _ = buf.setX(3, buf.un(.zext32, .i64, c2));
+        run(&buf);
+
+        var n_or: usize = 0;
+        var n_cmp: usize = 0;
+        for (buf.insts[0..buf.len]) |in| {
+            if (in.fl.dead or in.op == .nop) continue;
+            try std.testing.expect(in.op != .flags_ccmp);
+            try std.testing.expect(in.op != .flags_sub);
+            try std.testing.expect(in.op != .test_cond);
+            try std.testing.expect(in.op != .eqz32);
+            if (in.op == .or32) n_or += 1;
+            if (in.op == .cmp64) n_cmp += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), n_or);
+        try std.testing.expectEqual(@as(usize, 3), n_cmp);
+    }
 }
