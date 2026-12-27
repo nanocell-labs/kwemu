@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -14,10 +15,61 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: Build & Test (Zig 0.16 + Wasm64 JIT + QEMU lockstep)
+  build:
+    name: Build libkwemu (UP+SMP), stack-check, and wasm64 unit binary
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - name: Build UP and SMP libkwemu.a
+        run: |
+          zig build kwemu-lib -Dkwemu-jit=true -Dcpu=baseline
+          zig build kwemu-lib -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline --prefix zig-out-smp
+          ls -lh zig-out/lib/libkwemu.a zig-out-smp/lib/libkwemu.a
+
+      - name: Check wasm64 shadow-stack budget (16 KiB Linux kernel stack)
+        run: zig build stack-check
+
+      - name: Build wasm64 JIT unit test binary
+        run: |
+          zig build build-unit-wasm
+          ls -lh zig-out/bin/a64-unit-jit.wasm
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: a64-unit-jit-wasm
+          path: zig-out/bin/a64-unit-jit.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+  test-native:
+    name: Native A64 unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+
+      - name: Run native A64 unit tests
+        run: zig build test-unit-native
+
+  test-e2e:
+    name: A64 guest differential tests (QEMU lockstep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -35,11 +87,78 @@ jobs:
           node-version: 26
           package-manager-cache: false
 
-      - name: Build UP and SMP libkwemu.a
-        run: |
-          zig build -Dkwemu-jit=true -Dcpu=baseline
-          zig build -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline --prefix zig-out-smp
-          ls -lh zig-out/lib/libkwemu.a zig-out-smp/lib/libkwemu.a
+      - name: Run A64 guest differential tests
+        run: zig build test-e2e
 
-      - name: Run full kwemu test suite
-        run: zig build test
+  test-wasm-jit:
+    name: Wasm64 JIT unit (${{ matrix.mode }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: a64
+            env_simd: ""
+            env_fma: ""
+            env_v2: ""
+            env_chain: ""
+            env_tail: ""
+          - mode: a64-nosimd
+            env_simd: "0"
+            env_fma: ""
+            env_v2: ""
+            env_chain: ""
+            env_tail: ""
+          - mode: a64-nofma
+            env_simd: ""
+            env_fma: "0"
+            env_v2: ""
+            env_chain: ""
+            env_tail: ""
+          - mode: a64-v2
+            env_simd: ""
+            env_fma: ""
+            env_v2: "1"
+            env_chain: "1"
+            env_tail: ""
+          - mode: a64-v2-notail
+            env_simd: ""
+            env_fma: ""
+            env_v2: "1"
+            env_chain: ""
+            env_tail: "0"
+          - mode: a64-chain
+            env_simd: ""
+            env_fma: ""
+            env_v2: ""
+            env_chain: "1"
+            env_tail: ""
+          - mode: a64-loop
+            env_simd: ""
+            env_fma: ""
+            env_v2: "0"
+            env_chain: "1"
+            env_tail: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: a64-unit-jit-wasm
+          path: zig-out/bin
+
+      - name: Run Wasm64 JIT unit suite (${{ matrix.mode }})
+        env:
+          KWEMU_JIT_SIMD: ${{ matrix.env_simd }}
+          KWEMU_JIT_FMA: ${{ matrix.env_fma }}
+          KWEMU_JIT_V2: ${{ matrix.env_v2 }}
+          KWEMU_JIT_CHAIN: ${{ matrix.env_chain }}
+          KWEMU_JIT_TAIL: ${{ matrix.env_tail }}
+        run: node test/kwemu-unit-wasm.mjs zig-out/bin/a64-unit-jit.wasm --name "${{ matrix.mode }}"

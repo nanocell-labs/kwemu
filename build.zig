@@ -75,10 +75,15 @@ pub fn build(b: *std.Build) void {
     const kw_h_native = kwHeader(b, native, optimize);
     const lib_wasm_mod = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_mod);
     const lib_wasm = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = lib_wasm_mod });
-    b.installArtifact(lib_wasm); // zig-out/lib/libkwemu.a
+    const install_lib_wasm = b.addInstallArtifact(lib_wasm, .{});
+    const install_kw_hdr = b.addInstallHeaderFile(b.path("include/kw_emu.h"), "kw_emu.h");
+    b.getInstallStep().dependOn(&install_lib_wasm.step); // zig-out/lib/libkwemu.a
     const obj_wasm = b.addObject(.{ .name = "kwemu", .root_module = lib_wasm_mod });
     b.getInstallStep().dependOn(&b.addInstallLibFile(obj_wasm.getEmittedBin(), "kwemu.o").step);
-    b.getInstallStep().dependOn(&b.addInstallHeaderFile(b.path("include/kw_emu.h"), "kw_emu.h").step);
+    b.getInstallStep().dependOn(&install_kw_hdr.step);
+    const kwemu_lib_step = b.step("kwemu-lib", "Build only wasm64 libkwemu.a and kw_emu.h");
+    kwemu_lib_step.dependOn(&install_lib_wasm.step);
+    kwemu_lib_step.dependOn(&install_kw_hdr.step);
     const lib_native = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kwemuModule(b, native, optimize, kw_h_native, kw_opts_mod) });
     b.getInstallStep().dependOn(&b.addInstallArtifact(lib_native, .{ .dest_dir = .{ .override = .{ .custom = "lib/native" } } }).step);
 
@@ -262,9 +267,18 @@ pub fn build(b: *std.Build) void {
     stack_check.has_side_effects = true;
     b.step("stack-check", "Verify wasm64 shadow-stack frame and call-graph depth stay within the 16 KiB Linux kernel stack budget").dependOn(&stack_check.step);
 
+    // Granular CI steps so GitHub Actions can compile once and fan out tests in parallel.
+    const install_unit_wasm = b.addInstallBinFile(unit_a64_wasm.getEmittedBin(), "a64-unit-jit.wasm");
+    b.step("build-unit-wasm", "Build and install a64-unit-jit.wasm for parallel JIT mode testing").dependOn(&install_unit_wasm.step);
+    const run_unit_a64 = b.addRunArtifact(unit_a64);
+    const test_unit_native_step = b.step("test-unit-native", "Run native A64 unit tests");
+    test_unit_native_step.dependOn(&run_unit_a64.step);
+    const test_e2e_step = b.step("test-e2e", "Run A64 guest differential tests against qemu-aarch64");
+    test_e2e_step.dependOn(&a64_e2e.step);
+
     const test_step = b.step("test", "Run the A64 unit tests (native, and wasm64 with the JIT) and the A64 guests (native, wasm64, wasm64 with the JIT) against qemu-aarch64");
     test_step.dependOn(&stack_check.step);
-    test_step.dependOn(&b.addRunArtifact(unit_a64).step);
+    test_step.dependOn(&run_unit_a64.step);
     test_step.dependOn(&unit_a64_wasm_run.step);
     test_step.dependOn(&unit_a64_wasm_nosimd.step);
     test_step.dependOn(&unit_a64_wasm_nofma.step);

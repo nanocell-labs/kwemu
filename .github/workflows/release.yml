@@ -15,38 +15,30 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    name: Run full parallel test suite
+    uses: ./.github/workflows/ci.yml
+
   release:
-    name: Test & Publish GitHub Release (UP + SMP libkwemu.a)
+    name: Build & Publish GitHub Release (UP + SMP libkwemu.a)
+    needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Install qemu-user
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends qemu-user
-
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 26
-          package-manager-cache: false
-
-      - name: Run full kwemu test suite
-        run: zig build test
 
       - name: Build UP and SMP release artifacts
         run: |
           rm -rf dist
           mkdir -p dist
-          zig build -Dkwemu-jit=true -Dcpu=baseline -Doptimize=ReleaseFast --prefix zig-out-up
-          zig build -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline -Doptimize=ReleaseFast --prefix zig-out-smp
+          zig build kwemu-lib -Dkwemu-jit=true -Dcpu=baseline -Doptimize=ReleaseFast --prefix zig-out-up
+          zig build kwemu-lib -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline -Doptimize=ReleaseFast --prefix zig-out-smp
           cp zig-out-up/lib/libkwemu.a dist/libkwemu-up.a
           cp zig-out-smp/lib/libkwemu.a dist/libkwemu-smp.a
           cp include/kw_emu.h dist/kw_emu.h
