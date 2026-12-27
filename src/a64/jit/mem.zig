@@ -1439,8 +1439,9 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region, region_use: 
                     }
                 },
                 .br => {
-                    // RET (`op.d != 0`) only dispatches to call return sites (branch.memberTail).
-                    if (op.d != 0) {
+                    // RET X30 only dispatches to call return sites (branch.memberTail);
+                    // custom-register RET Xn (n != 30) dispatches to all members like BR.
+                    if (jit.branch.isRetX30(op)) {
                         for (0..n_m) |t| {
                             const tb = @as(u32, 1) << @intCast(t);
                             if (jit.branch.isCallReturnSite(rg.block(t))) {

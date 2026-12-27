@@ -734,7 +734,10 @@ pub const Cpu = extern struct {
         }
         if (ro_hit and jc.enabled) self.upgradeRoToSmcRange(first, last);
         if (xhit and jc.enabled) self.dropXferByVpnRange(first, last);
-        if (jc.enabled) self.hwFlushRange(start, end);
+        if (jc.enabled) {
+            jc.clearRas(self);
+            self.hwFlushRange(start, end);
+        }
         if (rmap_check) self.rmapCheck();
     }
 

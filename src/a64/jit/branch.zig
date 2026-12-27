@@ -144,6 +144,13 @@ fn takenInv(e: *Emit, o: Op, invert: bool) void {
     }
 }
 
+/// True iff `o` is a standard link-register return (`RET X30`).
+/// Custom-register `RET Xn` (`n != 30`, e.g. tail-calls / jump tables) is
+/// treated like `BR Xn` so intra-region dispatch considers all members.
+pub inline fn isRetX30(o: Op) bool {
+    return o.h == .br and o.d != 0 and o.b == 30;
+}
+
 pub fn emit(e: *Emit, o: Op, at: At) void {
     switch (o.h) {
         .bcond_x, .cbz_x, .tbz_x => {
@@ -238,7 +245,12 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             if (at.self_loop) {
                 e.backEdge(at.b);
             } else if (e.rg) |rg| {
-                if (rg.memberAt(o.imm)) |t| e.toMember(rg, t) else e.exit(o.imm, jc.code_done);
+                if (rg.memberAt(o.imm)) |t| {
+                    e.toMember(rg, t);
+                } else {
+                    if (o.h == .bl) e.emitRasPush(rg, at.b.end_pc);
+                    e.exit(o.imm, jc.code_done);
+                }
             } else {
                 e.exit(o.imm, jc.code_done);
             }
@@ -259,6 +271,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             if (o.h == .blr) {
                 e.k64(at.b.end_pc);
                 cm.set(e, 30);
+                if (e.rg) |rg| e.emitRasPush(rg, at.b.end_pc);
             }
             e.k64(jc.code_done);
             e.set(cm.l_code);
@@ -319,7 +332,7 @@ pub fn clusterEdges(o: Op, b: *const Block) Edges {
         .bcond, .cbz, .tbz => .{ .t = .{ o.imm, b.end_pc } },
         .bl => .{ .t = .{ b.end_pc, o.imm } },
         .blr => .{ .t = .{ b.end_pc, null } },
-        .br => .{ .all = o.d == 0 },
+        .br => .{ .all = !isRetX30(o) },
         else => .{},
     };
 }
@@ -550,12 +563,13 @@ pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) bool {
             return rg.memberAt(last.imm) != null and rg.memberAt(b.end_pc) != null;
         },
         .br => {
-            if (last.d == 0 and rg.br_block != 0) {
+            const ret30 = isRetX30(last);
+            if (!ret30 and rg.br_block != 0) {
                 e.op(W.br);
                 e.uleb(e.nest - rg.br_block);
                 return true;
             }
-            dispatchIndirect(e, rg, last.d != 0);
+            dispatchIndirect(e, rg, ret30);
             return false;
         },
         .blr => {
@@ -1488,4 +1502,172 @@ test "a64 jit branch: SVC #0 targets continuation block & slims region memberTai
     try tt.expectEqual(@as(u64, 53), T.regs.x[0]); // 42 + 1 + 10
     try tt.expectEqual(R_m.regs.x[0], T.regs.x[0]);
     try tt.expectEqual(R_m.regs.pc, T.regs.pc);
+}
+
+test "a64 jit branch: RET X16 (n != 30) dispatches intra-region targets like BR" {
+    var p = try Pair.init();
+    defer p.deinit();
+    // Loop dispatching via `RET X16` (NOT preceded by BL/BLR, so `isCallReturnSite`
+    // is false for targets 0x10014 and 0x10020!):
+    //   0x10000: subs x1, x1, #1
+    //   0x10004: b.eq 0x1002c (done)
+    //   0x10008: tbz x1, #0, 0x10018
+    //   0x1000c: adr x16, 0x10020
+    //   0x10010: ret x16
+    //   0x10014: nop (padding)
+    //   0x10018: adr x16, 0x10028
+    //   0x1001c: ret x16
+    //   0x10020: add x0, x0, #3
+    //   0x10024: b 0x10000
+    //   0x10028: add x0, x0, #5
+    //   0x1002c: b 0x10000 (wait: put done at 0x10030)
+    //   0x10030: svc #0
+    const page0 = [_]u32{
+        0xf100_0421, // 0x10000: subs x1, x1, #1
+        encBcond(0, 0x10004, 0x10030), // 0x10004: b.eq 0x10030
+        encTbz(0, false, 1, 0x10008, 0x10018), // 0x10008: tbz x1, #0, 0x10018
+        encAdr(16, 0x1000c, 0x10020), // 0x1000c: adr x16, 0x10020
+        encRet(16), // 0x10010: ret x16
+        0xd503_201f, // 0x10014: nop
+        encAdr(16, 0x10018, 0x10028), // 0x10018: adr x16, 0x10028
+        encRet(16), // 0x1001c: ret x16
+        0x9100_0c00, // 0x10020: add x0, x0, #3
+        encB(0x10024, 0x10000), // 0x10024: b 0x10000
+        0x9100_1400, // 0x10028: add x0, x0, #5
+        encB(0x1002c, 0x10000), // 0x1002c: b 0x10000
+        svc, // 0x10030: svc #0
+    };
+    p.load(&page0, &.{});
+    const T = &p.m[0];
+    if (jc.enabled) T.cpu.priv.jit.grow_threshold = 1;
+    var r: Regs = .{ .pc = 0x10000 };
+    r.x[0] = 0;
+    r.x[1] = 201; // 100 odd (+3) + 100 even (+5) = 800
+    try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r, 100_000));
+    try tt.expectEqual(@as(u64, 800), T.regs.x[0]);
+    // Verify `clusterEdges` treats `RET X16` as `.all = true`, while `RET X30` is `.all = false`.
+    const blk16 = try T.cpu.lookupIn(tier.Blocks, 0x1000c);
+    const ops16 = jit.ops(T.cpu, blk16);
+    try tt.expect(clusterEdges(ops16[ops16.len - 1], blk16).all);
+    try tt.expect(!isRetX30(ops16[ops16.len - 1]));
+}
+
+test "a64 jit branch: Software RAS multi-function recursion, BLR, adversarial X30, SMC, and setPgd" {
+    var p = try Pair.init();
+    defer p.deinit();
+    const T = &p.m[0];
+    if (jc.enabled) T.cpu.priv.jit.grow_threshold = 1_000_000; // keep cross-page regions separate so BL/BLR->RET uses RAS/xfer!
+
+    // Page 0 (0x10000): recursive mutual caller + BLR call site:
+    //   0x10000: sub sp, sp, #16
+    //   0x10004: str x30, [sp]
+    //   0x10008: cbz x1, 0x10028 (base case)
+    //   0x1000c: sub x1, x1, #1
+    //   0x10010: bl 0x20000        (cross-page direct BL -> pushes RAS!)
+    //   0x10014: adr x16, 0x20014  (cross-page indirect BLR -> pushes RAS!)
+    //   0x10018: blr x16
+    //   0x1001c: ldr x30, [sp]
+    //   0x10020: add sp, sp, #16
+    //   0x10024: ret               (RET X30 -> pops RAS!)
+    //   0x10028: add x0, x0, #1
+    //   0x1002c: ldr x30, [sp]
+    //   0x10030: add sp, sp, #16
+    //   0x10034: ret
+    //   0x10038: bl 0x10000        (entry harness)
+    //   0x1003c: svc #0
+    const page0 = [_]u32{
+        0xd100_43ff, // 0x10000: sub sp, sp, #16
+        0xf900_03fe, // 0x10004: str x30, [sp]
+        encCbz(true, false, 1, 0x10008, 0x10028), // 0x10008: cbz x1, 0x10028
+        0xd100_0421, // 0x1000c: sub x1, x1, #1
+        encBl(0x10010, 0x20000), // 0x10010: bl 0x20000
+        encAdr(16, 0x10014, 0x20014), // 0x10014: adr x16, 0x20014
+        encBlr(16), // 0x10018: blr x16
+        0xf940_03fe, // 0x1001c: ldr x30, [sp]
+        0x9100_43ff, // 0x10020: add sp, sp, #16
+        encRet(30), // 0x10024: ret
+        0x9100_0400, // 0x10028: add x0, x0, #1
+        0xf940_03fe, // 0x1002c: ldr x30, [sp]
+        0x9100_43ff, // 0x10030: add sp, sp, #16
+        encRet(30), // 0x10034: ret
+        encBl(0x10038, 0x10000), // 0x10038: bl 0x10000
+        svc, // 0x1003c: svc #0
+    };
+    // Page 1 (0x20000): callee A (recursively calls page 0 -> depth > 4!) + callee B (leaf):
+    //   0x20000: sub sp, sp, #16
+    //   0x20004: str x30, [sp]
+    //   0x20008: add x0, x0, #2
+    //   0x2000c: bl 0x10000
+    //   0x20010: b 0x20020
+    //   0x20014: add x0, x0, #10   (BLR target leaf)
+    //   0x20018: ret
+    //   0x2001c: nop
+    //   0x20020: ldr x30, [sp]
+    //   0x20024: add sp, sp, #16
+    //   0x20028: ret
+    const page1 = [_]u32{
+        0xd100_43ff, // 0x20000: sub sp, sp, #16
+        0xf900_03fe, // 0x20004: str x30, [sp]
+        0x9100_0800, // 0x20008: add x0, x0, #2
+        encBl(0x2000c, 0x10000), // 0x2000c: bl 0x10000
+        encB(0x20010, 0x20020), // 0x20010: b 0x20020
+        0x9100_2800, // 0x20014: add x0, x0, #10
+        encRet(30), // 0x20018: ret
+        0xd503_201f, // 0x2001c: nop
+        0xf940_03fe, // 0x20020: ldr x30, [sp]
+        0x9100_43ff, // 0x20024: add sp, sp, #16
+        encRet(30), // 0x20028: ret
+    };
+    p.load(&page0, &page1);
+    for (&p.m) |*m| m.mapData(0x40000, 1);
+
+    // 1) Deep recursion (depth 8 > 4-entry RAS ring!) exercising RAS push/pop, wraparound, and xfer fallback.
+    {
+        var r: Regs = .{ .pc = 0x10038, .sp = 0x40f00 };
+        r.x[0] = 0;
+        r.x[1] = 8; // 8*(2+10) + 1 = 97
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r, 100_000));
+        try tt.expectEqual(@as(u64, 97), T.regs.x[0]);
+    }
+
+    // 2) Adversarial RET X30 with X30 = 1 (matches empty RAS sentinel pc = 1!) must NOT jump to garbage!
+    {
+        var r: Regs = .{ .pc = 0x20014, .sp = 0x40f00 };
+        r.x[0] = 0;
+        r.x[30] = 1;
+        try tt.expectEqual(@as(u32, mach.EV_MISALIGNED), try p.go(r, 1000));
+        try tt.expectEqual(@as(u64, 1), T.regs.pc);
+    }
+
+    // 3) SMC invalidation on callee leaf (0x20014: add x0, x0, #100; ret) + flushRange clears RAS cleanly!
+    {
+        var page1_v2 = page1;
+        page1_v2[5] = 0x9101_9000; // add x0, x0, #100
+        for (&p.m) |*m| {
+            const words: []align(1) u32 = std.mem.bytesAsSlice(u32, m.at(0x20000)[0..4096]);
+            @memcpy(words[0..page1_v2.len], &page1_v2);
+            m.cpu.flushRange(0x20000, 0x21000);
+        }
+        var r: Regs = .{ .pc = 0x10038, .sp = 0x40f00 };
+        r.x[0] = 0;
+        r.x[1] = 5; // 5*(2+100) + 1 = 511
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r, 100_000));
+        try tt.expectEqual(@as(u64, 511), T.regs.x[0]);
+    }
+
+    // 4) `setPgd` address-space switch clears RAS so no stale cross-PGD tail-call can occur.
+    for (&p.m) |*m| kwemu.setPgd(m.cpu, m.cpu.pgd);
+    if (jc.enabled) {
+        for (T.cpu.priv.jit.ras) |entry| {
+            try tt.expectEqual(@as(u64, 1), entry.pc);
+            try tt.expectEqual(@as(u64, 0), entry.info);
+        }
+    }
+    {
+        var r: Regs = .{ .pc = 0x10038, .sp = 0x40f00 };
+        r.x[0] = 0;
+        r.x[1] = 3; // 3*(2+100) + 1 = 307
+        try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(r, 100_000));
+        try tt.expectEqual(@as(u64, 307), T.regs.x[0]);
+    }
 }
