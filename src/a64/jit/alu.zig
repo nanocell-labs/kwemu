@@ -209,7 +209,7 @@ fn vecPure(e: *Emit, raw: u32) bool {
         .ld1, .st1, .ldn, .stn, .ldlane, .stlane, .ldrep, .ldpv, .stpv => false,
         // A form behind the member's FP entry check hands back on a failed test.
         .fp_bin, .fp_mla => e.table and (e.x.fp_level == 0 or !vec.fpCheckable(v)),
-        .fp_addp, .fp_minmax, .fp_sqrt, .fp_cmp, .fp_cmp0, .fp_cvtf, .fp_cvtz, .fp_rint, .fp_cvti, .fp_cvtf2, .fp_cvtl, .fp_cvtn, .fp_across => e.table,
+        .fp_addp, .fcadd, .fcmla, .fp_minmax, .fp_sqrt, .fp_cmp, .fp_cmp0, .fp_cvtf, .fp_cvtz, .fp_rint, .fp_cvti, .fp_cvtf2, .fp_cvtl, .fp_cvtn, .fp_across => e.table,
         else => true,
     };
 }

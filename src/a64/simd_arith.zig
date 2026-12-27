@@ -46,11 +46,16 @@ pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
 }
 
 /// AdvSIMD three same extra (`0 Q U 01110 size 0 Rm 1 opcode 1 Rn Rd`):
-/// SDOT (U = 0) and UDOT (U = 1), opcode 0010 with size 10 (FEAT_DotProd).
-/// Every other form (SQRDMLAH, SQRDMLSH, USDOT, FCMLA, FCADD, BFDOT, ...)
-/// is ILLEGAL.
+/// SDOT (U = 0) and UDOT (U = 1), opcode 0010 with size 10 (FEAT_DotProd);
+/// FCMLA (U = 1, opcode 10xx) and FCADD (U = 1, opcode 11x0) (FEAT_FCMA).
+/// Every other form (SQRDMLAH, SQRDMLSH, USDOT, BFDOT, ...) is ILLEGAL.
 fn threeSameExtra(s: c.St, inst: u32) c.Exit {
-    if (c.bits(inst, 14, 11) != 0b0010 or c.bits(inst, 23, 22) != 2 or !c.has(s, .dotprod)) return c.ill(s, inst);
+    const opcode = c.bits(inst, 14, 11);
+    if (c.bit(inst, 29)) {
+        if ((opcode & 0b1100) == 0b1000) return fp.fcmla(s, inst);
+        if ((opcode & 0b1101) == 0b1100) return fp.fcadd(s, inst);
+    }
+    if (opcode != 0b0010 or c.bits(inst, 23, 22) != 2 or !c.has(s, .dotprod)) return c.ill(s, inst);
     const d = c.rd(inst);
     c.setVq(s, d, si.dot(c.vq(s, c.rn(inst)), c.vq(s, c.rm(inst)), c.vq(s, d), !c.bit(inst, 29), if (c.bit(inst, 30)) 4 else 2));
     return .next;
