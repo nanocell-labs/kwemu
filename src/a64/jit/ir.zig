@@ -23,6 +23,21 @@ pub const Val = u16;
 pub const no_val: Val = 0xffff;
 pub const max_inst: usize = 512;
 pub const max_imm: usize = 160;
+pub const max_iv: usize = 128;
+pub const no_iv: u8 = 0xff;
+
+pub const Interval = struct {
+    lo: u64,
+    hi: u64,
+};
+
+/// Interval lattice scratch table (lives inside `IrBuf` in `cpu.priv.emit`,
+/// off the 16 KiB unguarded Linux kernel stack).
+pub const IvStorage = struct {
+    idx: [max_inst]u8 = undefined,
+    pool: [max_iv]Interval = undefined,
+    len: u8 = 0,
+};
 
 /// Sentinel stored in `IrBuf.loc[v]` when value `v` is treeified (emitted
 /// inline onto the Wasm operand stack at its single use, needing no local).
@@ -288,6 +303,8 @@ pub const IrBuf = struct {
     /// enabling `safeToSink` and coalescing across non-clobbering loads/stores/pure SIMD ops.
     op_rmask: [66]u32 = undefined,
     op_wmask: [66]u32 = undefined,
+    /// Interval lattice scratch used by `opt.forward` (kept in `IrBuf` off the kernel stack).
+    iv: IvStorage = .{},
 
     pub inline fn reset(self: *IrBuf) void {
         self.len = 0;

@@ -535,15 +535,9 @@ fn lowerInnerFlagsCond(
     }
 }
 
-const Interval = struct {
-    lo: u64,
-    hi: u64,
-};
-
-const no_iv: u8 = 0xff;
-/// Compact stack-allocated pool for non-trivial intervals (`lo > 0` or `hi < zmask`).
-/// Total stack footprint in `forward()`: 512 + 128*16 = 2560 bytes (safe on 16 KiB kernel stacks).
-const max_iv: usize = 128;
+const Interval = ir_mod.Interval;
+const no_iv: u8 = ir_mod.no_iv;
+const max_iv: usize = ir_mod.max_iv;
 
 /// Bitmask of bits that can be 1 for any integer `x` in `[iv.lo, iv.hi]`.
 /// All bit positions strictly above `MSB(lo ^ hi)` are identical across the entire
@@ -555,23 +549,22 @@ inline fn ivKnownMask(iv: Interval) u64 {
 }
 
 const IvTable = struct {
-    idx: [max_inst]u8 = undefined,
-    pool: [max_iv]Interval = undefined,
-    len: u8 = 0,
+    s: *ir_mod.IvStorage,
 
-    fn init(self: *IvTable, n: usize) void {
-        for (0..n) |i| self.idx[i] = no_iv;
-        self.len = 0;
+    fn init(s: *ir_mod.IvStorage, n: usize) IvTable {
+        for (0..n) |i| s.idx[i] = no_iv;
+        s.len = 0;
+        return .{ .s = s };
     }
 
-    inline fn get(self: *const IvTable, buf: *const IrBuf, v: Val) Interval {
+    inline fn get(self: IvTable, buf: *const IrBuf, v: Val) Interval {
         if (buf.constVal(v)) |k| return .{ .lo = k, .hi = k };
-        const slot = self.idx[v];
-        if (slot != no_iv) return self.pool[slot];
+        const slot = self.s.idx[v];
+        if (slot != no_iv) return self.s.pool[slot];
         return .{ .lo = 0, .hi = buf.zmask[v] };
     }
 
-    inline fn get32(self: *const IvTable, buf: *const IrBuf, v: Val) Interval {
+    inline fn get32(self: IvTable, buf: *const IrBuf, v: Val) Interval {
         const iv = self.get(buf, v);
         return .{ .lo = @min(iv.lo, u32_mask), .hi = @min(iv.hi, u32_mask) };
     }
@@ -580,8 +573,8 @@ const IvTable = struct {
     /// `buf.zmask[i]` from `ivKnownMask` (feeding `hi32_zero` / `known_u32`
     /// downstream to `lower.zig` / `mem.zig`). Returns true iff `i` folded to a
     /// compile-time constant (`lo == hi`).
-    fn set(
-        self: *IvTable,
+    inline fn set(
+        self: IvTable,
         buf: *IrBuf,
         i: usize,
         iv_in: Interval,
@@ -591,16 +584,31 @@ const IvTable = struct {
         any_k32: *Val,
         any_k64: *Val,
     ) bool {
+        return self.setLoHi(buf, i, iv_in.lo, iv_in.hi, fold_const, zero32, zero64, any_k32, any_k64);
+    }
+
+    noinline fn setLoHi(
+        self: IvTable,
+        buf: *IrBuf,
+        i: usize,
+        lo_in: u64,
+        hi_in: u64,
+        fold_const: bool,
+        zero32: *Val,
+        zero64: *Val,
+        any_k32: *Val,
+        any_k64: *Val,
+    ) bool {
         const is32 = buf.insts[i].ty == .i32;
         var zm = buf.zmask[i];
         if (is32) zm &= u32_mask;
-        var iv = iv_in;
+        var iv: Interval = .{ .lo = lo_in, .hi = hi_in };
         if (is32) iv.hi = @min(iv.hi, u32_mask);
         iv.hi = @min(iv.hi, zm);
         if (iv.lo > iv.hi) {
             // Unreachable contradictory path: fall back to sound zmask bound.
             buf.zmask[i] = zm;
-            self.idx[i] = no_iv;
+            self.s.idx[i] = no_iv;
             return false;
         }
         if (iv.lo == iv.hi) {
@@ -610,18 +618,18 @@ const IvTable = struct {
                     setK32(buf, i, kv);
                     any_k32.* = @intCast(i);
                     if (kv == 0) zero32.* = @intCast(i);
-                    self.idx[i] = no_iv;
+                    self.s.idx[i] = no_iv;
                     return true;
                 } else if (buf.insts[i].ty == .i64 and buf.n_imm < ir_mod.max_imm) {
                     setK64(buf, i, iv.lo);
                     any_k64.* = @intCast(i);
                     if (iv.lo == 0) zero64.* = @intCast(i);
-                    self.idx[i] = no_iv;
+                    self.s.idx[i] = no_iv;
                     return true;
                 }
             }
             buf.zmask[i] = iv.lo;
-            self.idx[i] = no_iv;
+            self.s.idx[i] = no_iv;
             return false;
         }
         zm &= ivKnownMask(iv);
@@ -629,19 +637,19 @@ const IvTable = struct {
         buf.zmask[i] = zm;
         iv.hi = @min(iv.hi, zm);
         if (iv.lo > iv.hi) {
-            self.idx[i] = no_iv;
+            self.s.idx[i] = no_iv;
             return false;
         }
         if (iv.lo > 0 or iv.hi < zm) {
-            if (self.len < max_iv) {
-                const slot = self.len;
-                self.pool[slot] = iv;
-                self.idx[i] = slot;
-                self.len += 1;
+            if (self.s.len < max_iv) {
+                const slot = self.s.len;
+                self.s.pool[slot] = iv;
+                self.s.idx[i] = slot;
+                self.s.len += 1;
                 return false;
             }
         }
-        self.idx[i] = no_iv;
+        self.s.idx[i] = no_iv;
         return false;
     }
 
@@ -649,18 +657,22 @@ const IvTable = struct {
     /// `side_exit`. SOUNDNESS: NEVER tightens `buf.zmask[v]` (which may be read
     /// at uses of `v` BEFORE the `side_exit`) and NEVER mutates an existing pool
     /// entry (append-only so aliased values stay independent).
-    fn refine(self: *IvTable, buf: *const IrBuf, v: Val, bound: Interval) void {
+    inline fn refine(self: IvTable, buf: *const IrBuf, v: Val, bound: Interval) void {
+        self.refineLoHi(buf, v, bound.lo, bound.hi);
+    }
+
+    noinline fn refineLoHi(self: IvTable, buf: *const IrBuf, v: Val, b_lo: u64, b_hi: u64) void {
         if (v == no_val or buf.constVal(v) != null) return;
         const cur = self.get(buf, v);
-        const lo = @max(cur.lo, bound.lo);
-        const hi = @min(cur.hi, bound.hi);
+        const lo = @max(cur.lo, b_lo);
+        const hi = @min(cur.hi, b_hi);
         if (lo > hi) return;
         if (lo == cur.lo and hi == cur.hi) return;
-        if (self.len < max_iv) {
-            const slot = self.len;
-            self.pool[slot] = .{ .lo = lo, .hi = hi };
-            self.idx[v] = slot;
-            self.len += 1;
+        if (self.s.len < max_iv) {
+            const slot = self.s.len;
+            self.s.pool[slot] = .{ .lo = lo, .hi = hi };
+            self.s.idx[v] = slot;
+            self.s.len += 1;
         }
     }
 };
@@ -856,7 +868,13 @@ fn ivSext(a: Interval, zm_a: u64, comptime bits: u6) Interval {
     return .{ .lo = 0, .hi = u64_all };
 }
 
-fn evalCmpInterval(cc: Cmp, a: Interval, b: Interval, w32: bool) ?u1 {
+inline fn evalCmpInterval(cc: Cmp, a: Interval, b: Interval, w32: bool) ?u1 {
+    return evalCmpIntervalLoHi(cc, a.lo, a.hi, b.lo, b.hi, w32);
+}
+
+noinline fn evalCmpIntervalLoHi(cc: Cmp, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64, w32: bool) ?u1 {
+    const a: Interval = .{ .lo = a_lo, .hi = a_hi };
+    const b: Interval = .{ .lo = b_lo, .hi = b_hi };
     switch (cc) {
         .eq => {
             if (a.hi < b.lo or b.hi < a.lo) return 0;
@@ -1047,7 +1065,7 @@ fn refineCmpFalse(ivs: *IvTable, buf: *const IrBuf, cc: Cmp, a: Val, b: Val, w32
 
 /// On fallthrough of `side_exit(cond)`, `cond == 0` is guaranteed for every
 /// subsequent instruction in this straight-line `IrBuf`.
-fn refineSideExitFalse(ivs: *IvTable, buf: *const IrBuf, cond: Val, depth: u8) void {
+noinline fn refineSideExitFalse(ivs: *IvTable, buf: *const IrBuf, cond: Val, depth: u8) void {
     if (depth == 0 or cond == no_val) return;
     const inst = buf.insts[cond];
     if (inst.fl.dead or inst.op == .nop) return;
@@ -1107,8 +1125,7 @@ fn forward(buf: *IrBuf) void {
         if (IrBuf.hasC(inst.op) and inst.c != no_val) buf.uses[inst.c] +|= 1;
     }
 
-    var ivs: IvTable = undefined;
-    ivs.init(n);
+    var ivs = IvTable.init(&buf.iv, n);
 
     // Track in-block architectural X/SP/TPIDR slot values for `set_x -> get_x`
     // forwarding (e.g. ADRP+ADD constant VA propagation) and redundant `set_x` removal.
@@ -1508,7 +1525,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = prev;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[prev];
-                    ivs.idx[i] = ivs.idx[prev];
+                    ivs.s.idx[i] = ivs.s.idx[prev];
                     continue;
                 }
                 buf.zmask[i] = switch (inst.aux16) {
@@ -1593,7 +1610,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = src.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[src.a];
-                        ivs.idx[i] = ivs.idx[src.a];
+                        ivs.s.idx[i] = ivs.s.idx[src.a];
                         continue;
                     }
                     // wrap32(and64(x, m)) when m has all low 32 bits set -> wrap32(x)
@@ -1623,7 +1640,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = s2.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[s2.a];
-                        ivs.idx[i] = ivs.idx[s2.a];
+                        ivs.s.idx[i] = ivs.s.idx[s2.a];
                         continue;
                     }
                     // Narrow wrap32(bin64(ext32(x), ext32(y) or k64)) -> bin32!
@@ -1771,7 +1788,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = src.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[src.a];
-                        ivs.idx[i] = ivs.idx[src.a];
+                        ivs.s.idx[i] = ivs.s.idx[src.a];
                         continue;
                     }
                     // zext32(sel32(wrap32(a), wrap32(b), c)) -> sel64(a, b, c) when a, b <= u32_mask!
@@ -1810,7 +1827,7 @@ fn forward(buf: *IrBuf) void {
                             alias[i] = src.a;
                             inst.op = .nop;
                             buf.zmask[i] = buf.zmask[src.a];
-                            ivs.idx[i] = ivs.idx[src.a];
+                            ivs.s.idx[i] = ivs.s.idx[src.a];
                             continue;
                         }
                         if (ia.hi <= 0x7fff_ffff or (buf.zmask[inst.a] & 0x8000_0000) == 0) {
@@ -1847,7 +1864,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 } else {
                     const src = buf.insts[inst.a];
@@ -1858,7 +1875,7 @@ fn forward(buf: *IrBuf) void {
                                 alias[i] = inst.a;
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[inst.a];
-                                ivs.idx[i] = ivs.idx[inst.a];
+                                ivs.s.idx[i] = ivs.s.idx[inst.a];
                                 continue;
                             }
                         };
@@ -1866,7 +1883,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.idx[i] = ivs.idx[inst.a];
+                        ivs.s.idx[i] = ivs.s.idx[inst.a];
                         continue;
                     }
                     buf.zmask[i] = if (buf.zmask[inst.a] & 0x80 == 0) buf.zmask[inst.a] & 0xff else u64_all;
@@ -1884,7 +1901,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 } else {
                     const src = buf.insts[inst.a];
@@ -1895,7 +1912,7 @@ fn forward(buf: *IrBuf) void {
                                 alias[i] = inst.a;
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[inst.a];
-                                ivs.idx[i] = ivs.idx[inst.a];
+                                ivs.s.idx[i] = ivs.s.idx[inst.a];
                                 continue;
                             }
                         };
@@ -1903,7 +1920,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.idx[i] = ivs.idx[inst.a];
+                        ivs.s.idx[i] = ivs.s.idx[inst.a];
                         continue;
                     }
                     buf.zmask[i] = if (buf.zmask[inst.a] & 0x8000 == 0) buf.zmask[inst.a] & 0xffff else u64_all;
@@ -1921,7 +1938,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 } else {
                     const src = buf.insts[inst.a];
@@ -1932,7 +1949,7 @@ fn forward(buf: *IrBuf) void {
                                 alias[i] = inst.a;
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[inst.a];
-                                ivs.idx[i] = ivs.idx[inst.a];
+                                ivs.s.idx[i] = ivs.s.idx[inst.a];
                                 continue;
                             }
                         };
@@ -1942,7 +1959,7 @@ fn forward(buf: *IrBuf) void {
                             alias[i] = inst.a;
                             inst.op = .nop;
                             buf.zmask[i] = buf.zmask[inst.a];
-                            ivs.idx[i] = ivs.idx[inst.a];
+                            ivs.s.idx[i] = ivs.s.idx[inst.a];
                             continue;
                         }
                         inst.op = .sext32;
@@ -1951,7 +1968,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.idx[i] = ivs.idx[inst.a];
+                        ivs.s.idx[i] = ivs.s.idx[inst.a];
                         continue;
                     }
                     buf.zmask[i] = if (buf.zmask[inst.a] & 0x8000_0000 == 0) buf.zmask[inst.a] & u32_mask else u64_all;
@@ -1973,13 +1990,13 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 } else if (ka != null and ka.? == 0) {
                     alias[i] = inst.b;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.b];
-                    ivs.idx[i] = ivs.idx[inst.b];
+                    ivs.s.idx[i] = ivs.s.idx[inst.b];
                     continue;
                 } else if (kb != null) {
                     // Fold / cancel chained add/sub constants: (x + k1) + k2 -> x + (k1 + k2)
@@ -1991,7 +2008,7 @@ fn forward(buf: *IrBuf) void {
                                 alias[i] = src.a;
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[src.a];
-                                ivs.idx[i] = ivs.idx[src.a];
+                                ivs.s.idx[i] = ivs.s.idx[src.a];
                                 continue;
                             } else if (canMutateConst(buf, inst.b)) {
                                 setK64(buf, inst.b, comb);
@@ -2007,14 +2024,14 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = sa.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[sa.a];
-                        ivs.idx[i] = ivs.idx[sa.a];
+                        ivs.s.idx[i] = ivs.s.idx[sa.a];
                         continue;
                     }
                     if (sb.op == .sub64 and sb.b == inst.a) {
                         alias[i] = sb.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[sb.a];
-                        ivs.idx[i] = ivs.idx[sb.a];
+                        ivs.s.idx[i] = ivs.s.idx[sb.a];
                         continue;
                     }
                     if (sb.op == .sub64 and buf.constVal(sb.a) == 0) {
@@ -2048,7 +2065,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (inst.a == inst.b) {
@@ -2066,14 +2083,14 @@ fn forward(buf: *IrBuf) void {
                             alias[i] = sa.a;
                             inst.op = .nop;
                             buf.zmask[i] = buf.zmask[sa.a];
-                            ivs.idx[i] = ivs.idx[sa.a];
+                            ivs.s.idx[i] = ivs.s.idx[sa.a];
                             continue;
                         }
                         if (sa.a == inst.b) {
                             alias[i] = sa.b;
                             inst.op = .nop;
                             buf.zmask[i] = buf.zmask[sa.b];
-                            ivs.idx[i] = ivs.idx[sa.b];
+                            ivs.s.idx[i] = ivs.s.idx[sa.b];
                             continue;
                         }
                     }
@@ -2084,7 +2101,7 @@ fn forward(buf: *IrBuf) void {
                                 alias[i] = sb.b;
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[sb.b];
-                                ivs.idx[i] = ivs.idx[sb.b];
+                                ivs.s.idx[i] = ivs.s.idx[sb.b];
                                 continue;
                             }
                             inst.a = sb.b;
@@ -2115,7 +2132,7 @@ fn forward(buf: *IrBuf) void {
                                     alias[i] = src.a;
                                     inst.op = .nop;
                                     buf.zmask[i] = buf.zmask[src.a];
-                                    ivs.idx[i] = ivs.idx[src.a];
+                                    ivs.s.idx[i] = ivs.s.idx[src.a];
                                     continue;
                                 } else if (canMutateConst(buf, inst.b)) {
                                     inst.op = .add64;
@@ -2131,7 +2148,7 @@ fn forward(buf: *IrBuf) void {
                                     alias[i] = src.a;
                                     inst.op = .nop;
                                     buf.zmask[i] = buf.zmask[src.a];
-                                    ivs.idx[i] = ivs.idx[src.a];
+                                    ivs.s.idx[i] = ivs.s.idx[src.a];
                                     continue;
                                 } else if (canMutateConst(buf, inst.b)) {
                                     setK64(buf, inst.b, comb);
@@ -2162,7 +2179,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (kb != null and kb.? > 1 and (kb.? & (kb.? - 1)) == 0 and canMutateConst(buf, inst.b)) {
@@ -2210,21 +2227,21 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (ka != null and (buf.zmask[inst.b] & ~ka.?) == 0) {
                     alias[i] = inst.b;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.b];
-                    ivs.idx[i] = ivs.idx[inst.b];
+                    ivs.s.idx[i] = ivs.s.idx[inst.b];
                     continue;
                 }
                 if (inst.a == inst.b) {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (kb != null) {
@@ -2240,7 +2257,7 @@ fn forward(buf: *IrBuf) void {
                             alias[i] = inst.a;
                             inst.op = .nop;
                             buf.zmask[i] = buf.zmask[inst.a];
-                            ivs.idx[i] = ivs.idx[inst.a];
+                            ivs.s.idx[i] = ivs.s.idx[inst.a];
                             continue;
                         }
                     } else if (src.op == .sext32 and kb.? == u32_mask) {
@@ -2265,12 +2282,12 @@ fn forward(buf: *IrBuf) void {
                                 buf.insts[inst.a].a = inner.a;
                                 buf.uses[inner.a] +|= 1;
                                 buf.zmask[inst.a] = buf.zmask[inner.a] << sh;
-                                ivs.idx[inst.a] = no_iv;
+                                ivs.s.idx[inst.a] = no_iv;
                                 if ((buf.zmask[inst.a] & ~kb.?) == 0) {
                                     alias[i] = inst.a;
                                     inst.op = .nop;
                                     buf.zmask[i] = buf.zmask[inst.a];
-                                    ivs.idx[i] = ivs.idx[inst.a];
+                                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                                     continue;
                                 }
                             }
@@ -2288,7 +2305,7 @@ fn forward(buf: *IrBuf) void {
                                 alias[i] = src.a;
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[src.a];
-                                ivs.idx[i] = ivs.idx[src.a];
+                                ivs.s.idx[i] = ivs.s.idx[src.a];
                                 continue;
                             } else if (canMutateConst(buf, inst.b)) {
                                 setK64(buf, inst.b, m);
@@ -2325,21 +2342,21 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (ka != null and ka.? == 0) {
                     alias[i] = inst.b;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.b];
-                    ivs.idx[i] = ivs.idx[inst.b];
+                    ivs.s.idx[i] = ivs.s.idx[inst.b];
                     continue;
                 }
                 if (inst.a == inst.b) {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (kb != null and canMutateConst(buf, inst.b)) {
@@ -2368,7 +2385,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (inst.a == inst.b) {
@@ -2386,7 +2403,7 @@ fn forward(buf: *IrBuf) void {
                                 alias[i] = src.a;
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[src.a];
-                                ivs.idx[i] = ivs.idx[src.a];
+                                ivs.s.idx[i] = ivs.s.idx[src.a];
                                 continue;
                             } else if (canMutateConst(buf, inst.b)) {
                                 setK64(buf, inst.b, m);
@@ -2414,7 +2431,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.idx[i] = ivs.idx[inst.a];
+                        ivs.s.idx[i] = ivs.s.idx[inst.a];
                         continue;
                     }
                     const src = buf.insts[inst.a];
@@ -2432,7 +2449,7 @@ fn forward(buf: *IrBuf) void {
                                     alias[i] = src.a;
                                     inst.op = .nop;
                                     buf.zmask[i] = buf.zmask[src.a];
-                                    ivs.idx[i] = ivs.idx[src.a];
+                                    ivs.s.idx[i] = ivs.s.idx[src.a];
                                     continue;
                                 } else if (canMutateConst(buf, inst.b) and buf.n_imm < ir_mod.max_imm) {
                                     inst.op = .and64;
@@ -2494,7 +2511,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.idx[i] = ivs.idx[inst.a];
+                        ivs.s.idx[i] = ivs.s.idx[inst.a];
                         continue;
                     }
                     const src = buf.insts[inst.a];
@@ -2525,7 +2542,7 @@ fn forward(buf: *IrBuf) void {
                                     alias[i] = src.a;
                                     inst.op = .nop;
                                     buf.zmask[i] = buf.zmask[src.a];
-                                    ivs.idx[i] = ivs.idx[src.a];
+                                    ivs.s.idx[i] = ivs.s.idx[src.a];
                                     continue;
                                 } else if (canMutateConst(buf, inst.b)) {
                                     inst.op = .and64;
@@ -2573,7 +2590,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.idx[i] = ivs.idx[inst.a];
+                        ivs.s.idx[i] = ivs.s.idx[inst.a];
                         continue;
                     }
                     if (buf.zmask[inst.a] >> 63 == 0 or ivs.get(buf, inst.a).hi <= 0x7fff_ffff_ffff_ffff) {
@@ -2589,7 +2606,7 @@ fn forward(buf: *IrBuf) void {
                                 alias[i] = src.a;
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[src.a];
-                                ivs.idx[i] = ivs.idx[src.a];
+                                ivs.s.idx[i] = ivs.s.idx[src.a];
                                 continue;
                             }
                             if (sh == 56 or sh == 48 or sh == 32) {
@@ -2639,7 +2656,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
             },
@@ -2662,7 +2679,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.idx[i] = ivs.idx[inst.a];
+                        ivs.s.idx[i] = ivs.s.idx[inst.a];
                         continue;
                     }
                     if ((d & (d - 1)) == 0 and canMutateConst(buf, inst.b)) {
@@ -2703,7 +2720,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.idx[i] = ivs.idx[inst.a];
+                        ivs.s.idx[i] = ivs.s.idx[inst.a];
                         continue;
                     }
                 }
@@ -2727,14 +2744,14 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
                     alias[i] = inst.b;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.b] & u32_mask;
-                    ivs.idx[i] = ivs.idx[inst.b];
+                    ivs.s.idx[i] = ivs.s.idx[inst.b];
                     continue;
                 }
                 if (kb != null) {
@@ -2746,7 +2763,7 @@ fn forward(buf: *IrBuf) void {
                                 alias[i] = src.a;
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                ivs.idx[i] = ivs.idx[src.a];
+                                ivs.s.idx[i] = ivs.s.idx[src.a];
                                 continue;
                             } else if (canMutateConst(buf, inst.b)) {
                                 setK32(buf, inst.b, comb);
@@ -2761,14 +2778,14 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = sa.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[sa.a] & u32_mask;
-                        ivs.idx[i] = ivs.idx[sa.a];
+                        ivs.s.idx[i] = ivs.s.idx[sa.a];
                         continue;
                     }
                     if (sb.op == .sub32 and sb.b == inst.a) {
                         alias[i] = sb.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[sb.a] & u32_mask;
-                        ivs.idx[i] = ivs.idx[sb.a];
+                        ivs.s.idx[i] = ivs.s.idx[sb.a];
                         continue;
                     }
                     if (sb.op == .sub32 and buf.constVal(sb.a) != null and @as(u32, @truncate(buf.constVal(sb.a).?)) == 0) {
@@ -2803,7 +2820,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (inst.a == inst.b) {
@@ -2819,14 +2836,14 @@ fn forward(buf: *IrBuf) void {
                             alias[i] = sa.a;
                             inst.op = .nop;
                             buf.zmask[i] = buf.zmask[sa.a] & u32_mask;
-                            ivs.idx[i] = ivs.idx[sa.a];
+                            ivs.s.idx[i] = ivs.s.idx[sa.a];
                             continue;
                         }
                         if (sa.a == inst.b) {
                             alias[i] = sa.b;
                             inst.op = .nop;
                             buf.zmask[i] = buf.zmask[sa.b] & u32_mask;
-                            ivs.idx[i] = ivs.idx[sa.b];
+                            ivs.s.idx[i] = ivs.s.idx[sa.b];
                             continue;
                         }
                     }
@@ -2838,7 +2855,7 @@ fn forward(buf: *IrBuf) void {
                                 alias[i] = sb.b;
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[sb.b] & u32_mask;
-                                ivs.idx[i] = ivs.idx[sb.b];
+                                ivs.s.idx[i] = ivs.s.idx[sb.b];
                                 continue;
                             }
                             inst.a = sb.b;
@@ -2869,7 +2886,7 @@ fn forward(buf: *IrBuf) void {
                                     alias[i] = src.a;
                                     inst.op = .nop;
                                     buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                    ivs.idx[i] = ivs.idx[src.a];
+                                    ivs.s.idx[i] = ivs.s.idx[src.a];
                                     continue;
                                 } else if (canMutateConst(buf, inst.b)) {
                                     inst.op = .add32;
@@ -2885,7 +2902,7 @@ fn forward(buf: *IrBuf) void {
                                     alias[i] = src.a;
                                     inst.op = .nop;
                                     buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                    ivs.idx[i] = ivs.idx[src.a];
+                                    ivs.s.idx[i] = ivs.s.idx[src.a];
                                     continue;
                                 } else if (canMutateConst(buf, inst.b)) {
                                     setK32(buf, inst.b, comb);
@@ -2917,7 +2934,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (kb != null and canMutateConst(buf, inst.b)) {
@@ -2960,14 +2977,14 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (inst.a == inst.b) {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (kb != null) {
@@ -2985,7 +3002,7 @@ fn forward(buf: *IrBuf) void {
                                 alias[i] = src.a;
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                ivs.idx[i] = ivs.idx[src.a];
+                                ivs.s.idx[i] = ivs.s.idx[src.a];
                                 continue;
                             } else if (canMutateConst(buf, inst.b)) {
                                 setK32(buf, inst.b, m);
@@ -3022,14 +3039,14 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (inst.a == inst.b) {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (kb != null and canMutateConst(buf, inst.b)) {
@@ -3058,7 +3075,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (inst.a == inst.b) {
@@ -3076,7 +3093,7 @@ fn forward(buf: *IrBuf) void {
                                 alias[i] = src.a;
                                 inst.op = .nop;
                                 buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                ivs.idx[i] = ivs.idx[src.a];
+                                ivs.s.idx[i] = ivs.s.idx[src.a];
                                 continue;
                             } else if (canMutateConst(buf, inst.b)) {
                                 setK32(buf, inst.b, m);
@@ -3104,7 +3121,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                        ivs.idx[i] = ivs.idx[inst.a];
+                        ivs.s.idx[i] = ivs.s.idx[inst.a];
                         continue;
                     }
                     const src = buf.insts[inst.a];
@@ -3122,7 +3139,7 @@ fn forward(buf: *IrBuf) void {
                                     alias[i] = src.a;
                                     inst.op = .nop;
                                     buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                    ivs.idx[i] = ivs.idx[src.a];
+                                    ivs.s.idx[i] = ivs.s.idx[src.a];
                                     continue;
                                 } else if (canMutateConst(buf, inst.b)) {
                                     inst.op = .and32;
@@ -3186,7 +3203,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                        ivs.idx[i] = ivs.idx[inst.a];
+                        ivs.s.idx[i] = ivs.s.idx[inst.a];
                         continue;
                     }
                     const src = buf.insts[inst.a];
@@ -3217,7 +3234,7 @@ fn forward(buf: *IrBuf) void {
                                     alias[i] = src.a;
                                     inst.op = .nop;
                                     buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                    ivs.idx[i] = ivs.idx[src.a];
+                                    ivs.s.idx[i] = ivs.s.idx[src.a];
                                     continue;
                                 } else if (canMutateConst(buf, inst.b)) {
                                     inst.op = .and32;
@@ -3267,7 +3284,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                        ivs.idx[i] = ivs.idx[inst.a];
+                        ivs.s.idx[i] = ivs.s.idx[inst.a];
                         continue;
                     }
                     if (buf.zmask[inst.a] & 0x8000_0000 == 0 or ivs.get32(buf, inst.a).hi <= 0x7fff_ffff) {
@@ -3285,7 +3302,7 @@ fn forward(buf: *IrBuf) void {
                                     alias[i] = src.a;
                                     inst.op = .nop;
                                     buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                    ivs.idx[i] = ivs.idx[src.a];
+                                    ivs.s.idx[i] = ivs.s.idx[src.a];
                                     continue;
                                 }
                             }
@@ -3315,7 +3332,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 buf.zmask[i] = u32_mask;
@@ -3341,7 +3358,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                        ivs.idx[i] = ivs.idx[inst.a];
+                        ivs.s.idx[i] = ivs.s.idx[inst.a];
                         continue;
                     }
                     if ((d & (d - 1)) == 0 and canMutateConst(buf, inst.b)) {
@@ -3386,7 +3403,7 @@ fn forward(buf: *IrBuf) void {
                         alias[i] = inst.a;
                         inst.op = .nop;
                         buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                        ivs.idx[i] = ivs.idx[inst.a];
+                        ivs.s.idx[i] = ivs.s.idx[inst.a];
                         continue;
                     }
                 }
@@ -3575,7 +3592,7 @@ fn forward(buf: *IrBuf) void {
                                     buf.insts[inst.a].a = inner.a;
                                     buf.uses[inner.a] +|= 1;
                                     buf.zmask[inst.a] = buf.zmask[inner.a] & sm;
-                                    ivs.idx[inst.a] = no_iv;
+                                    ivs.s.idx[inst.a] = no_iv;
                                     if (buf.zmask[inst.a] == 0) {
                                         setK32(buf, i, 1);
                                         any_k32 = @intCast(i);
@@ -3710,7 +3727,7 @@ fn forward(buf: *IrBuf) void {
                             alias[i] = inst.a;
                             inst.op = .nop;
                             buf.zmask[i] = 1;
-                            ivs.idx[i] = ivs.idx[inst.a];
+                            ivs.s.idx[i] = ivs.s.idx[inst.a];
                             continue;
                         }
                         if (cc32 == .ne and k32 == 1) {
@@ -3770,7 +3787,7 @@ fn forward(buf: *IrBuf) void {
                                         buf.insts[inst.a].a = inner.a;
                                         buf.uses[inner.a] +|= 1;
                                         buf.zmask[inst.a] = (buf.zmask[inner.a] & sm) & u32_mask;
-                                        ivs.idx[inst.a] = no_iv;
+                                        ivs.s.idx[inst.a] = no_iv;
                                         if (buf.zmask[inst.a] == 0) {
                                             setK32(buf, i, 0);
                                             any_k32 = @intCast(i);
@@ -3993,7 +4010,7 @@ fn forward(buf: *IrBuf) void {
                                         buf.insts[inst.a].a = inner.a;
                                         buf.uses[inner.a] +|= 1;
                                         buf.zmask[inst.a] = buf.zmask[inner.a] & sm;
-                                        ivs.idx[inst.a] = no_iv;
+                                        ivs.s.idx[inst.a] = no_iv;
                                         if (buf.zmask[inst.a] == 0) {
                                             setK32(buf, i, 0);
                                             any_k32 = @intCast(i);
@@ -4071,7 +4088,7 @@ fn forward(buf: *IrBuf) void {
                                 alias[i] = sa.a;
                                 inst.op = .nop;
                                 buf.zmask[i] = 1;
-                                ivs.idx[i] = ivs.idx[sa.a];
+                                ivs.s.idx[i] = ivs.s.idx[sa.a];
                                 continue;
                             }
                             setK32(buf, inst.b, k32);
@@ -4114,7 +4131,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (buf.constVal(inst.c)) |kc| {
@@ -4122,7 +4139,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = pick;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[pick] & u32_mask;
-                    ivs.idx[i] = ivs.idx[pick];
+                    ivs.s.idx[i] = ivs.s.idx[pick];
                     continue;
                 }
                 // sel32(a, b, eqz32(x)) -> sel32(b, a, x) (drops i32.eqz!)
@@ -4145,7 +4162,7 @@ fn forward(buf: *IrBuf) void {
                             alias[i] = inst.c;
                             inst.op = .nop;
                             buf.zmask[i] = 1;
-                            ivs.idx[i] = ivs.idx[inst.c];
+                            ivs.s.idx[i] = ivs.s.idx[inst.c];
                             continue;
                         }
                         if (va == 0 and vb == 1) {
@@ -4182,7 +4199,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = inst.a;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.idx[i] = ivs.idx[inst.a];
+                    ivs.s.idx[i] = ivs.s.idx[inst.a];
                     continue;
                 }
                 if (buf.constVal(inst.c)) |kc| {
@@ -4190,7 +4207,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = pick;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[pick];
-                    ivs.idx[i] = ivs.idx[pick];
+                    ivs.s.idx[i] = ivs.s.idx[pick];
                     continue;
                 }
                 // sel64(a, b, eqz32(x)) -> sel64(b, a, x) (drops i32.eqz!)
@@ -4431,7 +4448,7 @@ fn foldEqz32(buf: *IrBuf, alias: *[max_inst]u16, ivs: *IvTable, i: usize) void {
                         buf.insts[inst.a].a = inner.a;
                         buf.uses[inner.a] +|= 1;
                         buf.zmask[inst.a] = (buf.zmask[inner.a] & sm) & u32_mask;
-                        ivs.idx[inst.a] = no_iv;
+                        ivs.s.idx[inst.a] = no_iv;
                         if (buf.zmask[inst.a] == 0) {
                             setK32(buf, i, 1);
                             return;

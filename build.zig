@@ -252,7 +252,18 @@ pub fn build(b: *std.Build) void {
     unit_a64_wasm_loop.setEnvironmentVariable("KWEMU_JIT_CHAIN", "1");
     unit_a64_wasm_loop.setEnvironmentVariable("KWEMU_JIT_TAIL", "0");
     unit_a64_wasm_loop.has_side_effects = true;
+    // Wasm64 shadow-stack budget check: unkernel runs Linux arch/wasm on a 16 KiB
+    // unguarded kernel stack, so libkwemu functions and the `kw_run` call graph
+    // must stay strictly within budget.
+    const stack_check = b.addSystemCommand(&.{"node"});
+    stack_check.addFileArg(b.path("test/kwemu-stack-check.mjs"));
+    stack_check.addFileArg(obj_wasm_jit.getEmittedBin());
+    stack_check.addFileArg(harness_jit.getEmittedBin());
+    stack_check.has_side_effects = true;
+    b.step("stack-check", "Verify wasm64 shadow-stack frame and call-graph depth stay within the 16 KiB Linux kernel stack budget").dependOn(&stack_check.step);
+
     const test_step = b.step("test", "Run the A64 unit tests (native, and wasm64 with the JIT) and the A64 guests (native, wasm64, wasm64 with the JIT) against qemu-aarch64");
+    test_step.dependOn(&stack_check.step);
     test_step.dependOn(&b.addRunArtifact(unit_a64).step);
     test_step.dependOn(&unit_a64_wasm_run.step);
     test_step.dependOn(&unit_a64_wasm_nosimd.step);
