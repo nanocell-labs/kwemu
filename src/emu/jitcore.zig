@@ -105,7 +105,7 @@ pub const buf_size = 32 * 1024;
 /// Room for the emission state (`Jit(I).Emit`, the ISA's `EmitExt` with its
 /// Flat IR and planner scratch included), which lives in the CPU rather than
 /// on the kernel stack (16 KiB, no guard).
-pub const emit_size = 28 * 1024;
+pub const emit_size = 32 * 1024;
 /// Largest `jl` passed in (keeps `jl << 8` in 63 bits).
 pub const max_jl: u64 = (1 << 55) - 1;
 /// Result codes (low 8 bits of `enter`'s result): below code_done, op k
