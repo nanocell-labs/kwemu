@@ -6065,12 +6065,21 @@ pub const Ext = struct {
     /// no AES op is pending (`pend == no_pend`).
     bc_k: usize = std.math.maxInt(usize),
     bc_reg: u8 = 0xff,
-    bc_bidx: [16]u8 = @splat(0),
+    bc_bidx: [16]u8 = undefined,
+
+    pub fn initInPlace(ext: *Ext) void {
+        ext.fp_end = 0;
+        ext.seg = .{};
+        ext.pend = no_pend;
+        ext.dec = false;
+        ext.bc_k = std.math.maxInt(usize);
+        ext.bc_reg = 0xff;
+    }
 };
 const no_pend: u8 = 0xff;
 
 pub fn beginMember(e: *Emit) void {
-    e.x.vec = .{};
+    e.x.vec.initInPlace();
 }
 
 // ---- FP check segments --------------------------------------------------------

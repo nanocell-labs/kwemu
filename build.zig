@@ -60,6 +60,20 @@ pub fn build(b: *std.Build) void {
     const a64_fuzz = b.option(u32, "kwemu-a64-fuzz", "kwemu: programs in the A64 tier-vs-reference block fuzz of zig build test (default: 0 = 300)") orelse 0;
     const a64_fuzz_seed = b.option(u64, "kwemu-a64-fuzz-seed", "kwemu: first seed of the A64 block fuzz (default: 1)") orelse 1;
     const cache_grow_after = b.option(u32, "kwemu-cache-grow-after", "kwemu, for tests: caches that can grow do so after this many compiles, whatever they dropped (default: 0 = never)") orelse 0;
+    const wasm_opt_req = b.option(bool, "wasm-opt", "kwemu: post-optimize installed .wasm binaries with targeted Binaryen passes (default: false)") orelse false;
+    const wasm_names = b.option(bool, "wasm-names", "kwemu: preserve the Wasm custom name section in Release builds (for internal function flamegraphs / profiling; default: false)") orelse false;
+    const wasm_tools_bin: ?[]const u8 = if (wasm_names)
+        (b.findProgram(&.{"wasm-tools"}, &.{ "/opt/homebrew/bin", "/usr/local/bin" }) catch null)
+    else
+        null;
+    const wasm_opt_bin: ?[]const u8 = blk: {
+        if (!wasm_opt_req) break :blk null;
+        const found = b.findProgram(&.{"wasm-opt"}, &.{ "vendor/toolchain/binaryen/bin", "/opt/homebrew/bin", "/usr/local/bin" }) catch null;
+        if (found == null) {
+            std.debug.panic("wasm-opt requested (-Dwasm-opt=true) but not found on PATH or standard paths", .{});
+        }
+        break :blk found;
+    };
     const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, a64_ref, a64_fuzz, a64_fuzz_seed);
     const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, a64_ref, a64_fuzz, a64_fuzz_seed);
     const wasm64 = b.resolveTargetQuery(.{
@@ -73,7 +87,7 @@ pub fn build(b: *std.Build) void {
     });
     const kw_h_wasm = kwHeader(b, wasm64, lib_optimize);
     const kw_h_native = kwHeader(b, native, optimize);
-    const lib_wasm_mod = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_mod);
+    const lib_wasm_mod = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_mod, wasm_names);
     const lib_wasm = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = lib_wasm_mod });
     const install_lib_wasm = b.addInstallArtifact(lib_wasm, .{});
     const install_kw_hdr = b.addInstallHeaderFile(b.path("include/kw_emu.h"), "kw_emu.h");
@@ -84,7 +98,7 @@ pub fn build(b: *std.Build) void {
     const kwemu_lib_step = b.step("kwemu-lib", "Build only wasm64 libkwemu.a and kw_emu.h");
     kwemu_lib_step.dependOn(&install_lib_wasm.step);
     kwemu_lib_step.dependOn(&install_kw_hdr.step);
-    const lib_native = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kwemuModule(b, native, optimize, kw_h_native, kw_opts_mod) });
+    const lib_native = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kwemuModule(b, native, optimize, kw_h_native, kw_opts_mod, false) });
     b.getInstallStep().dependOn(&b.addInstallArtifact(lib_native, .{ .dest_dir = .{ .override = .{ .custom = "lib/native" } } }).step);
 
     // Test harness ("kernel" driving the C ABI only), native and wasm64.
@@ -105,21 +119,21 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/emu/harness_wasm.zig"),
             .target = wasm64,
             .optimize = lib_optimize,
-            .strip = lib_optimize != .Debug,
+            .strip = lib_optimize != .Debug and !wasm_names,
             .imports = &.{ .{ .name = "kw_h", .module = kw_h_wasm }, .{ .name = "kwemu_options", .module = kw_opts_mod } },
         }),
     });
     harness_wasm.entry = .disabled;
     harness_wasm.rdynamic = true;
     harness_wasm.root_module.linkLibrary(lib_wasm);
-    b.installArtifact(harness_wasm); // zig-out/bin/kwemu-harness.wasm
+    installWasmBin(b, harness_wasm, "kwemu-harness.wasm", wasm_opt_bin, wasm_tools_bin, atomics, wasm_names); // zig-out/bin/kwemu-harness.wasm
     // The wasm64 harness with the JIT tier (test/a64-test.mjs runs it with the
     // JS host of test/kwemu-jit-host.mjs): imports unkernel.kw_host_jit_* and
     // exports its function table.
     const lib_wasm_jit = if (jit) lib_wasm else b.addLibrary(.{
         .name = "kwemu-jit",
         .linkage = .static,
-        .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod),
+        .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod, wasm_names),
     });
     const harness_jit = b.addExecutable(.{
         .name = "kwemu-harness-jit",
@@ -127,7 +141,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/emu/harness_wasm.zig"),
             .target = wasm64,
             .optimize = lib_optimize,
-            .strip = lib_optimize != .Debug,
+            .strip = lib_optimize != .Debug and !wasm_names,
             .imports = &.{ .{ .name = "kw_h", .module = kw_h_wasm }, .{ .name = "kwemu_options", .module = kw_opts_jit_mod } },
         }),
     });
@@ -135,10 +149,10 @@ pub fn build(b: *std.Build) void {
     harness_jit.rdynamic = true;
     harness_jit.export_table = true;
     harness_jit.root_module.linkLibrary(lib_wasm_jit);
-    b.installArtifact(harness_jit); // zig-out/bin/kwemu-harness-jit.wasm
+    installWasmBin(b, harness_jit, "kwemu-harness-jit.wasm", wasm_opt_bin, wasm_tools_bin, atomics, wasm_names); // zig-out/bin/kwemu-harness-jit.wasm
     // The object a kernel links with the JIT (kernel/build.sh's default), so
     // that test/a64-test.mjs can check its imports too.
-    const obj_wasm_jit = if (jit) obj_wasm else b.addObject(.{ .name = "kwemu-jit", .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod) });
+    const obj_wasm_jit = if (jit) obj_wasm else b.addObject(.{ .name = "kwemu-jit", .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod, wasm_names) });
     b.getInstallStep().dependOn(&b.addInstallLibFile(obj_wasm_jit.getEmittedBin(), "kwemu-jit.o").step);
 
     // A64 guests: ARMv8.0-A (the generic cpu: FP and AdvSIMD, no LSE), no
@@ -313,16 +327,73 @@ fn kwHeader(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     return tc.createModule();
 }
 
-fn kwemuModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, kw_h: *std.Build.Module, opts: *std.Build.Module) *std.Build.Module {
+fn kwemuModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, kw_h: *std.Build.Module, opts: *std.Build.Module, keep_names: bool) *std.Build.Module {
     return b.createModule(.{
         .root_source_file = b.path("src/libkwemu.zig"),
         .target = target,
         .optimize = optimize,
         .single_threaded = true,
         .stack_protector = false,
-        .strip = optimize != .Debug,
+        .strip = optimize != .Debug and !keep_names,
         .imports = &.{ .{ .name = "kw_h", .module = kw_h }, .{ .name = "kwemu_options", .module = opts } },
     });
+}
+
+fn installWasmBin(
+    b: *std.Build,
+    exe: *std.Build.Step.Compile,
+    out_name: []const u8,
+    wasm_opt_bin: ?[]const u8,
+    wasm_tools_bin: ?[]const u8,
+    atomics: bool,
+    keep_names: bool,
+) void {
+    var input_bin = exe.getEmittedBin();
+    if (keep_names) {
+        if (wasm_tools_bin) |wt| {
+            const strip_cmd = b.addSystemCommand(&.{ wt, "strip" });
+            strip_cmd.addFileArg(input_bin);
+            strip_cmd.addArg("-o");
+            input_bin = strip_cmd.addOutputFileArg(b.fmt("named-{s}", .{out_name}));
+        }
+    }
+    const opt_bin = wasm_opt_bin orelse {
+        if (keep_names and wasm_tools_bin != null) {
+            b.getInstallStep().dependOn(&b.addInstallBinFile(input_bin, out_name).step);
+        } else {
+            b.installArtifact(exe);
+        }
+        return;
+    };
+    const opt = b.addSystemCommand(&.{
+        opt_bin,
+        "--dce",
+        "--vacuum",
+        "--merge-blocks",
+        "--simplify-locals",
+        "--remove-unused-names",
+        "--reorder-locals",
+        "--precompute",
+        "--enable-memory64",
+        "--enable-bulk-memory",
+        "--enable-sign-ext",
+        "--enable-nontrapping-float-to-int",
+        "--enable-mutable-globals",
+        "--enable-tail-call",
+        "--enable-multivalue",
+        "--enable-simd",
+        "--enable-relaxed-simd",
+        "--enable-extended-const",
+    });
+    if (keep_names) {
+        opt.addArg("-g");
+        if (wasm_tools_bin == null) opt.addArg("--strip-dwarf");
+    }
+    if (atomics) opt.addArg("--enable-threads");
+    opt.addFileArg(input_bin);
+    opt.addArg("-o");
+    const out = opt.addOutputFileArg(out_name);
+    b.getInstallStep().dependOn(&b.addInstallBinFile(out, out_name).step);
 }
 
 fn addA64Guest(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, src: []const u8) void {
