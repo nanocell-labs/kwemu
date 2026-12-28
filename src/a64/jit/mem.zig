@@ -131,11 +131,11 @@ const RgHoist = struct {
 /// intra-member symbolic SSA TLB coalescing plan + loop-invariant hoist state.
 pub const Ext = struct {
     // Per-member state (reset on every beginMember)
-    plan: [max_plan_ops]Plan = @splat(.{}),
-    head_lo: [max_clusters]i64 = @splat(0),
-    head_span: [max_clusters]u16 = @splat(0),
+    plan: [max_plan_ops]Plan = undefined,
+    head_lo: [max_clusters]i64 = undefined,
+    head_span: [max_clusters]u16 = undefined,
     // Region-wide loop-invariant hoist state (set once by beginRegion)
-    rg_hoist: [n_hoist_slots]RgHoist = @splat(.{}),
+    rg_hoist: [n_hoist_slots]RgHoist = undefined,
     n_rg_hoist: u8 = 0,
     /// Bit m: member m (0: a module's only block) shares no TLB check over
     /// more than one access's bytes (`jc.spanHandBack`).
@@ -158,7 +158,7 @@ pub const Ext = struct {
     /// Bit m: member m is trap-recoverable for speculative pre-store scalar loads (`beginRegion`).
     rg_spec_safe: u32 = 0,
     // Self-loop page windows (set by loopPreheader, read by loopHead)
-    iv: [max_iv]IvGroup = @splat(.{}),
+    iv: [max_iv]IvGroup = undefined,
     n_iv: u8 = 0,
     /// Some self-loop of the module may leave to fill the TLB (`fillExit`).
     fill_exit: bool = false,
@@ -1661,8 +1661,6 @@ fn beginRegionScanPhase(raw: *anyopaque) void {
     const in_loop_mask = st.in_loop_mask;
     const has_in_edge = st.has_in_edge;
 
-    const cands = &e.x.mem.tmp.region.cands;
-    cands.* = @splat(.{});
     var n_cand: usize = 0;
     var sp_prol_mask: u32 = 0;
     var sp_epil_mask: u32 = 0;
@@ -3240,6 +3238,7 @@ fn planMemberAssignPhase(raw: *anyopaque) void {
                     const hi = head_used;
                     head_used += 1;
                     ext.head_lo[hi] = @bitCast(nd.const_addr);
+                    ext.head_span[hi] = 0;
                     ext.plan[k] = .{
                         .mode = .use,
                         .slot = no_cache_slot,
@@ -3279,6 +3278,7 @@ fn planMemberAssignPhase(raw: *anyopaque) void {
             const hi = head_used;
             head_used += 1;
             ext.head_lo[hi] = @bitCast(nd.const_addr);
+            ext.head_span[hi] = 0;
             ext.plan[k] = .{
                 .mode = .normal,
                 .is_const = true,
@@ -3290,11 +3290,9 @@ fn planMemberAssignPhase(raw: *anyopaque) void {
 
 fn planMember(e: *Emit, o: []const Op, skip_mask: u64) void {
     const ext = &e.x.mem;
-    ext.plan = @splat(.{});
-    ext.head_lo = @splat(0);
-    ext.head_span = @splat(0);
     const n = @min(o.len, max_plan_ops);
     if (n == 0) return;
+    @memset(ext.plan[0..n], .{});
 
     const cur_m: usize = if (e.rg) |rg| rg.cur else 0;
     const own = narrow(e, cur_m);

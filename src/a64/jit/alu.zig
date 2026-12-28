@@ -258,7 +258,11 @@ pub const RgExt = struct {
     /// branch site in the region, from a strictly earlier member `src < t`
     /// (with no indirect jumps or generic calls in the region).
     single_dead: u32 = 0,
-    saved: [jc.max_members]LazyState = @splat(.{}),
+    saved: [jc.max_members]LazyState = undefined,
+
+    pub fn initInPlace(self: *RgExt) void {
+        self.single_dead = 0;
+    }
 };
 
 pub fn saveState(e: *const Emit) LazyState {
@@ -283,7 +287,7 @@ pub fn restoreState(e: *Emit, s: LazyState) void {
 
 /// Region-wide analysis of `single_dead` targets (v1 regions only).
 pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region) void {
-    e.x.alu_rg = .{};
+    e.x.alu_rg.initInPlace();
     if (e.v2 or rg.n < 2 or rg.n > jc.max_members) return;
     const n = rg.n;
 
@@ -2671,9 +2675,18 @@ pub const RoPlan = struct {
     guards_emitted: bool = false,
     ifold_mask: u64 = 0,
     vfold_mask: u64 = 0,
-    guards: [4]RoGuard = @splat(.{}),
-    ifolds: [8]RoIFold = @splat(.{}),
-    vfolds: [8]RoVFold = @splat(.{}),
+    guards: [4]RoGuard = undefined,
+    ifolds: [8]RoIFold = undefined,
+    vfolds: [8]RoVFold = undefined,
+
+    pub fn initInPlace(self: *RoPlan) void {
+        self.n_guards = 0;
+        self.n_ifolds = 0;
+        self.n_vfolds = 0;
+        self.guards_emitted = false;
+        self.ifold_mask = 0;
+        self.vfold_mask = 0;
+    }
 };
 
 /// Pure read-only page-table walk: returns `host_page` iff `va` maps to a
@@ -2760,7 +2773,7 @@ pub fn planRoFolds(e: *Emit, b: *const kwemu.Block, member_ops: []const Op, out:
     var cands: [16]Cand = undefined;
     var n_cands: usize = 0;
 
-    var cval: [32]u64 = @splat(0);
+    var cval: [32]u64 = undefined;
     var cknown: u32 = 0;
     var pc = b.pc;
     var diam_end: usize = 0;

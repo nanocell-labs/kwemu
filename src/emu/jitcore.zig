@@ -2193,7 +2193,7 @@ pub fn Jit(comptime I: type) type {
             last_if_nest: u8 = 0,
             /// Offsets of reserved 5-byte SLEB `i64.const (max(1, size >> 10) << chain_grow_shift)`
             /// immediates in `chainOut` (`can_grow`), patched once code size is known.
-            kb_patch: [max_members]usize = @splat(0),
+            kb_patch: [max_members]usize = undefined,
             n_kb_patch: u8 = 0,
 
             fn init(c: *Cpu, region: ?*Region) Emit {

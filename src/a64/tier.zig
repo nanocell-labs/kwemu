@@ -500,15 +500,16 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         x[ops.zr] = 0; // XZR while the ops run (compiled code left pc there)
         // Self-loop passes (and, without JIT, cached block transitions) that
         // fit `cap` run inside runOps.
-        const r = opexec.runOps(o, x, cpu, blk, cap);
+        var out: opexec.RunOut = undefined;
+        const next = opexec.runOps(o, x, cpu, blk, cap, &out);
         if (comptime !jc.enabled) {
-            left = r.left;
-            blk = @constCast(r.blk);
-            if (r.next == .done or r.next == .side) {
+            left = out.left;
+            blk = @constCast(out.blk);
+            if (next == .done or next == .side) {
                 @branchHint(.likely);
-                if (r.next == .side) {
+                if (next == .side) {
                     first = arena + cpu.opIndex(blk.op);
-                    const k = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
+                    const k = (@intFromPtr(out.op) - @intFromPtr(first)) / @sizeOf(Op);
                     left += blk.ninsn - (k + 1);
                 }
                 if (irq) |p| if (p.* != 0) {
@@ -520,18 +521,18 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
             }
             first = arena + cpu.opIndex(blk.op);
         } else {
-            const passes = cap - r.left;
+            const passes = cap - out.left;
             left -= passes;
             if (passes != 0) {
                 if (jc.simd_ok and blk.jx.st != jc.never and blk.jx.st < jc.compiled and blk.jx.hits != jc.iv_not_loop) jc.ivCount(blk, 0, passes);
                 jc.loopDone(blk, passes);
             }
             if (kwemu.stats_on) countdownHist(cpu, blk, passes);
-            if (r.next == .done or r.next == .side) {
+            if (next == .done or next == .side) {
                 @branchHint(.likely);
-                if (r.next == .side) {
+                if (next == .side) {
                     // Side exit after k + 1 instructions: refund the rest.
-                    const k = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
+                    const k = (@intFromPtr(out.op) - @intFromPtr(first)) / @sizeOf(Op);
                     left += blk.ninsn - (k + 1);
                 }
                 if (irq) |p| if (p.* != 0) {
@@ -542,11 +543,11 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 continue;
             }
         }
-        // Left the block early: k instructions before r.op retired.
-        const k: usize = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
+        // Left the block early: k instructions before out.op retired.
+        const k: usize = (@intFromPtr(out.op) - @intFromPtr(first)) / @sizeOf(Op);
         left += blk.ninsn - k;
         cpu.priv.smc = 0;
-        switch (r.next) {
+        switch (next) {
             .done, .cont, .side => unreachable,
             .fault => {
                 regs.pc = pcAt(cpu, blk, k);

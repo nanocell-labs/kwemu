@@ -417,16 +417,39 @@ pub fn mulAdd(comptime B: type, addend: B, op1: B, op2: B, fpcr: u32, fl: *u32) 
     }
     return arith(B, .fma, x, y, a, fpcr, fl);
 }
-/// Fast FPMulAdd on hosts with hardware FMA when `ixc_known`.
+/// Fast FPMulAdd on hosts with hardware FMA: when `ixc_known`, any safe normal
+/// result only raises IXC; when `!ixc_known`, verify exactness via TwoProdFMA
+/// (`fma(x, y, -p) == 0` with `p` above underflow) + Knuth TwoSum.
 pub inline fn mulAddFast(comptime B: type, addend: B, op1: B, op2: B, fpcr: u32, ixc_known: bool, fl: *u32) B {
     if (comptime has_hw_fma and B != u16) {
-        if (ixc_known and isDefaultRne(B, fpcr)) {
+        if (isDefaultRne(B, fpcr)) {
             @branchHint(.likely);
             const H = fpu.Fmt(B).H;
-            const rb: B = @bitCast(@mulAdd(H, @as(H, @bitCast(op1)), @as(H, @bitCast(op2)), @as(H, @bitCast(addend))));
-            if (isSafeNormal(B, rb)) {
-                @branchHint(.likely);
-                return rb;
+            const x: H = @bitCast(op1);
+            const y: H = @bitCast(op2);
+            const a: H = @bitCast(addend);
+            const r: H = @mulAdd(H, x, y, a);
+            const rb: B = @bitCast(r);
+            if (ixc_known) {
+                if (isSafeNormal(B, rb)) {
+                    @branchHint(.likely);
+                    return rb;
+                }
+            } else {
+                const max_exp: B = P(B).emaxf - 4;
+                const min_p_exp: B = if (B == u64) 55 else 26;
+                const r_exp = (rb & ~P(B).sign) >> P(B).mb;
+                if (r_exp >= 2 and r_exp <= max_exp) {
+                    const p: H = x * y;
+                    const pb: B = @bitCast(p);
+                    const p_exp = (pb & ~P(B).sign) >> P(B).mb;
+                    if (p_exp >= min_p_exp and p_exp <= max_exp and @mulAdd(H, x, y, -p) == 0) {
+                        const v = r - p;
+                        const err = (p - (r - v)) + (a - v);
+                        if (err != 0) fl.* |= IXC;
+                        return rb;
+                    }
+                }
             }
         }
     }
