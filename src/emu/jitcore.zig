@@ -89,6 +89,7 @@ pub const npool_max: u32 = if (enabled)
     npool_default << @intCast(std.math.log2_int(usize, kwemu.cpu_size_max / 3) - std.math.log2_int(usize, kwemu.cpu_size / 3))
 else
     0;
+pub const npool_words: usize = if (enabled) (npool_max + 63) / 64 else 0;
 /// 2-way set-associative transfer cache for chained inter-module exits (`chainOut`).
 pub const xfer_sets = 2048;
 pub const xfer_ways = 2;
@@ -597,6 +598,14 @@ pub const State = if (enabled) extern struct {
     /// Second-chance clock reference byte per pool slot (`enter()` and `chainOut`
     /// emit a branchless store of `1`, `referenced()` performs an O(1) read+clear).
     slot_ref: [npool_max]u8,
+    /// Compact 64-bit-word pool bitsets (256 B each for 2048 slots) replacing
+    /// 296-byte-stride linear scans across `PoolEntry` in `allocSlot`, `findRegion`,
+    /// `releaseAll`, `invalidateRoSealed`, `invalidateRoCross`, and `invalidateExactBlocks`.
+    live_bits: [npool_words]u64,
+    open_bits: [npool_words]u64,
+    ro_sealed_bits: [npool_words]u64,
+    ro_cross_bits: [npool_words]u64,
+    hw_exact_bits: [npool_words]u64,
     /// Ultra-light 4-bit saturating conditional-branch edge profiler (2048 × 1 B
     /// = 2 KiB; populated during cold warmup in `opexec.zig`, read by region
     /// formation and dynamic Wasm 3.0 branch hinting).
@@ -651,7 +660,39 @@ pub const PoolEntry = if (enabled) extern struct {
     /// Each member's full 32-bit `op` when it was compiled (its code is that
     /// decode; read by relocatable `checkedEntry` and `noteHot`/`fpRelevelSlot`).
     member_op: [max_members]u32,
+
+    pub inline fn memberCount(self: *const @This()) usize {
+        return @intCast(self.owner >> 24);
+    }
 } else extern struct {};
+
+inline fn poolBitSet(bits: *[npool_words]u64, i: usize) void {
+    bits[i >> 6] |= @as(u64, 1) << @intCast(i & 63);
+}
+
+inline fn poolBitClear(bits: *[npool_words]u64, i: usize) void {
+    bits[i >> 6] &= ~(@as(u64, 1) << @intCast(i & 63));
+}
+
+inline fn closePoolSlot(cpu: *Cpu, i: usize) void {
+    pool(cpu)[i].page |= page_closed;
+    poolBitClear(&cpu.priv.jit.open_bits, i);
+}
+
+fn clearPoolBits(st: *State) void {
+    const a: [*]volatile u64 = &st.live_bits;
+    const b: [*]volatile u64 = &st.open_bits;
+    const c: [*]volatile u64 = &st.ro_sealed_bits;
+    const d: [*]volatile u64 = &st.ro_cross_bits;
+    const e: [*]volatile u64 = &st.hw_exact_bits;
+    for (0..npool_words) |w| {
+        a[w] = 0;
+        b[w] = 0;
+        c[w] = 0;
+        d[w] = 0;
+        e[w] = 0;
+    }
+}
 
 pub inline fn pool(cpu: *const Cpu) []PoolEntry {
     return @as([*]PoolEntry, @ptrFromInt(@intFromPtr(cpu) + cpu.priv.lay.pool))[0..cpu.priv.lay.npool];
@@ -827,6 +868,7 @@ pub fn forgetHost(cpu: *Cpu) void {
     st.last_svc_ret = 0;
     const sr: [*]volatile u8 = &st.slot_ref;
     for (0..npool_max) |i| sr[i] = 0;
+    clearPoolBits(st);
     trace_prof.clearVolatile(&st.branch_prof);
     resetFnTracker(cpu);
     st.xfer_log_n = xfer_log_cap + 1;
@@ -961,6 +1003,7 @@ pub fn init(cpu: *Cpu) void {
     st.last_svc_ret = 0;
     const sr: [*]volatile u8 = &st.slot_ref;
     for (0..npool_max) |i| sr[i] = 0;
+    clearPoolBits(st);
     trace_prof.clearVolatile(&st.branch_prof);
     resetFnTracker(cpu);
     st.xfer_log_n = xfer_log_cap + 1;
@@ -1002,6 +1045,7 @@ pub fn poolResized(cpu: *Cpu) void {
     for (0..st.ro_guest_bits.len) |i| rgb[i] = 0;
     const sr: [*]volatile u8 = &st.slot_ref;
     for (0..npool_max) |i| sr[i] = 0;
+    clearPoolBits(st);
     stubRange(cpu);
 }
 
@@ -1085,11 +1129,13 @@ const Why = enum(u8) { grow, exit_grow, clock, ring, other };
 fn freeSlot(cpu: *Cpu, i: usize, why: Why) void {
     const st = &cpu.priv.jit;
     jx(cpu, Jx.free_why + @intFromEnum(why), 1);
-    if (pool(cpu)[i].page & page_ro_has_guest != 0) {
+    const e = &pool(cpu)[i];
+    if (e.page & page_ro_has_guest != 0) {
         st.ro_guest_slots -|= 1;
         st.ro_guest_bits[i >> 6] &= ~(@as(u64, 1) << @intCast(i & 63));
     }
-    for (&pool(cpu)[i].members) |*m| {
+    const nm = e.memberCount();
+    for (e.members[0..nm]) |*m| {
         if (m.* == 0) continue;
         const b = memberBlock(cpu, m.*);
         if (slotOf(b) == i + 1) {
@@ -1099,9 +1145,14 @@ fn freeSlot(cpu: *Cpu, i: usize, why: Why) void {
         }
         m.* = 0;
     }
-    pool(cpu)[i].page = 0;
-    pool(cpu)[i].owner = 0;
+    e.page = 0;
+    e.owner = 0;
     st.slot_ref[i] = 0;
+    poolBitClear(&st.live_bits, i);
+    poolBitClear(&st.open_bits, i);
+    poolBitClear(&st.ro_sealed_bits, i);
+    poolBitClear(&st.ro_cross_bits, i);
+    poolBitClear(&st.hw_exact_bits, i);
     clearRas(cpu);
     kw_host_jit_free(tableSlot(i));
     st.frees += 1;
@@ -1162,8 +1213,9 @@ noinline fn dropMember(cpu: *Cpu, b: *Block, why: Why) void {
     // If any member is dropped or evicted, free the whole slot immediately so
     // no surviving caller can push a stale `boff` whose `jx.st >> 16` now
     // dispatches to the wrong member.
-    if (pool(cpu)[i].page & (page_ro_sealed | page_has_ras) == 0) {
-        for (pool(cpu)[i].members) |m| {
+    const e = &pool(cpu)[i];
+    if (e.page & (page_ro_sealed | page_has_ras) == 0) {
+        for (e.members[0..e.memberCount()]) |m| {
             if (m != 0 and m != me and slotOf(memberBlock(cpu, m)) == i + 1) return;
         }
     }
@@ -1172,8 +1224,14 @@ noinline fn dropMember(cpu: *Cpu, b: *Block, why: Why) void {
 
 /// Free every slot in use (cache reset).
 pub fn releaseAll(cpu: *Cpu) void {
-    for (pool(cpu), 0..) |e, i| {
-        if (e.owner != 0) freeSlot(cpu, i, .other);
+    const st = &cpu.priv.jit;
+    const nwords = (cpu.priv.lay.npool + 63) / 64;
+    for (0..nwords) |w| {
+        var bits = st.live_bits[w];
+        while (bits != 0) : (bits &= bits - 1) {
+            const i = (w << 6) + @ctz(bits);
+            freeSlot(cpu, i, .other);
+        }
     }
     trace_prof.clearVolatile(&cpu.priv.jit.branch_prof);
     resetFnTracker(cpu);
@@ -1182,8 +1240,14 @@ pub fn releaseAll(cpu: *Cpu) void {
 /// Free all JIT slots compiled with `ro_sealed = true` (atomic trap-upgrade
 /// on `mprotect(PROT_WRITE)`, `munmap`, or writable alias to a sealed PFN).
 pub fn invalidateRoSealed(cpu: *Cpu) void {
-    for (pool(cpu), 0..) |e, i| {
-        if (e.owner != 0 and e.page & page_ro_sealed != 0) freeSlot(cpu, i, .other);
+    const st = &cpu.priv.jit;
+    const nwords = (cpu.priv.lay.npool + 63) / 64;
+    for (0..nwords) |w| {
+        var bits = st.ro_sealed_bits[w];
+        while (bits != 0) : (bits &= bits - 1) {
+            const i = (w << 6) + @ctz(bits);
+            freeSlot(cpu, i, .other);
+        }
     }
     clearXfer(cpu);
 }
@@ -1199,7 +1263,7 @@ pub fn validateRoSlot(cpu: *Cpu, comptime D: type, b: *Block, gen: u64) bool {
     const e = &pool(cpu)[i];
     if (e.owner == 0 or (e.page & page_ro_sealed) == 0) return true;
     const b_vpn = b.pc >> 12;
-    for (e.members) |m| {
+    for (e.members[0..e.memberCount()]) |m| {
         if (m == 0) continue;
         const mb = memberBlock(cpu, m);
         if (mb == b) continue;
@@ -1245,8 +1309,14 @@ pub fn dropRoCrossIfCompiled(cpu: *Cpu, b: *Block) void {
 }
 
 pub fn invalidateRoCross(cpu: *Cpu) void {
-    for (pool(cpu), 0..) |e, i| {
-        if (e.owner != 0 and e.page & page_ro_cross != 0) freeSlot(cpu, i, .other);
+    const st = &cpu.priv.jit;
+    const nwords = (cpu.priv.lay.npool + 63) / 64;
+    for (0..nwords) |w| {
+        var bits = st.ro_cross_bits[w];
+        while (bits != 0) : (bits &= bits - 1) {
+            const i = (w << 6) + @ctz(bits);
+            freeSlot(cpu, i, .other);
+        }
     }
     clearXfer(cpu);
 }
@@ -1263,13 +1333,32 @@ fn referenced(cpu: *Cpu, i: usize) bool {
 /// A free pool entry, evicting one (clock, second chance) if none is free.
 fn allocSlot(cpu: *Cpu) usize {
     const st = &cpu.priv.jit;
+    const npool: usize = cpu.priv.lay.npool;
+    // Fast O(1) free-slot discovery via `live_bits` (avoids 296-byte-stride PoolEntry scan).
+    const nwords = (npool + 63) / 64;
+    const start_w: usize = (st.hand >> 6) % nwords;
+    const start_b: u6 = @intCast(st.hand & 63);
+    for (0..nwords + 1) |off| {
+        const w = (start_w + off) % nwords;
+        var free_m = ~st.live_bits[w];
+        if (off == 0) free_m &= (~@as(u64, 0)) << start_b;
+        const base = w << 6;
+        if (base + 64 > npool) {
+            const rem: u6 = @intCast(npool - base);
+            free_m &= (@as(u64, 1) << rem) - 1;
+        }
+        if (free_m != 0) {
+            const i = base + @ctz(free_m);
+            st.hand = @intCast((i + 1) % npool);
+            return i;
+        }
+    }
+    // Pool is 100% live: run second-chance clock eviction.
     var tries: usize = 0;
     while (true) : (tries += 1) {
         const i = st.hand;
-        st.hand = (i + 1) % cpu.priv.lay.npool;
-        const o = pool(cpu)[i].owner;
-        if (o == 0) return i;
-        if (referenced(cpu, i) and tries < 2 * cpu.priv.lay.npool) continue; // second chance
+        st.hand = @intCast((i + 1) % npool);
+        if (referenced(cpu, i) and tries < 2 * npool) continue; // second chance
         freeSlot(cpu, i, .clock);
         st.evictions += 1;
         return i;
@@ -2136,9 +2225,12 @@ pub inline fn isNoInlineBlock(cpu: *const Cpu, b: *const Block) bool {
 pub fn invalidateExactBlocks(cpu: *Cpu) void {
     if (!enabled) return;
     var dropped = false;
-    const entries = pool(cpu);
-    for (entries, 0..) |*p, i| {
-        if (p.owner != 0 and (p.page & page_hw_exact) != 0) {
+    const st = &cpu.priv.jit;
+    const nwords = (cpu.priv.lay.npool + 63) / 64;
+    for (0..nwords) |w| {
+        var bits = st.hw_exact_bits[w];
+        while (bits != 0) : (bits &= bits - 1) {
+            const i = (w << 6) + @ctz(bits);
             freeSlot(cpu, i, .other);
             dropped = true;
         }
@@ -5087,7 +5179,7 @@ pub fn Jit(comptime I: type) type {
                                     limit = limit * 3 / 4;
                                     continue;
                                 }
-                                pool(cpu)[g].page |= page_closed;
+                                closePoolSlot(cpu, g);
                                 clearXfer(cpu);
                                 return;
                             }
@@ -5147,7 +5239,7 @@ pub fn Jit(comptime I: type) type {
             const r = kw_host_jit_compile(&st.buf, len, tableSlot(i), compile_flags);
             if (r < 0) {
                 if (grow) |g| {
-                    pool(cpu)[g].page |= page_closed;
+                    closePoolSlot(cpu, g);
                     clearXfer(cpu);
                 } else if (hot) {
                     b.jx.st = never;
@@ -5162,7 +5254,7 @@ pub fn Jit(comptime I: type) type {
                 st.exit_grows += 1;
             }
             costShift(st, cost_r);
-            pool(cpu)[i].owner = rg.idx[0] + 1;
+            pool(cpu)[i].owner = (rg.idx[0] + 1) | (@as(u32, @intCast(rg.n)) << 24);
             pool(cpu)[i].fp_level = st.fp_emit_level;
             pool(cpu)[i].fp_miss = 0;
             pool(cpu)[i].span_insns = 0;
@@ -5212,6 +5304,11 @@ pub fn Jit(comptime I: type) type {
                 (if (em_hw_exact) page_hw_exact else 0) |
                 (if (no_inline) page_no_inline else 0) |
                 (if (em_has_ras) page_has_ras else 0);
+            poolBitSet(&st.live_bits, i);
+            if (!closed) poolBitSet(&st.open_bits, i);
+            if (em_ro) poolBitSet(&st.ro_sealed_bits, i);
+            if (ro_cross) poolBitSet(&st.ro_cross_bits, i);
+            if (em_hw_exact) poolBitSet(&st.hw_exact_bits, i);
             if (ro_guest) {
                 st.ro_guest_slots += 1;
                 st.ro_guest_bits[i >> 6] |= @as(u64, 1) << @intCast(i & 63);
@@ -5291,16 +5388,14 @@ pub fn Jit(comptime I: type) type {
             if (pool(cpu)[s].page & page_closed != 0) return false;
             b.jx.hits += 1;
             if (b.jx.hits < st.grow_threshold) return false;
-            var cur_n: usize = 0;
-            for (pool(cpu)[s].members) |m| {
-                if (m != 0) cur_n += 1;
-            }
+            const pe = &pool(cpu)[s];
+            const cur_n = pe.memberCount();
             // A grow recompiles the whole region: scale hysteresis with both
             // module KiB and current member count to prevent multi-step thrash.
             // Under `cap_relocatable` (one-shot delayed grow), enforce a minimum
             // 2x scale so short-lived processes (`find`/`grep`/`sh`) skip growth
             // while long loops (`awk`/`python`/`sqlite`) grow once and close.
-            const scale = growScale(pool(cpu)[s].size, cur_n);
+            const scale = growScale(pe.size, cur_n);
             const eff_scale = if (st.caps & cap_relocatable != 0) @max(@as(u32, 2), scale) else scale;
             const need = st.grow_threshold *| eff_scale;
             if (b.jx.hits < need) return false;
@@ -5308,13 +5403,13 @@ pub fn Jit(comptime I: type) type {
             // Already a member with this decode: the region stopped before it
             // (budget, interrupt, a page revalidated since).
             const me = memberEntry(cpu, b);
-            for (pool(cpu)[s].members, pool(cpu)[s].member_op) |m, o| {
+            for (pe.members[0..cur_n], pe.member_op[0..cur_n]) |m, o| {
                 if (m == me and o == b.op) return false;
             }
             const limit = @min(st.region_max, max_members);
             var rg: Region = .{ .cpu = cpu };
             var total_insns: u32 = 0;
-            for (pool(cpu)[s].members) |m| {
+            for (pe.members[0..cur_n]) |m| {
                 if (m != 0 and usable(cpu, memberBlock(cpu, m))) {
                     const prev_n = rg.n;
                     addMember(&rg, memberIdx(m));
@@ -5322,7 +5417,7 @@ pub fn Jit(comptime I: type) type {
                 }
             }
             if (rg.n == 0 or rg.n >= limit) {
-                pool(cpu)[s].page |= page_closed; // full: stop counting its exits
+                closePoolSlot(cpu, s); // full: stop counting its exits
                 clearXfer(cpu);
                 return false;
             }
@@ -5961,17 +6056,25 @@ pub fn Jit(comptime I: type) type {
             // profile-weighted direct edge weights for hot-cold cluster coalescing.
             const prof = &cpu.priv.jit.branch_prof;
             var reach: [max_members]u32 = undefined;
+            var adj: [max_members]u32 = @splat(0);
             var edge_w: [max_members][max_members]u8 = @splat(@splat(0));
+            var mem_xm: [max_members]u32 = @splat(0);
+            var mem_vm: [max_members]u32 = @splat(0);
             for (0..n) |m| {
                 const b = rg.block(m);
                 var r: u32 = 0;
+                var a_mask: u32 = 0;
                 const all = I.ops(cpu, b);
+                var u_len: usize = 0;
                 for (all, 0..) |o, k| {
                     if (!I.supported(o)) break;
+                    u_len = k + 1;
                     const ed = I.clusterEdges(o, b);
                     if (ed.all) r |= if (n == 32) std.math.maxInt(u32) else (@as(u32, 1) << @intCast(n)) - 1;
                     for (ed.t, 0..) |t, ti| if (t) |pc| if (rg.memberAt(pc)) |x| {
-                        r |= @as(u32, 1) << @intCast(x);
+                        const xb = @as(u32, 1) << @intCast(x);
+                        r |= xb;
+                        a_mask |= xb;
                         const sc = @max(@as(u8, 1), edgeScore(prof, b, o, k, ti));
                         if (sc > edge_w[m][x]) edge_w[m][x] = sc;
                     };
@@ -5982,6 +6085,8 @@ pub fn Jit(comptime I: type) type {
                         if (o.h == .bl) {
                             if (rg.memberAt(o.imm)) |callee_m| {
                                 if (rg.memberAt(b.endPc())) |ret_m| {
+                                    a_mask |= @as(u32, 1) << @intCast(callee_m);
+                                    adj[callee_m] |= @as(u32, 1) << @intCast(ret_m);
                                     if (240 > edge_w[m][callee_m]) edge_w[m][callee_m] = 240;
                                     if (240 > edge_w[callee_m][ret_m]) edge_w[callee_m][ret_m] = 240;
                                 }
@@ -5990,10 +6095,22 @@ pub fn Jit(comptime I: type) type {
                     }
                 }
                 reach[m] = r;
+                adj[m] |= a_mask;
+                if (comptime @hasField(Use, "read") and @hasField(Use, "write")) {
+                    const bu = I.blockUse(all[0..u_len]);
+                    mem_xm[m] = bu.read | bu.write;
+                    if (comptime @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
+                        mem_vm[m] = bu.vread | bu.vwrite;
+                    }
+                }
             }
-            for (0..n) |k| for (0..n) |i| {
-                if (reach[i] & (@as(u32, 1) << @intCast(k)) != 0) reach[i] |= reach[k];
-            };
+            for (0..n) |k| {
+                if (reach[k] == 0) continue;
+                const kb = @as(u32, 1) << @intCast(k);
+                for (0..n) |i| {
+                    if (reach[i] & kb != 0) reach[i] |= reach[k];
+                }
+            }
             var nc: u8 = 0;
             var size: [max_members]u8 = undefined;
             var cl_insns: [max_members]u16 = undefined;
@@ -6003,18 +6120,8 @@ pub fn Jit(comptime I: type) type {
             for (0..n) |m| {
                 const me = @as(u32, 1) << @intCast(m);
                 const mi: u16 = rg.block(m).ninsn;
-                var mx: u32 = 0;
-                var mv: u32 = 0;
-                if (comptime @hasField(Use, "read") and @hasField(Use, "write")) {
-                    const all = I.ops(cpu, rg.block(m));
-                    var u: usize = 0;
-                    while (u < all.len and I.supported(all[u])) u += 1;
-                    const bu = I.blockUse(all[0..u]);
-                    mx = bu.read | bu.write;
-                    if (comptime @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
-                        mv = bu.vread | bu.vwrite;
-                    }
-                }
+                const mx = mem_xm[m];
+                const mv = mem_vm[m];
                 var c: ?u8 = null;
                 for (0..m) |j| {
                     const jb = @as(u32, 1) << @intCast(j);
@@ -6058,9 +6165,10 @@ pub fn Jit(comptime I: type) type {
                 for (0..n) |m| {
                     const ca = rg.cl[m];
                     if (size[ca] >= v2_cluster_max + 2) continue;
-                    for (0..n) |x| {
+                    var emask = adj[m];
+                    while (emask != 0) : (emask &= emask - 1) {
+                        const x: usize = @ctz(emask);
                         const w_mx: u16 = edge_w[m][x];
-                        if (w_mx == 0) continue;
                         const cb = rg.cl[x];
                         if (cb == ca) continue;
                         // Never merge two separate natural loops!
@@ -7398,7 +7506,8 @@ pub fn Jit(comptime I: type) type {
             for (b_ops) |op| {
                 if (I.clusterEdges(op, b).all) return true;
             }
-            for (pool(cpu)[i].members) |m| {
+            const pe = &pool(cpu)[i];
+            for (pe.members[0..pe.memberCount()]) |m| {
                 if (m == 0) continue;
                 const o = memberBlock(cpu, m);
                 if (slotOf(o) != i + 1) continue;
@@ -7423,28 +7532,36 @@ pub fn Jit(comptime I: type) type {
         /// the combined region hits `limit` or overflows `buf_size`).
         fn findRegion(cpu: *Cpu, b: *const Block, limit: usize) ?usize {
             const st = &cpu.priv.jit;
-            for (0..cpu.priv.lay.npool) |i| {
-                const pg = pool(cpu)[i].page;
-                if (pool(cpu)[i].owner == 0 or pg & page_closed != 0 or (pg & ~page_flags_mask) != b.pc >> 12) continue;
-                var n: usize = 0;
-                var live: usize = 0;
-                var same = true;
-                var stale = false;
-                for (pool(cpu)[i].members) |m| {
-                    if (m == 0) continue;
-                    n += 1;
-                    const o = memberBlock(cpu, m);
-                    stale = stale or o == b;
-                    if (slotOf(o) != i + 1) continue;
-                    live += 1;
-                    if ((o.pc ^ b.pc) >> 12 == 0) same = same and o.host >> 12 == b.host >> 12;
+            const target_vpn = b.pc >> 12;
+            const entries = pool(cpu);
+            const nwords = (cpu.priv.lay.npool + 63) / 64;
+            for (0..nwords) |w| {
+                var bits = st.open_bits[w];
+                while (bits != 0) : (bits &= bits - 1) {
+                    const i = (w << 6) + @ctz(bits);
+                    const e = &entries[i];
+                    const pg = e.page;
+                    if ((pg & ~page_flags_mask) != target_vpn) continue;
+                    const nm = e.memberCount();
+                    if (nm >= limit) continue;
+                    var live: usize = 0;
+                    var same = true;
+                    var stale = false;
+                    for (e.members[0..nm]) |m| {
+                        if (m == 0) continue;
+                        const o = memberBlock(cpu, m);
+                        stale = stale or o == b;
+                        if (slotOf(o) != i + 1) continue;
+                        live += 1;
+                        if ((o.pc ^ b.pc) >> 12 == 0) same = same and o.host >> 12 == b.host >> 12;
+                    }
+                    if (!same or live == 0) continue;
+                    if (live > 1 and !stale) {
+                        if (st.chain) continue;
+                        if (!regionConnects(cpu, i, b)) continue;
+                    }
+                    return i;
                 }
-                if (!same or live == 0 or n >= limit) continue;
-                if (live > 1 and !stale) {
-                    if (st.chain) continue;
-                    if (!regionConnects(cpu, i, b)) continue;
-                }
-                return i;
             }
             return null;
         }
@@ -7687,7 +7804,8 @@ pub fn Jit(comptime I: type) type {
             if (limit <= 1 or selfLoop(cpu, b)) return;
             if (st.caps & cap_no_grow == 0) {
                 if (findRegion(cpu, b, limit)) |i| {
-                    for (pool(cpu)[i].members) |m| {
+                    const pe = &pool(cpu)[i];
+                    for (pe.members[0..pe.memberCount()]) |m| {
                         if (m != 0 and usable(cpu, memberBlock(cpu, m))) addMember(rg, memberIdx(m));
                     }
                     freeSlot(cpu, i, .grow);
@@ -7794,19 +7912,33 @@ pub fn Jit(comptime I: type) type {
 
             for (pages, 0..) |pg_opt, pi| {
                 const pg = pg_opt orelse continue;
-                var pc = pg;
-                const end = pg + 4096;
-                while (pc < end) : (pc += 4) {
-                    const ci = candidate(cpu, b, pc) orelse continue;
-                    const c = &cpu.blocks()[ci];
-                    if (cur_insns +| c.ninsn > max_insns) continue;
-                    const h = heatOf(cpu, c);
-                    const hb = if (bucket_shift > 0) (h >> bucket_shift) else h;
-                    if (pi == 0 and h >= min) {
-                        const boost: u32 = if (has_br and isSwitchHandlerFor(cpu, c, rg)) 4 else 0;
-                        consider(rg, &w_idx, &w_score, &w_n, want, ci, hb +| boost);
-                    } else if (has_br and h >= br_min and isSwitchHandlerFor(cpu, c, rg)) {
-                        consider(rg, &w_idx, &w_score, &w_n, want, ci, hb +| 4);
+                // Only probe 64-byte cache lines recorded as occupied in `tlb_x`
+                // (`@ctz` visits lines in strictly ascending PC order, 100% identical
+                // priority & tie-breaking while skipping empty lines!).
+                var occ = cpu.execOccMask(pg);
+                while (occ != 0) : (occ &= occ - 1) {
+                    const bit_idx: u6 = @intCast(@ctz(occ));
+                    const start_off: u64 = if (bit_idx < 62)
+                        @as(u64, bit_idx - 2) << 6
+                    else if (bit_idx == 62)
+                        60 << 6
+                    else
+                        62 << 6;
+                    const span: u64 = if (bit_idx < 62) 64 else 128;
+                    var pc = pg + start_off;
+                    const end = pc + span;
+                    while (pc < end) : (pc += 4) {
+                        const ci = candidate(cpu, b, pc) orelse continue;
+                        const c = &cpu.blocks()[ci];
+                        if (cur_insns +| c.ninsn > max_insns) continue;
+                        const h = heatOf(cpu, c);
+                        const hb = if (bucket_shift > 0) (h >> bucket_shift) else h;
+                        if (pi == 0 and h >= min) {
+                            const boost: u32 = if (has_br and isSwitchHandlerFor(cpu, c, rg)) 4 else 0;
+                            consider(rg, &w_idx, &w_score, &w_n, want, ci, hb +| boost);
+                        } else if (has_br and h >= br_min and isSwitchHandlerFor(cpu, c, rg)) {
+                            consider(rg, &w_idx, &w_score, &w_n, want, ci, hb +| 4);
+                        }
                     }
                 }
             }
