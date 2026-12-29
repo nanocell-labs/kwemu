@@ -7861,3 +7861,84 @@ test "a64 jit: cap_relocatable emits byte-for-byte identical Wasm across PIE/ASL
     try t.expect(len_a > 0);
     try t.expectEqualSlices(u8, wasm_a[0..len_a], wasm_b[0..len_b]);
 }
+
+test "a64 jit: exact IXC==0 fast path for FMADD/FMSUB/FNMADD/FNMSUB/FADD/FSUB/FMUL matches reference bit-for-bit" {
+    // Tests both f64 and f32 across exact DGEMM-like multiples of 0.25, exact zero,
+    // 1-ULP inexact rounding, 2^-969 / 2^-970 subnormal-residual boundaries, subnormal
+    // inputs, overflow, cancellation, NaN, Inf, and non-default FPCR (RMode/FZ).
+    const prog = [_]u32{
+        // f64: d0=a, d1=b, d2=c -> d3..d10
+        0x1f41_0803, // fmadd  d3, d0, d1, d2
+        0x1f41_8804, // fmsub  d4, d0, d1, d2
+        0x1f61_0805, // fnmadd d5, d0, d1, d2
+        0x1f61_8806, // fnmsub d6, d0, d1, d2
+        0x1e61_2807, // fadd   d7, d0, d1
+        0x1e61_3808, // fsub   d8, d0, d1
+        0x1e61_0809, // fmul   d9, d0, d1
+        0x1e61_880a, // fnmul  d10, d0, d1
+        // f32: s16=fa, s17=fb, s18=fc -> s19..s26
+        0x1f11_4a13, // fmadd  s19, s16, s17, s18
+        0x1f11_ca14, // fmsub  s20, s16, s17, s18
+        0x1f31_4a15, // fnmadd s21, s16, s17, s18
+        0x1f31_ca16, // fnmsub s22, s16, s17, s18
+        0x1e31_2a17, // fadd   s23, s16, s17
+        0x1e31_3a18, // fsub   s24, s16, s17
+        0x1e31_0a19, // fmul   s25, s16, s17
+        0x1e31_8a1a, // fnmul  s26, s16, s17
+        svc,
+    };
+
+    var m_jit = try Machine.init(t.allocator);
+    defer m_jit.deinit();
+    var m_ref = try Machine.init(t.allocator);
+    defer m_ref.deinit();
+    for ([_]*Machine{ &m_jit, &m_ref }) |m| {
+        m.code(0x10000, &prog);
+        if (jc.enabled) m.cpu.priv.jit.threshold = 1;
+    }
+
+    const Case = struct { a: f64, b: f64, c: f64, fa: f32, fb: f32, fc: f32, fpcr: u32 = 0 };
+    const d_e54 = @as(f64, @bitCast(@as(u64, 54) << 52)); // 2^-969 (exact boundary)
+    const d_e53 = @as(f64, @bitCast(@as(u64, 53) << 52)); // 2^-970 (below boundary)
+    const d_sub = @as(f64, @bitCast(@as(u64, 1))); // 2^-1074 (min subnormal)
+    const f_e25 = @as(f32, @bitCast(@as(u32, 25) << 23)); // 2^-102 (exact boundary)
+    const f_e24 = @as(f32, @bitCast(@as(u32, 24) << 23)); // 2^-103 (below boundary)
+    const f_sub = @as(f32, @bitCast(@as(u32, 1))); // 2^-149 (min subnormal)
+    const cases = [_]Case{
+        // Pure exact DGEMM-like values (must stay FPSR == 0!)
+        .{ .a = 1.75, .b = -1.25, .c = 12.5, .fa = 1.75, .fb = -1.25, .fc = 12.5 },
+        .{ .a = 0.25, .b = 0.25, .c = 0.0, .fa = 0.25, .fb = 0.25, .fc = 0.0 },
+        .{ .a = 0.0, .b = -3.5, .c = 7.25, .fa = 0.0, .fb = -3.5, .fc = 7.25 },
+        .{ .a = 2.0, .b = -2.0, .c = 4.0, .fa = 2.0, .fb = -2.0, .fc = 4.0 }, // exact cancel to 0
+        // 1-ULP inexact product & sum (must set FPSR.IXC!)
+        .{ .a = 1.0 + std.math.ldexp(@as(f64, 1.0), -27), .b = 1.0 + std.math.ldexp(@as(f64, 1.0), -27), .c = 1.0, .fa = 1.0 + std.math.ldexp(@as(f32, 1.0), -12), .fb = 1.0 + std.math.ldexp(@as(f32, 1.0), -12), .fc = 1.0 },
+        .{ .a = 1.0, .b = 1.0, .c = std.math.ldexp(@as(f64, 1.0), -53), .fa = 1.0, .fb = 1.0, .fc = std.math.ldexp(@as(f32, 1.0), -24) },
+        .{ .a = 1.0 + std.math.ldexp(@as(f64, 1.0), -52), .b = 1.0, .c = -std.math.ldexp(@as(f64, 1.0), -53), .fa = 1.0 + std.math.ldexp(@as(f32, 1.0), -23), .fb = 1.0, .fc = -std.math.ldexp(@as(f32, 1.0), -24) },
+        // Subnormal-residual exponent boundaries (2^-969, 2^-970, subnormals)
+        .{ .a = d_e54, .b = 1.0 + std.math.ldexp(@as(f64, 1.0), -52), .c = d_e54, .fa = f_e25, .fb = 1.0 + std.math.ldexp(@as(f32, 1.0), -23), .fc = f_e25 },
+        .{ .a = d_e53, .b = 1.0 + std.math.ldexp(@as(f64, 1.0), -52), .c = d_e53, .fa = f_e24, .fb = 1.0 + std.math.ldexp(@as(f32, 1.0), -23), .fc = f_e24 },
+        .{ .a = d_e53 * (1.0 + std.math.ldexp(@as(f64, 1.0), -52)), .b = 1.0 + std.math.ldexp(@as(f64, 1.0), -52), .c = 0.0, .fa = f_e24 * (1.0 + std.math.ldexp(@as(f32, 1.0), -23)), .fb = 1.0 + std.math.ldexp(@as(f32, 1.0), -23), .fc = 0.0 },
+        .{ .a = d_sub, .b = 2.0, .c = d_sub, .fa = f_sub, .fb = 2.0, .fc = f_sub },
+        // Overflow / Inf / NaN / non-default FPCR (RMode=RP, FZ=1)
+        .{ .a = std.math.floatMax(f64), .b = 2.0, .c = -std.math.floatMax(f64), .fa = std.math.floatMax(f32), .fb = 2.0, .fc = -std.math.floatMax(f32) },
+        .{ .a = std.math.inf(f64), .b = 0.0, .c = 1.0, .fa = std.math.inf(f32), .fb = 0.0, .fc = 1.0 },
+        .{ .a = 1.75, .b = -1.25, .c = 12.5, .fa = 1.75, .fb = -1.25, .fc = 12.5, .fpcr = 1 << c.FPCR_RMODE_SHIFT },
+        .{ .a = d_sub, .b = 2.0, .c = 1.0, .fa = f_sub, .fb = 2.0, .fc = 1.0, .fpcr = c.FPCR_FZ },
+    };
+
+    for (cases) |tc| {
+        for ([_]*Machine{ &m_jit, &m_ref }) |m| {
+            m.regs = .{ .pc = 0x10000, .fpcr = tc.fpcr, .fpsr = 0 };
+            m.regs.v[0] = @as(u64, @bitCast(tc.a));
+            m.regs.v[1] = @as(u64, @bitCast(tc.b));
+            m.regs.v[2] = @as(u64, @bitCast(tc.c));
+            m.regs.v[16] = @as(u32, @bitCast(tc.fa));
+            m.regs.v[17] = @as(u32, @bitCast(tc.fb));
+            m.regs.v[18] = @as(u32, @bitCast(tc.fc));
+        }
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m_jit.run(200));
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m_ref.runRef(200));
+        try t.expectEqual(m_ref.regs.fpsr, m_jit.regs.fpsr);
+        try t.expectEqualSlices(u8, std.mem.asBytes(&m_ref.regs), std.mem.asBytes(&m_jit.regs));
+    }
+}

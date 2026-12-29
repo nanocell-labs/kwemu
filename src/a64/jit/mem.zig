@@ -2271,8 +2271,6 @@ fn affSort(a: *Aff) void {
 fn ivPlan(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     const n = @min(o.len, max_plan_ops);
     if (n == 0) return;
-    // v2 clusters are functions of their own.
-    if (e.v2) return;
     for (o[0..n]) |op| if (isGenericCall(e, op)) return;
     // A loop that keeps handing its windows back keeps its per-access checks.
     const jst = &e.cpu().priv.jit;
@@ -2409,8 +2407,7 @@ fn ivTrips(e: *Emit, b: *const kwemu.Block) ?u64 {
 const fill_key_off = jc.jit_off + @offsetOf(jc.State, "fill_key");
 
 fn clearFillKey(e: *Emit) void {
-    e.get(jc.l_cpu);
-    e.addr();
+    e.ptrCpu();
     e.k64(0);
     e.mem(W.i64_store, 3, fill_key_off);
 }
@@ -2583,7 +2580,7 @@ pub fn loopHead(e: *Emit, b: *const kwemu.Block) void {
     }
     e.get(l_min);
     e.set(l_iv_cnt);
-    if (e.table) clearFillKey(e);
+    if (e.table and e.rg == null) clearFillKey(e);
     e.op(W.@"else");
     e.get(l_iv_cnt);
     e.k64(1);
@@ -2639,6 +2636,7 @@ pub fn ivSites(e: *const Emit) u64 {
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
+    e.x.mem.n_iv = 0;
     planMember(e, o, 0);
 }
 

@@ -233,10 +233,11 @@ pub const chain_grow_shift = options.jit_chain_grow_shift;
 /// v2 without tail calls: member transfers nested deeper than this leave
 /// to `run` instead (a module global counts them).
 pub const v2_depth = 64;
-/// v2 DAG cluster coalescing limits (tuned to eliminate `transferV2` spills
-/// while keeping Cranelift regalloc fast and modules under `buf_size`).
-pub const v2_cluster_max: u8 = 10;
-pub const v2_cluster_insns_max: u16 = 384;
+/// v2 DAG cluster coalescing limits (Cranelift-friendly coalescing to avoid
+/// cross-cluster register spill/reload storms on switch/interpreter regions
+/// while keeping modules under `buf_size`).
+pub const v2_cluster_max: u8 = 16;
+pub const v2_cluster_insns_max: u16 = 512;
 /// Maximum guest instructions for an already-compiled RO-sealed callee
 /// pulled into a caller's region as a guest member (`expandRegion`).
 /// Supports 2-level non-recursive inlining: level-1 mid callee (`<= 28` insns)
@@ -588,6 +589,9 @@ pub const State = if (enabled) extern struct {
     miss_op: u32,
     /// Number of live RO-sealed pool slots that include at least one guest member.
     ro_guest_slots: u32,
+    /// Exact 1-bit-per-slot bitmap of pool slots with `page_ro_has_guest` set, so
+    /// `dropRoGuests` scans only live guest-bearing slots instead of all `npool` entries.
+    ro_guest_bits: [(npool_max + 63) / 64]u64,
     /// Post-`SVC` return PC (`svc_pc + 4`) for fast warmup of tiny libc wrappers.
     last_svc_ret: u64,
     /// Second-chance clock reference byte per pool slot (`enter()` and `chainOut`
@@ -818,6 +822,8 @@ pub fn forgetHost(cpu: *Cpu) void {
     }
     askHost(cpu);
     st.ro_guest_slots = 0;
+    const rgb: [*]volatile u64 = &st.ro_guest_bits;
+    for (0..st.ro_guest_bits.len) |i| rgb[i] = 0;
     st.last_svc_ret = 0;
     const sr: [*]volatile u8 = &st.slot_ref;
     for (0..npool_max) |i| sr[i] = 0;
@@ -950,6 +956,8 @@ pub fn init(cpu: *Cpu) void {
     const st = &cpu.priv.jit;
     askHost(cpu);
     st.ro_guest_slots = 0;
+    const rgb: [*]volatile u64 = &st.ro_guest_bits;
+    for (0..st.ro_guest_bits.len) |i| rgb[i] = 0;
     st.last_svc_ret = 0;
     const sr: [*]volatile u8 = &st.slot_ref;
     for (0..npool_max) |i| sr[i] = 0;
@@ -990,6 +998,8 @@ pub fn poolResized(cpu: *Cpu) void {
     const st = &cpu.priv.jit;
     st.hand = 0;
     st.ro_guest_slots = 0;
+    const rgb: [*]volatile u64 = &st.ro_guest_bits;
+    for (0..st.ro_guest_bits.len) |i| rgb[i] = 0;
     const sr: [*]volatile u8 = &st.slot_ref;
     for (0..npool_max) |i| sr[i] = 0;
     stubRange(cpu);
@@ -1077,6 +1087,7 @@ fn freeSlot(cpu: *Cpu, i: usize, why: Why) void {
     jx(cpu, Jx.free_why + @intFromEnum(why), 1);
     if (pool(cpu)[i].page & page_ro_has_guest != 0) {
         st.ro_guest_slots -|= 1;
+        st.ro_guest_bits[i >> 6] &= ~(@as(u64, 1) << @intCast(i & 63));
     }
     for (&pool(cpu)[i].members) |*m| {
         if (m.* == 0) continue;
@@ -1121,14 +1132,22 @@ pub fn evict(cpu: *Cpu, b: *Block) void {
 
 noinline fn dropRoGuests(cpu: *Cpu, b: *const Block, why: Why) void {
     const me = memberEntry(cpu, b);
-    for (pool(cpu), 0..) |e, i| {
-        if (e.owner == 0 or e.page & page_ro_has_guest == 0) continue;
-        for (e.members) |m| {
-            if (m == me) {
-                freeSlot(cpu, i, why);
-                break;
+    const st = &cpu.priv.jit;
+    const p = pool(cpu);
+    for (&st.ro_guest_bits, 0..) |*word_ptr, wi| {
+        var w = word_ptr.*;
+        if (w == 0) continue;
+        while (w != 0) : (w &= w - 1) {
+            const i = (wi << 6) | @as(usize, @ctz(w));
+            if (i >= p.len) break;
+            for (p[i].members) |m| {
+                if (m == me) {
+                    freeSlot(cpu, i, why);
+                    break;
+                }
             }
         }
+        if (st.ro_guest_slots == 0) return;
     }
 }
 
@@ -5193,7 +5212,10 @@ pub fn Jit(comptime I: type) type {
                 (if (em_hw_exact) page_hw_exact else 0) |
                 (if (no_inline) page_no_inline else 0) |
                 (if (em_has_ras) page_has_ras else 0);
-            if (ro_guest) st.ro_guest_slots += 1;
+            if (ro_guest) {
+                st.ro_guest_slots += 1;
+                st.ro_guest_bits[i >> 6] |= @as(u64, 1) << @intCast(i & 63);
+            }
             st.slot_ref[i] = 1;
             st.members_total += rg.n;
             st.compiles += 1;
@@ -6045,7 +6067,7 @@ pub fn Jit(comptime I: type) type {
                         if (cl_cyclic[ca] and cl_cyclic[cb]) continue;
                         const shared_v: u32 = @popCount(cl_vm[ca] & cl_vm[cb]);
                         const max_sz: u8 = if (shared_v >= 6) v2_cluster_max + 2 else v2_cluster_max;
-                        const max_in: u16 = if (shared_v >= 6) 512 else v2_cluster_insns_max;
+                        const max_in: u16 = if (shared_v >= 6) 640 else v2_cluster_insns_max;
                         if (size[ca] + size[cb] > max_sz) continue;
                         if (cl_insns[ca] + cl_insns[cb] > max_in) continue;
                         const regs_a: u32 = @popCount(cl_xm[ca]) + @popCount(cl_vm[ca]);
@@ -6055,11 +6077,11 @@ pub fn Jit(comptime I: type) type {
                             const cyc_regs = if (cl_cyclic[ca]) regs_a else regs_b;
                             const dag_sz = if (cl_cyclic[ca]) size[cb] else size[ca];
                             const added = union_regs - cyc_regs;
-                            const ok_cyc = (added <= 1 and dag_sz <= 2) or (added <= 2 and union_regs <= 12) or (shared_v >= 6 and union_regs <= 16);
+                            const ok_cyc = (added <= 2 and dag_sz <= 3) or (added <= 3 and union_regs <= 18) or (shared_v >= 6 and union_regs <= 20);
                             if (!ok_cyc) continue;
                         } else {
                             const added = union_regs - @max(regs_a, regs_b);
-                            if (union_regs > 14 and added >= 4 and shared_v < 6) continue;
+                            if (union_regs > 20 and added >= 5 and shared_v < 6) continue;
                         }
                         const pair_w: u16 = w_mx + @as(u16, edge_w[x][m]);
                         if (pair_w > best_w) {
@@ -8143,15 +8165,21 @@ pub fn Jit(comptime I: type) type {
             return cnt;
         }
 
+        const PollPlan = struct {
+            skip: [max_members]bool = @splat(false),
+            back_target: [max_members]bool = @splat(false),
+        };
+
         /// Compute which forward-only, non-looping members in `list` may safely
         /// skip redundant `I.poll(e)` inside `checkedEntry` while still polling
         /// strictly at least once every `<= 48` instructions (`< 64` ABI limit),
         /// on every loop back-edge, on every indirect branch target, and on every
-        /// cross-cluster / region entry. Active only when `e.ro_sealed or !a64_multi_cpu`
-        /// so writable-code SMP `IC IVAU` coherence checks stay untouched.
-        fn computeSkipPoll(e: *Emit, cpu: *Cpu, rg: *const Region, list: []const u8) [max_members]bool {
-            var skip: [max_members]bool = @splat(false);
-            if (!(e.ro_sealed or !a64_multi_cpu or e.up) or list.len < 2) return skip;
+        /// cross-cluster / region entry. Also computes `back_target[pi]` so
+        /// non-backedge members inside cyclic clusters can use plain `i32.load`
+        /// instead of `i32.atomic.load` (`LDAR`).
+        fn computeSkipPoll(e: *Emit, cpu: *Cpu, rg: *const Region, list: []const u8) PollPlan {
+            var res: PollPlan = .{};
+            if (list.len < 2) return res;
             var has_non_fwd: [max_members]bool = @splat(false);
             var fwd_pred_mask: [max_members]u32 = @splat(0);
             has_non_fwd[0] = true;
@@ -8190,6 +8218,7 @@ pub fn Jit(comptime I: type) type {
                                         fwd_pred_mask[pt] |= @as(u32, 1) << @intCast(pm);
                                     } else {
                                         has_non_fwd[pt] = true;
+                                        res.back_target[pt] = true;
                                     }
                                 }
                             }
@@ -8208,6 +8237,7 @@ pub fn Jit(comptime I: type) type {
                                         fwd_pred_mask[pt] |= @as(u32, 1) << @intCast(pm);
                                     } else {
                                         has_non_fwd[pt] = true;
+                                        res.back_target[pt] = true;
                                     }
                                 }
                             }
@@ -8216,16 +8246,23 @@ pub fn Jit(comptime I: type) type {
                     pc = I.nextPc(o, pc);
                 }
             }
-            if (any_nonret_ind) return skip;
+            if (any_nonret_ind) {
+                res.back_target = @splat(true);
+                return res;
+            }
             if (any_ret_ind) {
                 for (list, 0..) |m, pi| {
                     const is_ret_site = if (comptime @hasDecl(I, "branch") and @hasDecl(I.branch, "isCallReturnSite"))
                         I.branch.isCallReturnSite(rg.block(m))
                     else
                         true;
-                    if (is_ret_site) has_non_fwd[pi] = true;
+                    if (is_ret_site) {
+                        has_non_fwd[pi] = true;
+                        res.back_target[pi] = true;
+                    }
                 }
             }
+            if (!(e.ro_sealed or !a64_multi_cpu or e.up)) return res;
 
             var unpolled: [max_members]u16 = @splat(0);
             for (list, 0..) |m, pi| {
@@ -8241,13 +8278,13 @@ pub fn Jit(comptime I: type) type {
                     if (unpolled[p] > max_pred) max_pred = unpolled[p];
                 }
                 if (max_pred +| ni <= 48) {
-                    skip[pi] = true;
+                    res.skip[pi] = true;
                     unpolled[pi] = max_pred + ni;
                 } else {
                     unpolled[pi] = ni;
                 }
             }
-            return skip;
+            return res;
         }
 
         /// The dispatch loop over the members in `list` (all of a v1 region, or
@@ -8274,13 +8311,15 @@ pub fn Jit(comptime I: type) type {
                         e.op(W.i64_eqz);
                     }
                     e.open(W.@"if", W.void_t);
-                    checkedEntry(e, rg, m, true, false);
+                    checkedEntry(e, rg, m, true, false, true);
                     e.close();
                 }
                 emitMember(e, cpu, rg, m);
                 return;
             }
-            const skip_poll = computeSkipPoll(e, cpu, rg, list);
+            const poll_plan = computeSkipPoll(e, cpu, rg, list);
+            const skip_poll = poll_plan.skip;
+            const back_target = poll_plan.back_target;
             if (has_back) e.open(W.loop, W.void_t);
             rg.top = e.nest;
             const can_shared_ret = (comptime @hasDecl(I, "branch") and @hasDecl(I.branch, "dispatchSharedRet") and @hasDecl(I.branch, "isRetX30") and @hasDecl(I.branch, "hasRetCandidates")) and
@@ -8357,7 +8396,7 @@ pub fn Jit(comptime I: type) type {
                 for (list, 0..) |m, pi| {
                     if (pi > 0) e.close();
                     if (@hasDecl(I, "beginCheckedEntry")) I.beginCheckedEntry(e, m);
-                    checkedEntry(e, rg, m, !has_back, skip_poll[pi]);
+                    checkedEntry(e, rg, m, !has_back, skip_poll[pi], !has_back or !back_target[pi]);
                     e.close();
                     emitMember(e, cpu, rg, m);
                 }
@@ -8381,7 +8420,7 @@ pub fn Jit(comptime I: type) type {
                 for (list[0..s], 0..) |m, pi| {
                     e.close();
                     if (@hasDecl(I, "beginCheckedEntry")) I.beginCheckedEntry(e, m);
-                    checkedEntry(e, rg, m, true, skip_poll[pi]);
+                    checkedEntry(e, rg, m, true, skip_poll[pi], true);
                     e.close();
                     emitMember(e, cpu, rg, m);
                 }
@@ -8397,7 +8436,7 @@ pub fn Jit(comptime I: type) type {
                 for (list[s..k], s..) |m, pi| {
                     e.close();
                     if (@hasDecl(I, "beginCheckedEntry")) I.beginCheckedEntry(e, m);
-                    checkedEntry(e, rg, m, true, skip_poll[pi]);
+                    checkedEntry(e, rg, m, true, skip_poll[pi], true);
                     e.close();
                     emitMember(e, cpu, rg, m);
                 }
@@ -8417,7 +8456,7 @@ pub fn Jit(comptime I: type) type {
                 for (list, 0..) |m, pi| {
                     e.close();
                     if (@hasDecl(I, "beginCheckedEntry")) I.beginCheckedEntry(e, m);
-                    checkedEntry(e, rg, m, !has_back, skip_poll[pi]);
+                    checkedEntry(e, rg, m, !has_back, skip_poll[pi], !has_back or !back_target[pi]);
                     e.close();
                     emitMember(e, cpu, rg, m);
                 }
@@ -8513,13 +8552,13 @@ pub fn Jit(comptime I: type) type {
         /// update. When `skip_poll` is true (forward-only short linear chain <= 48
         /// insns since last poll), omit redundant `I.poll(e)` while keeping exact
         /// budget checking/charging. Caller invokes `I.beginCheckedEntry` beforehand.
-        fn checkedEntry(e: *Emit, rg: *Region, m: usize, skip_g_check: bool, skip_poll: bool) void {
+        fn checkedEntry(e: *Emit, rg: *Region, m: usize, skip_g_check: bool, skip_poll: bool, plain_poll: bool) void {
             const b = rg.block(m);
             const bit = @as(u64, 1) << @intCast(if (e.v2) rg.pos[m] else m);
             // At every entry: nothing stops it, the budget covers it.
             if (!skip_poll or !e.no_budget) {
                 if (!skip_poll) {
-                    e.plain_irq_poll = skip_g_check;
+                    e.plain_irq_poll = plain_poll;
                     I.poll(e);
                     e.plain_irq_poll = false;
                 }
