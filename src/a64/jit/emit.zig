@@ -933,7 +933,7 @@ fn computeV2SingleDead(e: *Emit, cpu: *Cpu, rg: *const jc.Region, cl: u8) u32 {
                             if (rg.cl[m] == cl) src_m[t] = @intCast(m) else external[t] = true;
                         };
                     }
-                    if (rg.memberAt(blk.end_pc)) |t| if (t != m) {
+                    if (rg.memberAt(blk.endPc())) |t| if (t != m) {
                         in_cnt[t] +|= 1;
                         if (rg.cl[m] == cl) src_m[t] = @intCast(m) else external[t] = true;
                     };
@@ -4574,7 +4574,7 @@ test "a64 jit: lower emits compile-time constant NZCV on CMP/TST EQ edges, not A
     defer alloc.destroy(e);
     var blk = std.mem.zeroes(Block);
     blk.pc = 0x1000;
-    blk.end_pc = 0x100c;
+    blk.setEndPc(0x100c);
 
     const eq_m = O.condMask(0);
     const eq_d: u8 = @truncate(eq_m);

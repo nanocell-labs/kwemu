@@ -2061,7 +2061,7 @@ const LiftState = struct {
                 self.flags_dirty = false;
             },
             .b, .bl, .goto => {
-                if (o.h == .bl) self.setX(30, if (self.e.pic_pc) self.ir.pcRel(self.b.end_pc -% self.e.pc_base) else self.ir.k64(self.b.end_pc));
+                if (o.h == .bl) self.setX(30, if (self.e.pic_pc) self.ir.pcRel(self.b.endPc() -% self.e.pc_base) else self.ir.k64(self.b.endPc()));
                 self.flushRegs();
                 const live_f = if (self.flags_dirty) self.cur_flags else no_val;
                 _ = self.ir.append(.{
@@ -2077,7 +2077,7 @@ const LiftState = struct {
             .br, .blr => {
                 // Read target before BLR overwrites x30!
                 const target = self.getX(o.b);
-                if (o.h == .blr) self.setX(30, if (self.e.pic_pc) self.ir.pcRel(self.b.end_pc -% self.e.pc_base) else self.ir.k64(self.b.end_pc));
+                if (o.h == .blr) self.setX(30, if (self.e.pic_pc) self.ir.pcRel(self.b.endPc() -% self.e.pc_base) else self.ir.k64(self.b.endPc()));
                 self.flushRegsPreferLast(self.dirty_x, o.b);
                 const live_f = if (self.flags_dirty) self.cur_flags else no_val;
                 _ = self.ir.append(.{
@@ -2826,7 +2826,7 @@ const LowerState = struct {
                     const rg = self.e.rg orelse break :blk false;
                     const target_pc = self.ir.immOf(ni);
                     const t_taken = rg.memberAt(target_pc);
-                    const t_fall = rg.memberAt(self.b.end_pc);
+                    const t_fall = rg.memberAt(self.b.endPc());
                     if (t_taken == null and t_fall == null) break :blk false;
                     const inv = if (t_taken != null and t_fall != null) inv_blk: {
                         const pos_cur: usize = if (self.e.v2) rg.pos[rg.cur] else rg.cur;
@@ -2886,7 +2886,7 @@ const LowerState = struct {
                     const rg = self.e.rg orelse break :blk null;
                     const target_pc = self.ir.immOf(ni);
                     const t_taken = rg.memberAt(target_pc);
-                    const t_fall = rg.memberAt(self.b.end_pc);
+                    const t_fall = rg.memberAt(self.b.endPc());
                     if (t_taken == null and t_fall == null) break :blk null;
                     const inv = if (t_taken != null and t_fall != null) inv_blk: {
                         const pos_cur: usize = if (self.e.v2) rg.pos[rg.cur] else rg.cur;
@@ -4002,7 +4002,7 @@ const LowerState = struct {
                         e.toMember(rg, t);
                     } else {
                         self.syncFlagsForExit(inst.b);
-                        if (inst.fl.w32) e.emitRasPush(rg, self.b.end_pc);
+                        if (inst.fl.w32) e.emitRasPush(rg, self.b.endPc());
                         e.exit(target, jc.code_done);
                     }
                 } else {
@@ -4018,7 +4018,7 @@ const LowerState = struct {
                 const const_fl = self.constNzcvOnEdge(inst.a, inst.b, false);
                 if (inst.fl.sub) { // self_loop
                     self.pushCond(inst.a);
-                    if (const_tk == null and const_fl == null and inst.b != no_val and self.packed_flags_val != inst.b and !e.x.alu.head_dead and !e.x.alu.loop_lazy and !self.isSingleDeadTarget(self.b.end_pc)) {
+                    if (const_tk == null and const_fl == null and inst.b != no_val and self.packed_flags_val != inst.b and !e.x.alu.head_dead and !e.x.alu.loop_lazy and !self.isSingleDeadTarget(self.b.endPc())) {
                         self.syncFlagsForExit(inst.b);
                         self.packed_flags_val = inst.b;
                     }
@@ -4026,33 +4026,33 @@ const LowerState = struct {
                     self.emitBackEdgeConst(inst.b, const_tk);
                     e.close();
                     if (e.rg) |rg| {
-                        if (rg.memberAt(self.b.end_pc)) |t| {
+                        if (rg.memberAt(self.b.endPc())) |t| {
                             self.syncFlagsForTargetConst(inst.b, t, const_fl);
                             e.toMember(rg, t);
                         } else {
                             self.syncFlagsForExitConst(inst.b, const_fl);
-                            e.exit(self.b.end_pc, jc.code_done);
+                            e.exit(self.b.endPc(), jc.code_done);
                         }
                     } else {
                         self.syncFlagsForExitConst(inst.b, const_fl);
-                        e.exit(self.b.end_pc, jc.code_done);
+                        e.exit(self.b.endPc(), jc.code_done);
                     }
                 } else if (e.rg) |rg| {
                     const t_taken = rg.memberAt(target);
-                    const t_fall = rg.memberAt(self.b.end_pc);
+                    const t_fall = rg.memberAt(self.b.endPc());
                     if (t_taken == null and t_fall == null) {
                         jit.syncDw(e);
                         self.syncFlagsForExit(inst.b);
                         if (e.pic_pc) {
                             e.k64(target -% e.pc_base);
-                            e.k64(self.b.end_pc -% e.pc_base);
+                            e.k64(self.b.endPc() -% e.pc_base);
                             self.pushCond(inst.a);
                             e.op(W.select);
                             e.emitPcBase();
                             e.op(W.i64_add);
                         } else {
                             e.k64(target);
-                            e.k64(self.b.end_pc);
+                            e.k64(self.b.endPc());
                             self.pushCond(inst.a);
                             e.op(W.select);
                         }
@@ -4063,7 +4063,7 @@ const LowerState = struct {
                         const pos_cur: usize = if (e.v2) rg.pos[rg.cur] else rg.cur;
                         const pos_tk: usize = if (e.v2) rg.pos[t_taken.?] else t_taken.?;
                         const same_cl_tk = !e.v2 or rg.cl[t_taken.?] == rg.cl[rg.cur];
-                        const pack_once = const_tk == null and const_fl == null and inst.b != no_val and self.packed_flags_val != inst.b and !self.isSingleDeadTarget(target) and !self.isSingleDeadTarget(self.b.end_pc);
+                        const pack_once = const_tk == null and const_fl == null and inst.b != no_val and self.packed_flags_val != inst.b and !self.isSingleDeadTarget(target) and !self.isSingleDeadTarget(self.b.endPc());
                         if (same_cl_tk and pos_tk == pos_cur + 1) {
                             self.pushCondInverted(inst.a);
                             if (pack_once) {
@@ -4100,10 +4100,10 @@ const LowerState = struct {
                         e.toMember(rg, t);
                         e.close();
                         self.syncFlagsForExitConst(inst.b, const_fl);
-                        e.exit(self.b.end_pc, jc.code_done);
+                        e.exit(self.b.endPc(), jc.code_done);
                     } else {
                         self.pushCondInverted(inst.a);
-                        if (const_tk == null and const_fl == null and inst.b != no_val and self.packed_flags_val != inst.b and !self.isSingleDeadTarget(self.b.end_pc)) {
+                        if (const_tk == null and const_fl == null and inst.b != no_val and self.packed_flags_val != inst.b and !self.isSingleDeadTarget(self.b.endPc())) {
                             self.syncFlagsForExit(inst.b);
                             self.packed_flags_val = inst.b;
                         }
@@ -4119,14 +4119,14 @@ const LowerState = struct {
                     self.syncFlagsForExit(inst.b);
                     if (e.pic_pc) {
                         e.k64(target -% e.pc_base);
-                        e.k64(self.b.end_pc -% e.pc_base);
+                        e.k64(self.b.endPc() -% e.pc_base);
                         self.pushCond(inst.a);
                         e.op(W.select);
                         e.emitPcBase();
                         e.op(W.i64_add);
                     } else {
                         e.k64(target);
-                        e.k64(self.b.end_pc);
+                        e.k64(self.b.endPc());
                         self.pushCond(inst.a);
                         e.op(W.select);
                     }
@@ -4151,7 +4151,7 @@ const LowerState = struct {
                 e.op(W.i64_and);
                 e.set(cm.l_npc);
                 if (inst.fl.w32) {
-                    if (e.rg) |rg| e.emitRasPush(rg, self.b.end_pc);
+                    if (e.rg) |rg| e.emitRasPush(rg, self.b.endPc());
                 }
                 e.k64(jc.code_done);
                 e.set(cm.l_code);
@@ -4282,7 +4282,7 @@ const LowerState = struct {
                     if (m.b != fv) return false;
                     if (m.fl.sub and (self.e.x.alu.head_dead or self.e.x.alu.loop_lazy)) return false;
                     if (!m.fl.sub and self.isSingleDeadTarget(self.ir.immOf(m))) return false;
-                    if (self.isSingleDeadTarget(self.b.end_pc)) return false;
+                    if (self.isSingleDeadTarget(self.b.endPc())) return false;
                     return true;
                 },
                 .term_indirect => return m.b == fv,
