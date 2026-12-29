@@ -423,6 +423,11 @@ const Priv = extern struct {
     /// parts).
     ops_used: u64,
     nursery: u64,
+    /// FIFO ring nursery state: oldest live record offset, live slots, and
+    /// capacity snapshot (detects external `priv.nursery` shrinks in tests).
+    nur_tail: u64,
+    nur_live: u64,
+    nur_cap: u64,
     ten_head: u64,
     ten_tail: u64,
     ten_mask: u64,
@@ -2169,6 +2174,9 @@ pub const Cpu = extern struct {
         self.clearMarks();
         self.clearRoSealedState();
         self.priv.ops_used = 0;
+        self.priv.nur_tail = 0;
+        self.priv.nur_live = 0;
+        self.priv.nur_cap = self.priv.nursery;
         self.priv.ten_head = self.priv.nursery;
         self.priv.ten_tail = self.priv.nursery;
     }
@@ -2227,6 +2235,9 @@ pub const Cpu = extern struct {
         if (rmap_check) self.rmapCheck();
         if (jc.enabled) jc.clearXfer(self);
         self.priv.ops_used = 0;
+        self.priv.nur_tail = 0;
+        self.priv.nur_live = 0;
+        self.priv.nur_cap = self.priv.nursery;
     }
 
     /// Free every compiled module and discard the ops of every block copied
@@ -2274,6 +2285,76 @@ pub const Cpu = extern struct {
 
     fn tenRecord(self: *Cpu, at: u64) *volatile TenRecord {
         return @ptrCast(&self.opArena(Slot)[self.opIndex(at)]);
+    }
+
+    inline fn nurRecord(self: *Cpu, at: u64) *volatile TenRecord {
+        return @ptrCast(&self.opArena(Slot)[@intCast(at)]);
+    }
+
+    /// Evict oldest nursery records at `nur_tail` until at least `need` free
+    /// slots exist (`nur_live + need <= nursery`). Warm cold blocks (executed
+    /// >= 2 times, below JIT threshold, not yet rescued) get one copy-rescue to
+    /// `ops_used` so cold workloads avoid re-decoding and re-marking them!
+    noinline fn nurMakeRoom(self: *Cpu, need: u64, skip_b: *const Block, allow_rescue: bool) void {
+        const cap = self.priv.nursery;
+        var rescues: u8 = 0;
+        while (self.priv.nur_live + need > cap) {
+            const r_pos = self.priv.nur_tail;
+            const r = self.nurRecord(r_pos).*;
+            std.debug.assert(r.size > 0 and r.size <= self.priv.nur_live);
+            const next_tail = r_pos + r.size;
+            self.priv.nur_tail = if (next_tail >= cap) 0 else next_tail;
+            self.priv.nur_live -= r.size;
+            if (r.block == no_block) continue;
+            const ob = &self.blocks()[r.block];
+            if (ob.op != r_pos + 1) continue;
+            if (ob == skip_b) {
+                ob.op = op_gone;
+                ob.tgen = no_tgen;
+                continue;
+            }
+            const is_warm = jc.enabled and allow_rescue and rescues < 4 and
+                (ob.end_off & block_flag_rescued) == 0 and
+                ob.jx.st != jc.never and ob.jx.st < jc.compiled and
+                (self.priv.jit.threshold -| ob.jx.st) > ob.ninsn;
+            if (is_warm) {
+                const head = self.priv.ops_used;
+                const sz: u64 = r.size;
+                if (head + sz + need <= cap and self.priv.nur_live + sz <= cap) {
+                    if (head != r_pos) {
+                        // Safe for both disjoint (`head >= r_pos + sz`) and
+                        // overlapping (`head < r_pos`, forward copy `dst < src`).
+                        const src: [*]const volatile Slot = @ptrCast(&self.opArena(Slot)[@intCast(r_pos + 1)]);
+                        const dst: [*]volatile Slot = @ptrCast(&self.opArena(Slot)[@intCast(head + 1)]);
+                        for (0..sz - 1) |k| dst[k] = src[k];
+                        self.nurRecord(head).* = .{ .block = r.block, .size = r.size };
+                        ob.op = @intCast(head + 1);
+                    }
+                    ob.end_off |= block_flag_rescued;
+                    self.priv.ops_used = head + sz;
+                    self.priv.nur_live += sz;
+                    rescues += 1;
+                    continue;
+                }
+            }
+            ob.op = op_gone;
+            ob.tgen = no_tgen;
+        }
+    }
+
+    /// Ensure `need` contiguous slots (`1` record header + `max_slots`) at `ops_used`.
+    inline fn nurEnsure(self: *Cpu, need: u64, skip_b: *const Block) void {
+        const cap = self.priv.nursery;
+        if (self.priv.ops_used + need > cap) {
+            const pad = cap - self.priv.ops_used;
+            if (pad > 0) {
+                if (self.priv.nur_live + pad > cap) self.nurMakeRoom(pad, skip_b, false);
+                self.nurRecord(self.priv.ops_used).* = .{ .block = no_block, .size = @intCast(pad) };
+                self.priv.nur_live += pad;
+            }
+            self.priv.ops_used = 0;
+        }
+        if (self.priv.nur_live + need > cap) self.nurMakeRoom(need, skip_b, true);
     }
 
     /// Make room for `n` slots at the ring's head: the oldest records go.
@@ -2545,12 +2626,28 @@ pub const Cpu = extern struct {
         // repeatedly mutated short-lived SMC trampolines accumulate heat across
         // distinct code generations and thrash the JIT compiler right before eviction.
         const was_gone = b.op == op_gone;
-        if (self.priv.ops_used + D.max_slots > self.priv.nursery) self.resetNursery();
+        const use_ring = self.priv.nursery >= 2 * (1 + D.max_slots);
+        if (self.priv.nur_cap != self.priv.nursery) {
+            self.resetNursery();
+        } else if (use_ring) {
+            self.nurEnsure(1 + D.max_slots, b);
+        } else if (self.priv.ops_used + D.max_slots > self.priv.nursery) {
+            self.resetNursery();
+        }
         const heat: u32 = if (jc.enabled and was_gone and b.pc == pc and b.host == host and b.jx.st < jc.compiled) b.jx.st else jc.never;
         if (stats_on) a64_tier.axDecode(self, b, pc, host);
         if (stats_on and heat == jc.never) a64_tier.axLost(self, b, false);
         if (jc.enabled) jc.drop(self, b); // its code belongs to the old contents
-        D.decode(self, b, pc, host);
+        if (use_ring) {
+            const rec_pos = self.priv.ops_used;
+            self.priv.ops_used = rec_pos + 1;
+            D.decode(self, b, pc, host);
+            const rec_size: u32 = @intCast(self.priv.ops_used - rec_pos);
+            self.nurRecord(rec_pos).* = .{ .block = @intCast(set + way), .size = rec_size };
+            self.priv.nur_live += rec_size;
+        } else {
+            D.decode(self, b, pc, host);
+        }
         b.tgen = gen;
         self.recordExecBlock(pc, b.mask);
         b.jx = if (jc.enabled) jc.newBlock(self) else .{};
