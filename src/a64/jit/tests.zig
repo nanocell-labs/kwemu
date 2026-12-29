@@ -7681,7 +7681,7 @@ test "a64 jit abi: kwemu.abi v1 custom section roundtrip, exact offsets, locals,
         const skind = abi_pay[off + 14];
         const sflags = abi_pay[off + 15];
         try t.expect(soff >= prologue_end and soff + slen <= epilogue_start);
-        try t.expectEqual(@as(u8, 0x42), func0_code[soff]); // i64.const <target_pc>
+        try t.expect(func0_code[soff] == 0x20 or func0_code[soff] == 0x42); // local.get pc_base (PIC) or i64.const
         try t.expect((sflags & 0x01) != 0); // is_ro_target
         if (tpc == target_side) {
             try t.expectEqual(@as(u8, 0), skind); // chain_branch
@@ -7694,4 +7694,170 @@ test "a64 jit abi: kwemu.abi v1 custom section roundtrip, exact offsets, locals,
     }
     try t.expect(saw_side);
     try t.expect(saw_bl);
+}
+
+test "a64 jit: cap_relocatable emits byte-for-byte identical Wasm across PIE/ASLR load bases and executes bit-exact" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const base_a: u64 = 0x5_5555_0000;
+    const base_b: u64 = 0x7_a432_0000;
+    const data_off: u64 = 0x2000; // ADRP +2 pages into .rodata/.data
+    const page2_off: u64 = 0x1000; // Cross-page callee in same ELF segment
+
+    const blEnc = struct {
+        fn f(pc: u64, dst: u64) u32 {
+            return 0x9400_0000 | (@as(u32, @truncate((dst -% pc) >> 2)) & 0x3ff_ffff);
+        }
+    }.f;
+    const cbzEnc = struct {
+        fn f(rt: u32, pc: u64, dst: u64) u32 {
+            return 0xb400_0000 | ((@as(u32, @truncate((dst -% pc) >> 2)) & 0x7ffff) << 5) | rt;
+        }
+    }.f;
+    const adrEnc = struct {
+        fn f(rd: u32, pc: u64, dst: u64) u32 {
+            const imm: u32 = @truncate(dst -% pc);
+            return 0x1000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd;
+        }
+    }.f;
+    const adrpEnc = struct {
+        fn f(rd: u32, delta_pages: i32) u32 {
+            const imm: u32 = @bitCast(delta_pages);
+            return 0x9000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd;
+        }
+    }.f;
+    const ldrLit64 = struct {
+        fn f(rt: u32, delta_bytes: i32) u32 {
+            const imm19: u32 = @as(u32, @bitCast(delta_bytes >> 2)) & 0x7ffff;
+            return 0x5800_0000 | (imm19 << 5) | rt;
+        }
+    }.f;
+
+    // Position-independent ARM64 code identical at both `base_a` and `base_b`:
+    //   +0x00: adrp x1, +2 pages          (base + 0x2000)
+    //   +0x04: add  x1, x1, #0x40         (base + 0x2040 -> data slot)
+    //   +0x08: ldr  x2, [x1]              (loads 0x1234_5678_9abc_def0)
+    //   +0x0c: ldr  x3, [pc, +0x34]       (loads literal at +0x40 = 0x1111_2222)
+    //   +0x10: adr  x4, +0x20             (base + 0x30)
+    //   +0x14: add  x0, x0, x2
+    //   +0x18: add  x0, x0, x3
+    //   +0x1c: cbz  x5, +0x10             (to +0x2c)
+    //   +0x20: bl   +0xfe0                (to base + 0x1000 cross-page callee!)
+    //   +0x24: sub  x4, x30, x4           (x30 == base + 0x24 -> x4 == -12, ASLR-invariant!)
+    //   +0x28: svc  #0
+    //   +0x2c: add  x0, x0, #7
+    //   +0x30: svc  #0
+    //   +0x40: .quad 0x0000_0000_1111_2222 (literal)
+    var text0: [32]u32 = @splat(svc);
+    text0[0] = adrpEnc(1, 2);
+    text0[1] = 0x9101_0021; // add x1, x1, #0x40
+    text0[2] = 0xf940_0022; // ldr x2, [x1]
+    text0[3] = ldrLit64(3, 0x34); // ldr x3, [pc + 0x34] -> +0x40
+    text0[4] = adrEnc(4, 0x10, 0x30); // adr x4, +0x20
+    text0[5] = 0x8b02_0000; // add x0, x0, x2
+    text0[6] = 0x8b03_0000; // add x0, x0, x3
+    text0[7] = cbzEnc(5, 0x1c, 0x2c); // cbz x5, +0x2c
+    text0[8] = blEnc(0x20, page2_off); // bl base + 0x1000
+    text0[9] = 0xcb04_03c4; // sub x4, x30, x4
+    text0[10] = svc;
+    text0[11] = 0x9100_1c00; // add x0, x0, #7
+    text0[12] = svc;
+    text0[16] = 0x1111_2222; // literal lo
+    text0[17] = 0x0000_0000; // literal hi
+
+    // Page +0x1000 callee: add x0, x0, #0x55; ret
+    const text1 = [_]u32{
+        0x9101_5400, // add x0, x0, #0x55
+        0xd65f_03c0, // ret
+    };
+
+    const stripCustom = struct {
+        /// Strip `kwemu.*` custom sections (just like host `canonical_jit_wasm_hash`),
+        /// keeping ALL executable Wasm sections (type/import/func/export/code) verbatim.
+        fn coreBytes(wasm: []const u8, out: []u8) usize {
+            @memcpy(out[0..8], wasm[0..8]);
+            var o: usize = 8;
+            var p: usize = 8;
+            while (p < wasm.len) {
+                const start = p;
+                const sid = wasm[p];
+                p += 1;
+                const slen = WasmScan.readUleb(wasm, &p) orelse break;
+                const end = p + @as(usize, @intCast(slen));
+                if (end > wasm.len) break;
+                var skip = false;
+                if (sid == 0) {
+                    var np = p;
+                    if (WasmScan.readUleb(wasm, &np)) |nlen| {
+                        const nend = np + @as(usize, @intCast(nlen));
+                        if (nend <= end and std.mem.startsWith(u8, wasm[np..nend], "kwemu.")) skip = true;
+                    }
+                }
+                if (!skip) {
+                    @memcpy(out[o .. o + (end - start)], wasm[start..end]);
+                    o += end - start;
+                }
+                p = end;
+            }
+            return o;
+        }
+    }.coreBytes;
+
+    var wasm_a: [jc.buf_size]u8 = undefined;
+    var wasm_b: [jc.buf_size]u8 = undefined;
+    var len_a: usize = 0;
+    var len_b: usize = 0;
+
+    for ([_]u64{ base_a, base_b }, 0..) |base, idx| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        const saved_caps = m.cpu.priv.jit.caps;
+        const caps = (saved_caps | jc.cap_relocatable | jc.cap_v2 | jc.cap_chain | jc.cap_tail | jc.cap_ro_zero_smc | jc.cap_no_branch_hint | jc.cap_no_grow) & ~(jc.cap_fast_jit | jc.cap_no_warm);
+        jc.applyCaps(m.cpu, caps);
+        defer jc.applyCaps(m.cpu, saved_caps);
+
+        m.code(base, &text0);
+        m.code(base + page2_off, &text1);
+        m.map(base + data_off, m.frame(), 2 | 4); // R | W
+        std.mem.writeInt(u64, m.at(base + data_off + 0x40)[0..8], 0x1234_5678_9abc_def0, .little);
+
+        // Compile cross-page region covering entry (+0x00), BL (+0x20), post-BL (+0x24), fall (+0x2c), and callee (+0x1000).
+        var rg: jc.Region = .{ .cpu = m.cpu };
+        for ([_]u64{ base, base + 0x20, base + 0x24, base + 0x2c, base + page2_off }) |pc| {
+            const blk = try m.cpu.lookupIn(tier.Blocks, pc);
+            rg.idx[rg.n] = @intCast((@intFromPtr(blk) - @intFromPtr(m.cpu.blocks().ptr)) / @sizeOf(kwemu.Block));
+            rg.n += 1;
+        }
+        var lim: usize = rg.block(0).n;
+        const raw_len = try emit.C.emitModule(m.cpu, rg.block(0), &rg, &lim);
+        if (idx == 0) {
+            len_a = stripCustom(m.cpu.priv.jit.buf[0..raw_len], &wasm_a);
+        } else {
+            len_b = stripCustom(m.cpu.priv.jit.buf[0..raw_len], &wasm_b);
+        }
+
+        // Verify bit-exact execution at BOTH ASLR bases!
+        m.cpu.priv.jit.threshold = 1;
+        for ([_]u64{ 1, 0 }) |flag| {
+            m.regs = .{ .pc = base };
+            m.regs.x[0] = 10;
+            m.regs.x[5] = flag;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10_000));
+            const base_sum: u64 = 10 +% 0x1234_5678_9abc_def0 +% 0x1111_2222;
+            if (flag != 0) {
+                try t.expectEqual(base_sum +% 0x55, m.regs.x[0]);
+                try t.expectEqual(@as(u64, @bitCast(@as(i64, -12))), m.regs.x[4]);
+                try t.expectEqual(base + 0x24, m.regs.x[30]);
+            } else {
+                try t.expectEqual(base_sum +% 7, m.regs.x[0]);
+                try t.expectEqual(base + 0x30, m.regs.x[4]);
+            }
+        }
+        try t.expectEqual(@as(u64, 0), m.cpu.priv.jit.grows);
+        try t.expectEqual(@as(u64, 0), m.cpu.priv.jit.exit_grows);
+    }
+
+    // Core executable Wasm (type + import + func + export + code) MUST be 100% BYTE-FOR-BYTE IDENTICAL
+    // despite completely different ASLR bases (`0x10000` vs `0x7_a432_0000`)!
+    try t.expect(len_a > 0);
+    try t.expectEqualSlices(u8, wasm_a[0..len_a], wasm_b[0..len_b]);
 }
