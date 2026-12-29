@@ -3315,7 +3315,7 @@ const a64_off = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "a64");
 /// self-loop back edge and checked member entry, which `run` cannot see.
 pub fn poll(e: *Emit) void {
     e.irqWord();
-    if (!tier.multi_cpu) return;
+    if (!tier.multi_cpu or e.up) return;
     if (builtin.is_test or e.relocatable) {
         // Unit tests redirect `a64.epoch_ptr`, and relocatable modules avoid baking static addresses.
         e.ptrCpu();
