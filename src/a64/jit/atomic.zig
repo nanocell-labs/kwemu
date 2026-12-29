@@ -184,7 +184,7 @@ pub fn decode(raw: u32) ?A {
 /// loop `irqWord` still follow `e.shared`. Unit tests keep `builtin.is_test`
 /// so both UP and SMP test matrices stay exercised.
 inline fn isShared(e: *const Emit) bool {
-    return e.shared and (core.smp or builtin.is_test);
+    return e.shared and !e.up and (core.smp or builtin.is_test);
 }
 
 /// Whether the CPU that compiles runs this form (the LSE ones need FEAT_LSE
@@ -2256,7 +2256,28 @@ test "a64 jit atomic: LL/SC loop fusion SMP (1 atomic.rmw) vs UP (plain non-atom
             e_up.pos = 0;
             emitLlscTail(&e_up, blk, mu, true);
             for (e_up.buf[0..e_up.pos]) |byte| try t.expect(byte != 0xfe);
+
+            // Runtime UP on shared-memory SMP kernel (`CAP_SHARED | CAP_UP`):
+            // MUST match and emit ZERO `0xfe` guest atomic opcodes!
+            var e_cap_up: Emit = .{ .buf = &m.cpu.priv.jit.buf, .mem32 = false, .shared = true, .up = true, .nest = 2 };
+            const mcu = matchLlscTail(&e_cap_up, blk, blk_ops) orelse return error.TestUnexpectedResult;
+            e_cap_up.pos = 0;
+            emitLlscTail(&e_cap_up, blk, mcu, true);
+            for (e_cap_up.buf[0..e_cap_up.pos]) |byte| try t.expect(byte != 0xfe);
         }
+
+        // Runtime `CAP_UP` also elides cross-CPU `a64.epoch_ptr` loads inside `poll()`
+        // while keeping the atomic `irqWord` load for host I/O/timer threads.
+        var e_poll_smp: Emit = .{ .buf = &m.cpu.priv.jit.buf, .mem32 = false, .shared = true, .up = false };
+        jit.poll(&e_poll_smp);
+        const smp_poll_len = e_poll_smp.pos;
+        var e_poll_up: Emit = .{ .buf = &m.cpu.priv.jit.buf, .mem32 = false, .shared = true, .up = true };
+        jit.poll(&e_poll_up);
+        const up_poll_len = e_poll_up.pos;
+        var up_irq_only: Emit = .{ .buf = &m.cpu.priv.jit.buf, .mem32 = false, .shared = true, .up = true };
+        up_irq_only.irqWord();
+        try t.expectEqual(up_irq_only.pos, up_poll_len);
+        if (tier.multi_cpu) try t.expect(up_poll_len < smp_poll_len);
     }
 
     // 2) End-to-end JIT vs Reference parity (including prefix-tail LL/SC, CAS match/mismatch,
