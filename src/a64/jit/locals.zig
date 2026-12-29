@@ -193,6 +193,8 @@ pub const LocalMap = struct {
     /// Cross-cluster v2 `v0..v7` `v128` Reg-ABI parameter bitmask (`KV = @popCount`).
     /// Non-zero only for v2 clusters receiving live `v128` params `4..4+KV-1`.
     v2_param_vmask: u8 = 0,
+    /// Total extra v2 Reg-ABI params (`KV`) recorded during `build` for `optimizeFnBody`.
+    v2_n_extra_params: u8 = 0,
     /// Cross-cluster v2 `v0..v7` mask forced to full `v128` locals (union of
     /// `v2_param_vmask` and outgoing targets' `v2_param_vmask`) so `transferV2`
     /// passes `v128` locals directly without `f64`/`f32` re-boxing or memory loads.
@@ -218,6 +220,7 @@ pub const LocalMap = struct {
         const pvm: u32 = if (spec.simd) self.v2_param_vmask else 0;
         const fv128: u32 = if (spec.simd) (pvm | @as(u32, self.v2_force_v128)) else 0;
         const kv: u16 = @popCount(pvm);
+        self.v2_n_extra_params = @intCast(kv);
         const eff_d_only: u32 = spec.d_only & ~fv128;
         const eff_s_only: u32 = spec.s_only & ~fv128;
         const forced_scalar = ((spec.d_only | spec.s_only) & fv128) != 0;
