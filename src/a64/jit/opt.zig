@@ -113,32 +113,25 @@ pub fn runWith(buf: *IrBuf, cfg: OptConfig) void {
     if (verify_on and !buf.overflow) verify(buf, true);
 }
 
-fn isCommutative(op: Op) bool {
-    return switch (op) {
-        .add32, .mul32, .and32, .or32, .xor32, .add64, .mul64, .and64, .or64, .xor64 => true,
-        else => false,
-    };
+inline fn isCommutative(op: Op) bool {
+    return IrBuf.isCommutative(op);
 }
 
-fn isGvnEligible(op: Op) bool {
-    return switch (op) {
-        .k32, .k64,
-        .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .ctz32, .eqz32, .cmp32, .sel32,
-        .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .ctz64, .eqz64, .cmp64, .sel64,
-        .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64, .rev1 => true,
-        else => false,
-    };
+inline fn isGvnEligible(op: Op) bool {
+    return IrBuf.isGvnEligible(op);
 }
 
-fn gvnHash(inst: Inst) u8 {
-    var h: u32 = @intFromEnum(inst.op);
-    h = h *% 0x9e37_79b1 ^ @as(u32, inst.aux);
-    h = h *% 0x9e37_79b1 ^ @as(u32, inst.a);
-    h = h *% 0x9e37_79b1 ^ @as(u32, inst.b);
-    h = h *% 0x9e37_79b1 ^ @as(u32, inst.c);
-    h = h *% 0x9e37_79b1 ^ @as(u32, inst.aux16);
-    h ^= @intFromBool(inst.fl.w32);
-    return @truncate(h ^ (h >> 8) ^ (h >> 16));
+inline fn gvnHash(inst: Inst) u8 {
+    const w0: u32 = (@as(u32, @intFromEnum(inst.op))) |
+        (@as(u32, inst.aux) << 8) |
+        (@as(u32, @intFromBool(inst.fl.w32)) << 16) |
+        (@as(u32, inst.a) << 17);
+    const w1: u32 = @as(u32, inst.b) | (@as(u32, inst.c) << 16);
+    const w2: u32 = @as(u32, inst.aux16) ^ (@as(u32, inst.a) >> 15);
+    var h: u32 = w0 *% 0x9e37_79b1;
+    h = (h ^ w1) *% 0x85eb_ca6b;
+    h ^= w2 *% 0xc2b2_ae35;
+    return @truncate(h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24));
 }
 
 fn gvnEqual(x: Inst, y: Inst) bool {
@@ -4344,37 +4337,27 @@ fn forward(buf: *IrBuf) void {
         var inst = &buf.insts[i];
         if (inst.fl.dead or inst.op == .nop) continue;
 
-        // 1. Follow aliases for operand inputs.
-        if (IrBuf.hasA(inst.op) and inst.a != no_val) {
+        // 1. Follow aliases for operand inputs (single op_info byte load).
+        const info0 = IrBuf.op_info[@intFromEnum(inst.op)];
+        if ((info0 & IrBuf.op_has_a) != 0 and inst.a != no_val) {
             const na = alias[inst.a];
             if (na != inst.a) {
                 buf.uses[na] +|= 1;
                 inst.a = na;
             }
         }
-        if (IrBuf.hasB(inst.op) and inst.b != no_val) {
+        if ((info0 & IrBuf.op_has_b) != 0 and inst.b != no_val) {
             const nb = alias[inst.b];
             if (nb != inst.b) {
                 buf.uses[nb] +|= 1;
                 inst.b = nb;
             }
         }
-        if (IrBuf.hasC(inst.op) and inst.c != no_val) {
+        if ((info0 & IrBuf.op_has_c) != 0 and inst.c != no_val) {
             const nc = alias[inst.c];
             if (nc != inst.c) {
                 buf.uses[nc] +|= 1;
                 inst.c = nc;
-            }
-        }
-
-        // Canonicalize commutative binary ops so constants land in `b` and GVN matches `a op b == b op a`.
-        if (isCommutative(inst.op)) {
-            const a_const = buf.constVal(inst.a) != null;
-            const b_const = buf.constVal(inst.b) != null;
-            if ((a_const and !b_const) or (a_const == b_const and inst.a > inst.b)) {
-                const tmp = inst.a;
-                inst.a = inst.b;
-                inst.b = tmp;
             }
         }
 
@@ -4386,17 +4369,35 @@ fn forward(buf: *IrBuf) void {
             if (fwdPreLowerTestCond(&st, i)) continue;
         }
 
+        const info = IrBuf.op_info[@intFromEnum(inst.op)];
+        var ka = if ((info & IrBuf.op_has_a) != 0) buf.constVal(inst.a) else null;
+        var kb = if ((info & IrBuf.op_has_b) != 0) buf.constVal(inst.b) else null;
+
+        // Canonicalize commutative binary ops so constants land in `b` and GVN matches `a op b == b op a`.
+        if ((info & IrBuf.op_comm) != 0) {
+            const a_const = ka != null;
+            const b_const = kb != null;
+            if ((a_const and !b_const) or (a_const == b_const and inst.a > inst.b)) {
+                const tmp = inst.a;
+                inst.a = inst.b;
+                inst.b = tmp;
+                const tk = ka;
+                ka = kb;
+                kb = tk;
+            }
+        }
+
         // Canonicalize `cmp32`/`cmp64` so a single constant operand always lands in `b`.
-        if ((inst.op == .cmp32 or inst.op == .cmp64) and buf.constVal(inst.a) != null and buf.constVal(inst.b) == null) {
+        if ((inst.op == .cmp32 or inst.op == .cmp64) and ka != null and kb == null) {
             const tmp = inst.a;
             inst.a = inst.b;
             inst.b = tmp;
+            kb = ka;
+            ka = null;
             inst.aux = @intFromEnum(@as(Cmp, @enumFromInt(inst.aux)).swap());
         }
 
         // 2. Simplify & constant-fold.
-        const ka = if (IrBuf.hasA(inst.op)) buf.constVal(inst.a) else null;
-        const kb = if (IrBuf.hasB(inst.op)) buf.constVal(inst.b) else null;
 
         switch (inst.op) {
             .get_x => {
@@ -4719,6 +4720,7 @@ fn setK64(buf: *IrBuf, i: usize, v: u64) void {
 /// (zero heap allocation, zero `memset` import).
 fn gvnPass(buf: *IrBuf) void {
     const n: usize = buf.len;
+    if (n <= 1) return;
     const alias = &buf.loc;
     for (0..n) |i| alias[i] = @intCast(i);
 
@@ -5106,12 +5108,20 @@ fn backward(buf: *IrBuf, cfg: OptConfig) void {
         }
     }
 
-    // Reverse-order treeification with exact transitive `eff_end` propagation:
+    // Reverse-order treeification with exact transitive `eff_end` propagation
+    // and O(1) clobber-frontier tracking (replaces O(N^2) `safeToSink` scans):
     //  - Constants (`k32`, `k64`) are ALWAYS treeified (rematerialised inline).
     //  - Lazy flags (`ty == .flags`) are ALWAYS treeified and propagate their
     //    furthest consumer (`eff_end`) back to their operands so `get_x`/`get_nzcv`
     //    leaves never sink past a clobbering `set_x`/`set_nzcv`/`legacy_op`.
     //  - Pure single-use values are treeified iff safe to sink to `eff_end[k]`.
+    const sentinel: Val = @intCast(n);
+    var next_clobber_all: Val = sentinel;
+    var next_clobber_nzcv: Val = sentinel;
+    var next_clobber_other: Val = sentinel;
+    var next_clobber_x: [36]Val = @splat(sentinel);
+    var max_tree_get_end: [36]Val = @splat(0);
+
     i = n;
     while (i > 0) {
         i -= 1;
@@ -5132,8 +5142,15 @@ fn backward(buf: *IrBuf, cfg: OptConfig) void {
             // `get_x` is already in a Wasm local (`cm.local(slot)`): treeifying
             // even for `uses > 1` eliminates redundant `local.set $tmp (local.get $xN)`
             // copies whenever `slot` is not clobbered before `eff_end[i]`!
-            if (safeToSink(buf, i, eff_end[i])) {
+            const blk_at: Val = if (inst.aux < 32 or inst.aux == O.tpidr_slot)
+                @min(next_clobber_all, next_clobber_x[inst.aux])
+            else
+                @min(next_clobber_all, next_clobber_other);
+            if (eff_end[i] <= blk_at) {
                 inst.fl.tree = true;
+                if (inst.aux < 36 and eff_end[i] > max_tree_get_end[inst.aux]) {
+                    max_tree_get_end[inst.aux] = eff_end[i];
+                }
             }
         } else if (inst.op == .mem_load and buf.uses[i] == 1 and !forbid_expr_tree[i]) {
             if (safeToSinkMemLoad(buf, i, eff_end[i])) {
@@ -5142,20 +5159,50 @@ fn backward(buf: *IrBuf, cfg: OptConfig) void {
         } else if (!inst.fl.side_fx and buf.uses[i] == 1) {
             const wrap_get_ok = inst.op == .wrap32 and buf.insts[inst.a].op == .get_x;
             const allow = !forbid_expr_tree[i] or wrap_get_ok;
-            if (allow and safeToSink(buf, i, eff_end[i])) {
+            const blk_at: Val = if (inst.op == .get_nzcv)
+                @min(next_clobber_all, next_clobber_nzcv)
+            else
+                next_clobber_all;
+            if (allow and eff_end[i] <= blk_at) {
                 inst.fl.tree = true;
             }
         }
 
         const eval_at: Val = if (inst.fl.tree) eff_end[i] else @intCast(i);
-        if (IrBuf.hasA(inst.op) and inst.a != no_val) {
+        const info = IrBuf.op_info[@intFromEnum(inst.op)];
+        if ((info & IrBuf.op_has_a) != 0 and inst.a != no_val) {
             if (eval_at > eff_end[inst.a]) eff_end[inst.a] = eval_at;
         }
-        if (IrBuf.hasB(inst.op) and inst.b != no_val) {
+        if ((info & IrBuf.op_has_b) != 0 and inst.b != no_val) {
             if (eval_at > eff_end[inst.b]) eff_end[inst.b] = eval_at;
         }
-        if (IrBuf.hasC(inst.op) and inst.c != no_val) {
+        if ((info & IrBuf.op_has_c) != 0 and inst.c != no_val) {
             if (eval_at > eff_end[inst.c]) eff_end[inst.c] = eval_at;
+        }
+
+        if (inst.fl.side_fx) {
+            const iv: Val = @intCast(i);
+            switch (inst.op) {
+                .set_x => {
+                    if (inst.aux < 36) next_clobber_x[inst.aux] = iv else next_clobber_other = iv;
+                },
+                .set_nzcv => next_clobber_nzcv = iv,
+                .side_exit, .refund_jl, .mem_load, .mem_store => {},
+                .legacy_op => {
+                    if (inst.fl.clobber_all) {
+                        next_clobber_all = iv;
+                    } else {
+                        next_clobber_other = iv;
+                        var wm = buf.op_wmask[inst.aux];
+                        while (wm != 0) : (wm &= wm - 1) {
+                            next_clobber_x[@intCast(@ctz(wm))] = iv;
+                        }
+                        if (inst.fl.signed) next_clobber_x[O.tpidr_slot] = iv;
+                        if (inst.fl.sub) next_clobber_nzcv = iv;
+                    }
+                },
+                else => next_clobber_all = iv,
+            }
         }
     }
 
@@ -5174,6 +5221,9 @@ fn backward(buf: *IrBuf, cfg: OptConfig) void {
         if (safeToSink(buf, src_g, new_end) and safeToSink(buf, k, eff_end[k])) {
             wi.fl.tree = true;
             eff_end[src_g] = new_end;
+            if (gi.aux < 36 and new_end > max_tree_get_end[gi.aux]) {
+                max_tree_get_end[gi.aux] = new_end;
+            }
         }
     }
 
@@ -5225,15 +5275,17 @@ fn backward(buf: *IrBuf, cfg: OptConfig) void {
         }
         if (!ok) continue;
 
-        // 2. No earlier treeified `get_x(s)` reading old `s` is sunk past `v`.
-        for (0..v) |k| {
-            const m = buf.insts[k];
-            if (!m.fl.dead and m.fl.tree and m.op == .get_x and m.aux == s and eff_end[k] > v) {
-                ok = false;
-                break;
+        // 2. No earlier treeified `get_x(s)` reading old `s` is sunk past `v` (O(1) fast-skip).
+        if (max_tree_get_end[s] > v) {
+            for (0..v) |k| {
+                const m = buf.insts[k];
+                if (!m.fl.dead and m.fl.tree and m.op == .get_x and m.aux == s and eff_end[k] > v) {
+                    ok = false;
+                    break;
+                }
             }
+            if (!ok) continue;
         }
-        if (!ok) continue;
 
         // 3. Between `set_idx` and `end_v`: `cm.local(s)` must not be overwritten.
         if (end_v > set_idx) {
