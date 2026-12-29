@@ -792,7 +792,7 @@ pub const Cpu = extern struct {
                 inline for (0..jc.xfer_ways) |w| {
                     const pc = set[w].pc;
                     if (pc != epc) {
-                        const b: *const Block = @ptrFromInt(cpu_addr + (set[w].info & 0xffffff));
+                        const b: *const Block = @ptrFromInt(cpu_addr + ((set[w].info & jc.xfer_boff_mask) << 3));
                         if (b.pc != pc or (b.host & ~page_mask) == host_page) set[w].pc = epc;
                     }
                 }
@@ -804,7 +804,7 @@ pub const Cpu = extern struct {
                 inline for (0..jc.xfer_ways) |w| {
                     const pc = set[w].pc;
                     if (pc != epc) {
-                        const b: *const Block = @ptrFromInt(cpu_addr + (set[w].info & 0xffffff));
+                        const b: *const Block = @ptrFromInt(cpu_addr + ((set[w].info & jc.xfer_boff_mask) << 3));
                         if (b.pc != pc or (b.host & ~page_mask) == host_page) set[w].pc = epc;
                     }
                 }

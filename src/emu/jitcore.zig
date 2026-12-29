@@ -93,11 +93,20 @@ else
 pub const xfer_sets = 2048;
 pub const xfer_ways = 2;
 pub const xfer_n = xfer_sets * xfer_ways;
+/// `Xfer.info` bit packing:
+/// - bits  0..19: `(target Block byte offset from cpu) >> 3` (20 bits, 8B-aligned, covers 8 MiB)
+/// - bits 20..24: target member index `entry_m` (`0..31`, avoids `cur -> Block.jx.st` chase in `f0`)
+/// - bits 25..31: `ninsn` (`0..127`)
+/// - bits 32..47: `slot | (closed ? slot_closed_bit : 0)`
+/// - bits 48..63: Wasm table index `tidx`
+pub const xfer_boff_mask: u64 = 0xfffff;
+pub const xfer_entry_shift: u6 = 20;
+pub const xfer_entry_mask: u64 = 31;
+pub const xfer_ninsn_shift: u6 = 25;
+pub const xfer_ninsn_mask: u64 = 0x7f;
 const xfer_log_cap = 256;
 pub const Xfer = extern struct {
     pc: u64,
-    /// bits 0..23: target Block offset from cpu; bits 24..31: ninsn;
-    /// bits 32..47: pool slot index; bits 48..63: wasm table index.
     info: u64,
 };
 /// Module emit buffer.
@@ -496,7 +505,10 @@ pub const State = if (enabled) extern struct {
     /// `ras_idx` holds the next-write slot in `0..3`; top-of-stack is
     /// `(ras_idx -% 1) & 3`. Cleared (`pc = 1, info = 0`) on every invalidation.
     ras_idx: u32,
-    _pad_ras: u32,
+    /// Target member index (`0..31`) of the module being entered (`enter`,
+    /// `enterXfer`, `chainOut`): lets V2 `func 0` and V1 region entry dispatch
+    /// in one L1 load without dereferencing `cur -> Block.jx.st`.
+    cur_entry: u32,
     ras: [4]Xfer,
     /// Set by `enter`: the entered block; on return, the block the result
     /// code refers to (a region stores the member it left from).
@@ -867,7 +879,7 @@ pub fn dropRasByHostPage(cpu: *Cpu, host_page: u64) void {
     inline for (0..4) |k| {
         const pc = rs[k].pc;
         if (pc != 1 and rs[k].info != 0) {
-            const b: *const Block = @ptrFromInt(cpu_addr + (rs[k].info & 0xffffff));
+            const b: *const Block = @ptrFromInt(cpu_addr + ((rs[k].info & xfer_boff_mask) << 3));
             if (b.pc != pc or (b.host & ~@as(u64, 4095)) == host_page) {
                 rs[k].pc = 1;
                 rs[k].info = 0;
@@ -1300,10 +1312,11 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     st.slot_ref[slot] = 1; // referenced (second-chance clock)
     const tidx: u64 = tableSlot(slot);
     const boff: u64 = @intFromPtr(b) - @intFromPtr(cpu);
+    const entry_m: u32 = @intCast((s >> member_shift) & xfer_entry_mask);
     const closed_bit: u64 = if (pool(cpu)[slot].page & page_closed != 0) slot_closed_bit else 0;
     const slot_tag: u64 = slot | closed_bit;
-    if (tidx < (1 << 16) and boff < (1 << 24) and b.ninsn < 256) {
-        const info = boff | (@as(u64, b.ninsn) << 24) | (slot_tag << 32) | (tidx << 48);
+    if (tidx < (1 << 16) and boff < (1 << 23) and (boff & 7) == 0 and b.ninsn <= xfer_ninsn_mask) {
+        const info = (boff >> 3) | (@as(u64, entry_m) << xfer_entry_shift) | (@as(u64, b.ninsn) << xfer_ninsn_shift) | (slot_tag << 32) | (tidx << 48);
         const xs = xferSet(b.pc);
         const set = &st.xfer[xs];
         if (set[0].pc != b.pc or set[0].info != info) {
@@ -1331,6 +1344,8 @@ pub noinline fn enter(cpu: *Cpu, b: *Block, x: [*]u64, jl: u64) u64 {
     st.entries += 1;
     std.debug.assert((@intFromPtr(b) >> 63) == 0);
     st.cur = @intFromPtr(b);
+    st.cur_entry = @intCast((b.jx.st >> member_shift) & xfer_entry_mask);
+    st.cur_base = b.pc & ~@as(u64, 0xfff);
     st.cur_slot = @intCast(slot_tag);
     st.cur_tidx = @intCast(tidx & 0xffff);
     const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&st.zero);
@@ -1355,6 +1370,8 @@ pub noinline fn enterXfer(cpu: *Cpu, b: *Block, slot_tag: u32, x: [*]u64, jl: u6
     st.entries += 1;
     std.debug.assert((@intFromPtr(b) >> 63) == 0);
     st.cur = @intFromPtr(b);
+    st.cur_entry = @intCast((b.jx.st >> member_shift) & xfer_entry_mask);
+    st.cur_base = b.pc & ~@as(u64, 0xfff);
     st.cur_slot = @intCast(slot_tag);
     st.cur_tidx = @intCast(tableSlot(slot) & 0xffff);
     const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&st.zero);
@@ -2239,6 +2256,10 @@ pub fn Jit(comptime I: type) type {
             pc_base_final: u16 = 0xffff,
             /// True when the module spans > 1 virtual page (`pc_base` loaded from `PoolEntry.page << 12`).
             pc_base_cross: bool = false,
+            /// Temporarily true around non-loop `I.poll(e)` sites (`chainOut`/`$xfer_exit`,
+            /// `checkedEntryPrePrologue`, acyclic `checkedEntry`) so `irqWord` emits a
+            /// plain aligned `i32.load` instead of `i32.atomic.load` (`LDAR` acquire barrier).
+            plain_irq_poll: bool = false,
             /// Single-pass FastJIT mode (cap_fast_jit): compact locals & regions.
             fast_jit: bool = false,
             /// Skip emitting `metadata.code.branch_hint` (cap_no_branch_hint).
@@ -2578,7 +2599,7 @@ pub fn Jit(comptime I: type) type {
             /// that stores nothing, which would leave a compiled self-loop deaf.
             pub fn irqWord(e: *Emit) void {
                 e.ptrIrq();
-                if (e.shared) {
+                if (e.shared and !e.plain_irq_poll) {
                     e.ops(&.{ 0xfe, 0x10 }); // i32.atomic.load
                     e.uleb(2);
                     e.uleb(0);
@@ -3811,16 +3832,17 @@ pub fn Jit(comptime I: type) type {
                 comptime {
                     std.debug.assert(@offsetOf(State, "cur_slot") % 4 == 0);
                     std.debug.assert(@offsetOf(State, "cur_tidx") == @offsetOf(State, "cur_slot") + 2);
-                    std.debug.assert(blocks_off + kwemu.Layout.of(kwemu.cpu_size_max).nblocks * @sizeOf(Block) < (1 << 24));
+                    std.debug.assert(blocks_off + kwemu.Layout.of(kwemu.cpu_size_max).nblocks * @sizeOf(Block) < (1 << 23));
+                    std.debug.assert(@alignOf(Block) >= 8 and blocks_off % 8 == 0);
                 }
                 if (!e.chain) return;
                 const ret_m = rg.memberAt(ret_pc) orelse return;
                 if (!rg.isHomeMember(ret_m)) return;
                 const ret_b = rg.block(ret_m);
-                if (ret_b.ninsn >= 256) return;
+                if (ret_b.ninsn > xfer_ninsn_mask) return;
                 const boff: u64 = blocks_off + @as(u64, rg.idx[ret_m]) * @sizeOf(Block);
-                if (!e.relocatable and boff >= (1 << 24)) return;
-                const info_lo: u64 = boff | (@as(u64, ret_b.ninsn) << 24);
+                if (!e.relocatable and boff >= (1 << 23)) return;
+                const info_lo: u64 = (boff >> 3) | (@as(u64, ret_m & xfer_entry_mask) << xfer_entry_shift) | (@as(u64, ret_b.ninsn) << xfer_ninsn_shift);
                 e.has_ras_push = true;
                 const ras_idx_off = jit_off + @offsetOf(State, "ras_idx");
                 const ras_off = jit_off + @offsetOf(State, "ras");
@@ -3922,11 +3944,14 @@ pub fn Jit(comptime I: type) type {
                     e.k64(32);
                     e.op(W.i64_shl);
                     if (e.relocatable) {
-                        if (ret_b.ninsn != 0) {
-                            e.k64(@as(u64, ret_b.ninsn) << 24);
+                        const meta_bits: u64 = (@as(u64, ret_m & xfer_entry_mask) << xfer_entry_shift) | (@as(u64, ret_b.ninsn) << xfer_ninsn_shift);
+                        if (meta_bits != 0) {
+                            e.k64(meta_bits);
                             e.op(W.i64_or);
                         }
                         e.emitMemberBoff(ret_m);
+                        e.k64(3);
+                        e.op(W.i64_shr_u);
                         e.op(W.i64_or);
                     } else {
                         e.k64(info_lo);
@@ -3963,11 +3988,14 @@ pub fn Jit(comptime I: type) type {
                     e.k64(32);
                     e.op(W.i64_shl);
                     if (e.relocatable) {
-                        if (ret_b.ninsn != 0) {
-                            e.k64(@as(u64, ret_b.ninsn) << 24);
+                        const meta_bits: u64 = (@as(u64, ret_m & xfer_entry_mask) << xfer_entry_shift) | (@as(u64, ret_b.ninsn) << xfer_ninsn_shift);
+                        if (meta_bits != 0) {
+                            e.k64(meta_bits);
                             e.op(W.i64_or);
                         }
                         e.emitMemberBoff(ret_m);
+                        e.k64(3);
+                        e.op(W.i64_shr_u);
                         e.op(W.i64_or);
                     } else {
                         e.k64(info_lo);
@@ -4174,12 +4202,12 @@ pub fn Jit(comptime I: type) type {
                     e.set(lt);
                 }
                 if (has_ret) e.close(); // $got_lt
-                // Hit: lt holds packed target info (boff:24 | ninsn:8 | slot:16 | tidx:16)
+                // Hit: lt holds packed target info (boff>>3:20 | entry_m:5 | ninsn:7 | slot:16 | tidx:16)
                 if (!e.no_budget) {
                     e.get(lt);
-                    e.k64(24);
+                    e.k64(xfer_ninsn_shift);
                     e.op(W.i64_shr_u);
-                    e.k64(0xff);
+                    e.k64(xfer_ninsn_mask);
                     e.op(W.i64_and);
                     e.set(I.l_va); // target ninsn
                 }
@@ -4195,15 +4223,19 @@ pub fn Jit(comptime I: type) type {
                         e.ptrCpu();
                         e.get(lt);
                         e.op(W.i32_wrap);
-                        e.k32(0xffffff);
+                        e.k32(@intCast(xfer_boff_mask));
                         e.op(W.i32_and);
+                        e.k32(3);
+                        e.op(W.i32_shl);
                         e.op(W.i32_add);
                         e.set(I.lE32());
                     } else {
                         e.get(l_cpu);
                         e.get(lt);
-                        e.k64(0xffffff);
+                        e.k64(xfer_boff_mask);
                         e.op(W.i64_and);
+                        e.k64(3);
+                        e.op(W.i64_shl);
                         e.op(W.i64_add);
                         e.set(I.l_e);
                     }
@@ -4254,8 +4286,11 @@ pub fn Jit(comptime I: type) type {
                     e.mem(W.i64_store32, 2, hits_off);
                     e.close();
                 }
-                // the budget covers it, nothing stops it (single merged branch)
+                // the budget covers it, nothing stops it (single merged branch;
+                // non-loop exit poll uses plain `i32.load` to avoid `LDAR` barrier).
+                e.plain_irq_poll = true;
                 I.poll(e);
+                e.plain_irq_poll = false;
                 if (!e.no_budget) {
                     e.get(l_jl);
                     e.get(I.l_va);
@@ -4265,7 +4300,7 @@ pub fn Jit(comptime I: type) type {
                 e.hintUnlikely();
                 e.op(W.br_if);
                 e.uleb(0);
-                // charge, cur, cur_slot, slot_ref[slot] = 1 (second-chance clock), tail-call target
+                // charge, cur, cur_entry, cur_base, cur_slot, slot_ref[slot] = 1, tail-call target
                 if (!e.no_budget) {
                     e.get(l_jl);
                     e.get(I.l_va);
@@ -4283,11 +4318,28 @@ pub fn Jit(comptime I: type) type {
                 } else {
                     e.get(l_cpu);
                     e.get(lt);
-                    e.k64(0xffffff);
+                    e.k64(xfer_boff_mask);
                     e.op(W.i64_and);
+                    e.k64(3);
+                    e.op(W.i64_shl);
                     e.op(W.i64_add);
                 }
                 e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur"));
+                e.ptrCpu();
+                e.get(lt);
+                e.k64(xfer_entry_shift);
+                e.op(W.i64_shr_u);
+                e.op(W.i32_wrap);
+                e.k32(@intCast(xfer_entry_mask));
+                e.op(W.i32_and);
+                e.mem(W.i32_store, 2, jit_off + @offsetOf(State, "cur_entry"));
+                if (e.relocatable) {
+                    e.ptrCpu();
+                    e.get(I.l_npc);
+                    e.k64(~@as(u64, 0xfff));
+                    e.op(W.i64_and);
+                    e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur_base"));
+                }
                 e.ptrCpu();
                 e.get(lt);
                 e.k64(32);
@@ -6159,31 +6211,24 @@ pub fn Jit(comptime I: type) type {
             e.fn_hint_start = @intCast(e.nhints);
 
             // Locals in `f`:
-            //   priv_mem32: 4=x32, 5=cpu32, 6=irq32, [l_f_entry], [l_f_cl], [l_f_cur (if pic_pc && !cross)], [v128...]
-            //   !priv_mem32: [l_f_entry], [l_f_cl], [l_f_cur (i32 if mem32 else i64, if pic_pc && !cross)], [v128...]
+            //   priv_mem32: 4=x32, 5=cpu32, 6=irq32, [l_f_entry], [l_f_cl], [v128...]
+            //   !priv_mem32: [l_f_entry], [l_f_cl], [v128...]
             const fast_entry0 = cl_vmask[rg.cl[0]] == 0 and n >= 2;
             const need_entry_loc = n_uniq_vm > 0 or (fast_entry0 and n >= 3);
-            const need_cur_i32 = e.pic_pc and !e.pc_base_cross and e.mem32;
-            const need_cur_i64 = e.pic_pc and !e.pc_base_cross and !e.mem32;
             const l_f_x32: u32 = 4;
             const l_f_cpu32: u32 = 5;
             const l_f_irq32: u32 = 6;
             const base_i32: u32 = if (priv_mem32) 7 else 4;
             const l_f_entry: u32 = base_i32;
             const l_f_cl: u32 = base_i32 + @as(u32, @intFromBool(need_entry_loc));
-            const l_f_cur_i32: u32 = l_f_cl + @as(u32, @intFromBool(max_shared_kv > 0));
             const n_i32_f: u8 = (if (priv_mem32) @as(u8, 3) else 0) +
                 @as(u8, @intFromBool(need_entry_loc)) +
-                @as(u8, @intFromBool(max_shared_kv > 0)) +
-                @as(u8, @intFromBool(need_cur_i32));
-            const l_f_cur_i64: u32 = 4 + @as(u32, n_i32_f);
-            const l_f_vbase: u32 = l_f_cur_i64 + @as(u32, @intFromBool(need_cur_i64));
+                @as(u8, @intFromBool(max_shared_kv > 0));
+            const l_f_vbase: u32 = 4 + @as(u32, n_i32_f);
             const ng_f: u8 = @as(u8, @intFromBool(n_i32_f > 0)) +
-                @as(u8, @intFromBool(need_cur_i64)) +
                 @as(u8, @intFromBool(max_shared_kv > 0));
             e.op(ng_f);
             if (n_i32_f > 0) e.ops(&.{ n_i32_f, W.i32_t });
-            if (need_cur_i64) e.ops(&.{ 1, W.i64_t });
             if (max_shared_kv > 0) e.ops(&.{ max_shared_kv, 0x7b });
 
             if (!e.no_warm) {
@@ -6247,53 +6292,30 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i32_wrap);
                 e.setRaw(l_f_irq32);
             }
-            // Publish `cur_base` (`b0.pc & ~0xfff`) ONCE on V2 module entry so every
-            // private cluster loads `pc_base` with a single L1-hot `i64.load`.
-            if (e.pic_pc and e.pc_base_cross) {
-                if (priv_mem32) e.getRaw(l_f_cpu32) else {
-                    e.get(l_cpu);
-                    e.addr();
+
+            // `enter`/`enterXfer`/`chainOut` already wrote `cur_base = entry_pc & ~0xfff`.
+            // For member 0 and all root-page members (`pg_delta == 0`), `cur_base` is
+            // already exact (`e.pc_base`) -> 0 instructions! Only rare non-root-page
+            // entries in cross-page PIE regions subtract their compile-time page delta.
+            const emitFixCurBase = struct {
+                fn go(em: *Emit, pm32: bool, member_pc: u64) void {
+                    if (!em.pic_pc or !em.pc_base_cross) return;
+                    const pg_delta: u64 = (member_pc & ~@as(u64, 0xfff)) -% em.pc_base;
+                    if (pg_delta == 0) return;
+                    if (pm32) em.getRaw(5) else {
+                        em.get(l_cpu);
+                        em.addr();
+                    }
+                    if (pm32) em.getRaw(5) else {
+                        em.get(l_cpu);
+                        em.addr();
+                    }
+                    em.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur_base"));
+                    em.k64(pg_delta);
+                    em.op(W.i64_sub);
+                    em.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur_base"));
                 }
-                const cur_slot_off = jit_off + @offsetOf(State, "cur_slot");
-                if (e.mem32) {
-                    if (priv_mem32) e.getRaw(l_f_cpu32) else {
-                        e.get(l_cpu);
-                        e.addr();
-                    }
-                    if (priv_mem32) e.getRaw(l_f_cpu32) else {
-                        e.get(l_cpu);
-                        e.addr();
-                    }
-                    e.mem(W.i32_load, 2, lay_pool_off);
-                    e.op(W.i32_add);
-                    if (priv_mem32) e.getRaw(l_f_cpu32) else {
-                        e.get(l_cpu);
-                        e.addr();
-                    }
-                    e.mem(W.i32_load16_u, 1, cur_slot_off);
-                    e.k32(@intCast(cur_slot_mask));
-                    e.op(W.i32_and);
-                    e.k32(@intCast(@sizeOf(PoolEntry)));
-                    e.op(W.i32_mul);
-                    e.op(W.i32_add);
-                } else {
-                    e.get(l_cpu);
-                    e.get(l_cpu);
-                    e.mem(W.i64_load32_u, 2, lay_pool_off);
-                    e.op(W.i64_add);
-                    e.get(l_cpu);
-                    e.mem(W.i64_load16_u, 1, cur_slot_off);
-                    e.k64(cur_slot_mask);
-                    e.op(W.i64_and);
-                    e.k64(@sizeOf(PoolEntry));
-                    e.op(W.i64_mul);
-                    e.op(W.i64_add);
-                }
-                e.mem(W.i64_load, 3, @offsetOf(PoolEntry, "page"));
-                e.k64(12);
-                e.op(W.i64_shl);
-                e.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur_base"));
-            }
+            }.go;
 
             const emitCall0 = struct {
                 fn go(em: *Emit, pm32: bool, mc: u8, pos_m: u8) void {
@@ -6323,61 +6345,29 @@ pub fn Jit(comptime I: type) type {
                 }
             }.go;
 
+            // Load target member index directly from L1-hot `cpu->jit.cur_entry`
+            // (zero `cur -> Block.jx.st` pointer chase into `blocks[]`).
             const emitLoadEntryM = struct {
-                fn go(em: *Emit, pm32: bool, cur_i32: u32, cur_i64: u32) void {
-                    if (em.pic_pc and !em.pc_base_cross) {
-                        // Reuse `cur` once to publish `cur_base = cur->pc & -4096` and read `entry_m`!
-                        if (pm32) em.getRaw(5) else {
-                            em.get(l_cpu);
-                            em.addr();
-                        }
-                        if (pm32) {
-                            em.getRaw(5);
-                            em.mem(W.i32_load, 2, jit_off + @offsetOf(State, "cur"));
-                            em.teeRaw(cur_i32);
-                        } else {
-                            em.get(l_cpu);
-                            em.addr();
-                            if (em.mem32) {
-                                em.mem(W.i32_load, 2, jit_off + @offsetOf(State, "cur"));
-                                em.teeRaw(cur_i32);
-                            } else {
-                                em.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
-                                em.teeRaw(cur_i64);
-                            }
-                        }
-                        em.mem(W.i64_load, 3, @offsetOf(Block, "pc"));
-                        em.k64(~@as(u64, 0xfff));
-                        em.op(W.i64_and);
-                        em.mem(W.i64_store, 3, jit_off + @offsetOf(State, "cur_base"));
-                        if (em.mem32) em.getRaw(cur_i32) else em.getRaw(cur_i64);
-                        em.mem(W.i32_load8_u, 0, jst_off + 2);
-                        return;
-                    }
+                fn go(em: *Emit, pm32: bool) void {
                     if (pm32) {
                         em.getRaw(5);
-                        em.mem(W.i32_load, 2, jit_off + @offsetOf(State, "cur"));
                     } else {
                         em.get(l_cpu);
                         em.addr();
-                        if (em.mem32) {
-                            em.mem(W.i32_load, 2, jit_off + @offsetOf(State, "cur"));
-                        } else {
-                            em.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
-                        }
                     }
-                    em.mem(W.i32_load8_u, 0, jst_off + 2);
+                    em.mem(W.i32_load, 2, jit_off + @offsetOf(State, "cur_entry"));
                 }
             }.go;
 
             // Fast-path `entry_m == 0` when member 0's cluster has no v128 Reg-ABI params:
             // eliminates the indirect `br_table` jump on the dominant primary entry!
             if (fast_entry0 and n == 2 and cl_vmask[rg.cl[1]] == 0) {
-                emitLoadEntryM(e, priv_mem32, l_f_cur_i32, l_f_cur_i64);
+                emitLoadEntryM(e, priv_mem32);
                 e.op(W.i32_eqz);
                 e.open(W.@"if", W.void_t);
                 emitCall0(e, priv_mem32, rg.cl[0], rg.pos[0]);
                 e.close();
+                emitFixCurBase(e, priv_mem32, rg.block(1).pc);
                 emitCall0(e, priv_mem32, rg.cl[1], rg.pos[1]);
                 e.op(W.end);
                 e.patch(body);
@@ -6390,7 +6380,7 @@ pub fn Jit(comptime I: type) type {
             const table_n: usize = n - start_m;
             for (0..n_uniq_vm) |_| e.open(W.block, W.void_t);
             if (fast_entry0) {
-                emitLoadEntryM(e, priv_mem32, l_f_cur_i32, l_f_cur_i64);
+                emitLoadEntryM(e, priv_mem32);
                 if (table_n > 1) e.teeRaw(l_f_entry);
                 e.op(W.i32_eqz);
                 e.open(W.@"if", W.void_t);
@@ -6400,6 +6390,7 @@ pub fn Jit(comptime I: type) type {
             if (table_n == 1) {
                 const m = start_m;
                 const mc = rg.cl[m];
+                emitFixCurBase(e, priv_mem32, rg.block(m).pc);
                 if (cl_vmask[mc] == 0) {
                     emitCall0(e, priv_mem32, mc, rg.pos[m]);
                 } else {
@@ -6420,7 +6411,7 @@ pub fn Jit(comptime I: type) type {
                     e.k32(1);
                     e.op(W.i32_sub);
                 } else {
-                    emitLoadEntryM(e, priv_mem32, l_f_cur_i32, l_f_cur_i64);
+                    emitLoadEntryM(e, priv_mem32);
                 }
                 e.op(W.br_table);
                 e.uleb(table_n);
@@ -6429,6 +6420,7 @@ pub fn Jit(comptime I: type) type {
                 for (start_m..n) |m| {
                     e.close();
                     const mc = rg.cl[m];
+                    emitFixCurBase(e, priv_mem32, rg.block(m).pc);
                     if (cl_vmask[mc] == 0) {
                         emitCall0(e, priv_mem32, mc, rg.pos[m]);
                     } else {
@@ -7283,7 +7275,9 @@ pub fn Jit(comptime I: type) type {
             e.op(W.i32_eqz);
             e.open(W.@"if", W.void_t);
 
+            e.plain_irq_poll = true;
             I.poll(e);
+            e.plain_irq_poll = false;
             if (!e.no_budget) {
                 e.get(l_jl);
                 e.k64(b.ninsn);
@@ -8076,13 +8070,8 @@ pub fn Jit(comptime I: type) type {
             // l_g = 1 << m (entered member is checked), entry32 = 2 * m + 1 (native i32).
             // `emitMember` sets l_cur before any checkedEntry or exit can run.
             e.ptrCpu();
-            if (e.mem32) {
-                e.mem(W.i32_load, 2, jit_off + @offsetOf(State, "cur"));
-            } else {
-                e.mem(W.i64_load, 3, jit_off + @offsetOf(State, "cur"));
-            }
             if (e.entry32 != 0) {
-                e.mem(W.i32_load8_u, 0, jst_off + 2);
+                e.mem(W.i32_load, 2, jit_off + @offsetOf(State, "cur_entry"));
                 if (!e.ro_sealed and has_back) {
                     e.teeRaw(e.entry32);
                     e.op(W.i64_ext_u);
@@ -8099,7 +8088,7 @@ pub fn Jit(comptime I: type) type {
                 e.op(W.i32_or);
                 e.setRaw(e.entry32);
             } else {
-                e.mem(W.i64_load8_u, 0, jst_off + 2);
+                e.mem(W.i64_load32_u, 2, jit_off + @offsetOf(State, "cur_entry"));
                 if (!e.ro_sealed and has_back) {
                     e.tee(l_next);
                     e.k64(1);
@@ -8519,7 +8508,11 @@ pub fn Jit(comptime I: type) type {
             const bit = @as(u64, 1) << @intCast(if (e.v2) rg.pos[m] else m);
             // At every entry: nothing stops it, the budget covers it.
             if (!skip_poll or !e.no_budget) {
-                if (!skip_poll) I.poll(e);
+                if (!skip_poll) {
+                    e.plain_irq_poll = skip_g_check;
+                    I.poll(e);
+                    e.plain_irq_poll = false;
+                }
                 if (!e.no_budget) {
                     e.get(l_jl);
                     e.k64(b.ninsn);
@@ -9221,36 +9214,17 @@ pub fn Jit(comptime I: type) type {
                             }
                         }
                     }.go;
-                    // V2 private clusters load `pc_base` with ONE single L1-hot `i64.load`
-                    // from `cpu->jit.cur_base` (published once in `func 0`).
-                    // V1 single-page modules load `cur->pc & -4096` (0 `mul`!);
+                    // V2 private clusters and V1 single-page modules load `pc_base` with
+                    // ONE single L1-hot `i64.load` from `cpu->jit.cur_base` (published by
+                    // `enter`/`enterXfer`/`chainOut`, adjusted in V2 `f0` for non-root pages).
                     // V1 cross-page modules load `PoolEntry.page << 12` (reusing `final_pool_ptr`).
-                    if (cfg.v2_priv) {
+                    if (cfg.v2_priv or !cfg.pc_base_cross) {
                         const cur_base_off = jit_off + @offsetOf(State, "cur_base");
                         emitCpuAddr(e.buf, &out, e.mem32, cfg.priv_mem32);
                         e.buf[out] = W.i64_load;
                         out += 1;
                         finWriteUleb(e.buf, &out, 3);
                         finWriteUleb(e.buf, &out, cur_base_off);
-                    } else if (!cfg.pc_base_cross) {
-                        const cur_off = jit_off + @offsetOf(State, "cur");
-                        emitCpuAddr(e.buf, &out, e.mem32, cfg.priv_mem32);
-                        e.buf[out] = if (e.mem32) W.i32_load else W.i64_load;
-                        out += 1;
-                        finWriteUleb(e.buf, &out, if (e.mem32) 2 else 3);
-                        finWriteUleb(e.buf, &out, cur_off);
-                        e.buf[out] = W.i64_load;
-                        out += 1;
-                        finWriteUleb(e.buf, &out, 3);
-                        finWriteUleb(e.buf, &out, @offsetOf(Block, "pc"));
-                        e.buf[out] = W.i64_const;
-                        out += 1;
-                        e.buf[out] = 0x80;
-                        out += 1;
-                        e.buf[out] = 0x60;
-                        out += 1;
-                        e.buf[out] = W.i64_and;
-                        out += 1;
                     } else {
                         if (reuse_pool_ptr) {
                             e.buf[out] = W.local_get;
