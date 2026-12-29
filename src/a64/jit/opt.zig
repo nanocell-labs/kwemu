@@ -1106,6 +1106,3141 @@ fn tryFoldFlagsSubSelf(buf: *IrBuf, i: usize, any_k32: Val, any_k64: Val, update
     return false;
 }
 
+const FwdState = struct {
+    buf: *IrBuf,
+    ivs: IvTable,
+    zero32: Val = no_val,
+    zero64: Val = no_val,
+    any_k32: Val = no_val,
+    any_k64: Val = no_val,
+};
+
+noinline fn fwdPreLowerTestCond(st: *FwdState, i: usize) bool {
+    const buf = st.buf;
+    const alias = &buf.loc;
+    const inst = &buf.insts[i];
+    if (evalFlags(buf, inst.a)) |nzcv| {
+        const bit: u32 = (inst.aux16 >> @intCast((nzcv >> 28) & 15)) & 1;
+        setK32(buf, i, bit);
+        if (bit == 0) st.zero32 = @intCast(i);
+        return true;
+    }
+    // Unwrap `flags_ccmp` when its outer condition is statically known.
+    var ccmp_const_folded = false;
+    while (buf.insts[inst.a].op == .flags_ccmp) {
+        const cf = buf.insts[inst.a];
+        if (buf.constVal(cf.a)) |kc| {
+            if (@as(u32, @truncate(kc)) != 0) {
+                inst.a = cf.b;
+                buf.uses[inst.a] +|= 1;
+                continue;
+            }
+            const bit: u32 = (inst.aux16 >> @intCast(cf.aux)) & 1;
+            setK32(buf, i, bit);
+            if (bit == 0) st.zero32 = @intCast(i);
+            ccmp_const_folded = true;
+        }
+        break;
+    }
+    if (ccmp_const_folded) return true;
+    // Multi-step `CMP + CCMP* + B.cond / CSEL` branchless boolean chain folding:
+    // fold dead `flags_ccmp(outer, inner_f, def)` consumed by `test_cond(..., mask)`
+    // into pure `and32(outer, inner_cond)` (def_bit == 0) or
+    // `or32(!outer, inner_cond)` (def_bit == 1, inverting `outer` in place via
+    // De Morgan when single-use), eliminating all intermediate `flags_ccmp`!
+    {
+        const fi_cc = inst.a;
+        const cf = buf.insts[fi_cc];
+        if (cf.op == .flags_ccmp and buf.uses[fi_cc] == 1 and buf.uses[cf.b] == 1 and buf.zmask[cf.a] <= 1) {
+            const outer = cf.a;
+            const inner_fi = cf.b;
+            const def_bit: u1 = @truncate((inst.aux16 >> @intCast(cf.aux)) & 1);
+            const can_inv_outer = def_bit == 1 and canInvertBoolInPlace(buf, outer, 8);
+            const aux_slot: ?Val = if (def_bit == 0 or can_inv_outer) fi_cc else null;
+            switch (lowerInnerFlagsCond(buf, inner_fi, aux_slot, inst.aux16, &st.zero32, &st.zero64)) {
+                .none => {},
+                .konst => |ik| {
+                    buf.insts[fi_cc].op = .nop;
+                    buf.insts[fi_cc].fl = .{};
+                    buf.insts[inner_fi].op = .nop;
+                    buf.insts[inner_fi].fl = .{};
+                    if (def_bit == 0) {
+                        if (ik == 0) {
+                            setK32(buf, i, 0);
+                            st.zero32 = @intCast(i);
+                        } else {
+                            alias[i] = outer;
+                            inst.op = .nop;
+                            buf.zmask[i] = 1;
+                        }
+                    } else {
+                        if (ik == 1) {
+                            setK32(buf, i, 1);
+                        } else if (can_inv_outer) {
+                            const inv_o = invertBoolInPlace(buf, outer);
+                            alias[i] = inv_o;
+                            inst.op = .nop;
+                            buf.zmask[i] = 1;
+                        } else {
+                            inst.op = .eqz32;
+                            inst.aux = 0;
+                            inst.aux16 = 0;
+                            inst.a = outer;
+                            inst.b = no_val;
+                            buf.zmask[i] = 1;
+                        }
+                    }
+                    return true;
+                },
+                .val => |inner_v| {
+                    // `outer` and `inner_v` transfer 1-for-1 from the retired
+                    // `fi_cc` (`flags_ccmp`) to `i`, preserving exact single-use
+                    // counts so downstream steps can De Morgan-invert in place.
+                    if (def_bit == 0) {
+                        if (inner_v != fi_cc) {
+                            buf.insts[fi_cc].op = .nop;
+                            buf.insts[fi_cc].fl = .{};
+                        }
+                        inst.op = .and32;
+                        inst.aux = 0;
+                        inst.aux16 = 0;
+                        inst.a = outer;
+                        inst.b = inner_v;
+                        buf.zmask[i] = 1;
+                    } else if (can_inv_outer) {
+                        if (inner_v != fi_cc) {
+                            buf.insts[fi_cc].op = .nop;
+                            buf.insts[fi_cc].fl = .{};
+                        }
+                        const inv_o = invertBoolInPlace(buf, outer);
+                        inst.op = .or32;
+                        inst.aux = 0;
+                        inst.aux16 = 0;
+                        inst.a = inv_o;
+                        inst.b = inner_v;
+                        buf.zmask[i] = 1;
+                    } else {
+                        buf.insts[fi_cc] = .{ .op = .eqz32, .ty = .i32, .a = outer };
+                        buf.zmask[fi_cc] = 1;
+                        inst.op = .or32;
+                        inst.aux = 0;
+                        inst.aux16 = 0;
+                        inst.a = fi_cc;
+                        inst.b = inner_v;
+                        buf.zmask[i] = 1;
+                    }
+                    return true;
+                },
+            }
+        }
+    }
+    const fi = inst.a;
+    const f = buf.insts[fi];
+    if (condOf(inst.aux16)) |cc| {
+        const sign_bit: u64 = if (f.fl.w32) 0x8000_0000 else (@as(u64, 1) << 63);
+        switch (f.op) {
+            .flags_sub => {
+                const fb_k = buf.constVal(f.b);
+                const fb_zero = if (f.fl.w32) (fb_k != null and @as(u32, @truncate(fb_k.?)) == 0) else (fb_k != null and fb_k.? == 0);
+                const no_ovf = (buf.zmask[f.a] & sign_bit) == 0 and (buf.zmask[f.b] & sign_bit) == 0;
+                if (fb_zero and (cc == 2 or cc == 3 or cc == 6 or cc == 7)) {
+                    const bit: u32 = @intFromBool(cc == 2 or cc == 7);
+                    setK32(buf, i, bit);
+                    if (bit == 0) st.zero32 = @intCast(i);
+                    return true;
+                }
+                if (no_ovf and (cc == 6 or cc == 7)) {
+                    const bit: u32 = @intFromBool(cc == 7);
+                    setK32(buf, i, bit);
+                    if (bit == 0) st.zero32 = @intCast(i);
+                    return true;
+                }
+                const mapped: ?Cmp = switch (cc) {
+                    0 => .eq,
+                    1 => .ne,
+                    2 => .ge_u,
+                    3 => .lt_u,
+                    4 => if (fb_zero or no_ovf) .lt_s else null,
+                    5 => if (fb_zero or no_ovf) .ge_s else null,
+                    8 => .gt_u,
+                    9 => .le_u,
+                    10 => .ge_s,
+                    11 => .lt_s,
+                    12 => .gt_s,
+                    13 => .le_s,
+                    else => null,
+                };
+                if (mapped) |mcc| {
+                    inst.op = if (f.fl.w32) .cmp32 else .cmp64;
+                    inst.aux = @intFromEnum(mcc);
+                    inst.aux16 = 0;
+                    inst.a = f.a;
+                    inst.b = f.b;
+                    buf.uses[inst.a] +|= 1;
+                    buf.uses[inst.b] +|= 1;
+                }
+            },
+            .flags_logic => {
+                if (cc == 2 or cc == 6 or cc == 8) {
+                    setK32(buf, i, 0);
+                    st.zero32 = @intCast(i);
+                    return true;
+                }
+                if (cc == 3 or cc == 7 or cc == 9) {
+                    setK32(buf, i, 1);
+                    return true;
+                }
+                const non_neg = (buf.zmask[f.a] & sign_bit) == 0;
+                if (non_neg) {
+                    if (cc == 4 or cc == 11) {
+                        setK32(buf, i, 0);
+                        st.zero32 = @intCast(i);
+                        return true;
+                    }
+                    if (cc == 5 or cc == 10) {
+                        setK32(buf, i, 1);
+                        return true;
+                    }
+                }
+                if (cc == 0 or (non_neg and cc == 13)) {
+                    inst.op = if (f.fl.w32) .eqz32 else .eqz64;
+                    inst.aux = 0;
+                    inst.aux16 = 0;
+                    inst.a = f.a;
+                    inst.b = no_val;
+                    buf.uses[inst.a] +|= 1;
+                } else if ((cc == 1 or (non_neg and cc == 12)) and f.fl.w32 and (buf.zmask[f.a] & ~@as(u64, 1)) == 0) {
+                    alias[i] = f.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = 1;
+                    return true;
+                } else {
+                    const mapped: ?Cmp = switch (cc) {
+                        1 => .ne,
+                        4, 11 => .lt_s,
+                        5, 10 => .ge_s,
+                        12 => if (non_neg) .ne else .gt_s,
+                        13 => .le_s,
+                        else => null,
+                    };
+                    if (mapped) |mcc| {
+                        if (getOrReuseZero(buf, fi, f.fl.w32, &st.zero32, &st.zero64)) |zv| {
+                            inst.op = if (f.fl.w32) .cmp32 else .cmp64;
+                            inst.aux = @intFromEnum(mcc);
+                            inst.aux16 = 0;
+                            inst.a = f.a;
+                            inst.b = zv;
+                            buf.uses[inst.a] +|= 1;
+                        }
+                    }
+                }
+            },
+            .flags_add => {
+                const fb_k = buf.constVal(f.b);
+                const fb_zero = if (f.fl.w32) (fb_k != null and @as(u32, @truncate(fb_k.?)) == 0) else (fb_k != null and fb_k.? == 0);
+                if (fb_zero) {
+                    if (cc == 2 or cc == 6 or cc == 8) {
+                        setK32(buf, i, 0);
+                        st.zero32 = @intCast(i);
+                        return true;
+                    }
+                    if (cc == 3 or cc == 7 or cc == 9) {
+                        setK32(buf, i, 1);
+                        return true;
+                    }
+                    if (cc == 0) {
+                        inst.op = if (f.fl.w32) .eqz32 else .eqz64;
+                        inst.aux = 0;
+                        inst.aux16 = 0;
+                        inst.a = f.a;
+                        inst.b = no_val;
+                        buf.uses[inst.a] +|= 1;
+                    } else {
+                        const mapped: ?Cmp = switch (cc) {
+                            1 => .ne,
+                            4, 11 => .lt_s,
+                            5, 10 => .ge_s,
+                            12 => .gt_s,
+                            13 => .le_s,
+                            else => null,
+                        };
+                        if (mapped) |mcc| {
+                            inst.op = if (f.fl.w32) .cmp32 else .cmp64;
+                            inst.aux = @intFromEnum(mcc);
+                            inst.aux16 = 0;
+                            inst.a = f.a;
+                            inst.b = f.b;
+                            buf.uses[inst.a] +|= 1;
+                            buf.uses[inst.b] +|= 1;
+                        }
+                    }
+                } else if (fb_k) |kv| {
+                    // Non-zero constant `CMN a, #k` / `ADDS dst, a, #k`:
+                    // lower EQ/NE/CS/CC/VS/VC/HI/LS/GE/LT/GT/LE directly to 1 Wasm compare!
+                    const is_min_s = if (f.fl.w32) (@as(u32, @truncate(kv)) == 0x8000_0000) else (kv == (@as(u64, 1) << 63));
+                    if (is_min_s and (cc == 10 or cc == 11 or cc == 12 or cc == 13)) {
+                        const bit: u32 = @intFromBool(cc == 11 or cc == 13);
+                        setK32(buf, i, bit);
+                        if (bit == 0) st.zero32 = @intCast(i);
+                        return true;
+                    }
+                    if (buf.uses[fi] == 1 and (f.fl.w32 or buf.n_imm < ir_mod.max_imm)) {
+                        if (cc == 6 or cc == 7) {
+                            const pos_v = cc == 6;
+                            if (f.fl.w32) {
+                                const ks: i32 = @bitCast(@as(u32, @truncate(kv)));
+                                const bound: i32 = if (ks > 0) (std.math.maxInt(i32) - ks) else (std.math.minInt(i32) - ks);
+                                const mcc: Cmp = if (ks > 0) (if (pos_v) .gt_s else .le_s) else (if (pos_v) .lt_s else .ge_s);
+                                setK32(buf, fi, @bitCast(bound));
+                                inst.op = .cmp32;
+                                inst.aux = @intFromEnum(mcc);
+                                inst.aux16 = 0;
+                                inst.a = f.a;
+                                inst.b = fi;
+                                buf.uses[inst.a] +|= 1;
+                            } else {
+                                const ks: i64 = @bitCast(kv);
+                                const bound: i64 = if (ks > 0) (std.math.maxInt(i64) - ks) else (std.math.minInt(i64) - ks);
+                                const mcc: Cmp = if (ks > 0) (if (pos_v) .gt_s else .le_s) else (if (pos_v) .lt_s else .ge_s);
+                                setK64(buf, fi, @bitCast(bound));
+                                inst.op = .cmp64;
+                                inst.aux = @intFromEnum(mcc);
+                                inst.aux16 = 0;
+                                inst.a = f.a;
+                                inst.b = fi;
+                                buf.uses[inst.a] +|= 1;
+                            }
+                        } else {
+                            const mapped: ?Cmp = switch (cc) {
+                                0 => .eq,
+                                1 => .ne,
+                                2 => .ge_u,
+                                3 => .lt_u,
+                                8 => .gt_u,
+                                9 => .le_u,
+                                10 => .ge_s,
+                                11 => .lt_s,
+                                12 => .gt_s,
+                                13 => .le_s,
+                                else => null,
+                            };
+                            if (mapped) |mcc| {
+                                if (f.fl.w32) {
+                                    setK32(buf, fi, 0 -% @as(u32, @truncate(kv)));
+                                    inst.op = .cmp32;
+                                } else {
+                                    setK64(buf, fi, 0 -% kv);
+                                    inst.op = .cmp64;
+                                }
+                                inst.aux = @intFromEnum(mcc);
+                                inst.aux16 = 0;
+                                inst.a = f.a;
+                                inst.b = fi;
+                                buf.uses[inst.a] +|= 1;
+                            }
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+noinline fn fwdExtWrap(st: *FwdState, i: usize, ka: ?u64) void {
+    const buf = st.buf;
+    const alias = &buf.loc;
+    const inst = &buf.insts[i];
+    switch (inst.op) {
+        .wrap32 => {
+            if (ka) |v| {
+                const kv: u32 = @truncate(v);
+                setK32(buf, i, kv);
+                st.any_k32 = @intCast(i);
+                if (kv == 0) st.zero32 = @intCast(i);
+            } else {
+                const src = buf.insts[inst.a];
+                if (src.op == .zext32 or src.op == .sext32) {
+                    alias[i] = src.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[src.a];
+                    st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                    return;
+                }
+                // wrap32(and64(x, m)) when m has all low 32 bits set -> wrap32(x)
+                // wrap32(or64/xor64/add64/sub64(x, k)) when low 32 bits of k are 0 -> wrap32(x)
+                // wrap32(sext32_64(x)) -> wrap32(x)
+                const orig_a = inst.a;
+                if (src.op == .and64) {
+                    if (buf.constVal(src.b)) |m| {
+                        if ((m & u32_mask) == u32_mask) {
+                            inst.a = src.a;
+                            buf.uses[inst.a] +|= 1;
+                        }
+                    }
+                } else if (src.op == .or64 or src.op == .xor64 or src.op == .add64 or src.op == .sub64) {
+                    if (buf.constVal(src.b)) |k| {
+                        if ((k & u32_mask) == 0) {
+                            inst.a = src.a;
+                            buf.uses[inst.a] +|= 1;
+                        }
+                    }
+                } else if (src.op == .sext32_64) {
+                    inst.a = src.a;
+                    buf.uses[inst.a] +|= 1;
+                }
+                const s2 = buf.insts[inst.a];
+                if (s2.op == .zext32 or s2.op == .sext32) {
+                    alias[i] = s2.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[s2.a];
+                    st.ivs.s.idx[i] = st.ivs.s.idx[s2.a];
+                    return;
+                }
+                // Narrow wrap32(bin64(ext32(x), ext32(y) or k64)) -> bin32!
+                if (s2.op == .add64 or s2.op == .sub64 or s2.op == .mul64 or s2.op == .and64 or s2.op == .or64 or s2.op == .xor64) {
+                    const narrow_op: Op = switch (s2.op) {
+                        .add64 => .add32,
+                        .sub64 => .sub32,
+                        .mul64 => .mul32,
+                        .and64 => .and32,
+                        .or64 => .or32,
+                        .xor64 => .xor32,
+                        else => unreachable,
+                    };
+                    const sa = buf.insts[s2.a];
+                    const sb = buf.insts[s2.b];
+                    if ((sa.op == .zext32 or sa.op == .sext32) and (sb.op == .zext32 or sb.op == .sext32)) {
+                        inst.op = narrow_op;
+                        inst.a = sa.a;
+                        inst.b = sb.a;
+                        buf.uses[inst.a] +|= 1;
+                        buf.uses[inst.b] +|= 1;
+                        const zm_n = switch (narrow_op) {
+                            .add32 => addZmask32(buf.zmask[inst.a], buf.zmask[inst.b]),
+                            .sub32 => subZmask32(buf.zmask[inst.a], buf.zmask[inst.b]),
+                            .mul32 => mulZmask32(buf.zmask[inst.a], buf.zmask[inst.b]),
+                            .and32 => (buf.zmask[inst.a] & buf.zmask[inst.b]) & u32_mask,
+                            .or32, .xor32 => (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask,
+                            else => u32_mask,
+                        };
+                        buf.zmask[i] = zm_n;
+                        const iva = st.ivs.get32(buf, inst.a);
+                        const ivb = st.ivs.get32(buf, inst.b);
+                        const iv_n = switch (narrow_op) {
+                            .add32 => ivAdd32(iva, ivb),
+                            .sub32 => ivSub32(iva, ivb),
+                            .mul32 => ivMul32(iva, ivb),
+                            .and32 => ivAnd(iva, ivb, zm_n),
+                            .or32 => ivOr(iva, ivb, zm_n),
+                            .xor32 => ivXor(iva, ivb, zm_n),
+                            else => unreachable,
+                        };
+                        _ = st.ivs.set(buf, i, iv_n, true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                        return;
+                    }
+                    if (inst.a == orig_a and (sa.op == .zext32 or sa.op == .sext32) and buf.uses[inst.a] == 1 and canMutateConst(buf, s2.b)) {
+                        if (buf.constVal(s2.b)) |kv| {
+                            buf.insts[inst.a].op = .nop;
+                            setK32(buf, s2.b, @truncate(kv));
+                            inst.op = narrow_op;
+                            inst.a = sa.a;
+                            inst.b = s2.b;
+                            buf.uses[inst.a] +|= 1;
+                            const zm_n = switch (narrow_op) {
+                                .add32 => addZmask32(buf.zmask[inst.a], buf.zmask[inst.b]),
+                                .sub32 => subZmask32(buf.zmask[inst.a], buf.zmask[inst.b]),
+                                .mul32 => mulZmask32(buf.zmask[inst.a], buf.zmask[inst.b]),
+                                .and32 => (buf.zmask[inst.a] & buf.zmask[inst.b]) & u32_mask,
+                                .or32, .xor32 => (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask,
+                                else => u32_mask,
+                            };
+                            buf.zmask[i] = zm_n;
+                            const iva = st.ivs.get32(buf, inst.a);
+                            const ivb = st.ivs.get32(buf, inst.b);
+                            const iv_n = switch (narrow_op) {
+                                .add32 => ivAdd32(iva, ivb),
+                                .sub32 => ivSub32(iva, ivb),
+                                .mul32 => ivMul32(iva, ivb),
+                                .and32 => ivAnd(iva, ivb, zm_n),
+                                .or32 => ivOr(iva, ivb, zm_n),
+                                .xor32 => ivXor(iva, ivb, zm_n),
+                                else => unreachable,
+                            };
+                            _ = st.ivs.set(buf, i, iv_n, true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                            return;
+                        }
+                    }
+                } else if (s2.op == .sel64) {
+                    const sa = buf.insts[s2.a];
+                    const sb = buf.insts[s2.b];
+                    if ((sa.op == .zext32 or sa.op == .sext32) and (sb.op == .zext32 or sb.op == .sext32)) {
+                        inst.op = .sel32;
+                        inst.a = sa.a;
+                        inst.b = sb.a;
+                        inst.c = s2.c;
+                        buf.uses[inst.a] +|= 1;
+                        buf.uses[inst.b] +|= 1;
+                        buf.uses[inst.c] +|= 1;
+                        buf.zmask[i] = (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask;
+                        _ = st.ivs.set(buf, i, ivSel(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                        return;
+                    }
+                } else if (inst.a == orig_a and (s2.op == .shl64 or s2.op == .shr_u64 or s2.op == .shr_s64) and buf.uses[inst.a] == 1 and canMutateConst(buf, s2.b)) {
+                    const sa = buf.insts[s2.a];
+                    const ok_ext = switch (s2.op) {
+                        .shl64 => sa.op == .zext32 or sa.op == .sext32,
+                        .shr_u64 => sa.op == .zext32,
+                        .shr_s64 => sa.op == .sext32,
+                        else => false,
+                    };
+                    if (ok_ext) {
+                        if (buf.constVal(s2.b)) |kv| if ((kv & 63) < 32) {
+                            const sh: u5 = @intCast(kv & 31);
+                            buf.insts[inst.a].op = .nop;
+                            setK32(buf, s2.b, sh);
+                            inst.op = switch (s2.op) {
+                                .shl64 => .shl32,
+                                .shr_u64 => .shr_u32,
+                                .shr_s64 => .shr_s32,
+                                else => unreachable,
+                            };
+                            inst.a = sa.a;
+                            inst.b = s2.b;
+                            buf.uses[inst.a] +|= 1;
+                            buf.zmask[i] = switch (inst.op) {
+                                .shl32 => (@as(u32, @truncate(buf.zmask[inst.a])) << sh),
+                                .shr_u32 => (@as(u32, @truncate(buf.zmask[inst.a])) >> sh),
+                                else => u32_mask,
+                            };
+                            const iva = st.ivs.get32(buf, inst.a);
+                            const ivb = st.ivs.get32(buf, inst.b);
+                            const iv_s = switch (inst.op) {
+                                .shl32 => ivShl32(iva, ivb),
+                                .shr_u32 => ivShrU32(iva, ivb),
+                                else => ivShrS32(iva, ivb),
+                            };
+                            _ = st.ivs.set(buf, i, iv_s, true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                            return;
+                        };
+                    }
+                }
+                buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                _ = st.ivs.set(buf, i, ivWrap32(st.ivs.get(buf, inst.a), buf.zmask[inst.a]), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            }
+        },
+        .zext32 => {
+            if (ka) |v| {
+                const kv = v & u32_mask;
+                setK64(buf, i, kv);
+                st.any_k64 = @intCast(i);
+                if (kv == 0) st.zero64 = @intCast(i);
+            } else {
+                const src = buf.insts[inst.a];
+                // zext32(wrap32(x)) -> x when x is already zero-extended <= 32 bits!
+                if (src.op == .wrap32 and (buf.zmask[src.a] <= u32_mask or st.ivs.get(buf, src.a).hi <= u32_mask)) {
+                    alias[i] = src.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[src.a];
+                    st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                    return;
+                }
+                // zext32(sel32(wrap32(a), wrap32(b), c)) -> sel64(a, b, c) when a, b <= u32_mask!
+                if (src.op == .sel32) {
+                    const sa = buf.insts[src.a];
+                    const sb = buf.insts[src.b];
+                    if (sa.op == .wrap32 and sb.op == .wrap32 and buf.zmask[sa.a] <= u32_mask and buf.zmask[sb.a] <= u32_mask) {
+                        inst.op = .sel64;
+                        inst.a = sa.a;
+                        inst.b = sb.a;
+                        inst.c = src.c;
+                        buf.uses[inst.a] +|= 1;
+                        buf.uses[inst.b] +|= 1;
+                        buf.uses[inst.c] +|= 1;
+                        buf.zmask[i] = buf.zmask[inst.a] | buf.zmask[inst.b];
+                        _ = st.ivs.set(buf, i, ivSel(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                        return;
+                    }
+                }
+                buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                _ = st.ivs.set(buf, i, st.ivs.get32(buf, inst.a), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            }
+        },
+        .sext32 => {
+            if (ka) |v| {
+                const s: i32 = @bitCast(@as(u32, @truncate(v)));
+                const kv: u64 = @bitCast(@as(i64, s));
+                setK64(buf, i, kv);
+                st.any_k64 = @intCast(i);
+                if (kv == 0) st.zero64 = @intCast(i);
+            } else {
+                const src = buf.insts[inst.a];
+                const ia = st.ivs.get32(buf, inst.a);
+                if (src.op == .wrap32) {
+                    if (buf.zmask[src.a] <= 0x7fff_ffff or st.ivs.get(buf, src.a).hi <= 0x7fff_ffff or memLoadSignedBits(buf.insts[src.a]) <= 32) {
+                        alias[i] = src.a;
+                        inst.op = .nop;
+                        buf.zmask[i] = buf.zmask[src.a];
+                        st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                        return;
+                    }
+                    if (ia.hi <= 0x7fff_ffff or (buf.zmask[inst.a] & 0x8000_0000) == 0) {
+                        inst.op = .zext32;
+                        buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                        _ = st.ivs.set(buf, i, ia, true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                        return;
+                    }
+                    inst.op = .sext32_64;
+                    inst.a = src.a;
+                    buf.uses[inst.a] +|= 1;
+                    buf.zmask[i] = u64_all;
+                    _ = st.ivs.set(buf, i, ivSext(st.ivs.get(buf, inst.a), buf.zmask[inst.a], 32), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                    return;
+                }
+                if (ia.hi <= 0x7fff_ffff or (buf.zmask[inst.a] & 0x8000_0000) == 0) {
+                    inst.op = .zext32;
+                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                    _ = st.ivs.set(buf, i, ia, true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                } else {
+                    buf.zmask[i] = u64_all;
+                    _ = st.ivs.set(buf, i, ivSext(ia, buf.zmask[inst.a], 32), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                }
+            }
+        },
+        .sext8_64 => {
+            if (ka) |v| {
+                const s: i8 = @bitCast(@as(u8, @truncate(v)));
+                const kv: u64 = @bitCast(@as(i64, s));
+                setK64(buf, i, kv);
+                st.any_k64 = @intCast(i);
+                if (kv == 0) st.zero64 = @intCast(i);
+            } else if ((buf.zmask[inst.a] & ~@as(u64, 0x7f)) == 0 or st.ivs.get(buf, inst.a).hi <= 0x7f) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            } else {
+                const src = buf.insts[inst.a];
+                if (src.op == .and64) {
+                    if (buf.constVal(src.b)) |m| if ((m & 0xff) == 0xff) {
+                        inst.a = src.a;
+                        if ((buf.zmask[inst.a] & ~@as(u64, 0x7f)) == 0 or st.ivs.get(buf, inst.a).hi <= 0x7f) {
+                            alias[i] = inst.a;
+                            inst.op = .nop;
+                            buf.zmask[i] = buf.zmask[inst.a];
+                            st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                            return;
+                        }
+                    };
+                } else if (src.op == .sext8_64 or memLoadSignedBits(src) <= 8) {
+                    alias[i] = inst.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[inst.a];
+                    st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                    return;
+                }
+                buf.zmask[i] = if (buf.zmask[inst.a] & 0x80 == 0) buf.zmask[inst.a] & 0xff else u64_all;
+                _ = st.ivs.set(buf, i, ivSext(st.ivs.get(buf, inst.a), buf.zmask[inst.a], 8), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            }
+        },
+        .sext16_64 => {
+            if (ka) |v| {
+                const s: i16 = @bitCast(@as(u16, @truncate(v)));
+                const kv: u64 = @bitCast(@as(i64, s));
+                setK64(buf, i, kv);
+                st.any_k64 = @intCast(i);
+                if (kv == 0) st.zero64 = @intCast(i);
+            } else if ((buf.zmask[inst.a] & ~@as(u64, 0x7fff)) == 0 or st.ivs.get(buf, inst.a).hi <= 0x7fff) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            } else {
+                const src = buf.insts[inst.a];
+                if (src.op == .and64) {
+                    if (buf.constVal(src.b)) |m| if ((m & 0xffff) == 0xffff) {
+                        inst.a = src.a;
+                        if ((buf.zmask[inst.a] & ~@as(u64, 0x7fff)) == 0 or st.ivs.get(buf, inst.a).hi <= 0x7fff) {
+                            alias[i] = inst.a;
+                            inst.op = .nop;
+                            buf.zmask[i] = buf.zmask[inst.a];
+                            st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                            return;
+                        }
+                    };
+                } else if (src.op == .sext16_64 or src.op == .sext8_64 or memLoadSignedBits(src) <= 16) {
+                    alias[i] = inst.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[inst.a];
+                    st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                    return;
+                }
+                buf.zmask[i] = if (buf.zmask[inst.a] & 0x8000 == 0) buf.zmask[inst.a] & 0xffff else u64_all;
+                _ = st.ivs.set(buf, i, ivSext(st.ivs.get(buf, inst.a), buf.zmask[inst.a], 16), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            }
+        },
+        .sext32_64 => {
+            if (ka) |v| {
+                const s: i32 = @bitCast(@as(u32, @truncate(v)));
+                const kv: u64 = @bitCast(@as(i64, s));
+                setK64(buf, i, kv);
+                st.any_k64 = @intCast(i);
+                if (kv == 0) st.zero64 = @intCast(i);
+            } else if ((buf.zmask[inst.a] & ~@as(u64, 0x7fff_ffff)) == 0 or st.ivs.get(buf, inst.a).hi <= 0x7fff_ffff) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            } else {
+                const src = buf.insts[inst.a];
+                if (src.op == .and64) {
+                    if (buf.constVal(src.b)) |m| if ((m & u32_mask) == u32_mask) {
+                        inst.a = src.a;
+                        if ((buf.zmask[inst.a] & ~@as(u64, 0x7fff_ffff)) == 0 or st.ivs.get(buf, inst.a).hi <= 0x7fff_ffff) {
+                            alias[i] = inst.a;
+                            inst.op = .nop;
+                            buf.zmask[i] = buf.zmask[inst.a];
+                            st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                            return;
+                        }
+                    };
+                } else if (src.op == .zext32) {
+                    const ia32 = st.ivs.get32(buf, src.a);
+                    if (ia32.hi <= 0x7fff_ffff or (buf.zmask[src.a] & 0x8000_0000) == 0) {
+                        alias[i] = inst.a;
+                        inst.op = .nop;
+                        buf.zmask[i] = buf.zmask[inst.a];
+                        st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                        return;
+                    }
+                    inst.op = .sext32;
+                    inst.a = src.a;
+                } else if (src.op == .sext32 or src.op == .sext32_64 or src.op == .sext16_64 or src.op == .sext8_64 or memLoadSignedBits(src) <= 32) {
+                    alias[i] = inst.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[inst.a];
+                    st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                    return;
+                }
+                buf.zmask[i] = if (buf.zmask[inst.a] & 0x8000_0000 == 0) buf.zmask[inst.a] & u32_mask else u64_all;
+                const iv_sx = if (inst.op == .sext32)
+                    ivSext(st.ivs.get32(buf, inst.a), buf.zmask[inst.a], 32)
+                else
+                    ivSext(st.ivs.get(buf, inst.a), buf.zmask[inst.a], 32);
+                _ = st.ivs.set(buf, i, iv_sx, true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            }
+        },
+        else => unreachable,
+    }
+}
+
+noinline fn fwdAddMulBit64(st: *FwdState, i: usize, ka: ?u64, kb: ?u64) void {
+    const buf = st.buf;
+    const alias = &buf.loc;
+    const inst = &buf.insts[i];
+    switch (inst.op) {
+        .add64 => {
+            if (ka != null and kb != null) {
+                const r = ka.? +% kb.?;
+                setK64(buf, i, r);
+                st.any_k64 = @intCast(i);
+                if (r == 0) st.zero64 = @intCast(i);
+                return;
+            } else if (kb != null and kb.? == 0) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            } else if (ka != null and ka.? == 0) {
+                alias[i] = inst.b;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.b];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.b];
+                return;
+            } else if (kb != null) {
+                // Fold / cancel chained add/sub constants: (x + k1) + k2 -> x + (k1 + k2)
+                const src = buf.insts[inst.a];
+                if (src.op == .add64 or src.op == .sub64) {
+                    if (buf.constVal(src.b)) |k1| {
+                        const comb = if (src.op == .add64) k1 +% kb.? else kb.? -% k1;
+                        if (comb == 0) {
+                            alias[i] = src.a;
+                            inst.op = .nop;
+                            buf.zmask[i] = buf.zmask[src.a];
+                            st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                            return;
+                        } else if (canMutateConst(buf, inst.b)) {
+                            setK64(buf, inst.b, comb);
+                            inst.a = src.a;
+                        }
+                    }
+                }
+            } else {
+                // add64(x, sub64(0, y)) -> sub64(x, y); add64(sub64(x, y), y) -> x
+                const sa = buf.insts[inst.a];
+                const sb = buf.insts[inst.b];
+                if (sa.op == .sub64 and sa.b == inst.b) {
+                    alias[i] = sa.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[sa.a];
+                    st.ivs.s.idx[i] = st.ivs.s.idx[sa.a];
+                    return;
+                }
+                if (sb.op == .sub64 and sb.b == inst.a) {
+                    alias[i] = sb.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[sb.a];
+                    st.ivs.s.idx[i] = st.ivs.s.idx[sb.a];
+                    return;
+                }
+                if (sb.op == .sub64 and buf.constVal(sb.a) == 0) {
+                    inst.op = .sub64;
+                    inst.b = sb.b;
+                    buf.uses[inst.b] +|= 1;
+                    buf.zmask[i] = subZmask64(buf.zmask[inst.a], buf.zmask[inst.b]);
+                    _ = st.ivs.set(buf, i, ivSub64(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                    return;
+                }
+            }
+            const zm_add64 = addZmask64(buf.zmask[inst.a], buf.zmask[inst.b]);
+            if (zm_add64 == 0) {
+                setK64(buf, i, 0);
+                st.any_k64 = @intCast(i);
+                st.zero64 = @intCast(i);
+                return;
+            }
+            buf.zmask[i] = zm_add64;
+            _ = st.ivs.set(buf, i, ivAdd64(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+        },
+        .sub64 => {
+            if (ka != null and kb != null) {
+                const r = ka.? -% kb.?;
+                setK64(buf, i, r);
+                st.any_k64 = @intCast(i);
+                if (r == 0) st.zero64 = @intCast(i);
+                return;
+            }
+            if (kb != null and kb.? == 0) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (inst.a == inst.b) {
+                setK64(buf, i, 0);
+                st.any_k64 = @intCast(i);
+                st.zero64 = @intCast(i);
+                return;
+            }
+            // sub64(add64(x, y), y) -> x; sub64(add64(x, y), x) -> y
+            // sub64(0, sub64(a, b)) -> sub64(b, a); sub64(x, sub64(0, y)) -> add64(x, y)
+            {
+                const sa = buf.insts[inst.a];
+                if (sa.op == .add64) {
+                    if (sa.b == inst.b) {
+                        alias[i] = sa.a;
+                        inst.op = .nop;
+                        buf.zmask[i] = buf.zmask[sa.a];
+                        st.ivs.s.idx[i] = st.ivs.s.idx[sa.a];
+                        return;
+                    }
+                    if (sa.a == inst.b) {
+                        alias[i] = sa.b;
+                        inst.op = .nop;
+                        buf.zmask[i] = buf.zmask[sa.b];
+                        st.ivs.s.idx[i] = st.ivs.s.idx[sa.b];
+                        return;
+                    }
+                }
+                const sb = buf.insts[inst.b];
+                if (sb.op == .sub64) {
+                    if (ka != null and ka.? == 0) {
+                        if (buf.constVal(sb.a) == 0) {
+                            alias[i] = sb.b;
+                            inst.op = .nop;
+                            buf.zmask[i] = buf.zmask[sb.b];
+                            st.ivs.s.idx[i] = st.ivs.s.idx[sb.b];
+                            return;
+                        }
+                        inst.a = sb.b;
+                        inst.b = sb.a;
+                        buf.uses[inst.a] +|= 1;
+                        buf.uses[inst.b] +|= 1;
+                        buf.zmask[i] = subZmask64(buf.zmask[inst.a], buf.zmask[inst.b]);
+                        _ = st.ivs.set(buf, i, ivSub64(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                        return;
+                    }
+                    if (buf.constVal(sb.a) == 0) {
+                        inst.op = .add64;
+                        inst.b = sb.b;
+                        buf.uses[inst.b] +|= 1;
+                        buf.zmask[i] = addZmask64(buf.zmask[inst.a], buf.zmask[inst.b]);
+                        _ = st.ivs.set(buf, i, ivAdd64(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                        return;
+                    }
+                }
+            }
+            if (kb != null) {
+                const src = buf.insts[inst.a];
+                if (src.op == .add64 or src.op == .sub64) {
+                    if (buf.constVal(src.b)) |k1| {
+                        if (src.op == .add64) {
+                            const comb = k1 -% kb.?;
+                            if (comb == 0) {
+                                alias[i] = src.a;
+                                inst.op = .nop;
+                                buf.zmask[i] = buf.zmask[src.a];
+                                st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                                return;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                inst.op = .add64;
+                                setK64(buf, inst.b, comb);
+                                inst.a = src.a;
+                                buf.zmask[i] = addZmask64(buf.zmask[inst.a], comb);
+                                _ = st.ivs.set(buf, i, ivAdd64(st.ivs.get(buf, inst.a), .{ .lo = comb, .hi = comb }), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                                return;
+                            }
+                        } else {
+                            const comb = k1 +% kb.?;
+                            if (comb == 0) {
+                                alias[i] = src.a;
+                                inst.op = .nop;
+                                buf.zmask[i] = buf.zmask[src.a];
+                                st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                                return;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                setK64(buf, inst.b, comb);
+                                inst.a = src.a;
+                            }
+                        }
+                    }
+                }
+            }
+            buf.zmask[i] = subZmask64(buf.zmask[inst.a], buf.zmask[inst.b]);
+            _ = st.ivs.set(buf, i, ivSub64(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+        },
+        .mul64 => {
+            if (ka != null and kb != null) {
+                const r = ka.? *% kb.?;
+                setK64(buf, i, r);
+                st.any_k64 = @intCast(i);
+                if (r == 0) st.zero64 = @intCast(i);
+                return;
+            }
+            if ((ka != null and ka.? == 0) or (kb != null and kb.? == 0)) {
+                setK64(buf, i, 0);
+                st.any_k64 = @intCast(i);
+                st.zero64 = @intCast(i);
+                return;
+            }
+            if (kb != null and kb.? == 1) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (kb != null and kb.? > 1 and (kb.? & (kb.? - 1)) == 0 and canMutateConst(buf, inst.b)) {
+                const sh: u6 = @intCast(@ctz(kb.?));
+                inst.op = .shl64;
+                setK64(buf, inst.b, sh);
+                buf.zmask[i] = buf.zmask[inst.a] << sh;
+                _ = st.ivs.set(buf, i, ivShl64(st.ivs.get(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                return;
+            }
+            const zm_mul64 = mulZmask64(buf.zmask[inst.a], buf.zmask[inst.b]);
+            if (zm_mul64 == 0) {
+                setK64(buf, i, 0);
+                st.any_k64 = @intCast(i);
+                st.zero64 = @intCast(i);
+                return;
+            }
+            buf.zmask[i] = zm_mul64;
+            _ = st.ivs.set(buf, i, ivMul64(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+        },
+        .mulhu64 => {
+            if (st.ivs.get(buf, inst.a).hi <= u32_mask and st.ivs.get(buf, inst.b).hi <= u32_mask) {
+                setK64(buf, i, 0);
+                st.any_k64 = @intCast(i);
+                st.zero64 = @intCast(i);
+                return;
+            }
+        },
+        .and64 => {
+            if (ka != null and kb != null) {
+                const r = ka.? & kb.?;
+                setK64(buf, i, r);
+                st.any_k64 = @intCast(i);
+                if (r == 0) st.zero64 = @intCast(i);
+                return;
+            }
+            if ((ka != null and ka.? == 0) or (kb != null and kb.? == 0)) {
+                setK64(buf, i, 0);
+                st.any_k64 = @intCast(i);
+                st.zero64 = @intCast(i);
+                return;
+            }
+            if (kb != null and (buf.zmask[inst.a] & ~kb.?) == 0) {
+                // Every bit cleared by mask `kb` is ALREADY known zero in `a`!
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (ka != null and (buf.zmask[inst.b] & ~ka.?) == 0) {
+                alias[i] = inst.b;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.b];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.b];
+                return;
+            }
+            if (inst.a == inst.b) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (kb != null) {
+                const src = buf.insts[inst.a];
+                // Strip redundant sign-extension masked off by `kb`!
+                if ((src.op == .sext32_64 and kb.? <= u32_mask) or
+                    (src.op == .sext16_64 and kb.? <= 0xffff) or
+                    (src.op == .sext8_64 and kb.? <= 0xff))
+                {
+                    inst.a = src.a;
+                    buf.uses[inst.a] +|= 1;
+                    if ((buf.zmask[inst.a] & ~kb.?) == 0) {
+                        alias[i] = inst.a;
+                        inst.op = .nop;
+                        buf.zmask[i] = buf.zmask[inst.a];
+                        st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                        return;
+                    }
+                } else if (src.op == .sext32 and kb.? == u32_mask) {
+                    inst.op = .zext32;
+                    inst.a = src.a;
+                    inst.b = no_val;
+                    buf.uses[inst.a] +|= 1;
+                    buf.zmask[i] = buf.zmask[src.a] & u32_mask;
+                    _ = st.ivs.set(buf, i, st.ivs.get32(buf, src.a), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                    return;
+                } else if (src.op == .shl64 and buf.uses[inst.a] == 1) {
+                    // Strip redundant sext/and under `and64(shl64(inner, sh), kb)` when `(kb >> sh)` masks off high bits!
+                    if (buf.constVal(src.b)) |shv| {
+                        const sh: u6 = @intCast(shv & 63);
+                        const um: u64 = kb.? >> sh;
+                        const inner = buf.insts[src.a];
+                        const drop_inner = (inner.op == .sext8_64 and um <= 0xff) or
+                            (inner.op == .sext16_64 and um <= 0xffff) or
+                            (inner.op == .sext32_64 and um <= u32_mask) or
+                            (inner.op == .and64 and if (buf.constVal(inner.b)) |m1| (um & ~m1) == 0 else false);
+                        if (drop_inner) {
+                            buf.insts[inst.a].a = inner.a;
+                            buf.uses[inner.a] +|= 1;
+                            buf.zmask[inst.a] = buf.zmask[inner.a] << sh;
+                            st.ivs.s.idx[inst.a] = no_iv;
+                            if ((buf.zmask[inst.a] & ~kb.?) == 0) {
+                                alias[i] = inst.a;
+                                inst.op = .nop;
+                                buf.zmask[i] = buf.zmask[inst.a];
+                                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                                return;
+                            }
+                        }
+                    }
+                } else if (src.op == .and64) {
+                    if (buf.constVal(src.b)) |k1| {
+                        const m = k1 & kb.?;
+                        if (m == 0) {
+                            setK64(buf, i, 0);
+                            st.any_k64 = @intCast(i);
+                            st.zero64 = @intCast(i);
+                            return;
+                        }
+                        if ((buf.zmask[src.a] & ~m) == 0) {
+                            alias[i] = src.a;
+                            inst.op = .nop;
+                            buf.zmask[i] = buf.zmask[src.a];
+                            st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                            return;
+                        } else if (canMutateConst(buf, inst.b)) {
+                            setK64(buf, inst.b, m);
+                            inst.a = src.a;
+                        }
+                    }
+                }
+            }
+            const zm = buf.zmask[inst.a] & buf.zmask[inst.b];
+            if (zm == 0) {
+                setK64(buf, i, 0);
+                st.any_k64 = @intCast(i);
+                st.zero64 = @intCast(i);
+                return;
+            }
+            buf.zmask[i] = zm;
+            _ = st.ivs.set(buf, i, ivAnd(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b), zm), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .or64 => {
+            if (ka != null and kb != null) {
+                const r = ka.? | kb.?;
+                setK64(buf, i, r);
+                st.any_k64 = @intCast(i);
+                if (r == 0) st.zero64 = @intCast(i);
+                return;
+            }
+            if ((ka != null and ka.? == u64_all) or (kb != null and kb.? == u64_all)) {
+                setK64(buf, i, u64_all);
+                st.any_k64 = @intCast(i);
+                return;
+            }
+            if (kb != null and kb.? == 0) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (ka != null and ka.? == 0) {
+                alias[i] = inst.b;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.b];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.b];
+                return;
+            }
+            if (inst.a == inst.b) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (kb != null and canMutateConst(buf, inst.b)) {
+                const src = buf.insts[inst.a];
+                if (src.op == .or64) {
+                    if (buf.constVal(src.b)) |k1| {
+                        setK64(buf, inst.b, k1 | kb.?);
+                        inst.a = src.a;
+                    }
+                }
+            }
+            const zm = buf.zmask[inst.a] | buf.zmask[inst.b];
+            buf.zmask[i] = zm;
+            _ = st.ivs.set(buf, i, ivOr(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b), zm), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .xor64 => {
+            if (ka != null and kb != null) {
+                const r = ka.? ^ kb.?;
+                setK64(buf, i, r);
+                st.any_k64 = @intCast(i);
+                if (r == 0) st.zero64 = @intCast(i);
+                return;
+            }
+            if (kb != null and kb.? == 0) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (inst.a == inst.b) {
+                setK64(buf, i, 0);
+                st.any_k64 = @intCast(i);
+                st.zero64 = @intCast(i);
+                return;
+            }
+            if (kb != null) {
+                const src = buf.insts[inst.a];
+                if (src.op == .xor64) {
+                    if (buf.constVal(src.b)) |k1| {
+                        const m = k1 ^ kb.?;
+                        if (m == 0) {
+                            alias[i] = src.a;
+                            inst.op = .nop;
+                            buf.zmask[i] = buf.zmask[src.a];
+                            st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                            return;
+                        } else if (canMutateConst(buf, inst.b)) {
+                            setK64(buf, inst.b, m);
+                            inst.a = src.a;
+                        }
+                    }
+                }
+            }
+            const zm = buf.zmask[inst.a] | buf.zmask[inst.b];
+            buf.zmask[i] = zm;
+            _ = st.ivs.set(buf, i, ivXor(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b), zm), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        else => unreachable,
+    }
+}
+
+noinline fn fwdShiftDiv64(st: *FwdState, i: usize, ka: ?u64, kb: ?u64) void {
+    const buf = st.buf;
+    const alias = &buf.loc;
+    const inst = &buf.insts[i];
+    switch (inst.op) {
+        .shl64 => {
+            if (ka != null and kb != null) {
+                const r = ka.? << @intCast(kb.? & 63);
+                setK64(buf, i, r);
+                st.any_k64 = @intCast(i);
+                if (r == 0) st.zero64 = @intCast(i);
+                return;
+            }
+            if (kb != null) {
+                var sh: u6 = @intCast(kb.? & 63);
+                if (sh == 0) {
+                    alias[i] = inst.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[inst.a];
+                    st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                    return;
+                }
+                const src = buf.insts[inst.a];
+                if (src.op == .and64) {
+                    if (buf.constVal(src.b)) |m| if ((m << sh) == (u64_all << sh)) {
+                        inst.a = src.a;
+                        buf.uses[inst.a] +|= 1;
+                    };
+                } else if (src.op == .shr_u64) {
+                    // shl64(shr_u64(x, s), s) -> and64(x, ~0 << s) (or x if low s bits already 0!)
+                    if (buf.constVal(src.b)) |k1| {
+                        if ((k1 & 63) == sh) {
+                            const mask = u64_all << sh;
+                            if ((buf.zmask[src.a] & ~mask) == 0) {
+                                alias[i] = src.a;
+                                inst.op = .nop;
+                                buf.zmask[i] = buf.zmask[src.a];
+                                st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                                return;
+                            } else if (canMutateConst(buf, inst.b) and buf.n_imm < ir_mod.max_imm) {
+                                inst.op = .and64;
+                                inst.a = src.a;
+                                buf.uses[inst.a] +|= 1;
+                                setK64(buf, inst.b, mask);
+                                const zm_a = buf.zmask[src.a] & mask;
+                                buf.zmask[i] = zm_a;
+                                _ = st.ivs.set(buf, i, ivAnd(st.ivs.get(buf, src.a), .{ .lo = mask, .hi = mask }, zm_a), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                                return;
+                            }
+                        }
+                    }
+                } else if (src.op == .shl64) {
+                    if (buf.constVal(src.b)) |k1| {
+                        const tot: u32 = @as(u32, @intCast(k1 & 63)) + sh;
+                        if (tot >= 64) {
+                            setK64(buf, i, 0);
+                            st.any_k64 = @intCast(i);
+                            st.zero64 = @intCast(i);
+                            return;
+                        } else if (canMutateConst(buf, inst.b)) {
+                            sh = @intCast(tot);
+                            setK64(buf, inst.b, sh);
+                            inst.a = src.a;
+                        }
+                    }
+                }
+                const zm = buf.zmask[inst.a] << sh;
+                if (zm == 0) {
+                    setK64(buf, i, 0);
+                    st.any_k64 = @intCast(i);
+                    st.zero64 = @intCast(i);
+                    return;
+                }
+                buf.zmask[i] = zm;
+                _ = st.ivs.set(buf, i, ivShl64(st.ivs.get(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                return;
+            }
+            if (ka != null and ka.? == 0) {
+                setK64(buf, i, 0);
+                st.any_k64 = @intCast(i);
+                st.zero64 = @intCast(i);
+                return;
+            }
+            _ = st.ivs.set(buf, i, ivShl64(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+        },
+        .shr_u64 => {
+            if (ka != null and kb != null) {
+                const r = ka.? >> @intCast(kb.? & 63);
+                setK64(buf, i, r);
+                st.any_k64 = @intCast(i);
+                if (r == 0) st.zero64 = @intCast(i);
+                return;
+            }
+            if (kb != null) {
+                var sh: u6 = @intCast(kb.? & 63);
+                if (sh == 0) {
+                    alias[i] = inst.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[inst.a];
+                    st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                    return;
+                }
+                const src = buf.insts[inst.a];
+                if (src.op == .and64) {
+                    if (buf.constVal(src.b)) |m| if (((buf.zmask[src.a] & ~m) >> sh) == 0) {
+                        inst.a = src.a;
+                        buf.uses[inst.a] +|= 1;
+                    };
+                } else if (src.op == .shr_u64) {
+                    if (buf.constVal(src.b)) |k1| {
+                        const tot: u32 = @as(u32, @intCast(k1 & 63)) + sh;
+                        if (tot >= 64) {
+                            setK64(buf, i, 0);
+                            st.any_k64 = @intCast(i);
+                            st.zero64 = @intCast(i);
+                            return;
+                        } else if (canMutateConst(buf, inst.b)) {
+                            sh = @intCast(tot);
+                            setK64(buf, inst.b, sh);
+                            inst.a = src.a;
+                        }
+                    }
+                } else if (src.op == .shl64) {
+                    if (buf.constVal(src.b)) |k1| {
+                        if ((k1 & 63) == sh) {
+                            const mask = u64_all >> sh;
+                            if ((buf.zmask[src.a] & ~mask) == 0) {
+                                alias[i] = src.a;
+                                inst.op = .nop;
+                                buf.zmask[i] = buf.zmask[src.a];
+                                st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                                return;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                inst.op = .and64;
+                                inst.a = src.a;
+                                setK64(buf, inst.b, mask);
+                                const zm_a = buf.zmask[src.a] & mask;
+                                buf.zmask[i] = zm_a;
+                                _ = st.ivs.set(buf, i, ivAnd(st.ivs.get(buf, src.a), .{ .lo = mask, .hi = mask }, zm_a), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                                return;
+                            }
+                        }
+                    }
+                }
+                const zm = buf.zmask[inst.a] >> sh;
+                if (zm == 0) {
+                    setK64(buf, i, 0);
+                    st.any_k64 = @intCast(i);
+                    st.zero64 = @intCast(i);
+                    return;
+                }
+                buf.zmask[i] = zm;
+                _ = st.ivs.set(buf, i, ivShrU64(st.ivs.get(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                return;
+            }
+            if (ka != null and ka.? == 0) {
+                setK64(buf, i, 0);
+                st.any_k64 = @intCast(i);
+                st.zero64 = @intCast(i);
+                return;
+            }
+            _ = st.ivs.set(buf, i, ivShrU64(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+        },
+        .shr_s64 => {
+            if (ka != null and kb != null) {
+                const sa: i64 = @bitCast(ka.?);
+                const r: u64 = @bitCast(sa >> @intCast(kb.? & 63));
+                setK64(buf, i, r);
+                st.any_k64 = @intCast(i);
+                if (r == 0) st.zero64 = @intCast(i);
+                return;
+            }
+            if (kb != null) {
+                const sh: u6 = @intCast(kb.? & 63);
+                if (sh == 0) {
+                    alias[i] = inst.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[inst.a];
+                    st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                    return;
+                }
+                if (buf.zmask[inst.a] >> 63 == 0 or st.ivs.get(buf, inst.a).hi <= 0x7fff_ffff_ffff_ffff) {
+                    inst.op = .shr_u64;
+                    buf.zmask[i] = buf.zmask[inst.a] >> sh;
+                    _ = st.ivs.set(buf, i, ivShrU64(st.ivs.get(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                    return;
+                }
+                const src = buf.insts[inst.a];
+                if (src.op == .shl64) {
+                    if (buf.constVal(src.b)) |k1| if ((k1 & 63) == sh) {
+                        if (sh < 63 and (buf.zmask[src.a] <= (u64_all >> @intCast(sh + 1)) or st.ivs.get(buf, src.a).hi <= (u64_all >> @intCast(sh + 1)))) {
+                            alias[i] = src.a;
+                            inst.op = .nop;
+                            buf.zmask[i] = buf.zmask[src.a];
+                            st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                            return;
+                        }
+                        if (sh == 56 or sh == 48 or sh == 32) {
+                            inst.op = switch (sh) {
+                                56 => .sext8_64,
+                                48 => .sext16_64,
+                                else => .sext32_64,
+                            };
+                            inst.a = src.a;
+                            inst.b = no_val;
+                            buf.uses[inst.a] +|= 1;
+                            const sbit: u64 = switch (sh) {
+                                56 => 0x80,
+                                48 => 0x8000,
+                                else => 0x8000_0000,
+                            };
+                            buf.zmask[i] = if (buf.zmask[inst.a] & sbit == 0) buf.zmask[inst.a] & ((sbit << 1) - 1) else u64_all;
+                            const iv_sx = switch (sh) {
+                                56 => ivSext(st.ivs.get(buf, inst.a), buf.zmask[inst.a], 8),
+                                48 => ivSext(st.ivs.get(buf, inst.a), buf.zmask[inst.a], 16),
+                                else => ivSext(st.ivs.get(buf, inst.a), buf.zmask[inst.a], 32),
+                            };
+                            _ = st.ivs.set(buf, i, iv_sx, true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                            return;
+                        }
+                    };
+                } else if (src.op == .shr_s64 and canMutateConst(buf, inst.b)) {
+                    if (buf.constVal(src.b)) |k1| {
+                        const tot: u32 = @min(@as(u32, @intCast(k1 & 63)) + sh, 63);
+                        setK64(buf, inst.b, tot);
+                        inst.a = src.a;
+                        buf.uses[inst.a] +|= 1;
+                    }
+                }
+            }
+            _ = st.ivs.set(buf, i, ivShrS64(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+        },
+        .rotr64 => {
+            if (ka != null and kb != null) {
+                const r = std.math.rotr(u64, ka.?, @as(u6, @intCast(kb.? & 63)));
+                setK64(buf, i, r);
+                st.any_k64 = @intCast(i);
+                if (r == 0) st.zero64 = @intCast(i);
+                return;
+            }
+            if (kb != null and (kb.? & 63) == 0) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+        },
+        .udiv64 => {
+            if (kb) |d| {
+                if (d == 0) {
+                    setK64(buf, i, 0);
+                    st.any_k64 = @intCast(i);
+                    st.zero64 = @intCast(i);
+                    return;
+                }
+                if (ka) |a| {
+                    const r = a / d;
+                    setK64(buf, i, r);
+                    st.any_k64 = @intCast(i);
+                    if (r == 0) st.zero64 = @intCast(i);
+                    return;
+                }
+                if (d == 1) {
+                    alias[i] = inst.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[inst.a];
+                    st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                    return;
+                }
+                if ((d & (d - 1)) == 0 and canMutateConst(buf, inst.b)) {
+                    const sh: u6 = @intCast(@ctz(d));
+                    inst.op = .shr_u64;
+                    setK64(buf, inst.b, sh);
+                    buf.zmask[i] = buf.zmask[inst.a] >> sh;
+                    _ = st.ivs.set(buf, i, ivShrU64(st.ivs.get(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                    return;
+                }
+            }
+            if (ka != null and ka.? == 0) {
+                setK64(buf, i, 0);
+                st.any_k64 = @intCast(i);
+                st.zero64 = @intCast(i);
+                return;
+            }
+            _ = st.ivs.set(buf, i, ivUdiv(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+        },
+        .sdiv64 => {
+            if (kb) |d| {
+                if (d == 0) {
+                    setK64(buf, i, 0);
+                    st.any_k64 = @intCast(i);
+                    st.zero64 = @intCast(i);
+                    return;
+                }
+                if (ka) |a| {
+                    const sa: i64 = @bitCast(a);
+                    const sd: i64 = @bitCast(d);
+                    const res: u64 = if (sd == -1) 0 -% a else @bitCast(@divTrunc(sa, sd));
+                    setK64(buf, i, res);
+                    st.any_k64 = @intCast(i);
+                    if (res == 0) st.zero64 = @intCast(i);
+                    return;
+                }
+                if (d == 1) {
+                    alias[i] = inst.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[inst.a];
+                    st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                    return;
+                }
+            }
+            if (ka != null and ka.? == 0) {
+                setK64(buf, i, 0);
+                st.any_k64 = @intCast(i);
+                st.zero64 = @intCast(i);
+                return;
+            }
+            _ = st.ivs.set(buf, i, ivSdiv(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b), false), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+        },
+        else => unreachable,
+    }
+}
+
+noinline fn fwdAddMulBit32(st: *FwdState, i: usize, ka: ?u64, kb: ?u64) void {
+    const buf = st.buf;
+    const alias = &buf.loc;
+    const inst = &buf.insts[i];
+    switch (inst.op) {
+        .add32 => {
+            if (ka != null and kb != null) {
+                const r: u32 = @as(u32, @truncate(ka.?)) +% @as(u32, @truncate(kb.?));
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            if (kb != null and @as(u32, @truncate(kb.?)) == 0) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
+                alias[i] = inst.b;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.b] & u32_mask;
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.b];
+                return;
+            }
+            if (kb != null) {
+                const src = buf.insts[inst.a];
+                if (src.op == .add32 or src.op == .sub32) {
+                    if (buf.constVal(src.b)) |k1| {
+                        const comb: u32 = if (src.op == .add32) @as(u32, @truncate(k1)) +% @as(u32, @truncate(kb.?)) else @as(u32, @truncate(kb.?)) -% @as(u32, @truncate(k1));
+                        if (comb == 0) {
+                            alias[i] = src.a;
+                            inst.op = .nop;
+                            buf.zmask[i] = buf.zmask[src.a] & u32_mask;
+                            st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                            return;
+                        } else if (canMutateConst(buf, inst.b)) {
+                            setK32(buf, inst.b, comb);
+                            inst.a = src.a;
+                        }
+                    }
+                }
+            } else {
+                const sa = buf.insts[inst.a];
+                const sb = buf.insts[inst.b];
+                if (sa.op == .sub32 and sa.b == inst.b) {
+                    alias[i] = sa.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[sa.a] & u32_mask;
+                    st.ivs.s.idx[i] = st.ivs.s.idx[sa.a];
+                    return;
+                }
+                if (sb.op == .sub32 and sb.b == inst.a) {
+                    alias[i] = sb.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[sb.a] & u32_mask;
+                    st.ivs.s.idx[i] = st.ivs.s.idx[sb.a];
+                    return;
+                }
+                if (sb.op == .sub32 and buf.constVal(sb.a) != null and @as(u32, @truncate(buf.constVal(sb.a).?)) == 0) {
+                    inst.op = .sub32;
+                    inst.b = sb.b;
+                    buf.uses[inst.b] +|= 1;
+                    buf.zmask[i] = subZmask32(buf.zmask[inst.a], buf.zmask[inst.b]);
+                    _ = st.ivs.set(buf, i, ivSub32(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                    return;
+                }
+            }
+            const zm_add32 = addZmask32(buf.zmask[inst.a], buf.zmask[inst.b]);
+            if (zm_add32 == 0) {
+                setK32(buf, i, 0);
+                st.any_k32 = @intCast(i);
+                st.zero32 = @intCast(i);
+                return;
+            }
+            buf.zmask[i] = zm_add32;
+            _ = st.ivs.set(buf, i, ivAdd32(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .sub32 => {
+            if (ka != null and kb != null) {
+                const r: u32 = @as(u32, @truncate(ka.?)) -% @as(u32, @truncate(kb.?));
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            if (kb != null and @as(u32, @truncate(kb.?)) == 0) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (inst.a == inst.b) {
+                setK32(buf, i, 0);
+                st.any_k32 = @intCast(i);
+                st.zero32 = @intCast(i);
+                return;
+            }
+            {
+                const sa = buf.insts[inst.a];
+                if (sa.op == .add32) {
+                    if (sa.b == inst.b) {
+                        alias[i] = sa.a;
+                        inst.op = .nop;
+                        buf.zmask[i] = buf.zmask[sa.a] & u32_mask;
+                        st.ivs.s.idx[i] = st.ivs.s.idx[sa.a];
+                        return;
+                    }
+                    if (sa.a == inst.b) {
+                        alias[i] = sa.b;
+                        inst.op = .nop;
+                        buf.zmask[i] = buf.zmask[sa.b] & u32_mask;
+                        st.ivs.s.idx[i] = st.ivs.s.idx[sa.b];
+                        return;
+                    }
+                }
+                const sb = buf.insts[inst.b];
+                if (sb.op == .sub32) {
+                    const sba_zero = buf.constVal(sb.a) != null and @as(u32, @truncate(buf.constVal(sb.a).?)) == 0;
+                    if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
+                        if (sba_zero) {
+                            alias[i] = sb.b;
+                            inst.op = .nop;
+                            buf.zmask[i] = buf.zmask[sb.b] & u32_mask;
+                            st.ivs.s.idx[i] = st.ivs.s.idx[sb.b];
+                            return;
+                        }
+                        inst.a = sb.b;
+                        inst.b = sb.a;
+                        buf.uses[inst.a] +|= 1;
+                        buf.uses[inst.b] +|= 1;
+                        buf.zmask[i] = subZmask32(buf.zmask[inst.a], buf.zmask[inst.b]);
+                        _ = st.ivs.set(buf, i, ivSub32(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                        return;
+                    }
+                    if (sba_zero) {
+                        inst.op = .add32;
+                        inst.b = sb.b;
+                        buf.uses[inst.b] +|= 1;
+                        buf.zmask[i] = addZmask32(buf.zmask[inst.a], buf.zmask[inst.b]);
+                        _ = st.ivs.set(buf, i, ivAdd32(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                        return;
+                    }
+                }
+            }
+            if (kb != null) {
+                const src = buf.insts[inst.a];
+                if (src.op == .add32 or src.op == .sub32) {
+                    if (buf.constVal(src.b)) |k1| {
+                        if (src.op == .add32) {
+                            const comb: u32 = @as(u32, @truncate(k1)) -% @as(u32, @truncate(kb.?));
+                            if (comb == 0) {
+                                alias[i] = src.a;
+                                inst.op = .nop;
+                                buf.zmask[i] = buf.zmask[src.a] & u32_mask;
+                                st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                                return;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                inst.op = .add32;
+                                setK32(buf, inst.b, comb);
+                                inst.a = src.a;
+                                buf.zmask[i] = addZmask32(buf.zmask[inst.a], comb);
+                                _ = st.ivs.set(buf, i, ivAdd32(st.ivs.get32(buf, inst.a), .{ .lo = comb, .hi = comb }), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                                return;
+                            }
+                        } else {
+                            const comb: u32 = @as(u32, @truncate(k1)) +% @as(u32, @truncate(kb.?));
+                            if (comb == 0) {
+                                alias[i] = src.a;
+                                inst.op = .nop;
+                                buf.zmask[i] = buf.zmask[src.a] & u32_mask;
+                                st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                                return;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                setK32(buf, inst.b, comb);
+                                inst.a = src.a;
+                            }
+                        }
+                    }
+                }
+            }
+            buf.zmask[i] = subZmask32(buf.zmask[inst.a], buf.zmask[inst.b]);
+            _ = st.ivs.set(buf, i, ivSub32(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .mul32 => {
+            if (ka != null and kb != null) {
+                const r: u32 = @as(u32, @truncate(ka.?)) *% @as(u32, @truncate(kb.?));
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            if ((ka != null and @as(u32, @truncate(ka.?)) == 0) or (kb != null and @as(u32, @truncate(kb.?)) == 0)) {
+                setK32(buf, i, 0);
+                st.any_k32 = @intCast(i);
+                st.zero32 = @intCast(i);
+                return;
+            }
+            if (kb != null and @as(u32, @truncate(kb.?)) == 1) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (kb != null and canMutateConst(buf, inst.b)) {
+                const kv: u32 = @truncate(kb.?);
+                if (kv > 1 and (kv & (kv - 1)) == 0) {
+                    const sh: u5 = @intCast(@ctz(kv));
+                    inst.op = .shl32;
+                    setK32(buf, inst.b, sh);
+                    buf.zmask[i] = (@as(u32, @truncate(buf.zmask[inst.a])) << sh);
+                    _ = st.ivs.set(buf, i, ivShl32(st.ivs.get32(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                    return;
+                }
+            }
+            const zm_mul32 = mulZmask32(buf.zmask[inst.a], buf.zmask[inst.b]);
+            if (zm_mul32 == 0) {
+                setK32(buf, i, 0);
+                st.any_k32 = @intCast(i);
+                st.zero32 = @intCast(i);
+                return;
+            }
+            buf.zmask[i] = zm_mul32;
+            _ = st.ivs.set(buf, i, ivMul32(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .and32 => {
+            if (ka != null and kb != null) {
+                const r: u32 = @as(u32, @truncate(ka.?)) & @as(u32, @truncate(kb.?));
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            if ((ka != null and @as(u32, @truncate(ka.?)) == 0) or (kb != null and @as(u32, @truncate(kb.?)) == 0)) {
+                setK32(buf, i, 0);
+                st.any_k32 = @intCast(i);
+                st.zero32 = @intCast(i);
+                return;
+            }
+            if (kb != null and ((buf.zmask[inst.a] & u32_mask) & ~@as(u64, @as(u32, @truncate(kb.?)))) == 0) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (inst.a == inst.b) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (kb != null) {
+                const src = buf.insts[inst.a];
+                if (src.op == .and32) {
+                    if (buf.constVal(src.b)) |k1| {
+                        const m: u32 = @as(u32, @truncate(k1)) & @as(u32, @truncate(kb.?));
+                        if (m == 0) {
+                            setK32(buf, i, 0);
+                            st.any_k32 = @intCast(i);
+                            st.zero32 = @intCast(i);
+                            return;
+                        }
+                        if (((buf.zmask[src.a] & u32_mask) & ~@as(u64, m)) == 0) {
+                            alias[i] = src.a;
+                            inst.op = .nop;
+                            buf.zmask[i] = buf.zmask[src.a] & u32_mask;
+                            st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                            return;
+                        } else if (canMutateConst(buf, inst.b)) {
+                            setK32(buf, inst.b, m);
+                            inst.a = src.a;
+                        }
+                    }
+                }
+            }
+            const zm = (buf.zmask[inst.a] & buf.zmask[inst.b]) & u32_mask;
+            if (zm == 0) {
+                setK32(buf, i, 0);
+                st.any_k32 = @intCast(i);
+                st.zero32 = @intCast(i);
+                return;
+            }
+            buf.zmask[i] = zm;
+            _ = st.ivs.set(buf, i, ivAnd(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b), zm), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .or32 => {
+            if (ka != null and kb != null) {
+                const r: u32 = @as(u32, @truncate(ka.?)) | @as(u32, @truncate(kb.?));
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            if ((ka != null and @as(u32, @truncate(ka.?)) == 0xffff_ffff) or (kb != null and @as(u32, @truncate(kb.?)) == 0xffff_ffff)) {
+                setK32(buf, i, 0xffff_ffff);
+                st.any_k32 = @intCast(i);
+                return;
+            }
+            if (kb != null and @as(u32, @truncate(kb.?)) == 0) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (inst.a == inst.b) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (kb != null and canMutateConst(buf, inst.b)) {
+                const src = buf.insts[inst.a];
+                if (src.op == .or32) {
+                    if (buf.constVal(src.b)) |k1| {
+                        setK32(buf, inst.b, @as(u32, @truncate(k1)) | @as(u32, @truncate(kb.?)));
+                        inst.a = src.a;
+                    }
+                }
+            }
+            const zm = (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask;
+            buf.zmask[i] = zm;
+            _ = st.ivs.set(buf, i, ivOr(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b), zm), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .xor32 => {
+            if (ka != null and kb != null) {
+                const r: u32 = @as(u32, @truncate(ka.?)) ^ @as(u32, @truncate(kb.?));
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            if (kb != null and @as(u32, @truncate(kb.?)) == 0) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (inst.a == inst.b) {
+                setK32(buf, i, 0);
+                st.any_k32 = @intCast(i);
+                st.zero32 = @intCast(i);
+                return;
+            }
+            if (kb != null) {
+                const src = buf.insts[inst.a];
+                if (src.op == .xor32) {
+                    if (buf.constVal(src.b)) |k1| {
+                        const m: u32 = @as(u32, @truncate(k1)) ^ @as(u32, @truncate(kb.?));
+                        if (m == 0) {
+                            alias[i] = src.a;
+                            inst.op = .nop;
+                            buf.zmask[i] = buf.zmask[src.a] & u32_mask;
+                            st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                            return;
+                        } else if (canMutateConst(buf, inst.b)) {
+                            setK32(buf, inst.b, m);
+                            inst.a = src.a;
+                        }
+                    }
+                }
+            }
+            const zm = (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask;
+            buf.zmask[i] = zm;
+            _ = st.ivs.set(buf, i, ivXor(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b), zm), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        else => unreachable,
+    }
+}
+
+noinline fn fwdShiftDivBitcnt32(st: *FwdState, i: usize, ka: ?u64, kb: ?u64) void {
+    const buf = st.buf;
+    const alias = &buf.loc;
+    const inst = &buf.insts[i];
+    switch (inst.op) {
+        .shl32 => {
+            if (ka != null and kb != null) {
+                const r: u32 = @as(u32, @truncate(ka.?)) << @intCast(kb.? & 31);
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            if (kb != null) {
+                var sh: u5 = @intCast(kb.? & 31);
+                if (sh == 0) {
+                    alias[i] = inst.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                    st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                    return;
+                }
+                const src = buf.insts[inst.a];
+                if (src.op == .and32) {
+                    if (buf.constVal(src.b)) |m| if ((@as(u32, @truncate(m)) << sh) == (@as(u32, 0xffff_ffff) << sh)) {
+                        inst.a = src.a;
+                        buf.uses[inst.a] +|= 1;
+                    };
+                } else if (src.op == .shr_u32) {
+                    // shl32(shr_u32(x, s), s) -> and32(x, ~0 << s) (or x if low s bits already 0!)
+                    if (buf.constVal(src.b)) |k1| {
+                        if ((k1 & 31) == sh) {
+                            const mask: u32 = @as(u32, 0xffff_ffff) << sh;
+                            if (((buf.zmask[src.a] & u32_mask) & ~@as(u64, mask)) == 0) {
+                                alias[i] = src.a;
+                                inst.op = .nop;
+                                buf.zmask[i] = buf.zmask[src.a] & u32_mask;
+                                st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                                return;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                inst.op = .and32;
+                                inst.a = src.a;
+                                buf.uses[inst.a] +|= 1;
+                                setK32(buf, inst.b, mask);
+                                const zm_a = buf.zmask[src.a] & mask;
+                                buf.zmask[i] = zm_a;
+                                _ = st.ivs.set(buf, i, ivAnd(st.ivs.get32(buf, src.a), .{ .lo = mask, .hi = mask }, zm_a), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                                return;
+                            }
+                        }
+                    }
+                } else if (src.op == .shl32) {
+                    if (buf.constVal(src.b)) |k1| {
+                        const tot: u32 = @as(u32, @intCast(k1 & 31)) + sh;
+                        if (tot >= 32) {
+                            setK32(buf, i, 0);
+                            st.any_k32 = @intCast(i);
+                            st.zero32 = @intCast(i);
+                            return;
+                        } else if (canMutateConst(buf, inst.b)) {
+                            sh = @intCast(tot);
+                            setK32(buf, inst.b, sh);
+                            inst.a = src.a;
+                        }
+                    }
+                }
+                const zm: u32 = (@as(u32, @truncate(buf.zmask[inst.a])) << sh);
+                if (zm == 0) {
+                    setK32(buf, i, 0);
+                    st.any_k32 = @intCast(i);
+                    st.zero32 = @intCast(i);
+                    return;
+                }
+                buf.zmask[i] = zm;
+                _ = st.ivs.set(buf, i, ivShl32(st.ivs.get32(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                return;
+            }
+            if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
+                setK32(buf, i, 0);
+                st.any_k32 = @intCast(i);
+                st.zero32 = @intCast(i);
+                return;
+            }
+            buf.zmask[i] = u32_mask;
+            _ = st.ivs.set(buf, i, ivShl32(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .shr_u32 => {
+            if (ka != null and kb != null) {
+                const r: u32 = @as(u32, @truncate(ka.?)) >> @intCast(kb.? & 31);
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            if (kb != null) {
+                var sh: u5 = @intCast(kb.? & 31);
+                if (sh == 0) {
+                    alias[i] = inst.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                    st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                    return;
+                }
+                const src = buf.insts[inst.a];
+                if (src.op == .and32) {
+                    if (buf.constVal(src.b)) |m| if (((@as(u32, @truncate(buf.zmask[src.a])) & ~@as(u32, @truncate(m))) >> sh) == 0) {
+                        inst.a = src.a;
+                        buf.uses[inst.a] +|= 1;
+                    };
+                } else if (src.op == .shr_u32) {
+                    if (buf.constVal(src.b)) |k1| {
+                        const tot: u32 = @as(u32, @intCast(k1 & 31)) + sh;
+                        if (tot >= 32) {
+                            setK32(buf, i, 0);
+                            st.any_k32 = @intCast(i);
+                            st.zero32 = @intCast(i);
+                            return;
+                        } else if (canMutateConst(buf, inst.b)) {
+                            sh = @intCast(tot);
+                            setK32(buf, inst.b, sh);
+                            inst.a = src.a;
+                        }
+                    }
+                } else if (src.op == .shl32) {
+                    if (buf.constVal(src.b)) |k1| {
+                        if ((k1 & 31) == sh) {
+                            const mask: u32 = @as(u32, 0xffff_ffff) >> sh;
+                            if (((buf.zmask[src.a] & u32_mask) & ~@as(u64, mask)) == 0) {
+                                alias[i] = src.a;
+                                inst.op = .nop;
+                                buf.zmask[i] = buf.zmask[src.a] & u32_mask;
+                                st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                                return;
+                            } else if (canMutateConst(buf, inst.b)) {
+                                inst.op = .and32;
+                                inst.a = src.a;
+                                setK32(buf, inst.b, mask);
+                                const zm_a = buf.zmask[src.a] & mask;
+                                buf.zmask[i] = zm_a;
+                                _ = st.ivs.set(buf, i, ivAnd(st.ivs.get32(buf, src.a), .{ .lo = mask, .hi = mask }, zm_a), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                                return;
+                            }
+                        }
+                    }
+                }
+                const zm: u32 = (@as(u32, @truncate(buf.zmask[inst.a])) >> sh);
+                if (zm == 0) {
+                    setK32(buf, i, 0);
+                    st.any_k32 = @intCast(i);
+                    st.zero32 = @intCast(i);
+                    return;
+                }
+                buf.zmask[i] = zm;
+                _ = st.ivs.set(buf, i, ivShrU32(st.ivs.get32(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                return;
+            }
+            if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
+                setK32(buf, i, 0);
+                st.any_k32 = @intCast(i);
+                st.zero32 = @intCast(i);
+                return;
+            }
+            buf.zmask[i] = u32_mask;
+            _ = st.ivs.set(buf, i, ivShrU32(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .shr_s32 => {
+            if (ka != null and kb != null) {
+                const sa: i32 = @bitCast(@as(u32, @truncate(ka.?)));
+                const r: u32 = @bitCast(sa >> @intCast(kb.? & 31));
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            if (kb != null) {
+                const sh: u5 = @intCast(kb.? & 31);
+                if (sh == 0) {
+                    alias[i] = inst.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                    st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                    return;
+                }
+                if (buf.zmask[inst.a] & 0x8000_0000 == 0 or st.ivs.get32(buf, inst.a).hi <= 0x7fff_ffff) {
+                    inst.op = .shr_u32;
+                    buf.zmask[i] = (@as(u32, @truncate(buf.zmask[inst.a])) >> sh);
+                    _ = st.ivs.set(buf, i, ivShrU32(st.ivs.get32(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                    return;
+                }
+                const src = buf.insts[inst.a];
+                if (src.op == .shl32) {
+                    if (buf.constVal(src.b)) |k1| if ((k1 & 31) == sh) {
+                        if (sh < 31) {
+                            const lim32 = @as(u32, 0xffff_ffff) >> @intCast(sh + 1);
+                            if ((buf.zmask[src.a] & u32_mask) <= lim32 or st.ivs.get32(buf, src.a).hi <= lim32) {
+                                alias[i] = src.a;
+                                inst.op = .nop;
+                                buf.zmask[i] = buf.zmask[src.a] & u32_mask;
+                                st.ivs.s.idx[i] = st.ivs.s.idx[src.a];
+                                return;
+                            }
+                        }
+                    };
+                } else if (src.op == .shr_s32 and canMutateConst(buf, inst.b)) {
+                    if (buf.constVal(src.b)) |k1| {
+                        const tot: u32 = @min(@as(u32, @intCast(k1 & 31)) + sh, 31);
+                        setK32(buf, inst.b, tot);
+                        inst.a = src.a;
+                        buf.uses[inst.a] +|= 1;
+                    }
+                }
+            }
+            buf.zmask[i] = u32_mask;
+            _ = st.ivs.set(buf, i, ivShrS32(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .rotr32 => {
+            if (ka != null and kb != null) {
+                const r = std.math.rotr(u32, @as(u32, @truncate(ka.?)), @as(u5, @intCast(kb.? & 31)));
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            if (kb != null and (kb.? & 31) == 0) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            buf.zmask[i] = u32_mask;
+            return;
+        },
+        .udiv32 => {
+            if (kb) |dv| {
+                const d: u32 = @truncate(dv);
+                if (d == 0) {
+                    setK32(buf, i, 0);
+                    st.any_k32 = @intCast(i);
+                    st.zero32 = @intCast(i);
+                    return;
+                }
+                if (ka) |av| {
+                    const r = @as(u32, @truncate(av)) / d;
+                    setK32(buf, i, r);
+                    st.any_k32 = @intCast(i);
+                    if (r == 0) st.zero32 = @intCast(i);
+                    return;
+                }
+                if (d == 1) {
+                    alias[i] = inst.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                    st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                    return;
+                }
+                if ((d & (d - 1)) == 0 and canMutateConst(buf, inst.b)) {
+                    const sh: u5 = @intCast(@ctz(d));
+                    inst.op = .shr_u32;
+                    setK32(buf, inst.b, sh);
+                    buf.zmask[i] = (@as(u32, @truncate(buf.zmask[inst.a])) >> sh);
+                    _ = st.ivs.set(buf, i, ivShrU32(st.ivs.get32(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                    return;
+                }
+            }
+            if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
+                setK32(buf, i, 0);
+                st.any_k32 = @intCast(i);
+                st.zero32 = @intCast(i);
+                return;
+            }
+            buf.zmask[i] = u32_mask;
+            _ = st.ivs.set(buf, i, ivUdiv(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .sdiv32 => {
+            if (kb) |dv| {
+                const d: u32 = @truncate(dv);
+                if (d == 0) {
+                    setK32(buf, i, 0);
+                    st.any_k32 = @intCast(i);
+                    st.zero32 = @intCast(i);
+                    return;
+                }
+                if (ka) |av| {
+                    const a: u32 = @truncate(av);
+                    const sa: i32 = @bitCast(a);
+                    const sd: i32 = @bitCast(d);
+                    const res: u32 = if (sd == -1) 0 -% a else @bitCast(@divTrunc(sa, sd));
+                    setK32(buf, i, res);
+                    st.any_k32 = @intCast(i);
+                    if (res == 0) st.zero32 = @intCast(i);
+                    return;
+                }
+                if (d == 1) {
+                    alias[i] = inst.a;
+                    inst.op = .nop;
+                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                    st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                    return;
+                }
+            }
+            if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
+                setK32(buf, i, 0);
+                st.any_k32 = @intCast(i);
+                st.zero32 = @intCast(i);
+                return;
+            }
+            buf.zmask[i] = u32_mask;
+            _ = st.ivs.set(buf, i, ivSdiv(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b), true), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .clz32 => {
+            if (ka) |v| {
+                const r: u32 = @clz(@as(u32, @truncate(v)));
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            buf.zmask[i] = 0x3f;
+            _ = st.ivs.set(buf, i, ivClz32(st.ivs.get32(buf, inst.a)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .ctz32 => {
+            if (ka) |v| {
+                const r: u32 = @ctz(@as(u32, @truncate(v)));
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            buf.zmask[i] = 0x3f;
+            _ = st.ivs.set(buf, i, ivCtz32(st.ivs.get32(buf, inst.a), buf.zmask[inst.a]), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .clz64 => {
+            if (ka) |v| {
+                const r: u64 = @clz(v);
+                setK64(buf, i, r);
+                st.any_k64 = @intCast(i);
+                if (r == 0) st.zero64 = @intCast(i);
+                return;
+            }
+            // AArch64 `RBIT Xd, Xn; CLZ Xm, Xd` -> single native Wasm `i64.ctz`!
+            const src = buf.insts[inst.a];
+            if (src.op == .rev1 and src.aux == 0 and !src.fl.w32) {
+                inst.op = .ctz64;
+                inst.a = src.a;
+                buf.zmask[i] = 0x7f;
+                _ = st.ivs.set(buf, i, ivCtz64(st.ivs.get(buf, inst.a), buf.zmask[inst.a]), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+                return;
+            }
+            buf.zmask[i] = 0x7f;
+            _ = st.ivs.set(buf, i, ivClz64(st.ivs.get(buf, inst.a)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .ctz64 => {
+            if (ka) |v| {
+                const r: u64 = @ctz(v);
+                setK64(buf, i, r);
+                st.any_k64 = @intCast(i);
+                if (r == 0) st.zero64 = @intCast(i);
+                return;
+            }
+            buf.zmask[i] = 0x7f;
+            _ = st.ivs.set(buf, i, ivCtz64(st.ivs.get(buf, inst.a), buf.zmask[inst.a]), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .eqz32 => {
+            const ia = st.ivs.get32(buf, inst.a);
+            if (ia.lo >= 1) {
+                setK32(buf, i, 0);
+                st.any_k32 = @intCast(i);
+                st.zero32 = @intCast(i);
+                return;
+            }
+            if (ia.hi == 0) {
+                setK32(buf, i, 1);
+                st.any_k32 = @intCast(i);
+                return;
+            }
+            foldEqz32(buf, alias, &st.ivs, i);
+            if (buf.insts[i].op == .k32) {
+                st.any_k32 = @intCast(i);
+                if (IrBuf.k32Val(buf.insts[i]) == 0) st.zero32 = @intCast(i);
+            }
+            return;
+        },
+        else => unreachable,
+    }
+}
+
+noinline fn fwdEqz64Cmp32(st: *FwdState, i: usize, ka: ?u64, kb: ?u64) void {
+    const buf = st.buf;
+    const alias = &buf.loc;
+    const inst = &buf.insts[i];
+    switch (inst.op) {
+        .eqz64 => {
+            if (ka) |v| {
+                const bit: u32 = @intFromBool(v == 0);
+                setK32(buf, i, bit);
+                st.any_k32 = @intCast(i);
+                if (bit == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            const ia = st.ivs.get(buf, inst.a);
+            if (ia.lo >= 1) {
+                setK32(buf, i, 0);
+                st.any_k32 = @intCast(i);
+                st.zero32 = @intCast(i);
+                return;
+            }
+            if (ia.hi == 0) {
+                setK32(buf, i, 1);
+                st.any_k32 = @intCast(i);
+                return;
+            }
+            // eqz64(zext32(x)) / eqz64(sext32(x)) -> eqz32(x) (and immediately run foldEqz32!)
+            const src = buf.insts[inst.a];
+            if (src.op == .zext32 or src.op == .sext32) {
+                inst.op = .eqz32;
+                inst.a = src.a;
+                buf.uses[inst.a] +|= 1;
+                foldEqz32(buf, alias, &st.ivs, i);
+                return;
+            }
+            // eqz64(sub64(0, x)) -> eqz64(x); eqz64(sub64(a, b)) / eqz64(xor64(a, b)) -> cmp64(eq, a, b)
+            if (src.op == .sub64) {
+                if (buf.constVal(src.a) == 0) {
+                    inst.a = src.b;
+                    buf.uses[inst.a] +|= 1;
+                    buf.zmask[i] = 1;
+                    return;
+                }
+                inst.op = .cmp64;
+                inst.aux = @intFromEnum(Cmp.eq);
+                inst.a = src.a;
+                inst.b = src.b;
+                buf.uses[inst.a] +|= 1;
+                buf.uses[inst.b] +|= 1;
+                buf.zmask[i] = 1;
+                return;
+            }
+            if (src.op == .xor64) {
+                inst.op = .cmp64;
+                inst.aux = @intFromEnum(Cmp.eq);
+                inst.a = src.a;
+                inst.b = src.b;
+                buf.uses[inst.a] +|= 1;
+                buf.uses[inst.b] +|= 1;
+                buf.zmask[i] = 1;
+                return;
+            }
+            if (src.op == .add64 and buf.uses[inst.a] == 1 and canMutateConst(buf, src.b) and buf.n_imm < ir_mod.max_imm) {
+                if (buf.constVal(src.b)) |kv| {
+                    buf.insts[inst.a].op = .nop;
+                    setK64(buf, src.b, 0 -% kv);
+                    inst.op = .cmp64;
+                    inst.aux = @intFromEnum(Cmp.eq);
+                    inst.a = src.a;
+                    inst.b = src.b;
+                    buf.uses[inst.a] +|= 1;
+                    buf.zmask[i] = 1;
+                    return;
+                }
+            }
+            // eqz64(and64(shr_u64(x, s), m)) -> eqz64(and64(x, m << s)) (or cmp64(.ge_s, x, 0) / k32(1))
+            // eqz64(and64(x, 1 << 63)) -> cmp64(.ge_s, x, 0)
+            if (src.op == .and64 and buf.uses[inst.a] == 1 and canMutateConst(buf, src.b) and buf.n_imm < ir_mod.max_imm) {
+                if (buf.constVal(src.b)) |mv| {
+                    const inner = buf.insts[src.a];
+                    if (inner.op == .shr_u64) {
+                        if (buf.constVal(inner.b)) |sv| {
+                            const s: u6 = @intCast(sv & 63);
+                            const sm: u64 = mv << s;
+                            if (sm == 0) {
+                                setK32(buf, i, 1);
+                                st.any_k32 = @intCast(i);
+                                return;
+                            } else if (sm == (@as(u64, 1) << 63)) {
+                                buf.insts[inst.a].op = .nop;
+                                setK64(buf, src.b, 0);
+                                st.zero64 = src.b;
+                                inst.op = .cmp64;
+                                inst.aux = @intFromEnum(Cmp.ge_s);
+                                inst.a = inner.a;
+                                inst.b = src.b;
+                                buf.uses[inst.a] +|= 1;
+                                buf.zmask[i] = 1;
+                                return;
+                            } else {
+                                setK64(buf, src.b, sm);
+                                buf.insts[inst.a].a = inner.a;
+                                buf.uses[inner.a] +|= 1;
+                                buf.zmask[inst.a] = buf.zmask[inner.a] & sm;
+                                st.ivs.s.idx[inst.a] = no_iv;
+                                if (buf.zmask[inst.a] == 0) {
+                                    setK32(buf, i, 1);
+                                    st.any_k32 = @intCast(i);
+                                    return;
+                                }
+                            }
+                        }
+                    } else if (mv == (@as(u64, 1) << 63)) {
+                        buf.insts[inst.a].op = .nop;
+                        setK64(buf, src.b, 0);
+                        st.zero64 = src.b;
+                        inst.op = .cmp64;
+                        inst.aux = @intFromEnum(Cmp.ge_s);
+                        inst.a = src.a;
+                        inst.b = src.b;
+                        buf.uses[inst.a] +|= 1;
+                        buf.zmask[i] = 1;
+                        return;
+                    }
+                }
+            }
+            // eqz64(shr_u64(x, s)) -> cmp64(.ge_s, x, 0) (s==63) or cmp64(.lt_u, x, 1 << s)
+            if (src.op == .shr_u64 and buf.uses[inst.a] == 1 and canMutateConst(buf, src.b) and buf.n_imm < ir_mod.max_imm) {
+                if (buf.constVal(src.b)) |sv| {
+                    const s: u6 = @intCast(sv & 63);
+                    buf.insts[inst.a].op = .nop;
+                    if (s == 63) {
+                        setK64(buf, src.b, 0);
+                        st.zero64 = src.b;
+                        inst.aux = @intFromEnum(Cmp.ge_s);
+                    } else {
+                        setK64(buf, src.b, @as(u64, 1) << s);
+                        inst.aux = @intFromEnum(Cmp.lt_u);
+                    }
+                    inst.op = .cmp64;
+                    inst.a = src.a;
+                    inst.b = src.b;
+                    buf.uses[inst.a] +|= 1;
+                    buf.zmask[i] = 1;
+                    return;
+                }
+            }
+            buf.zmask[i] = 1;
+            return;
+        },
+        .cmp32 => {
+            if (ka != null and kb != null) {
+                const r: u32 = @bitCast(evalCmp32(@enumFromInt(inst.aux), @truncate(ka.?), @truncate(kb.?)));
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            var cc32: Cmp = @enumFromInt(inst.aux);
+            // Reflexive comparison: `x cc x` is compile-time constant!
+            if (inst.a == inst.b) {
+                const eq_true = switch (cc32) {
+                    .eq, .le_s, .le_u, .ge_s, .ge_u => true,
+                    else => false,
+                };
+                const r: u32 = @intFromBool(eq_true);
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            if (evalCmpInterval(cc32, st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b), true)) |bit| {
+                setK32(buf, i, bit);
+                st.any_k32 = @intCast(i);
+                if (bit == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            if (kb) |kv| {
+                const k32: u32 = @truncate(kv);
+                const zm32: u32 = @truncate(buf.zmask[inst.a]);
+                // Exact zmask constant-compare folds!
+                if (cc32 == .eq and (k32 & ~zm32) != 0) {
+                    setK32(buf, i, 0);
+                    st.any_k32 = @intCast(i);
+                    st.zero32 = @intCast(i);
+                    return;
+                }
+                if (cc32 == .ne and (k32 & ~zm32) != 0) {
+                    setK32(buf, i, 1);
+                    st.any_k32 = @intCast(i);
+                    return;
+                }
+                if (cc32 == .lt_u and (k32 == 0 or zm32 < k32)) {
+                    const r: u32 = @intFromBool(k32 != 0);
+                    setK32(buf, i, r);
+                    st.any_k32 = @intCast(i);
+                    if (r == 0) st.zero32 = @intCast(i);
+                    return;
+                }
+                if (cc32 == .ge_u and (k32 == 0 or zm32 < k32)) {
+                    const r: u32 = @intFromBool(k32 == 0);
+                    setK32(buf, i, r);
+                    st.any_k32 = @intCast(i);
+                    if (r == 0) st.zero32 = @intCast(i);
+                    return;
+                }
+                if (cc32 == .gt_u and zm32 <= k32) {
+                    setK32(buf, i, 0);
+                    st.any_k32 = @intCast(i);
+                    st.zero32 = @intCast(i);
+                    return;
+                }
+                if (cc32 == .le_u and zm32 <= k32) {
+                    setK32(buf, i, 1);
+                    st.any_k32 = @intCast(i);
+                    return;
+                }
+                if (cc32 == .gt_u and k32 == 0) {
+                    cc32 = .ne;
+                    inst.aux = @intFromEnum(Cmp.ne);
+                }
+                if ((cc32 == .eq and k32 == 0) or (cc32 == .le_u and k32 == 0) or (cc32 == .lt_u and k32 == 1)) {
+                    inst.op = .eqz32;
+                    inst.b = no_val;
+                    inst.aux = 0;
+                    foldEqz32(buf, alias, &st.ivs, i);
+                    return;
+                }
+                if (cc32 == .ge_u and k32 == 1 and canMutateConst(buf, inst.b)) {
+                    setK32(buf, inst.b, 0);
+                    cc32 = .ne;
+                    inst.aux = @intFromEnum(Cmp.ne);
+                }
+                // Boolean operand (0/1) folds!
+                if ((zm32 & ~@as(u32, 1)) == 0) {
+                    if ((cc32 == .ne and k32 == 0) or (cc32 == .eq and k32 == 1) or (cc32 == .ge_u and k32 == 1)) {
+                        alias[i] = inst.a;
+                        inst.op = .nop;
+                        buf.zmask[i] = 1;
+                        st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                        return;
+                    }
+                    if (cc32 == .ne and k32 == 1) {
+                        inst.op = .eqz32;
+                        inst.b = no_val;
+                        inst.aux = 0;
+                        foldEqz32(buf, alias, &st.ivs, i);
+                        return;
+                    }
+                }
+            }
+            // cmp32(ne, sub32/xor32/and32(shr_u32)/shr_u32, 0) & cmp32(eq/ne, add32/sub32/xor32(x, k1), k2)
+            if (cc32 == .ne and kb != null and @as(u32, @truncate(kb.?)) == 0) {
+                const sa = buf.insts[inst.a];
+                if (sa.op == .sub32) {
+                    if (buf.constVal(sa.a) != null and @as(u32, @truncate(buf.constVal(sa.a).?)) == 0) {
+                        inst.a = sa.b;
+                        buf.uses[inst.a] +|= 1;
+                        buf.zmask[i] = 1;
+                        return;
+                    }
+                    inst.a = sa.a;
+                    inst.b = sa.b;
+                    buf.uses[inst.a] +|= 1;
+                    buf.uses[inst.b] +|= 1;
+                    buf.zmask[i] = 1;
+                    return;
+                } else if (sa.op == .xor32) {
+                    inst.a = sa.a;
+                    inst.b = sa.b;
+                    buf.uses[inst.a] +|= 1;
+                    buf.uses[inst.b] +|= 1;
+                    buf.zmask[i] = 1;
+                    return;
+                } else if (sa.op == .and32 and buf.uses[inst.a] == 1 and canMutateConst(buf, sa.b)) {
+                    if (buf.constVal(sa.b)) |mv| {
+                        const m32: u32 = @truncate(mv);
+                        const inner = buf.insts[sa.a];
+                        if (inner.op == .shr_u32) {
+                            if (buf.constVal(inner.b)) |sv| {
+                                const s: u5 = @intCast(sv & 31);
+                                const sm: u32 = m32 << s;
+                                if (sm == 0) {
+                                    setK32(buf, i, 0);
+                                    st.any_k32 = @intCast(i);
+                                    st.zero32 = @intCast(i);
+                                    return;
+                                } else if (sm == 0x8000_0000) {
+                                    buf.insts[inst.a].op = .nop;
+                                    inst.aux = @intFromEnum(Cmp.lt_s);
+                                    inst.a = inner.a;
+                                    buf.uses[inst.a] +|= 1;
+                                    buf.zmask[i] = 1;
+                                    return;
+                                } else {
+                                    setK32(buf, sa.b, sm);
+                                    buf.insts[inst.a].a = inner.a;
+                                    buf.uses[inner.a] +|= 1;
+                                    buf.zmask[inst.a] = (buf.zmask[inner.a] & sm) & u32_mask;
+                                    st.ivs.s.idx[inst.a] = no_iv;
+                                    if (buf.zmask[inst.a] == 0) {
+                                        setK32(buf, i, 0);
+                                        st.any_k32 = @intCast(i);
+                                        st.zero32 = @intCast(i);
+                                        return;
+                                    }
+                                }
+                            }
+                        } else if (m32 == 0x8000_0000) {
+                            buf.insts[inst.a].op = .nop;
+                            inst.aux = @intFromEnum(Cmp.lt_s);
+                            inst.a = sa.a;
+                            buf.uses[inst.a] +|= 1;
+                            buf.zmask[i] = 1;
+                            return;
+                        }
+                    }
+                } else if (sa.op == .shr_u32 and canMutateConst(buf, inst.b)) {
+                    if (buf.constVal(sa.b)) |sv| {
+                        const s: u5 = @intCast(sv & 31);
+                        inst.a = sa.a;
+                        buf.uses[inst.a] +|= 1;
+                        if (s == 31) {
+                            inst.aux = @intFromEnum(Cmp.lt_s);
+                        } else {
+                            inst.aux = @intFromEnum(Cmp.ge_u);
+                            setK32(buf, inst.b, @as(u32, 1) << s);
+                        }
+                        buf.zmask[i] = 1;
+                        return;
+                    }
+                }
+            }
+            if ((cc32 == .eq or cc32 == .ne) and kb != null and canMutateConst(buf, inst.b)) {
+                const sa = buf.insts[inst.a];
+                if (sa.op == .add32 or sa.op == .sub32 or sa.op == .xor32) {
+                    if (buf.constVal(sa.b)) |k1| {
+                        const k2u: u32 = @truncate(kb.?);
+                        const k1u: u32 = @truncate(k1);
+                        const nk: u32 = switch (sa.op) {
+                            .add32 => k2u -% k1u,
+                            .sub32 => k2u +% k1u,
+                            else => k2u ^ k1u,
+                        };
+                        inst.a = sa.a;
+                        buf.uses[inst.a] +|= 1;
+                        if (nk == 0 and cc32 == .eq) {
+                            inst.op = .eqz32;
+                            inst.b = no_val;
+                            inst.aux = 0;
+                            foldEqz32(buf, alias, &st.ivs, i);
+                        } else {
+                            setK32(buf, inst.b, nk);
+                            buf.zmask[i] = 1;
+                        }
+                        return;
+                    }
+                }
+            }
+            // cmp32(cc, wrap32(ax), wrap32(bx) or k32) -> cmp64(cc, ax, bx/k64) when already zero-extended!
+            // Skip `ne 0` (pushCond drops `i32.const 0; i32.ne` to 2 ops vs 3 ops for `i64.ne 0`).
+            {
+                const sa = buf.insts[inst.a];
+                const sb = buf.insts[inst.b];
+                const lim: u64 = switch (cc32) {
+                    .eq, .ne, .lt_u, .le_u, .gt_u, .ge_u => u32_mask,
+                    .lt_s, .le_s, .gt_s, .ge_s => 0x7fff_ffff,
+                };
+                if (sa.op == .wrap32 and sb.op == .wrap32 and buf.zmask[sa.a] <= lim and buf.zmask[sb.a] <= lim) {
+                    inst.op = .cmp64;
+                    inst.a = sa.a;
+                    inst.b = sb.a;
+                    buf.uses[inst.a] +|= 1;
+                    buf.uses[inst.b] +|= 1;
+                } else if (sa.op == .wrap32 and kb != null and !(cc32 == .ne and @as(u32, @truncate(kb.?)) == 0) and buf.zmask[sa.a] <= lim and (@as(u32, @truncate(kb.?)) <= lim) and canMutateConst(buf, inst.b) and buf.n_imm < ir_mod.max_imm) {
+                    setK64(buf, inst.b, @as(u32, @truncate(kb.?)));
+                    inst.op = .cmp64;
+                    inst.a = sa.a;
+                    buf.uses[inst.a] +|= 1;
+                }
+            }
+            buf.zmask[i] = 1;
+            return;
+        },
+        else => unreachable,
+    }
+}
+
+noinline fn fwdCmp64(st: *FwdState, i: usize, ka: ?u64, kb: ?u64) void {
+    const buf = st.buf;
+    const alias = &buf.loc;
+    const inst = &buf.insts[i];
+    switch (inst.op) {
+        .cmp64 => {
+            if (ka != null and kb != null) {
+                const r: u32 = @bitCast(evalCmp64(@enumFromInt(inst.aux), ka.?, kb.?));
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            var cc: Cmp = @enumFromInt(inst.aux);
+            if (inst.a == inst.b) {
+                const eq_true = switch (cc) {
+                    .eq, .le_s, .le_u, .ge_s, .ge_u => true,
+                    else => false,
+                };
+                const r: u32 = @intFromBool(eq_true);
+                setK32(buf, i, r);
+                st.any_k32 = @intCast(i);
+                if (r == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            if (evalCmpInterval(cc, st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b), false)) |bit| {
+                setK32(buf, i, bit);
+                st.any_k32 = @intCast(i);
+                if (bit == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            const sa = buf.insts[inst.a];
+            if (kb) |kv| {
+                const zma = buf.zmask[inst.a];
+                if (cc == .eq and (kv & ~zma) != 0) {
+                    setK32(buf, i, 0);
+                    st.any_k32 = @intCast(i);
+                    st.zero32 = @intCast(i);
+                    return;
+                }
+                if (cc == .ne and (kv & ~zma) != 0) {
+                    setK32(buf, i, 1);
+                    st.any_k32 = @intCast(i);
+                    return;
+                }
+                if (cc == .lt_u and (kv == 0 or zma < kv)) {
+                    const r: u32 = @intFromBool(kv != 0);
+                    setK32(buf, i, r);
+                    st.any_k32 = @intCast(i);
+                    if (r == 0) st.zero32 = @intCast(i);
+                    return;
+                }
+                if (cc == .ge_u and (kv == 0 or zma < kv)) {
+                    const r: u32 = @intFromBool(kv == 0);
+                    setK32(buf, i, r);
+                    st.any_k32 = @intCast(i);
+                    if (r == 0) st.zero32 = @intCast(i);
+                    return;
+                }
+                if (cc == .gt_u and zma <= kv) {
+                    setK32(buf, i, 0);
+                    st.any_k32 = @intCast(i);
+                    st.zero32 = @intCast(i);
+                    return;
+                }
+                if (cc == .le_u and zma <= kv) {
+                    setK32(buf, i, 1);
+                    st.any_k32 = @intCast(i);
+                    return;
+                }
+                if (cc == .gt_u and kv == 0) {
+                    cc = .ne;
+                    inst.aux = @intFromEnum(Cmp.ne);
+                }
+                // cmp64(eq/le_u 0 or lt_u 1) -> eqz64(x) (or eqz32(a) when x = zext32/sext32(a))
+                if ((cc == .eq and kv == 0) or (cc == .le_u and kv == 0) or (cc == .lt_u and kv == 1)) {
+                    if (sa.op == .zext32 or sa.op == .sext32) {
+                        inst.op = .eqz32;
+                        inst.a = sa.a;
+                        inst.b = no_val;
+                        inst.aux = 0;
+                        buf.uses[inst.a] +|= 1;
+                        foldEqz32(buf, alias, &st.ivs, i);
+                    } else {
+                        inst.op = .eqz64;
+                        inst.b = no_val;
+                        inst.aux = 0;
+                        buf.zmask[i] = 1;
+                    }
+                    return;
+                }
+                if (cc == .ge_u and kv == 1 and canMutateConst(buf, inst.b)) {
+                    setK64(buf, inst.b, 0);
+                    cc = .ne;
+                    inst.aux = @intFromEnum(Cmp.ne);
+                }
+            }
+            // cmp64(ne, sub64/xor64/and64(shr_u64)/shr_u64, 0) & cmp64(eq/ne, add64/sub64/xor64(x, k1), k2)
+            if (cc == .ne and kb != null and kb.? == 0) {
+                if (sa.op == .sub64) {
+                    if (buf.constVal(sa.a) == 0) {
+                        inst.a = sa.b;
+                        buf.uses[inst.a] +|= 1;
+                        buf.zmask[i] = 1;
+                        return;
+                    }
+                    inst.a = sa.a;
+                    inst.b = sa.b;
+                    buf.uses[inst.a] +|= 1;
+                    buf.uses[inst.b] +|= 1;
+                    buf.zmask[i] = 1;
+                    return;
+                } else if (sa.op == .xor64) {
+                    inst.a = sa.a;
+                    inst.b = sa.b;
+                    buf.uses[inst.a] +|= 1;
+                    buf.uses[inst.b] +|= 1;
+                    buf.zmask[i] = 1;
+                    return;
+                } else if (sa.op == .and64 and buf.uses[inst.a] == 1 and canMutateConst(buf, sa.b) and buf.n_imm < ir_mod.max_imm) {
+                    if (buf.constVal(sa.b)) |mv| {
+                        const inner = buf.insts[sa.a];
+                        if (inner.op == .shr_u64) {
+                            if (buf.constVal(inner.b)) |sv| {
+                                const s: u6 = @intCast(sv & 63);
+                                const sm: u64 = mv << s;
+                                if (sm == 0) {
+                                    setK32(buf, i, 0);
+                                    st.any_k32 = @intCast(i);
+                                    st.zero32 = @intCast(i);
+                                    return;
+                                } else if (sm == (@as(u64, 1) << 63)) {
+                                    buf.insts[inst.a].op = .nop;
+                                    inst.aux = @intFromEnum(Cmp.lt_s);
+                                    inst.a = inner.a;
+                                    buf.uses[inst.a] +|= 1;
+                                    buf.zmask[i] = 1;
+                                    return;
+                                } else {
+                                    setK64(buf, sa.b, sm);
+                                    buf.insts[inst.a].a = inner.a;
+                                    buf.uses[inner.a] +|= 1;
+                                    buf.zmask[inst.a] = buf.zmask[inner.a] & sm;
+                                    st.ivs.s.idx[inst.a] = no_iv;
+                                    if (buf.zmask[inst.a] == 0) {
+                                        setK32(buf, i, 0);
+                                        st.any_k32 = @intCast(i);
+                                        st.zero32 = @intCast(i);
+                                        return;
+                                    }
+                                }
+                            }
+                        } else if (mv == (@as(u64, 1) << 63)) {
+                            buf.insts[inst.a].op = .nop;
+                            inst.aux = @intFromEnum(Cmp.lt_s);
+                            inst.a = sa.a;
+                            buf.uses[inst.a] +|= 1;
+                            buf.zmask[i] = 1;
+                            return;
+                        }
+                    }
+                } else if (sa.op == .shr_u64 and canMutateConst(buf, inst.b) and buf.n_imm < ir_mod.max_imm) {
+                    if (buf.constVal(sa.b)) |sv| {
+                        const s: u6 = @intCast(sv & 63);
+                        inst.a = sa.a;
+                        buf.uses[inst.a] +|= 1;
+                        if (s == 63) {
+                            inst.aux = @intFromEnum(Cmp.lt_s);
+                        } else {
+                            inst.aux = @intFromEnum(Cmp.ge_u);
+                            setK64(buf, inst.b, @as(u64, 1) << s);
+                        }
+                        buf.zmask[i] = 1;
+                        return;
+                    }
+                }
+            }
+            if ((cc == .eq or cc == .ne) and kb != null and canMutateConst(buf, inst.b) and buf.n_imm < ir_mod.max_imm) {
+                if (sa.op == .add64 or sa.op == .sub64 or sa.op == .xor64) {
+                    if (buf.constVal(sa.b)) |k1| {
+                        const nk = switch (sa.op) {
+                            .add64 => kb.? -% k1,
+                            .sub64 => kb.? +% k1,
+                            else => kb.? ^ k1,
+                        };
+                        inst.a = sa.a;
+                        buf.uses[inst.a] +|= 1;
+                        if (nk == 0 and cc == .eq) {
+                            inst.op = .eqz64;
+                            inst.b = no_val;
+                            inst.aux = 0;
+                        } else {
+                            setK64(buf, inst.b, nk);
+                        }
+                        buf.zmask[i] = 1;
+                        return;
+                    }
+                }
+            }
+            // cmp64(eq/ne/unsigned, zext32(a), zext32(b) or k64<=u32_mask) -> cmp32
+            const sb = buf.insts[inst.b];
+            if (sa.op == .zext32 and sb.op == .zext32) {
+                switch (cc) {
+                    .eq, .ne, .lt_u, .le_u, .gt_u, .ge_u => {
+                        inst.op = .cmp32;
+                        inst.a = sa.a;
+                        inst.b = sb.a;
+                        buf.uses[inst.a] +|= 1;
+                        buf.uses[inst.b] +|= 1;
+                    },
+                    else => {},
+                }
+            } else if (sa.op == .zext32 and kb != null and kb.? <= u32_mask and canMutateConst(buf, inst.b)) {
+                switch (cc) {
+                    .eq, .ne, .lt_u, .le_u, .gt_u, .ge_u => {
+                        const k32: u32 = @truncate(kb.?);
+                        const zm32: u32 = @truncate(buf.zmask[sa.a]);
+                        if ((zm32 & ~@as(u32, 1)) == 0 and ((cc == .ne and k32 == 0) or (cc == .eq and k32 == 1))) {
+                            alias[i] = sa.a;
+                            inst.op = .nop;
+                            buf.zmask[i] = 1;
+                            st.ivs.s.idx[i] = st.ivs.s.idx[sa.a];
+                            return;
+                        }
+                        setK32(buf, inst.b, k32);
+                        inst.op = .cmp32;
+                        inst.a = sa.a;
+                        buf.uses[inst.a] +|= 1;
+                    },
+                    else => {},
+                }
+            } else if (sa.op == .sext32 and sb.op == .sext32) {
+                switch (cc) {
+                    .eq, .ne, .lt_s, .le_s, .gt_s, .ge_s => {
+                        inst.op = .cmp32;
+                        inst.a = sa.a;
+                        inst.b = sb.a;
+                        buf.uses[inst.a] +|= 1;
+                        buf.uses[inst.b] +|= 1;
+                    },
+                    else => {},
+                }
+            } else if (sa.op == .sext32 and kb != null and canMutateConst(buf, inst.b)) {
+                const ks: i64 = @bitCast(kb.?);
+                if (ks >= std.math.minInt(i32) and ks <= std.math.maxInt(i32)) {
+                    switch (cc) {
+                        .eq, .ne, .lt_s, .le_s, .gt_s, .ge_s => {
+                            setK32(buf, inst.b, @truncate(kb.?));
+                            inst.op = .cmp32;
+                            inst.a = sa.a;
+                            buf.uses[inst.a] +|= 1;
+                        },
+                        else => {},
+                    }
+                }
+            }
+            buf.zmask[i] = 1;
+            return;
+        },
+        else => unreachable,
+    }
+}
+
+noinline fn fwdSelMisc(st: *FwdState, i: usize, ka: ?u64, kb: ?u64) void {
+    const buf = st.buf;
+    const alias = &buf.loc;
+    const inst = &buf.insts[i];
+    _ = kb;
+    switch (inst.op) {
+        .sel32 => {
+            if (inst.a == inst.b) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (buf.constVal(inst.c)) |kc| {
+                const pick = if (@as(u32, @truncate(kc)) != 0) inst.a else inst.b;
+                alias[i] = pick;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[pick] & u32_mask;
+                st.ivs.s.idx[i] = st.ivs.s.idx[pick];
+                return;
+            }
+            // sel32(a, b, eqz32(x)) -> sel32(b, a, x) (drops i32.eqz!)
+            if (buf.insts[inst.c].op == .eqz32) {
+                const tmp = inst.a;
+                inst.a = inst.b;
+                inst.b = tmp;
+                inst.c = buf.insts[inst.c].a;
+                buf.uses[inst.c] +|= 1;
+            }
+            // sel32(1, 0, c) -> c; sel32(0, 1, c) -> eqz32(c) (folded!);
+            // sel32(-1, 0, c) -> sub32(0, c); sel32(0, -1, c) -> add32(c, -1) when c is boolean (0/1)
+            if ((buf.zmask[inst.c] & ~@as(u64, 1)) == 0) {
+                const cka = buf.constVal(inst.a);
+                const ckb = buf.constVal(inst.b);
+                if (cka != null and ckb != null) {
+                    const va: u32 = @truncate(cka.?);
+                    const vb: u32 = @truncate(ckb.?);
+                    if (va == 1 and vb == 0) {
+                        alias[i] = inst.c;
+                        inst.op = .nop;
+                        buf.zmask[i] = 1;
+                        st.ivs.s.idx[i] = st.ivs.s.idx[inst.c];
+                        return;
+                    }
+                    if (va == 0 and vb == 1) {
+                        inst.op = .eqz32;
+                        inst.a = inst.c;
+                        inst.b = no_val;
+                        inst.c = no_val;
+                        foldEqz32(buf, alias, &st.ivs, i);
+                        return;
+                    }
+                    if (va == 0xffff_ffff and vb == 0) {
+                        inst.op = .sub32;
+                        inst.a = inst.b;
+                        inst.b = inst.c;
+                        inst.c = no_val;
+                        buf.zmask[i] = u32_mask;
+                        return;
+                    }
+                    if (va == 0 and vb == 0xffff_ffff) {
+                        inst.op = .add32;
+                        inst.a = inst.c;
+                        inst.c = no_val;
+                        buf.zmask[i] = u32_mask;
+                        return;
+                    }
+                }
+            }
+            buf.zmask[i] = (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask;
+            _ = st.ivs.set(buf, i, ivSel(st.ivs.get32(buf, inst.a), st.ivs.get32(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .sel64 => {
+            if (inst.a == inst.b) {
+                alias[i] = inst.a;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[inst.a];
+                st.ivs.s.idx[i] = st.ivs.s.idx[inst.a];
+                return;
+            }
+            if (buf.constVal(inst.c)) |kc| {
+                const pick = if (@as(u32, @truncate(kc)) != 0) inst.a else inst.b;
+                alias[i] = pick;
+                inst.op = .nop;
+                buf.zmask[i] = buf.zmask[pick];
+                st.ivs.s.idx[i] = st.ivs.s.idx[pick];
+                return;
+            }
+            // sel64(a, b, eqz32(x)) -> sel64(b, a, x) (drops i32.eqz!)
+            if (buf.insts[inst.c].op == .eqz32) {
+                const tmp = inst.a;
+                inst.a = inst.b;
+                inst.b = tmp;
+                inst.c = buf.insts[inst.c].a;
+                buf.uses[inst.c] +|= 1;
+            }
+            // sel64(1, 0, c) -> zext32(c); sel64(0, 1, single_use_cmp/tc) -> zext32(inverted) when c is 0/1
+            if ((buf.zmask[inst.c] & ~@as(u64, 1)) == 0) {
+                const cka = buf.constVal(inst.a);
+                const ckb = buf.constVal(inst.b);
+                if (cka != null and ckb != null) {
+                    if (cka.? == 1 and ckb.? == 0) {
+                        inst.op = .zext32;
+                        inst.a = inst.c;
+                        inst.b = no_val;
+                        inst.c = no_val;
+                        buf.zmask[i] = 1;
+                        return;
+                    }
+                    if (cka.? == 0 and ckb.? == 1 and buf.uses[inst.c] == 1) {
+                        const ci = &buf.insts[inst.c];
+                        if (ci.op == .cmp32 or ci.op == .cmp64) {
+                            ci.aux = @intFromEnum(@as(Cmp, @enumFromInt(ci.aux)).invert());
+                            inst.op = .zext32;
+                            inst.a = inst.c;
+                            inst.b = no_val;
+                            inst.c = no_val;
+                            buf.zmask[i] = 1;
+                            return;
+                        } else if (ci.op == .test_cond) {
+                            ci.aux16 = ~ci.aux16;
+                            inst.op = .zext32;
+                            inst.a = inst.c;
+                            inst.b = no_val;
+                            inst.c = no_val;
+                            buf.zmask[i] = 1;
+                            return;
+                        }
+                    }
+                }
+            }
+            buf.zmask[i] = buf.zmask[inst.a] | buf.zmask[inst.b];
+            _ = st.ivs.set(buf, i, ivSel(st.ivs.get(buf, inst.a), st.ivs.get(buf, inst.b)), true, &st.zero32, &st.zero64, &st.any_k32, &st.any_k64);
+            return;
+        },
+        .flags_sub => {
+            _ = tryFoldFlagsSubSelf(buf, i, st.any_k32, st.any_k64, true);
+            return;
+        },
+        .flags_ccmp => {
+            if (ka) |kc| {
+                if (@as(u32, @truncate(kc)) != 0) {
+                    alias[i] = inst.b;
+                    inst.op = .nop;
+                    return;
+                }
+            }
+            return;
+        },
+        .rev1 => {
+            buf.zmask[i] = if (inst.fl.w32) u32_mask else u64_all;
+            return;
+        },
+        .test_cond => {
+            if (evalFlags(buf, inst.a)) |nzcv| {
+                const bit: u32 = (inst.aux16 >> @intCast((nzcv >> 28) & 15)) & 1;
+                setK32(buf, i, bit);
+                st.any_k32 = @intCast(i);
+                if (bit == 0) st.zero32 = @intCast(i);
+                return;
+            }
+            buf.zmask[i] = 1;
+            return;
+        },
+        .pack_nzcv => {
+            if (evalFlags(buf, inst.a)) |nzcv| {
+                setK64(buf, i, nzcv);
+                st.any_k64 = @intCast(i);
+                if (nzcv == 0) st.zero64 = @intCast(i);
+                return;
+            }
+            while (buf.insts[inst.a].op == .flags_ccmp) {
+                const cf = buf.insts[inst.a];
+                if (buf.constVal(cf.a)) |kc| {
+                    if (@as(u32, @truncate(kc)) != 0) {
+                        inst.a = cf.b;
+                        buf.uses[inst.a] +|= 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            buf.zmask[i] = 0xf000_0000;
+            return;
+        },
+        .refund_jl => {
+            if (ka) |kc| {
+                if (@as(u32, @truncate(kc)) == 0) {
+                    inst.op = .nop;
+                    inst.fl.side_fx = false;
+                    inst.fl.dead = true;
+                    return;
+                }
+            }
+            return;
+        },
+        else => unreachable,
+    }
+}
+
 fn forward(buf: *IrBuf) void {
     const n: usize = buf.len;
     // Reuse `buf.loc` as the alias map during the forward pass (zero extra stack!).
@@ -1125,15 +4260,14 @@ fn forward(buf: *IrBuf) void {
         if (IrBuf.hasC(inst.op) and inst.c != no_val) buf.uses[inst.c] +|= 1;
     }
 
-    var ivs = IvTable.init(&buf.iv, n);
+    var st: FwdState = .{
+        .buf = buf,
+        .ivs = IvTable.init(&buf.iv, n),
+    };
 
     // Track in-block architectural X/SP/TPIDR slot values for `set_x -> get_x`
     // forwarding (e.g. ADRP+ADD constant VA propagation) and redundant `set_x` removal.
     var slot_val: [36]Val = @splat(no_val);
-    var zero32: Val = no_val;
-    var zero64: Val = no_val;
-    var any_k32: Val = no_val;
-    var any_k64: Val = no_val;
 
     for (0..n) |i| {
         var inst = &buf.insts[i];
@@ -1178,332 +4312,7 @@ fn forward(buf: *IrBuf) void {
         // compare/zmask/GVN/treeification passes immediately optimize `CMP`/`CMN`/`TST`
         // consumers and drop `forbid_expr_tree` when flags die!
         if (inst.op == .test_cond) {
-            if (evalFlags(buf, inst.a)) |nzcv| {
-                const bit: u32 = (inst.aux16 >> @intCast((nzcv >> 28) & 15)) & 1;
-                setK32(buf, i, bit);
-                if (bit == 0) zero32 = @intCast(i);
-                continue;
-            }
-            // Unwrap `flags_ccmp` when its outer condition is statically known.
-            var ccmp_const_folded = false;
-            while (buf.insts[inst.a].op == .flags_ccmp) {
-                const cf = buf.insts[inst.a];
-                if (buf.constVal(cf.a)) |kc| {
-                    if (@as(u32, @truncate(kc)) != 0) {
-                        inst.a = cf.b;
-                        buf.uses[inst.a] +|= 1;
-                        continue;
-                    }
-                    const bit: u32 = (inst.aux16 >> @intCast(cf.aux)) & 1;
-                    setK32(buf, i, bit);
-                    if (bit == 0) zero32 = @intCast(i);
-                    ccmp_const_folded = true;
-                }
-                break;
-            }
-            if (ccmp_const_folded) continue;
-            // Multi-step `CMP + CCMP* + B.cond / CSEL` branchless boolean chain folding:
-            // fold dead `flags_ccmp(outer, inner_f, def)` consumed by `test_cond(..., mask)`
-            // into pure `and32(outer, inner_cond)` (def_bit == 0) or
-            // `or32(!outer, inner_cond)` (def_bit == 1, inverting `outer` in place via
-            // De Morgan when single-use), eliminating all intermediate `flags_ccmp`!
-            {
-                const fi_cc = inst.a;
-                const cf = buf.insts[fi_cc];
-                if (cf.op == .flags_ccmp and buf.uses[fi_cc] == 1 and buf.uses[cf.b] == 1 and buf.zmask[cf.a] <= 1) {
-                    const outer = cf.a;
-                    const inner_fi = cf.b;
-                    const def_bit: u1 = @truncate((inst.aux16 >> @intCast(cf.aux)) & 1);
-                    const can_inv_outer = def_bit == 1 and canInvertBoolInPlace(buf, outer, 8);
-                    const aux_slot: ?Val = if (def_bit == 0 or can_inv_outer) fi_cc else null;
-                    switch (lowerInnerFlagsCond(buf, inner_fi, aux_slot, inst.aux16, &zero32, &zero64)) {
-                        .none => {},
-                        .konst => |ik| {
-                            buf.insts[fi_cc].op = .nop;
-                            buf.insts[fi_cc].fl = .{};
-                            buf.insts[inner_fi].op = .nop;
-                            buf.insts[inner_fi].fl = .{};
-                            if (def_bit == 0) {
-                                if (ik == 0) {
-                                    setK32(buf, i, 0);
-                                    zero32 = @intCast(i);
-                                } else {
-                                    alias[i] = outer;
-                                    inst.op = .nop;
-                                    buf.zmask[i] = 1;
-                                }
-                            } else {
-                                if (ik == 1) {
-                                    setK32(buf, i, 1);
-                                } else if (can_inv_outer) {
-                                    const inv_o = invertBoolInPlace(buf, outer);
-                                    alias[i] = inv_o;
-                                    inst.op = .nop;
-                                    buf.zmask[i] = 1;
-                                } else {
-                                    inst.op = .eqz32;
-                                    inst.aux = 0;
-                                    inst.aux16 = 0;
-                                    inst.a = outer;
-                                    inst.b = no_val;
-                                    buf.zmask[i] = 1;
-                                }
-                            }
-                            continue;
-                        },
-                        .val => |inner_v| {
-                            // `outer` and `inner_v` transfer 1-for-1 from the retired
-                            // `fi_cc` (`flags_ccmp`) to `i`, preserving exact single-use
-                            // counts so downstream steps can De Morgan-invert in place.
-                            if (def_bit == 0) {
-                                if (inner_v != fi_cc) {
-                                    buf.insts[fi_cc].op = .nop;
-                                    buf.insts[fi_cc].fl = .{};
-                                }
-                                inst.op = .and32;
-                                inst.aux = 0;
-                                inst.aux16 = 0;
-                                inst.a = outer;
-                                inst.b = inner_v;
-                                buf.zmask[i] = 1;
-                            } else if (can_inv_outer) {
-                                if (inner_v != fi_cc) {
-                                    buf.insts[fi_cc].op = .nop;
-                                    buf.insts[fi_cc].fl = .{};
-                                }
-                                const inv_o = invertBoolInPlace(buf, outer);
-                                inst.op = .or32;
-                                inst.aux = 0;
-                                inst.aux16 = 0;
-                                inst.a = inv_o;
-                                inst.b = inner_v;
-                                buf.zmask[i] = 1;
-                            } else {
-                                buf.insts[fi_cc] = .{ .op = .eqz32, .ty = .i32, .a = outer };
-                                buf.zmask[fi_cc] = 1;
-                                inst.op = .or32;
-                                inst.aux = 0;
-                                inst.aux16 = 0;
-                                inst.a = fi_cc;
-                                inst.b = inner_v;
-                                buf.zmask[i] = 1;
-                            }
-                            continue;
-                        },
-                    }
-                }
-            }
-            const fi = inst.a;
-            const f = buf.insts[fi];
-            if (condOf(inst.aux16)) |cc| {
-                const sign_bit: u64 = if (f.fl.w32) 0x8000_0000 else (@as(u64, 1) << 63);
-                switch (f.op) {
-                    .flags_sub => {
-                        const fb_k = buf.constVal(f.b);
-                        const fb_zero = if (f.fl.w32) (fb_k != null and @as(u32, @truncate(fb_k.?)) == 0) else (fb_k != null and fb_k.? == 0);
-                        const no_ovf = (buf.zmask[f.a] & sign_bit) == 0 and (buf.zmask[f.b] & sign_bit) == 0;
-                        if (fb_zero and (cc == 2 or cc == 3 or cc == 6 or cc == 7)) {
-                            const bit: u32 = @intFromBool(cc == 2 or cc == 7);
-                            setK32(buf, i, bit);
-                            if (bit == 0) zero32 = @intCast(i);
-                            continue;
-                        }
-                        if (no_ovf and (cc == 6 or cc == 7)) {
-                            const bit: u32 = @intFromBool(cc == 7);
-                            setK32(buf, i, bit);
-                            if (bit == 0) zero32 = @intCast(i);
-                            continue;
-                        }
-                        const mapped: ?Cmp = switch (cc) {
-                            0 => .eq,
-                            1 => .ne,
-                            2 => .ge_u,
-                            3 => .lt_u,
-                            4 => if (fb_zero or no_ovf) .lt_s else null,
-                            5 => if (fb_zero or no_ovf) .ge_s else null,
-                            8 => .gt_u,
-                            9 => .le_u,
-                            10 => .ge_s,
-                            11 => .lt_s,
-                            12 => .gt_s,
-                            13 => .le_s,
-                            else => null,
-                        };
-                        if (mapped) |mcc| {
-                            inst.op = if (f.fl.w32) .cmp32 else .cmp64;
-                            inst.aux = @intFromEnum(mcc);
-                            inst.aux16 = 0;
-                            inst.a = f.a;
-                            inst.b = f.b;
-                            buf.uses[inst.a] +|= 1;
-                            buf.uses[inst.b] +|= 1;
-                        }
-                    },
-                    .flags_logic => {
-                        if (cc == 2 or cc == 6 or cc == 8) {
-                            setK32(buf, i, 0);
-                            zero32 = @intCast(i);
-                            continue;
-                        }
-                        if (cc == 3 or cc == 7 or cc == 9) {
-                            setK32(buf, i, 1);
-                            continue;
-                        }
-                        const non_neg = (buf.zmask[f.a] & sign_bit) == 0;
-                        if (non_neg) {
-                            if (cc == 4 or cc == 11) {
-                                setK32(buf, i, 0);
-                                zero32 = @intCast(i);
-                                continue;
-                            }
-                            if (cc == 5 or cc == 10) {
-                                setK32(buf, i, 1);
-                                continue;
-                            }
-                        }
-                        if (cc == 0 or (non_neg and cc == 13)) {
-                            inst.op = if (f.fl.w32) .eqz32 else .eqz64;
-                            inst.aux = 0;
-                            inst.aux16 = 0;
-                            inst.a = f.a;
-                            inst.b = no_val;
-                            buf.uses[inst.a] +|= 1;
-                        } else if ((cc == 1 or (non_neg and cc == 12)) and f.fl.w32 and (buf.zmask[f.a] & ~@as(u64, 1)) == 0) {
-                            alias[i] = f.a;
-                            inst.op = .nop;
-                            buf.zmask[i] = 1;
-                            continue;
-                        } else {
-                            const mapped: ?Cmp = switch (cc) {
-                                1 => .ne,
-                                4, 11 => .lt_s,
-                                5, 10 => .ge_s,
-                                12 => if (non_neg) .ne else .gt_s,
-                                13 => .le_s,
-                                else => null,
-                            };
-                            if (mapped) |mcc| {
-                                if (getOrReuseZero(buf, fi, f.fl.w32, &zero32, &zero64)) |zv| {
-                                    inst.op = if (f.fl.w32) .cmp32 else .cmp64;
-                                    inst.aux = @intFromEnum(mcc);
-                                    inst.aux16 = 0;
-                                    inst.a = f.a;
-                                    inst.b = zv;
-                                    buf.uses[inst.a] +|= 1;
-                                }
-                            }
-                        }
-                    },
-                    .flags_add => {
-                        const fb_k = buf.constVal(f.b);
-                        const fb_zero = if (f.fl.w32) (fb_k != null and @as(u32, @truncate(fb_k.?)) == 0) else (fb_k != null and fb_k.? == 0);
-                        if (fb_zero) {
-                            if (cc == 2 or cc == 6 or cc == 8) {
-                                setK32(buf, i, 0);
-                                zero32 = @intCast(i);
-                                continue;
-                            }
-                            if (cc == 3 or cc == 7 or cc == 9) {
-                                setK32(buf, i, 1);
-                                continue;
-                            }
-                            if (cc == 0) {
-                                inst.op = if (f.fl.w32) .eqz32 else .eqz64;
-                                inst.aux = 0;
-                                inst.aux16 = 0;
-                                inst.a = f.a;
-                                inst.b = no_val;
-                                buf.uses[inst.a] +|= 1;
-                            } else {
-                                const mapped: ?Cmp = switch (cc) {
-                                    1 => .ne,
-                                    4, 11 => .lt_s,
-                                    5, 10 => .ge_s,
-                                    12 => .gt_s,
-                                    13 => .le_s,
-                                    else => null,
-                                };
-                                if (mapped) |mcc| {
-                                    inst.op = if (f.fl.w32) .cmp32 else .cmp64;
-                                    inst.aux = @intFromEnum(mcc);
-                                    inst.aux16 = 0;
-                                    inst.a = f.a;
-                                    inst.b = f.b;
-                                    buf.uses[inst.a] +|= 1;
-                                    buf.uses[inst.b] +|= 1;
-                                }
-                            }
-                        } else if (fb_k) |kv| {
-                            // Non-zero constant `CMN a, #k` / `ADDS dst, a, #k`:
-                            // lower EQ/NE/CS/CC/VS/VC/HI/LS/GE/LT/GT/LE directly to 1 Wasm compare!
-                            const is_min_s = if (f.fl.w32) (@as(u32, @truncate(kv)) == 0x8000_0000) else (kv == (@as(u64, 1) << 63));
-                            if (is_min_s and (cc == 10 or cc == 11 or cc == 12 or cc == 13)) {
-                                const bit: u32 = @intFromBool(cc == 11 or cc == 13);
-                                setK32(buf, i, bit);
-                                if (bit == 0) zero32 = @intCast(i);
-                                continue;
-                            }
-                            if (buf.uses[fi] == 1 and (f.fl.w32 or buf.n_imm < ir_mod.max_imm)) {
-                                if (cc == 6 or cc == 7) {
-                                    const pos_v = cc == 6;
-                                    if (f.fl.w32) {
-                                        const ks: i32 = @bitCast(@as(u32, @truncate(kv)));
-                                        const bound: i32 = if (ks > 0) (std.math.maxInt(i32) - ks) else (std.math.minInt(i32) - ks);
-                                        const mcc: Cmp = if (ks > 0) (if (pos_v) .gt_s else .le_s) else (if (pos_v) .lt_s else .ge_s);
-                                        setK32(buf, fi, @bitCast(bound));
-                                        inst.op = .cmp32;
-                                        inst.aux = @intFromEnum(mcc);
-                                        inst.aux16 = 0;
-                                        inst.a = f.a;
-                                        inst.b = fi;
-                                        buf.uses[inst.a] +|= 1;
-                                    } else {
-                                        const ks: i64 = @bitCast(kv);
-                                        const bound: i64 = if (ks > 0) (std.math.maxInt(i64) - ks) else (std.math.minInt(i64) - ks);
-                                        const mcc: Cmp = if (ks > 0) (if (pos_v) .gt_s else .le_s) else (if (pos_v) .lt_s else .ge_s);
-                                        setK64(buf, fi, @bitCast(bound));
-                                        inst.op = .cmp64;
-                                        inst.aux = @intFromEnum(mcc);
-                                        inst.aux16 = 0;
-                                        inst.a = f.a;
-                                        inst.b = fi;
-                                        buf.uses[inst.a] +|= 1;
-                                    }
-                                } else {
-                                    const mapped: ?Cmp = switch (cc) {
-                                        0 => .eq,
-                                        1 => .ne,
-                                        2 => .ge_u,
-                                        3 => .lt_u,
-                                        8 => .gt_u,
-                                        9 => .le_u,
-                                        10 => .ge_s,
-                                        11 => .lt_s,
-                                        12 => .gt_s,
-                                        13 => .le_s,
-                                        else => null,
-                                    };
-                                    if (mapped) |mcc| {
-                                        if (f.fl.w32) {
-                                            setK32(buf, fi, 0 -% @as(u32, @truncate(kv)));
-                                            inst.op = .cmp32;
-                                        } else {
-                                            setK64(buf, fi, 0 -% kv);
-                                            inst.op = .cmp64;
-                                        }
-                                        inst.aux = @intFromEnum(mcc);
-                                        inst.aux16 = 0;
-                                        inst.a = f.a;
-                                        inst.b = fi;
-                                        buf.uses[inst.a] +|= 1;
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    else => {},
-                }
-            }
+            if (fwdPreLowerTestCond(&st, i)) continue;
         }
 
         // Canonicalize `cmp32`/`cmp64` so a single constant operand always lands in `b`.
@@ -1525,7 +4334,7 @@ fn forward(buf: *IrBuf) void {
                     alias[i] = prev;
                     inst.op = .nop;
                     buf.zmask[i] = buf.zmask[prev];
-                    ivs.s.idx[i] = ivs.s.idx[prev];
+                    st.ivs.s.idx[i] = st.ivs.s.idx[prev];
                     continue;
                 }
                 buf.zmask[i] = switch (inst.aux16) {
@@ -1589,2735 +4398,23 @@ fn forward(buf: *IrBuf) void {
             .k32 => {
                 const kv: u32 = @bitCast(IrBuf.k32Val(inst.*));
                 buf.zmask[i] = kv;
-                any_k32 = @intCast(i);
-                if (kv == 0) zero32 = @intCast(i);
+                st.any_k32 = @intCast(i);
+                if (kv == 0) st.zero32 = @intCast(i);
             },
             .k64 => {
                 const kv = buf.immOf(inst.*);
                 buf.zmask[i] = kv;
-                any_k64 = @intCast(i);
-                if (kv == 0) zero64 = @intCast(i);
+                st.any_k64 = @intCast(i);
+                if (kv == 0) st.zero64 = @intCast(i);
             },
-            .wrap32 => {
-                if (ka) |v| {
-                    const kv: u32 = @truncate(v);
-                    setK32(buf, i, kv);
-                    any_k32 = @intCast(i);
-                    if (kv == 0) zero32 = @intCast(i);
-                } else {
-                    const src = buf.insts[inst.a];
-                    if (src.op == .zext32 or src.op == .sext32) {
-                        alias[i] = src.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[src.a];
-                        ivs.s.idx[i] = ivs.s.idx[src.a];
-                        continue;
-                    }
-                    // wrap32(and64(x, m)) when m has all low 32 bits set -> wrap32(x)
-                    // wrap32(or64/xor64/add64/sub64(x, k)) when low 32 bits of k are 0 -> wrap32(x)
-                    // wrap32(sext32_64(x)) -> wrap32(x)
-                    const orig_a = inst.a;
-                    if (src.op == .and64) {
-                        if (buf.constVal(src.b)) |m| {
-                            if ((m & u32_mask) == u32_mask) {
-                                inst.a = src.a;
-                                buf.uses[inst.a] +|= 1;
-                            }
-                        }
-                    } else if (src.op == .or64 or src.op == .xor64 or src.op == .add64 or src.op == .sub64) {
-                        if (buf.constVal(src.b)) |k| {
-                            if ((k & u32_mask) == 0) {
-                                inst.a = src.a;
-                                buf.uses[inst.a] +|= 1;
-                            }
-                        }
-                    } else if (src.op == .sext32_64) {
-                        inst.a = src.a;
-                        buf.uses[inst.a] +|= 1;
-                    }
-                    const s2 = buf.insts[inst.a];
-                    if (s2.op == .zext32 or s2.op == .sext32) {
-                        alias[i] = s2.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[s2.a];
-                        ivs.s.idx[i] = ivs.s.idx[s2.a];
-                        continue;
-                    }
-                    // Narrow wrap32(bin64(ext32(x), ext32(y) or k64)) -> bin32!
-                    if (s2.op == .add64 or s2.op == .sub64 or s2.op == .mul64 or s2.op == .and64 or s2.op == .or64 or s2.op == .xor64) {
-                        const narrow_op: Op = switch (s2.op) {
-                            .add64 => .add32,
-                            .sub64 => .sub32,
-                            .mul64 => .mul32,
-                            .and64 => .and32,
-                            .or64 => .or32,
-                            .xor64 => .xor32,
-                            else => unreachable,
-                        };
-                        const sa = buf.insts[s2.a];
-                        const sb = buf.insts[s2.b];
-                        if ((sa.op == .zext32 or sa.op == .sext32) and (sb.op == .zext32 or sb.op == .sext32)) {
-                            inst.op = narrow_op;
-                            inst.a = sa.a;
-                            inst.b = sb.a;
-                            buf.uses[inst.a] +|= 1;
-                            buf.uses[inst.b] +|= 1;
-                            const zm_n = switch (narrow_op) {
-                                .add32 => addZmask32(buf.zmask[inst.a], buf.zmask[inst.b]),
-                                .sub32 => subZmask32(buf.zmask[inst.a], buf.zmask[inst.b]),
-                                .mul32 => mulZmask32(buf.zmask[inst.a], buf.zmask[inst.b]),
-                                .and32 => (buf.zmask[inst.a] & buf.zmask[inst.b]) & u32_mask,
-                                .or32, .xor32 => (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask,
-                                else => u32_mask,
-                            };
-                            buf.zmask[i] = zm_n;
-                            const iva = ivs.get32(buf, inst.a);
-                            const ivb = ivs.get32(buf, inst.b);
-                            const iv_n = switch (narrow_op) {
-                                .add32 => ivAdd32(iva, ivb),
-                                .sub32 => ivSub32(iva, ivb),
-                                .mul32 => ivMul32(iva, ivb),
-                                .and32 => ivAnd(iva, ivb, zm_n),
-                                .or32 => ivOr(iva, ivb, zm_n),
-                                .xor32 => ivXor(iva, ivb, zm_n),
-                                else => unreachable,
-                            };
-                            _ = ivs.set(buf, i, iv_n, true, &zero32, &zero64, &any_k32, &any_k64);
-                            continue;
-                        }
-                        if (inst.a == orig_a and (sa.op == .zext32 or sa.op == .sext32) and buf.uses[inst.a] == 1 and canMutateConst(buf, s2.b)) {
-                            if (buf.constVal(s2.b)) |kv| {
-                                buf.insts[inst.a].op = .nop;
-                                setK32(buf, s2.b, @truncate(kv));
-                                inst.op = narrow_op;
-                                inst.a = sa.a;
-                                inst.b = s2.b;
-                                buf.uses[inst.a] +|= 1;
-                                const zm_n = switch (narrow_op) {
-                                    .add32 => addZmask32(buf.zmask[inst.a], buf.zmask[inst.b]),
-                                    .sub32 => subZmask32(buf.zmask[inst.a], buf.zmask[inst.b]),
-                                    .mul32 => mulZmask32(buf.zmask[inst.a], buf.zmask[inst.b]),
-                                    .and32 => (buf.zmask[inst.a] & buf.zmask[inst.b]) & u32_mask,
-                                    .or32, .xor32 => (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask,
-                                    else => u32_mask,
-                                };
-                                buf.zmask[i] = zm_n;
-                                const iva = ivs.get32(buf, inst.a);
-                                const ivb = ivs.get32(buf, inst.b);
-                                const iv_n = switch (narrow_op) {
-                                    .add32 => ivAdd32(iva, ivb),
-                                    .sub32 => ivSub32(iva, ivb),
-                                    .mul32 => ivMul32(iva, ivb),
-                                    .and32 => ivAnd(iva, ivb, zm_n),
-                                    .or32 => ivOr(iva, ivb, zm_n),
-                                    .xor32 => ivXor(iva, ivb, zm_n),
-                                    else => unreachable,
-                                };
-                                _ = ivs.set(buf, i, iv_n, true, &zero32, &zero64, &any_k32, &any_k64);
-                                continue;
-                            }
-                        }
-                    } else if (s2.op == .sel64) {
-                        const sa = buf.insts[s2.a];
-                        const sb = buf.insts[s2.b];
-                        if ((sa.op == .zext32 or sa.op == .sext32) and (sb.op == .zext32 or sb.op == .sext32)) {
-                            inst.op = .sel32;
-                            inst.a = sa.a;
-                            inst.b = sb.a;
-                            inst.c = s2.c;
-                            buf.uses[inst.a] +|= 1;
-                            buf.uses[inst.b] +|= 1;
-                            buf.uses[inst.c] +|= 1;
-                            buf.zmask[i] = (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask;
-                            _ = ivs.set(buf, i, ivSel(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                            continue;
-                        }
-                    } else if (inst.a == orig_a and (s2.op == .shl64 or s2.op == .shr_u64 or s2.op == .shr_s64) and buf.uses[inst.a] == 1 and canMutateConst(buf, s2.b)) {
-                        const sa = buf.insts[s2.a];
-                        const ok_ext = switch (s2.op) {
-                            .shl64 => sa.op == .zext32 or sa.op == .sext32,
-                            .shr_u64 => sa.op == .zext32,
-                            .shr_s64 => sa.op == .sext32,
-                            else => false,
-                        };
-                        if (ok_ext) {
-                            if (buf.constVal(s2.b)) |kv| if ((kv & 63) < 32) {
-                                const sh: u5 = @intCast(kv & 31);
-                                buf.insts[inst.a].op = .nop;
-                                setK32(buf, s2.b, sh);
-                                inst.op = switch (s2.op) {
-                                    .shl64 => .shl32,
-                                    .shr_u64 => .shr_u32,
-                                    .shr_s64 => .shr_s32,
-                                    else => unreachable,
-                                };
-                                inst.a = sa.a;
-                                inst.b = s2.b;
-                                buf.uses[inst.a] +|= 1;
-                                buf.zmask[i] = switch (inst.op) {
-                                    .shl32 => (@as(u32, @truncate(buf.zmask[inst.a])) << sh),
-                                    .shr_u32 => (@as(u32, @truncate(buf.zmask[inst.a])) >> sh),
-                                    else => u32_mask,
-                                };
-                                const iva = ivs.get32(buf, inst.a);
-                                const ivb = ivs.get32(buf, inst.b);
-                                const iv_s = switch (inst.op) {
-                                    .shl32 => ivShl32(iva, ivb),
-                                    .shr_u32 => ivShrU32(iva, ivb),
-                                    else => ivShrS32(iva, ivb),
-                                };
-                                _ = ivs.set(buf, i, iv_s, true, &zero32, &zero64, &any_k32, &any_k64);
-                                continue;
-                            };
-                        }
-                    }
-                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    _ = ivs.set(buf, i, ivWrap32(ivs.get(buf, inst.a), buf.zmask[inst.a]), true, &zero32, &zero64, &any_k32, &any_k64);
-                }
-            },
-            .zext32 => {
-                if (ka) |v| {
-                    const kv = v & u32_mask;
-                    setK64(buf, i, kv);
-                    any_k64 = @intCast(i);
-                    if (kv == 0) zero64 = @intCast(i);
-                } else {
-                    const src = buf.insts[inst.a];
-                    // zext32(wrap32(x)) -> x when x is already zero-extended <= 32 bits!
-                    if (src.op == .wrap32 and (buf.zmask[src.a] <= u32_mask or ivs.get(buf, src.a).hi <= u32_mask)) {
-                        alias[i] = src.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[src.a];
-                        ivs.s.idx[i] = ivs.s.idx[src.a];
-                        continue;
-                    }
-                    // zext32(sel32(wrap32(a), wrap32(b), c)) -> sel64(a, b, c) when a, b <= u32_mask!
-                    if (src.op == .sel32) {
-                        const sa = buf.insts[src.a];
-                        const sb = buf.insts[src.b];
-                        if (sa.op == .wrap32 and sb.op == .wrap32 and buf.zmask[sa.a] <= u32_mask and buf.zmask[sb.a] <= u32_mask) {
-                            inst.op = .sel64;
-                            inst.a = sa.a;
-                            inst.b = sb.a;
-                            inst.c = src.c;
-                            buf.uses[inst.a] +|= 1;
-                            buf.uses[inst.b] +|= 1;
-                            buf.uses[inst.c] +|= 1;
-                            buf.zmask[i] = buf.zmask[inst.a] | buf.zmask[inst.b];
-                            _ = ivs.set(buf, i, ivSel(ivs.get(buf, inst.a), ivs.get(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                            continue;
-                        }
-                    }
-                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    _ = ivs.set(buf, i, ivs.get32(buf, inst.a), true, &zero32, &zero64, &any_k32, &any_k64);
-                }
-            },
-            .sext32 => {
-                if (ka) |v| {
-                    const s: i32 = @bitCast(@as(u32, @truncate(v)));
-                    const kv: u64 = @bitCast(@as(i64, s));
-                    setK64(buf, i, kv);
-                    any_k64 = @intCast(i);
-                    if (kv == 0) zero64 = @intCast(i);
-                } else {
-                    const src = buf.insts[inst.a];
-                    const ia = ivs.get32(buf, inst.a);
-                    if (src.op == .wrap32) {
-                        if (buf.zmask[src.a] <= 0x7fff_ffff or ivs.get(buf, src.a).hi <= 0x7fff_ffff or memLoadSignedBits(buf.insts[src.a]) <= 32) {
-                            alias[i] = src.a;
-                            inst.op = .nop;
-                            buf.zmask[i] = buf.zmask[src.a];
-                            ivs.s.idx[i] = ivs.s.idx[src.a];
-                            continue;
-                        }
-                        if (ia.hi <= 0x7fff_ffff or (buf.zmask[inst.a] & 0x8000_0000) == 0) {
-                            inst.op = .zext32;
-                            buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                            _ = ivs.set(buf, i, ia, true, &zero32, &zero64, &any_k32, &any_k64);
-                            continue;
-                        }
-                        inst.op = .sext32_64;
-                        inst.a = src.a;
-                        buf.uses[inst.a] +|= 1;
-                        buf.zmask[i] = u64_all;
-                        _ = ivs.set(buf, i, ivSext(ivs.get(buf, inst.a), buf.zmask[inst.a], 32), true, &zero32, &zero64, &any_k32, &any_k64);
-                        continue;
-                    }
-                    if (ia.hi <= 0x7fff_ffff or (buf.zmask[inst.a] & 0x8000_0000) == 0) {
-                        inst.op = .zext32;
-                        buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                        _ = ivs.set(buf, i, ia, true, &zero32, &zero64, &any_k32, &any_k64);
-                    } else {
-                        buf.zmask[i] = u64_all;
-                        _ = ivs.set(buf, i, ivSext(ia, buf.zmask[inst.a], 32), true, &zero32, &zero64, &any_k32, &any_k64);
-                    }
-                }
-            },
-            .sext8_64 => {
-                if (ka) |v| {
-                    const s: i8 = @bitCast(@as(u8, @truncate(v)));
-                    const kv: u64 = @bitCast(@as(i64, s));
-                    setK64(buf, i, kv);
-                    any_k64 = @intCast(i);
-                    if (kv == 0) zero64 = @intCast(i);
-                } else if ((buf.zmask[inst.a] & ~@as(u64, 0x7f)) == 0 or ivs.get(buf, inst.a).hi <= 0x7f) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                } else {
-                    const src = buf.insts[inst.a];
-                    if (src.op == .and64) {
-                        if (buf.constVal(src.b)) |m| if ((m & 0xff) == 0xff) {
-                            inst.a = src.a;
-                            if ((buf.zmask[inst.a] & ~@as(u64, 0x7f)) == 0 or ivs.get(buf, inst.a).hi <= 0x7f) {
-                                alias[i] = inst.a;
-                                inst.op = .nop;
-                                buf.zmask[i] = buf.zmask[inst.a];
-                                ivs.s.idx[i] = ivs.s.idx[inst.a];
-                                continue;
-                            }
-                        };
-                    } else if (src.op == .sext8_64 or memLoadSignedBits(src) <= 8) {
-                        alias[i] = inst.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.s.idx[i] = ivs.s.idx[inst.a];
-                        continue;
-                    }
-                    buf.zmask[i] = if (buf.zmask[inst.a] & 0x80 == 0) buf.zmask[inst.a] & 0xff else u64_all;
-                    _ = ivs.set(buf, i, ivSext(ivs.get(buf, inst.a), buf.zmask[inst.a], 8), true, &zero32, &zero64, &any_k32, &any_k64);
-                }
-            },
-            .sext16_64 => {
-                if (ka) |v| {
-                    const s: i16 = @bitCast(@as(u16, @truncate(v)));
-                    const kv: u64 = @bitCast(@as(i64, s));
-                    setK64(buf, i, kv);
-                    any_k64 = @intCast(i);
-                    if (kv == 0) zero64 = @intCast(i);
-                } else if ((buf.zmask[inst.a] & ~@as(u64, 0x7fff)) == 0 or ivs.get(buf, inst.a).hi <= 0x7fff) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                } else {
-                    const src = buf.insts[inst.a];
-                    if (src.op == .and64) {
-                        if (buf.constVal(src.b)) |m| if ((m & 0xffff) == 0xffff) {
-                            inst.a = src.a;
-                            if ((buf.zmask[inst.a] & ~@as(u64, 0x7fff)) == 0 or ivs.get(buf, inst.a).hi <= 0x7fff) {
-                                alias[i] = inst.a;
-                                inst.op = .nop;
-                                buf.zmask[i] = buf.zmask[inst.a];
-                                ivs.s.idx[i] = ivs.s.idx[inst.a];
-                                continue;
-                            }
-                        };
-                    } else if (src.op == .sext16_64 or src.op == .sext8_64 or memLoadSignedBits(src) <= 16) {
-                        alias[i] = inst.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.s.idx[i] = ivs.s.idx[inst.a];
-                        continue;
-                    }
-                    buf.zmask[i] = if (buf.zmask[inst.a] & 0x8000 == 0) buf.zmask[inst.a] & 0xffff else u64_all;
-                    _ = ivs.set(buf, i, ivSext(ivs.get(buf, inst.a), buf.zmask[inst.a], 16), true, &zero32, &zero64, &any_k32, &any_k64);
-                }
-            },
-            .sext32_64 => {
-                if (ka) |v| {
-                    const s: i32 = @bitCast(@as(u32, @truncate(v)));
-                    const kv: u64 = @bitCast(@as(i64, s));
-                    setK64(buf, i, kv);
-                    any_k64 = @intCast(i);
-                    if (kv == 0) zero64 = @intCast(i);
-                } else if ((buf.zmask[inst.a] & ~@as(u64, 0x7fff_ffff)) == 0 or ivs.get(buf, inst.a).hi <= 0x7fff_ffff) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                } else {
-                    const src = buf.insts[inst.a];
-                    if (src.op == .and64) {
-                        if (buf.constVal(src.b)) |m| if ((m & u32_mask) == u32_mask) {
-                            inst.a = src.a;
-                            if ((buf.zmask[inst.a] & ~@as(u64, 0x7fff_ffff)) == 0 or ivs.get(buf, inst.a).hi <= 0x7fff_ffff) {
-                                alias[i] = inst.a;
-                                inst.op = .nop;
-                                buf.zmask[i] = buf.zmask[inst.a];
-                                ivs.s.idx[i] = ivs.s.idx[inst.a];
-                                continue;
-                            }
-                        };
-                    } else if (src.op == .zext32) {
-                        const ia32 = ivs.get32(buf, src.a);
-                        if (ia32.hi <= 0x7fff_ffff or (buf.zmask[src.a] & 0x8000_0000) == 0) {
-                            alias[i] = inst.a;
-                            inst.op = .nop;
-                            buf.zmask[i] = buf.zmask[inst.a];
-                            ivs.s.idx[i] = ivs.s.idx[inst.a];
-                            continue;
-                        }
-                        inst.op = .sext32;
-                        inst.a = src.a;
-                    } else if (src.op == .sext32 or src.op == .sext32_64 or src.op == .sext16_64 or src.op == .sext8_64 or memLoadSignedBits(src) <= 32) {
-                        alias[i] = inst.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.s.idx[i] = ivs.s.idx[inst.a];
-                        continue;
-                    }
-                    buf.zmask[i] = if (buf.zmask[inst.a] & 0x8000_0000 == 0) buf.zmask[inst.a] & u32_mask else u64_all;
-                    const iv_sx = if (inst.op == .sext32)
-                        ivSext(ivs.get32(buf, inst.a), buf.zmask[inst.a], 32)
-                    else
-                        ivSext(ivs.get(buf, inst.a), buf.zmask[inst.a], 32);
-                    _ = ivs.set(buf, i, iv_sx, true, &zero32, &zero64, &any_k32, &any_k64);
-                }
-            },
-            .add64 => {
-                if (ka != null and kb != null) {
-                    const r = ka.? +% kb.?;
-                    setK64(buf, i, r);
-                    any_k64 = @intCast(i);
-                    if (r == 0) zero64 = @intCast(i);
-                    continue;
-                } else if (kb != null and kb.? == 0) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                } else if (ka != null and ka.? == 0) {
-                    alias[i] = inst.b;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.b];
-                    ivs.s.idx[i] = ivs.s.idx[inst.b];
-                    continue;
-                } else if (kb != null) {
-                    // Fold / cancel chained add/sub constants: (x + k1) + k2 -> x + (k1 + k2)
-                    const src = buf.insts[inst.a];
-                    if (src.op == .add64 or src.op == .sub64) {
-                        if (buf.constVal(src.b)) |k1| {
-                            const comb = if (src.op == .add64) k1 +% kb.? else kb.? -% k1;
-                            if (comb == 0) {
-                                alias[i] = src.a;
-                                inst.op = .nop;
-                                buf.zmask[i] = buf.zmask[src.a];
-                                ivs.s.idx[i] = ivs.s.idx[src.a];
-                                continue;
-                            } else if (canMutateConst(buf, inst.b)) {
-                                setK64(buf, inst.b, comb);
-                                inst.a = src.a;
-                            }
-                        }
-                    }
-                } else {
-                    // add64(x, sub64(0, y)) -> sub64(x, y); add64(sub64(x, y), y) -> x
-                    const sa = buf.insts[inst.a];
-                    const sb = buf.insts[inst.b];
-                    if (sa.op == .sub64 and sa.b == inst.b) {
-                        alias[i] = sa.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[sa.a];
-                        ivs.s.idx[i] = ivs.s.idx[sa.a];
-                        continue;
-                    }
-                    if (sb.op == .sub64 and sb.b == inst.a) {
-                        alias[i] = sb.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[sb.a];
-                        ivs.s.idx[i] = ivs.s.idx[sb.a];
-                        continue;
-                    }
-                    if (sb.op == .sub64 and buf.constVal(sb.a) == 0) {
-                        inst.op = .sub64;
-                        inst.b = sb.b;
-                        buf.uses[inst.b] +|= 1;
-                        buf.zmask[i] = subZmask64(buf.zmask[inst.a], buf.zmask[inst.b]);
-                        _ = ivs.set(buf, i, ivSub64(ivs.get(buf, inst.a), ivs.get(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                        continue;
-                    }
-                }
-                const zm_add64 = addZmask64(buf.zmask[inst.a], buf.zmask[inst.b]);
-                if (zm_add64 == 0) {
-                    setK64(buf, i, 0);
-                    any_k64 = @intCast(i);
-                    zero64 = @intCast(i);
-                    continue;
-                }
-                buf.zmask[i] = zm_add64;
-                _ = ivs.set(buf, i, ivAdd64(ivs.get(buf, inst.a), ivs.get(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-            },
-            .sub64 => {
-                if (ka != null and kb != null) {
-                    const r = ka.? -% kb.?;
-                    setK64(buf, i, r);
-                    any_k64 = @intCast(i);
-                    if (r == 0) zero64 = @intCast(i);
-                    continue;
-                }
-                if (kb != null and kb.? == 0) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (inst.a == inst.b) {
-                    setK64(buf, i, 0);
-                    any_k64 = @intCast(i);
-                    zero64 = @intCast(i);
-                    continue;
-                }
-                // sub64(add64(x, y), y) -> x; sub64(add64(x, y), x) -> y
-                // sub64(0, sub64(a, b)) -> sub64(b, a); sub64(x, sub64(0, y)) -> add64(x, y)
-                {
-                    const sa = buf.insts[inst.a];
-                    if (sa.op == .add64) {
-                        if (sa.b == inst.b) {
-                            alias[i] = sa.a;
-                            inst.op = .nop;
-                            buf.zmask[i] = buf.zmask[sa.a];
-                            ivs.s.idx[i] = ivs.s.idx[sa.a];
-                            continue;
-                        }
-                        if (sa.a == inst.b) {
-                            alias[i] = sa.b;
-                            inst.op = .nop;
-                            buf.zmask[i] = buf.zmask[sa.b];
-                            ivs.s.idx[i] = ivs.s.idx[sa.b];
-                            continue;
-                        }
-                    }
-                    const sb = buf.insts[inst.b];
-                    if (sb.op == .sub64) {
-                        if (ka != null and ka.? == 0) {
-                            if (buf.constVal(sb.a) == 0) {
-                                alias[i] = sb.b;
-                                inst.op = .nop;
-                                buf.zmask[i] = buf.zmask[sb.b];
-                                ivs.s.idx[i] = ivs.s.idx[sb.b];
-                                continue;
-                            }
-                            inst.a = sb.b;
-                            inst.b = sb.a;
-                            buf.uses[inst.a] +|= 1;
-                            buf.uses[inst.b] +|= 1;
-                            buf.zmask[i] = subZmask64(buf.zmask[inst.a], buf.zmask[inst.b]);
-                            _ = ivs.set(buf, i, ivSub64(ivs.get(buf, inst.a), ivs.get(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                            continue;
-                        }
-                        if (buf.constVal(sb.a) == 0) {
-                            inst.op = .add64;
-                            inst.b = sb.b;
-                            buf.uses[inst.b] +|= 1;
-                            buf.zmask[i] = addZmask64(buf.zmask[inst.a], buf.zmask[inst.b]);
-                            _ = ivs.set(buf, i, ivAdd64(ivs.get(buf, inst.a), ivs.get(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                            continue;
-                        }
-                    }
-                }
-                if (kb != null) {
-                    const src = buf.insts[inst.a];
-                    if (src.op == .add64 or src.op == .sub64) {
-                        if (buf.constVal(src.b)) |k1| {
-                            if (src.op == .add64) {
-                                const comb = k1 -% kb.?;
-                                if (comb == 0) {
-                                    alias[i] = src.a;
-                                    inst.op = .nop;
-                                    buf.zmask[i] = buf.zmask[src.a];
-                                    ivs.s.idx[i] = ivs.s.idx[src.a];
-                                    continue;
-                                } else if (canMutateConst(buf, inst.b)) {
-                                    inst.op = .add64;
-                                    setK64(buf, inst.b, comb);
-                                    inst.a = src.a;
-                                    buf.zmask[i] = addZmask64(buf.zmask[inst.a], comb);
-                                    _ = ivs.set(buf, i, ivAdd64(ivs.get(buf, inst.a), .{ .lo = comb, .hi = comb }), true, &zero32, &zero64, &any_k32, &any_k64);
-                                    continue;
-                                }
-                            } else {
-                                const comb = k1 +% kb.?;
-                                if (comb == 0) {
-                                    alias[i] = src.a;
-                                    inst.op = .nop;
-                                    buf.zmask[i] = buf.zmask[src.a];
-                                    ivs.s.idx[i] = ivs.s.idx[src.a];
-                                    continue;
-                                } else if (canMutateConst(buf, inst.b)) {
-                                    setK64(buf, inst.b, comb);
-                                    inst.a = src.a;
-                                }
-                            }
-                        }
-                    }
-                }
-                buf.zmask[i] = subZmask64(buf.zmask[inst.a], buf.zmask[inst.b]);
-                _ = ivs.set(buf, i, ivSub64(ivs.get(buf, inst.a), ivs.get(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-            },
-            .mul64 => {
-                if (ka != null and kb != null) {
-                    const r = ka.? *% kb.?;
-                    setK64(buf, i, r);
-                    any_k64 = @intCast(i);
-                    if (r == 0) zero64 = @intCast(i);
-                    continue;
-                }
-                if ((ka != null and ka.? == 0) or (kb != null and kb.? == 0)) {
-                    setK64(buf, i, 0);
-                    any_k64 = @intCast(i);
-                    zero64 = @intCast(i);
-                    continue;
-                }
-                if (kb != null and kb.? == 1) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (kb != null and kb.? > 1 and (kb.? & (kb.? - 1)) == 0 and canMutateConst(buf, inst.b)) {
-                    const sh: u6 = @intCast(@ctz(kb.?));
-                    inst.op = .shl64;
-                    setK64(buf, inst.b, sh);
-                    buf.zmask[i] = buf.zmask[inst.a] << sh;
-                    _ = ivs.set(buf, i, ivShl64(ivs.get(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &zero32, &zero64, &any_k32, &any_k64);
-                    continue;
-                }
-                const zm_mul64 = mulZmask64(buf.zmask[inst.a], buf.zmask[inst.b]);
-                if (zm_mul64 == 0) {
-                    setK64(buf, i, 0);
-                    any_k64 = @intCast(i);
-                    zero64 = @intCast(i);
-                    continue;
-                }
-                buf.zmask[i] = zm_mul64;
-                _ = ivs.set(buf, i, ivMul64(ivs.get(buf, inst.a), ivs.get(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-            },
-            .mulhu64 => {
-                if (ivs.get(buf, inst.a).hi <= u32_mask and ivs.get(buf, inst.b).hi <= u32_mask) {
-                    setK64(buf, i, 0);
-                    any_k64 = @intCast(i);
-                    zero64 = @intCast(i);
-                    continue;
-                }
-            },
-            .and64 => {
-                if (ka != null and kb != null) {
-                    const r = ka.? & kb.?;
-                    setK64(buf, i, r);
-                    any_k64 = @intCast(i);
-                    if (r == 0) zero64 = @intCast(i);
-                    continue;
-                }
-                if ((ka != null and ka.? == 0) or (kb != null and kb.? == 0)) {
-                    setK64(buf, i, 0);
-                    any_k64 = @intCast(i);
-                    zero64 = @intCast(i);
-                    continue;
-                }
-                if (kb != null and (buf.zmask[inst.a] & ~kb.?) == 0) {
-                    // Every bit cleared by mask `kb` is ALREADY known zero in `a`!
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (ka != null and (buf.zmask[inst.b] & ~ka.?) == 0) {
-                    alias[i] = inst.b;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.b];
-                    ivs.s.idx[i] = ivs.s.idx[inst.b];
-                    continue;
-                }
-                if (inst.a == inst.b) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (kb != null) {
-                    const src = buf.insts[inst.a];
-                    // Strip redundant sign-extension masked off by `kb`!
-                    if ((src.op == .sext32_64 and kb.? <= u32_mask) or
-                        (src.op == .sext16_64 and kb.? <= 0xffff) or
-                        (src.op == .sext8_64 and kb.? <= 0xff))
-                    {
-                        inst.a = src.a;
-                        buf.uses[inst.a] +|= 1;
-                        if ((buf.zmask[inst.a] & ~kb.?) == 0) {
-                            alias[i] = inst.a;
-                            inst.op = .nop;
-                            buf.zmask[i] = buf.zmask[inst.a];
-                            ivs.s.idx[i] = ivs.s.idx[inst.a];
-                            continue;
-                        }
-                    } else if (src.op == .sext32 and kb.? == u32_mask) {
-                        inst.op = .zext32;
-                        inst.a = src.a;
-                        inst.b = no_val;
-                        buf.uses[inst.a] +|= 1;
-                        buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                        _ = ivs.set(buf, i, ivs.get32(buf, src.a), true, &zero32, &zero64, &any_k32, &any_k64);
-                        continue;
-                    } else if (src.op == .shl64 and buf.uses[inst.a] == 1) {
-                        // Strip redundant sext/and under `and64(shl64(inner, sh), kb)` when `(kb >> sh)` masks off high bits!
-                        if (buf.constVal(src.b)) |shv| {
-                            const sh: u6 = @intCast(shv & 63);
-                            const um: u64 = kb.? >> sh;
-                            const inner = buf.insts[src.a];
-                            const drop_inner = (inner.op == .sext8_64 and um <= 0xff) or
-                                (inner.op == .sext16_64 and um <= 0xffff) or
-                                (inner.op == .sext32_64 and um <= u32_mask) or
-                                (inner.op == .and64 and if (buf.constVal(inner.b)) |m1| (um & ~m1) == 0 else false);
-                            if (drop_inner) {
-                                buf.insts[inst.a].a = inner.a;
-                                buf.uses[inner.a] +|= 1;
-                                buf.zmask[inst.a] = buf.zmask[inner.a] << sh;
-                                ivs.s.idx[inst.a] = no_iv;
-                                if ((buf.zmask[inst.a] & ~kb.?) == 0) {
-                                    alias[i] = inst.a;
-                                    inst.op = .nop;
-                                    buf.zmask[i] = buf.zmask[inst.a];
-                                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                                    continue;
-                                }
-                            }
-                        }
-                    } else if (src.op == .and64) {
-                        if (buf.constVal(src.b)) |k1| {
-                            const m = k1 & kb.?;
-                            if (m == 0) {
-                                setK64(buf, i, 0);
-                                any_k64 = @intCast(i);
-                                zero64 = @intCast(i);
-                                continue;
-                            }
-                            if ((buf.zmask[src.a] & ~m) == 0) {
-                                alias[i] = src.a;
-                                inst.op = .nop;
-                                buf.zmask[i] = buf.zmask[src.a];
-                                ivs.s.idx[i] = ivs.s.idx[src.a];
-                                continue;
-                            } else if (canMutateConst(buf, inst.b)) {
-                                setK64(buf, inst.b, m);
-                                inst.a = src.a;
-                            }
-                        }
-                    }
-                }
-                const zm = buf.zmask[inst.a] & buf.zmask[inst.b];
-                if (zm == 0) {
-                    setK64(buf, i, 0);
-                    any_k64 = @intCast(i);
-                    zero64 = @intCast(i);
-                    continue;
-                }
-                buf.zmask[i] = zm;
-                _ = ivs.set(buf, i, ivAnd(ivs.get(buf, inst.a), ivs.get(buf, inst.b), zm), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .or64 => {
-                if (ka != null and kb != null) {
-                    const r = ka.? | kb.?;
-                    setK64(buf, i, r);
-                    any_k64 = @intCast(i);
-                    if (r == 0) zero64 = @intCast(i);
-                    continue;
-                }
-                if ((ka != null and ka.? == u64_all) or (kb != null and kb.? == u64_all)) {
-                    setK64(buf, i, u64_all);
-                    any_k64 = @intCast(i);
-                    continue;
-                }
-                if (kb != null and kb.? == 0) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (ka != null and ka.? == 0) {
-                    alias[i] = inst.b;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.b];
-                    ivs.s.idx[i] = ivs.s.idx[inst.b];
-                    continue;
-                }
-                if (inst.a == inst.b) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (kb != null and canMutateConst(buf, inst.b)) {
-                    const src = buf.insts[inst.a];
-                    if (src.op == .or64) {
-                        if (buf.constVal(src.b)) |k1| {
-                            setK64(buf, inst.b, k1 | kb.?);
-                            inst.a = src.a;
-                        }
-                    }
-                }
-                const zm = buf.zmask[inst.a] | buf.zmask[inst.b];
-                buf.zmask[i] = zm;
-                _ = ivs.set(buf, i, ivOr(ivs.get(buf, inst.a), ivs.get(buf, inst.b), zm), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .xor64 => {
-                if (ka != null and kb != null) {
-                    const r = ka.? ^ kb.?;
-                    setK64(buf, i, r);
-                    any_k64 = @intCast(i);
-                    if (r == 0) zero64 = @intCast(i);
-                    continue;
-                }
-                if (kb != null and kb.? == 0) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (inst.a == inst.b) {
-                    setK64(buf, i, 0);
-                    any_k64 = @intCast(i);
-                    zero64 = @intCast(i);
-                    continue;
-                }
-                if (kb != null) {
-                    const src = buf.insts[inst.a];
-                    if (src.op == .xor64) {
-                        if (buf.constVal(src.b)) |k1| {
-                            const m = k1 ^ kb.?;
-                            if (m == 0) {
-                                alias[i] = src.a;
-                                inst.op = .nop;
-                                buf.zmask[i] = buf.zmask[src.a];
-                                ivs.s.idx[i] = ivs.s.idx[src.a];
-                                continue;
-                            } else if (canMutateConst(buf, inst.b)) {
-                                setK64(buf, inst.b, m);
-                                inst.a = src.a;
-                            }
-                        }
-                    }
-                }
-                const zm = buf.zmask[inst.a] | buf.zmask[inst.b];
-                buf.zmask[i] = zm;
-                _ = ivs.set(buf, i, ivXor(ivs.get(buf, inst.a), ivs.get(buf, inst.b), zm), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .shl64 => {
-                if (ka != null and kb != null) {
-                    const r = ka.? << @intCast(kb.? & 63);
-                    setK64(buf, i, r);
-                    any_k64 = @intCast(i);
-                    if (r == 0) zero64 = @intCast(i);
-                    continue;
-                }
-                if (kb != null) {
-                    var sh: u6 = @intCast(kb.? & 63);
-                    if (sh == 0) {
-                        alias[i] = inst.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.s.idx[i] = ivs.s.idx[inst.a];
-                        continue;
-                    }
-                    const src = buf.insts[inst.a];
-                    if (src.op == .and64) {
-                        if (buf.constVal(src.b)) |m| if ((m << sh) == (u64_all << sh)) {
-                            inst.a = src.a;
-                            buf.uses[inst.a] +|= 1;
-                        };
-                    } else if (src.op == .shr_u64) {
-                        // shl64(shr_u64(x, s), s) -> and64(x, ~0 << s) (or x if low s bits already 0!)
-                        if (buf.constVal(src.b)) |k1| {
-                            if ((k1 & 63) == sh) {
-                                const mask = u64_all << sh;
-                                if ((buf.zmask[src.a] & ~mask) == 0) {
-                                    alias[i] = src.a;
-                                    inst.op = .nop;
-                                    buf.zmask[i] = buf.zmask[src.a];
-                                    ivs.s.idx[i] = ivs.s.idx[src.a];
-                                    continue;
-                                } else if (canMutateConst(buf, inst.b) and buf.n_imm < ir_mod.max_imm) {
-                                    inst.op = .and64;
-                                    inst.a = src.a;
-                                    buf.uses[inst.a] +|= 1;
-                                    setK64(buf, inst.b, mask);
-                                    const zm_a = buf.zmask[src.a] & mask;
-                                    buf.zmask[i] = zm_a;
-                                    _ = ivs.set(buf, i, ivAnd(ivs.get(buf, src.a), .{ .lo = mask, .hi = mask }, zm_a), true, &zero32, &zero64, &any_k32, &any_k64);
-                                    continue;
-                                }
-                            }
-                        }
-                    } else if (src.op == .shl64) {
-                        if (buf.constVal(src.b)) |k1| {
-                            const tot: u32 = @as(u32, @intCast(k1 & 63)) + sh;
-                            if (tot >= 64) {
-                                setK64(buf, i, 0);
-                                any_k64 = @intCast(i);
-                                zero64 = @intCast(i);
-                                continue;
-                            } else if (canMutateConst(buf, inst.b)) {
-                                sh = @intCast(tot);
-                                setK64(buf, inst.b, sh);
-                                inst.a = src.a;
-                            }
-                        }
-                    }
-                    const zm = buf.zmask[inst.a] << sh;
-                    if (zm == 0) {
-                        setK64(buf, i, 0);
-                        any_k64 = @intCast(i);
-                        zero64 = @intCast(i);
-                        continue;
-                    }
-                    buf.zmask[i] = zm;
-                    _ = ivs.set(buf, i, ivShl64(ivs.get(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &zero32, &zero64, &any_k32, &any_k64);
-                    continue;
-                }
-                if (ka != null and ka.? == 0) {
-                    setK64(buf, i, 0);
-                    any_k64 = @intCast(i);
-                    zero64 = @intCast(i);
-                    continue;
-                }
-                _ = ivs.set(buf, i, ivShl64(ivs.get(buf, inst.a), ivs.get(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-            },
-            .shr_u64 => {
-                if (ka != null and kb != null) {
-                    const r = ka.? >> @intCast(kb.? & 63);
-                    setK64(buf, i, r);
-                    any_k64 = @intCast(i);
-                    if (r == 0) zero64 = @intCast(i);
-                    continue;
-                }
-                if (kb != null) {
-                    var sh: u6 = @intCast(kb.? & 63);
-                    if (sh == 0) {
-                        alias[i] = inst.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.s.idx[i] = ivs.s.idx[inst.a];
-                        continue;
-                    }
-                    const src = buf.insts[inst.a];
-                    if (src.op == .and64) {
-                        if (buf.constVal(src.b)) |m| if (((buf.zmask[src.a] & ~m) >> sh) == 0) {
-                            inst.a = src.a;
-                            buf.uses[inst.a] +|= 1;
-                        };
-                    } else if (src.op == .shr_u64) {
-                        if (buf.constVal(src.b)) |k1| {
-                            const tot: u32 = @as(u32, @intCast(k1 & 63)) + sh;
-                            if (tot >= 64) {
-                                setK64(buf, i, 0);
-                                any_k64 = @intCast(i);
-                                zero64 = @intCast(i);
-                                continue;
-                            } else if (canMutateConst(buf, inst.b)) {
-                                sh = @intCast(tot);
-                                setK64(buf, inst.b, sh);
-                                inst.a = src.a;
-                            }
-                        }
-                    } else if (src.op == .shl64) {
-                        if (buf.constVal(src.b)) |k1| {
-                            if ((k1 & 63) == sh) {
-                                const mask = u64_all >> sh;
-                                if ((buf.zmask[src.a] & ~mask) == 0) {
-                                    alias[i] = src.a;
-                                    inst.op = .nop;
-                                    buf.zmask[i] = buf.zmask[src.a];
-                                    ivs.s.idx[i] = ivs.s.idx[src.a];
-                                    continue;
-                                } else if (canMutateConst(buf, inst.b)) {
-                                    inst.op = .and64;
-                                    inst.a = src.a;
-                                    setK64(buf, inst.b, mask);
-                                    const zm_a = buf.zmask[src.a] & mask;
-                                    buf.zmask[i] = zm_a;
-                                    _ = ivs.set(buf, i, ivAnd(ivs.get(buf, src.a), .{ .lo = mask, .hi = mask }, zm_a), true, &zero32, &zero64, &any_k32, &any_k64);
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    const zm = buf.zmask[inst.a] >> sh;
-                    if (zm == 0) {
-                        setK64(buf, i, 0);
-                        any_k64 = @intCast(i);
-                        zero64 = @intCast(i);
-                        continue;
-                    }
-                    buf.zmask[i] = zm;
-                    _ = ivs.set(buf, i, ivShrU64(ivs.get(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &zero32, &zero64, &any_k32, &any_k64);
-                    continue;
-                }
-                if (ka != null and ka.? == 0) {
-                    setK64(buf, i, 0);
-                    any_k64 = @intCast(i);
-                    zero64 = @intCast(i);
-                    continue;
-                }
-                _ = ivs.set(buf, i, ivShrU64(ivs.get(buf, inst.a), ivs.get(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-            },
-            .shr_s64 => {
-                if (ka != null and kb != null) {
-                    const sa: i64 = @bitCast(ka.?);
-                    const r: u64 = @bitCast(sa >> @intCast(kb.? & 63));
-                    setK64(buf, i, r);
-                    any_k64 = @intCast(i);
-                    if (r == 0) zero64 = @intCast(i);
-                    continue;
-                }
-                if (kb != null) {
-                    const sh: u6 = @intCast(kb.? & 63);
-                    if (sh == 0) {
-                        alias[i] = inst.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.s.idx[i] = ivs.s.idx[inst.a];
-                        continue;
-                    }
-                    if (buf.zmask[inst.a] >> 63 == 0 or ivs.get(buf, inst.a).hi <= 0x7fff_ffff_ffff_ffff) {
-                        inst.op = .shr_u64;
-                        buf.zmask[i] = buf.zmask[inst.a] >> sh;
-                        _ = ivs.set(buf, i, ivShrU64(ivs.get(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &zero32, &zero64, &any_k32, &any_k64);
-                        continue;
-                    }
-                    const src = buf.insts[inst.a];
-                    if (src.op == .shl64) {
-                        if (buf.constVal(src.b)) |k1| if ((k1 & 63) == sh) {
-                            if (sh < 63 and (buf.zmask[src.a] <= (u64_all >> @intCast(sh + 1)) or ivs.get(buf, src.a).hi <= (u64_all >> @intCast(sh + 1)))) {
-                                alias[i] = src.a;
-                                inst.op = .nop;
-                                buf.zmask[i] = buf.zmask[src.a];
-                                ivs.s.idx[i] = ivs.s.idx[src.a];
-                                continue;
-                            }
-                            if (sh == 56 or sh == 48 or sh == 32) {
-                                inst.op = switch (sh) {
-                                    56 => .sext8_64,
-                                    48 => .sext16_64,
-                                    else => .sext32_64,
-                                };
-                                inst.a = src.a;
-                                inst.b = no_val;
-                                buf.uses[inst.a] +|= 1;
-                                const sbit: u64 = switch (sh) {
-                                    56 => 0x80,
-                                    48 => 0x8000,
-                                    else => 0x8000_0000,
-                                };
-                                buf.zmask[i] = if (buf.zmask[inst.a] & sbit == 0) buf.zmask[inst.a] & ((sbit << 1) - 1) else u64_all;
-                                const iv_sx = switch (sh) {
-                                    56 => ivSext(ivs.get(buf, inst.a), buf.zmask[inst.a], 8),
-                                    48 => ivSext(ivs.get(buf, inst.a), buf.zmask[inst.a], 16),
-                                    else => ivSext(ivs.get(buf, inst.a), buf.zmask[inst.a], 32),
-                                };
-                                _ = ivs.set(buf, i, iv_sx, true, &zero32, &zero64, &any_k32, &any_k64);
-                                continue;
-                            }
-                        };
-                    } else if (src.op == .shr_s64 and canMutateConst(buf, inst.b)) {
-                        if (buf.constVal(src.b)) |k1| {
-                            const tot: u32 = @min(@as(u32, @intCast(k1 & 63)) + sh, 63);
-                            setK64(buf, inst.b, tot);
-                            inst.a = src.a;
-                            buf.uses[inst.a] +|= 1;
-                        }
-                    }
-                }
-                _ = ivs.set(buf, i, ivShrS64(ivs.get(buf, inst.a), ivs.get(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-            },
-            .rotr64 => {
-                if (ka != null and kb != null) {
-                    const r = std.math.rotr(u64, ka.?, @as(u6, @intCast(kb.? & 63)));
-                    setK64(buf, i, r);
-                    any_k64 = @intCast(i);
-                    if (r == 0) zero64 = @intCast(i);
-                    continue;
-                }
-                if (kb != null and (kb.? & 63) == 0) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-            },
-            .udiv64 => {
-                if (kb) |d| {
-                    if (d == 0) {
-                        setK64(buf, i, 0);
-                        any_k64 = @intCast(i);
-                        zero64 = @intCast(i);
-                        continue;
-                    }
-                    if (ka) |a| {
-                        const r = a / d;
-                        setK64(buf, i, r);
-                        any_k64 = @intCast(i);
-                        if (r == 0) zero64 = @intCast(i);
-                        continue;
-                    }
-                    if (d == 1) {
-                        alias[i] = inst.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.s.idx[i] = ivs.s.idx[inst.a];
-                        continue;
-                    }
-                    if ((d & (d - 1)) == 0 and canMutateConst(buf, inst.b)) {
-                        const sh: u6 = @intCast(@ctz(d));
-                        inst.op = .shr_u64;
-                        setK64(buf, inst.b, sh);
-                        buf.zmask[i] = buf.zmask[inst.a] >> sh;
-                        _ = ivs.set(buf, i, ivShrU64(ivs.get(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &zero32, &zero64, &any_k32, &any_k64);
-                        continue;
-                    }
-                }
-                if (ka != null and ka.? == 0) {
-                    setK64(buf, i, 0);
-                    any_k64 = @intCast(i);
-                    zero64 = @intCast(i);
-                    continue;
-                }
-                _ = ivs.set(buf, i, ivUdiv(ivs.get(buf, inst.a), ivs.get(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-            },
-            .sdiv64 => {
-                if (kb) |d| {
-                    if (d == 0) {
-                        setK64(buf, i, 0);
-                        any_k64 = @intCast(i);
-                        zero64 = @intCast(i);
-                        continue;
-                    }
-                    if (ka) |a| {
-                        const sa: i64 = @bitCast(a);
-                        const sd: i64 = @bitCast(d);
-                        const res: u64 = if (sd == -1) 0 -% a else @bitCast(@divTrunc(sa, sd));
-                        setK64(buf, i, res);
-                        any_k64 = @intCast(i);
-                        if (res == 0) zero64 = @intCast(i);
-                        continue;
-                    }
-                    if (d == 1) {
-                        alias[i] = inst.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[inst.a];
-                        ivs.s.idx[i] = ivs.s.idx[inst.a];
-                        continue;
-                    }
-                }
-                if (ka != null and ka.? == 0) {
-                    setK64(buf, i, 0);
-                    any_k64 = @intCast(i);
-                    zero64 = @intCast(i);
-                    continue;
-                }
-                _ = ivs.set(buf, i, ivSdiv(ivs.get(buf, inst.a), ivs.get(buf, inst.b), false), true, &zero32, &zero64, &any_k32, &any_k64);
-            },
-            .add32 => {
-                if (ka != null and kb != null) {
-                    const r: u32 = @as(u32, @truncate(ka.?)) +% @as(u32, @truncate(kb.?));
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                if (kb != null and @as(u32, @truncate(kb.?)) == 0) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
-                    alias[i] = inst.b;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.b] & u32_mask;
-                    ivs.s.idx[i] = ivs.s.idx[inst.b];
-                    continue;
-                }
-                if (kb != null) {
-                    const src = buf.insts[inst.a];
-                    if (src.op == .add32 or src.op == .sub32) {
-                        if (buf.constVal(src.b)) |k1| {
-                            const comb: u32 = if (src.op == .add32) @as(u32, @truncate(k1)) +% @as(u32, @truncate(kb.?)) else @as(u32, @truncate(kb.?)) -% @as(u32, @truncate(k1));
-                            if (comb == 0) {
-                                alias[i] = src.a;
-                                inst.op = .nop;
-                                buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                ivs.s.idx[i] = ivs.s.idx[src.a];
-                                continue;
-                            } else if (canMutateConst(buf, inst.b)) {
-                                setK32(buf, inst.b, comb);
-                                inst.a = src.a;
-                            }
-                        }
-                    }
-                } else {
-                    const sa = buf.insts[inst.a];
-                    const sb = buf.insts[inst.b];
-                    if (sa.op == .sub32 and sa.b == inst.b) {
-                        alias[i] = sa.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[sa.a] & u32_mask;
-                        ivs.s.idx[i] = ivs.s.idx[sa.a];
-                        continue;
-                    }
-                    if (sb.op == .sub32 and sb.b == inst.a) {
-                        alias[i] = sb.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[sb.a] & u32_mask;
-                        ivs.s.idx[i] = ivs.s.idx[sb.a];
-                        continue;
-                    }
-                    if (sb.op == .sub32 and buf.constVal(sb.a) != null and @as(u32, @truncate(buf.constVal(sb.a).?)) == 0) {
-                        inst.op = .sub32;
-                        inst.b = sb.b;
-                        buf.uses[inst.b] +|= 1;
-                        buf.zmask[i] = subZmask32(buf.zmask[inst.a], buf.zmask[inst.b]);
-                        _ = ivs.set(buf, i, ivSub32(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                        continue;
-                    }
-                }
-                const zm_add32 = addZmask32(buf.zmask[inst.a], buf.zmask[inst.b]);
-                if (zm_add32 == 0) {
-                    setK32(buf, i, 0);
-                    any_k32 = @intCast(i);
-                    zero32 = @intCast(i);
-                    continue;
-                }
-                buf.zmask[i] = zm_add32;
-                _ = ivs.set(buf, i, ivAdd32(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .sub32 => {
-                if (ka != null and kb != null) {
-                    const r: u32 = @as(u32, @truncate(ka.?)) -% @as(u32, @truncate(kb.?));
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                if (kb != null and @as(u32, @truncate(kb.?)) == 0) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (inst.a == inst.b) {
-                    setK32(buf, i, 0);
-                    any_k32 = @intCast(i);
-                    zero32 = @intCast(i);
-                    continue;
-                }
-                {
-                    const sa = buf.insts[inst.a];
-                    if (sa.op == .add32) {
-                        if (sa.b == inst.b) {
-                            alias[i] = sa.a;
-                            inst.op = .nop;
-                            buf.zmask[i] = buf.zmask[sa.a] & u32_mask;
-                            ivs.s.idx[i] = ivs.s.idx[sa.a];
-                            continue;
-                        }
-                        if (sa.a == inst.b) {
-                            alias[i] = sa.b;
-                            inst.op = .nop;
-                            buf.zmask[i] = buf.zmask[sa.b] & u32_mask;
-                            ivs.s.idx[i] = ivs.s.idx[sa.b];
-                            continue;
-                        }
-                    }
-                    const sb = buf.insts[inst.b];
-                    if (sb.op == .sub32) {
-                        const sba_zero = buf.constVal(sb.a) != null and @as(u32, @truncate(buf.constVal(sb.a).?)) == 0;
-                        if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
-                            if (sba_zero) {
-                                alias[i] = sb.b;
-                                inst.op = .nop;
-                                buf.zmask[i] = buf.zmask[sb.b] & u32_mask;
-                                ivs.s.idx[i] = ivs.s.idx[sb.b];
-                                continue;
-                            }
-                            inst.a = sb.b;
-                            inst.b = sb.a;
-                            buf.uses[inst.a] +|= 1;
-                            buf.uses[inst.b] +|= 1;
-                            buf.zmask[i] = subZmask32(buf.zmask[inst.a], buf.zmask[inst.b]);
-                            _ = ivs.set(buf, i, ivSub32(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                            continue;
-                        }
-                        if (sba_zero) {
-                            inst.op = .add32;
-                            inst.b = sb.b;
-                            buf.uses[inst.b] +|= 1;
-                            buf.zmask[i] = addZmask32(buf.zmask[inst.a], buf.zmask[inst.b]);
-                            _ = ivs.set(buf, i, ivAdd32(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                            continue;
-                        }
-                    }
-                }
-                if (kb != null) {
-                    const src = buf.insts[inst.a];
-                    if (src.op == .add32 or src.op == .sub32) {
-                        if (buf.constVal(src.b)) |k1| {
-                            if (src.op == .add32) {
-                                const comb: u32 = @as(u32, @truncate(k1)) -% @as(u32, @truncate(kb.?));
-                                if (comb == 0) {
-                                    alias[i] = src.a;
-                                    inst.op = .nop;
-                                    buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                    ivs.s.idx[i] = ivs.s.idx[src.a];
-                                    continue;
-                                } else if (canMutateConst(buf, inst.b)) {
-                                    inst.op = .add32;
-                                    setK32(buf, inst.b, comb);
-                                    inst.a = src.a;
-                                    buf.zmask[i] = addZmask32(buf.zmask[inst.a], comb);
-                                    _ = ivs.set(buf, i, ivAdd32(ivs.get32(buf, inst.a), .{ .lo = comb, .hi = comb }), true, &zero32, &zero64, &any_k32, &any_k64);
-                                    continue;
-                                }
-                            } else {
-                                const comb: u32 = @as(u32, @truncate(k1)) +% @as(u32, @truncate(kb.?));
-                                if (comb == 0) {
-                                    alias[i] = src.a;
-                                    inst.op = .nop;
-                                    buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                    ivs.s.idx[i] = ivs.s.idx[src.a];
-                                    continue;
-                                } else if (canMutateConst(buf, inst.b)) {
-                                    setK32(buf, inst.b, comb);
-                                    inst.a = src.a;
-                                }
-                            }
-                        }
-                    }
-                }
-                buf.zmask[i] = subZmask32(buf.zmask[inst.a], buf.zmask[inst.b]);
-                _ = ivs.set(buf, i, ivSub32(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .mul32 => {
-                if (ka != null and kb != null) {
-                    const r: u32 = @as(u32, @truncate(ka.?)) *% @as(u32, @truncate(kb.?));
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                if ((ka != null and @as(u32, @truncate(ka.?)) == 0) or (kb != null and @as(u32, @truncate(kb.?)) == 0)) {
-                    setK32(buf, i, 0);
-                    any_k32 = @intCast(i);
-                    zero32 = @intCast(i);
-                    continue;
-                }
-                if (kb != null and @as(u32, @truncate(kb.?)) == 1) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (kb != null and canMutateConst(buf, inst.b)) {
-                    const kv: u32 = @truncate(kb.?);
-                    if (kv > 1 and (kv & (kv - 1)) == 0) {
-                        const sh: u5 = @intCast(@ctz(kv));
-                        inst.op = .shl32;
-                        setK32(buf, inst.b, sh);
-                        buf.zmask[i] = (@as(u32, @truncate(buf.zmask[inst.a])) << sh);
-                        _ = ivs.set(buf, i, ivShl32(ivs.get32(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &zero32, &zero64, &any_k32, &any_k64);
-                        continue;
-                    }
-                }
-                const zm_mul32 = mulZmask32(buf.zmask[inst.a], buf.zmask[inst.b]);
-                if (zm_mul32 == 0) {
-                    setK32(buf, i, 0);
-                    any_k32 = @intCast(i);
-                    zero32 = @intCast(i);
-                    continue;
-                }
-                buf.zmask[i] = zm_mul32;
-                _ = ivs.set(buf, i, ivMul32(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .and32 => {
-                if (ka != null and kb != null) {
-                    const r: u32 = @as(u32, @truncate(ka.?)) & @as(u32, @truncate(kb.?));
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                if ((ka != null and @as(u32, @truncate(ka.?)) == 0) or (kb != null and @as(u32, @truncate(kb.?)) == 0)) {
-                    setK32(buf, i, 0);
-                    any_k32 = @intCast(i);
-                    zero32 = @intCast(i);
-                    continue;
-                }
-                if (kb != null and ((buf.zmask[inst.a] & u32_mask) & ~@as(u64, @as(u32, @truncate(kb.?)))) == 0) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (inst.a == inst.b) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (kb != null) {
-                    const src = buf.insts[inst.a];
-                    if (src.op == .and32) {
-                        if (buf.constVal(src.b)) |k1| {
-                            const m: u32 = @as(u32, @truncate(k1)) & @as(u32, @truncate(kb.?));
-                            if (m == 0) {
-                                setK32(buf, i, 0);
-                                any_k32 = @intCast(i);
-                                zero32 = @intCast(i);
-                                continue;
-                            }
-                            if (((buf.zmask[src.a] & u32_mask) & ~@as(u64, m)) == 0) {
-                                alias[i] = src.a;
-                                inst.op = .nop;
-                                buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                ivs.s.idx[i] = ivs.s.idx[src.a];
-                                continue;
-                            } else if (canMutateConst(buf, inst.b)) {
-                                setK32(buf, inst.b, m);
-                                inst.a = src.a;
-                            }
-                        }
-                    }
-                }
-                const zm = (buf.zmask[inst.a] & buf.zmask[inst.b]) & u32_mask;
-                if (zm == 0) {
-                    setK32(buf, i, 0);
-                    any_k32 = @intCast(i);
-                    zero32 = @intCast(i);
-                    continue;
-                }
-                buf.zmask[i] = zm;
-                _ = ivs.set(buf, i, ivAnd(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b), zm), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .or32 => {
-                if (ka != null and kb != null) {
-                    const r: u32 = @as(u32, @truncate(ka.?)) | @as(u32, @truncate(kb.?));
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                if ((ka != null and @as(u32, @truncate(ka.?)) == 0xffff_ffff) or (kb != null and @as(u32, @truncate(kb.?)) == 0xffff_ffff)) {
-                    setK32(buf, i, 0xffff_ffff);
-                    any_k32 = @intCast(i);
-                    continue;
-                }
-                if (kb != null and @as(u32, @truncate(kb.?)) == 0) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (inst.a == inst.b) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (kb != null and canMutateConst(buf, inst.b)) {
-                    const src = buf.insts[inst.a];
-                    if (src.op == .or32) {
-                        if (buf.constVal(src.b)) |k1| {
-                            setK32(buf, inst.b, @as(u32, @truncate(k1)) | @as(u32, @truncate(kb.?)));
-                            inst.a = src.a;
-                        }
-                    }
-                }
-                const zm = (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask;
-                buf.zmask[i] = zm;
-                _ = ivs.set(buf, i, ivOr(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b), zm), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .xor32 => {
-                if (ka != null and kb != null) {
-                    const r: u32 = @as(u32, @truncate(ka.?)) ^ @as(u32, @truncate(kb.?));
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                if (kb != null and @as(u32, @truncate(kb.?)) == 0) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (inst.a == inst.b) {
-                    setK32(buf, i, 0);
-                    any_k32 = @intCast(i);
-                    zero32 = @intCast(i);
-                    continue;
-                }
-                if (kb != null) {
-                    const src = buf.insts[inst.a];
-                    if (src.op == .xor32) {
-                        if (buf.constVal(src.b)) |k1| {
-                            const m: u32 = @as(u32, @truncate(k1)) ^ @as(u32, @truncate(kb.?));
-                            if (m == 0) {
-                                alias[i] = src.a;
-                                inst.op = .nop;
-                                buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                ivs.s.idx[i] = ivs.s.idx[src.a];
-                                continue;
-                            } else if (canMutateConst(buf, inst.b)) {
-                                setK32(buf, inst.b, m);
-                                inst.a = src.a;
-                            }
-                        }
-                    }
-                }
-                const zm = (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask;
-                buf.zmask[i] = zm;
-                _ = ivs.set(buf, i, ivXor(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b), zm), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .shl32 => {
-                if (ka != null and kb != null) {
-                    const r: u32 = @as(u32, @truncate(ka.?)) << @intCast(kb.? & 31);
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                if (kb != null) {
-                    var sh: u5 = @intCast(kb.? & 31);
-                    if (sh == 0) {
-                        alias[i] = inst.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                        ivs.s.idx[i] = ivs.s.idx[inst.a];
-                        continue;
-                    }
-                    const src = buf.insts[inst.a];
-                    if (src.op == .and32) {
-                        if (buf.constVal(src.b)) |m| if ((@as(u32, @truncate(m)) << sh) == (@as(u32, 0xffff_ffff) << sh)) {
-                            inst.a = src.a;
-                            buf.uses[inst.a] +|= 1;
-                        };
-                    } else if (src.op == .shr_u32) {
-                        // shl32(shr_u32(x, s), s) -> and32(x, ~0 << s) (or x if low s bits already 0!)
-                        if (buf.constVal(src.b)) |k1| {
-                            if ((k1 & 31) == sh) {
-                                const mask: u32 = @as(u32, 0xffff_ffff) << sh;
-                                if (((buf.zmask[src.a] & u32_mask) & ~@as(u64, mask)) == 0) {
-                                    alias[i] = src.a;
-                                    inst.op = .nop;
-                                    buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                    ivs.s.idx[i] = ivs.s.idx[src.a];
-                                    continue;
-                                } else if (canMutateConst(buf, inst.b)) {
-                                    inst.op = .and32;
-                                    inst.a = src.a;
-                                    buf.uses[inst.a] +|= 1;
-                                    setK32(buf, inst.b, mask);
-                                    const zm_a = buf.zmask[src.a] & mask;
-                                    buf.zmask[i] = zm_a;
-                                    _ = ivs.set(buf, i, ivAnd(ivs.get32(buf, src.a), .{ .lo = mask, .hi = mask }, zm_a), true, &zero32, &zero64, &any_k32, &any_k64);
-                                    continue;
-                                }
-                            }
-                        }
-                    } else if (src.op == .shl32) {
-                        if (buf.constVal(src.b)) |k1| {
-                            const tot: u32 = @as(u32, @intCast(k1 & 31)) + sh;
-                            if (tot >= 32) {
-                                setK32(buf, i, 0);
-                                any_k32 = @intCast(i);
-                                zero32 = @intCast(i);
-                                continue;
-                            } else if (canMutateConst(buf, inst.b)) {
-                                sh = @intCast(tot);
-                                setK32(buf, inst.b, sh);
-                                inst.a = src.a;
-                            }
-                        }
-                    }
-                    const zm: u32 = (@as(u32, @truncate(buf.zmask[inst.a])) << sh);
-                    if (zm == 0) {
-                        setK32(buf, i, 0);
-                        any_k32 = @intCast(i);
-                        zero32 = @intCast(i);
-                        continue;
-                    }
-                    buf.zmask[i] = zm;
-                    _ = ivs.set(buf, i, ivShl32(ivs.get32(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &zero32, &zero64, &any_k32, &any_k64);
-                    continue;
-                }
-                if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
-                    setK32(buf, i, 0);
-                    any_k32 = @intCast(i);
-                    zero32 = @intCast(i);
-                    continue;
-                }
-                buf.zmask[i] = u32_mask;
-                _ = ivs.set(buf, i, ivShl32(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .shr_u32 => {
-                if (ka != null and kb != null) {
-                    const r: u32 = @as(u32, @truncate(ka.?)) >> @intCast(kb.? & 31);
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                if (kb != null) {
-                    var sh: u5 = @intCast(kb.? & 31);
-                    if (sh == 0) {
-                        alias[i] = inst.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                        ivs.s.idx[i] = ivs.s.idx[inst.a];
-                        continue;
-                    }
-                    const src = buf.insts[inst.a];
-                    if (src.op == .and32) {
-                        if (buf.constVal(src.b)) |m| if (((@as(u32, @truncate(buf.zmask[src.a])) & ~@as(u32, @truncate(m))) >> sh) == 0) {
-                            inst.a = src.a;
-                            buf.uses[inst.a] +|= 1;
-                        };
-                    } else if (src.op == .shr_u32) {
-                        if (buf.constVal(src.b)) |k1| {
-                            const tot: u32 = @as(u32, @intCast(k1 & 31)) + sh;
-                            if (tot >= 32) {
-                                setK32(buf, i, 0);
-                                any_k32 = @intCast(i);
-                                zero32 = @intCast(i);
-                                continue;
-                            } else if (canMutateConst(buf, inst.b)) {
-                                sh = @intCast(tot);
-                                setK32(buf, inst.b, sh);
-                                inst.a = src.a;
-                            }
-                        }
-                    } else if (src.op == .shl32) {
-                        if (buf.constVal(src.b)) |k1| {
-                            if ((k1 & 31) == sh) {
-                                const mask: u32 = @as(u32, 0xffff_ffff) >> sh;
-                                if (((buf.zmask[src.a] & u32_mask) & ~@as(u64, mask)) == 0) {
-                                    alias[i] = src.a;
-                                    inst.op = .nop;
-                                    buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                    ivs.s.idx[i] = ivs.s.idx[src.a];
-                                    continue;
-                                } else if (canMutateConst(buf, inst.b)) {
-                                    inst.op = .and32;
-                                    inst.a = src.a;
-                                    setK32(buf, inst.b, mask);
-                                    const zm_a = buf.zmask[src.a] & mask;
-                                    buf.zmask[i] = zm_a;
-                                    _ = ivs.set(buf, i, ivAnd(ivs.get32(buf, src.a), .{ .lo = mask, .hi = mask }, zm_a), true, &zero32, &zero64, &any_k32, &any_k64);
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    const zm: u32 = (@as(u32, @truncate(buf.zmask[inst.a])) >> sh);
-                    if (zm == 0) {
-                        setK32(buf, i, 0);
-                        any_k32 = @intCast(i);
-                        zero32 = @intCast(i);
-                        continue;
-                    }
-                    buf.zmask[i] = zm;
-                    _ = ivs.set(buf, i, ivShrU32(ivs.get32(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &zero32, &zero64, &any_k32, &any_k64);
-                    continue;
-                }
-                if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
-                    setK32(buf, i, 0);
-                    any_k32 = @intCast(i);
-                    zero32 = @intCast(i);
-                    continue;
-                }
-                buf.zmask[i] = u32_mask;
-                _ = ivs.set(buf, i, ivShrU32(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .shr_s32 => {
-                if (ka != null and kb != null) {
-                    const sa: i32 = @bitCast(@as(u32, @truncate(ka.?)));
-                    const r: u32 = @bitCast(sa >> @intCast(kb.? & 31));
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                if (kb != null) {
-                    const sh: u5 = @intCast(kb.? & 31);
-                    if (sh == 0) {
-                        alias[i] = inst.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                        ivs.s.idx[i] = ivs.s.idx[inst.a];
-                        continue;
-                    }
-                    if (buf.zmask[inst.a] & 0x8000_0000 == 0 or ivs.get32(buf, inst.a).hi <= 0x7fff_ffff) {
-                        inst.op = .shr_u32;
-                        buf.zmask[i] = (@as(u32, @truncate(buf.zmask[inst.a])) >> sh);
-                        _ = ivs.set(buf, i, ivShrU32(ivs.get32(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &zero32, &zero64, &any_k32, &any_k64);
-                        continue;
-                    }
-                    const src = buf.insts[inst.a];
-                    if (src.op == .shl32) {
-                        if (buf.constVal(src.b)) |k1| if ((k1 & 31) == sh) {
-                            if (sh < 31) {
-                                const lim32 = @as(u32, 0xffff_ffff) >> @intCast(sh + 1);
-                                if ((buf.zmask[src.a] & u32_mask) <= lim32 or ivs.get32(buf, src.a).hi <= lim32) {
-                                    alias[i] = src.a;
-                                    inst.op = .nop;
-                                    buf.zmask[i] = buf.zmask[src.a] & u32_mask;
-                                    ivs.s.idx[i] = ivs.s.idx[src.a];
-                                    continue;
-                                }
-                            }
-                        };
-                    } else if (src.op == .shr_s32 and canMutateConst(buf, inst.b)) {
-                        if (buf.constVal(src.b)) |k1| {
-                            const tot: u32 = @min(@as(u32, @intCast(k1 & 31)) + sh, 31);
-                            setK32(buf, inst.b, tot);
-                            inst.a = src.a;
-                            buf.uses[inst.a] +|= 1;
-                        }
-                    }
-                }
-                buf.zmask[i] = u32_mask;
-                _ = ivs.set(buf, i, ivShrS32(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .rotr32 => {
-                if (ka != null and kb != null) {
-                    const r = std.math.rotr(u32, @as(u32, @truncate(ka.?)), @as(u5, @intCast(kb.? & 31)));
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                if (kb != null and (kb.? & 31) == 0) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                buf.zmask[i] = u32_mask;
-                continue;
-            },
-            .udiv32 => {
-                if (kb) |dv| {
-                    const d: u32 = @truncate(dv);
-                    if (d == 0) {
-                        setK32(buf, i, 0);
-                        any_k32 = @intCast(i);
-                        zero32 = @intCast(i);
-                        continue;
-                    }
-                    if (ka) |av| {
-                        const r = @as(u32, @truncate(av)) / d;
-                        setK32(buf, i, r);
-                        any_k32 = @intCast(i);
-                        if (r == 0) zero32 = @intCast(i);
-                        continue;
-                    }
-                    if (d == 1) {
-                        alias[i] = inst.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                        ivs.s.idx[i] = ivs.s.idx[inst.a];
-                        continue;
-                    }
-                    if ((d & (d - 1)) == 0 and canMutateConst(buf, inst.b)) {
-                        const sh: u5 = @intCast(@ctz(d));
-                        inst.op = .shr_u32;
-                        setK32(buf, inst.b, sh);
-                        buf.zmask[i] = (@as(u32, @truncate(buf.zmask[inst.a])) >> sh);
-                        _ = ivs.set(buf, i, ivShrU32(ivs.get32(buf, inst.a), .{ .lo = sh, .hi = sh }), true, &zero32, &zero64, &any_k32, &any_k64);
-                        continue;
-                    }
-                }
-                if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
-                    setK32(buf, i, 0);
-                    any_k32 = @intCast(i);
-                    zero32 = @intCast(i);
-                    continue;
-                }
-                buf.zmask[i] = u32_mask;
-                _ = ivs.set(buf, i, ivUdiv(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .sdiv32 => {
-                if (kb) |dv| {
-                    const d: u32 = @truncate(dv);
-                    if (d == 0) {
-                        setK32(buf, i, 0);
-                        any_k32 = @intCast(i);
-                        zero32 = @intCast(i);
-                        continue;
-                    }
-                    if (ka) |av| {
-                        const a: u32 = @truncate(av);
-                        const sa: i32 = @bitCast(a);
-                        const sd: i32 = @bitCast(d);
-                        const res: u32 = if (sd == -1) 0 -% a else @bitCast(@divTrunc(sa, sd));
-                        setK32(buf, i, res);
-                        any_k32 = @intCast(i);
-                        if (res == 0) zero32 = @intCast(i);
-                        continue;
-                    }
-                    if (d == 1) {
-                        alias[i] = inst.a;
-                        inst.op = .nop;
-                        buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                        ivs.s.idx[i] = ivs.s.idx[inst.a];
-                        continue;
-                    }
-                }
-                if (ka != null and @as(u32, @truncate(ka.?)) == 0) {
-                    setK32(buf, i, 0);
-                    any_k32 = @intCast(i);
-                    zero32 = @intCast(i);
-                    continue;
-                }
-                buf.zmask[i] = u32_mask;
-                _ = ivs.set(buf, i, ivSdiv(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b), true), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .clz32 => {
-                if (ka) |v| {
-                    const r: u32 = @clz(@as(u32, @truncate(v)));
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                buf.zmask[i] = 0x3f;
-                _ = ivs.set(buf, i, ivClz32(ivs.get32(buf, inst.a)), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .ctz32 => {
-                if (ka) |v| {
-                    const r: u32 = @ctz(@as(u32, @truncate(v)));
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                buf.zmask[i] = 0x3f;
-                _ = ivs.set(buf, i, ivCtz32(ivs.get32(buf, inst.a), buf.zmask[inst.a]), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .clz64 => {
-                if (ka) |v| {
-                    const r: u64 = @clz(v);
-                    setK64(buf, i, r);
-                    any_k64 = @intCast(i);
-                    if (r == 0) zero64 = @intCast(i);
-                    continue;
-                }
-                // AArch64 `RBIT Xd, Xn; CLZ Xm, Xd` -> single native Wasm `i64.ctz`!
-                const src = buf.insts[inst.a];
-                if (src.op == .rev1 and src.aux == 0 and !src.fl.w32) {
-                    inst.op = .ctz64;
-                    inst.a = src.a;
-                    buf.zmask[i] = 0x7f;
-                    _ = ivs.set(buf, i, ivCtz64(ivs.get(buf, inst.a), buf.zmask[inst.a]), true, &zero32, &zero64, &any_k32, &any_k64);
-                    continue;
-                }
-                buf.zmask[i] = 0x7f;
-                _ = ivs.set(buf, i, ivClz64(ivs.get(buf, inst.a)), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .ctz64 => {
-                if (ka) |v| {
-                    const r: u64 = @ctz(v);
-                    setK64(buf, i, r);
-                    any_k64 = @intCast(i);
-                    if (r == 0) zero64 = @intCast(i);
-                    continue;
-                }
-                buf.zmask[i] = 0x7f;
-                _ = ivs.set(buf, i, ivCtz64(ivs.get(buf, inst.a), buf.zmask[inst.a]), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .eqz32 => {
-                const ia = ivs.get32(buf, inst.a);
-                if (ia.lo >= 1) {
-                    setK32(buf, i, 0);
-                    any_k32 = @intCast(i);
-                    zero32 = @intCast(i);
-                    continue;
-                }
-                if (ia.hi == 0) {
-                    setK32(buf, i, 1);
-                    any_k32 = @intCast(i);
-                    continue;
-                }
-                foldEqz32(buf, alias, &ivs, i);
-                if (buf.insts[i].op == .k32) {
-                    any_k32 = @intCast(i);
-                    if (IrBuf.k32Val(buf.insts[i]) == 0) zero32 = @intCast(i);
-                }
-                continue;
-            },
-            .eqz64 => {
-                if (ka) |v| {
-                    const bit: u32 = @intFromBool(v == 0);
-                    setK32(buf, i, bit);
-                    any_k32 = @intCast(i);
-                    if (bit == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                const ia = ivs.get(buf, inst.a);
-                if (ia.lo >= 1) {
-                    setK32(buf, i, 0);
-                    any_k32 = @intCast(i);
-                    zero32 = @intCast(i);
-                    continue;
-                }
-                if (ia.hi == 0) {
-                    setK32(buf, i, 1);
-                    any_k32 = @intCast(i);
-                    continue;
-                }
-                // eqz64(zext32(x)) / eqz64(sext32(x)) -> eqz32(x) (and immediately run foldEqz32!)
-                const src = buf.insts[inst.a];
-                if (src.op == .zext32 or src.op == .sext32) {
-                    inst.op = .eqz32;
-                    inst.a = src.a;
-                    buf.uses[inst.a] +|= 1;
-                    foldEqz32(buf, alias, &ivs, i);
-                    continue;
-                }
-                // eqz64(sub64(0, x)) -> eqz64(x); eqz64(sub64(a, b)) / eqz64(xor64(a, b)) -> cmp64(eq, a, b)
-                if (src.op == .sub64) {
-                    if (buf.constVal(src.a) == 0) {
-                        inst.a = src.b;
-                        buf.uses[inst.a] +|= 1;
-                        buf.zmask[i] = 1;
-                        continue;
-                    }
-                    inst.op = .cmp64;
-                    inst.aux = @intFromEnum(Cmp.eq);
-                    inst.a = src.a;
-                    inst.b = src.b;
-                    buf.uses[inst.a] +|= 1;
-                    buf.uses[inst.b] +|= 1;
-                    buf.zmask[i] = 1;
-                    continue;
-                }
-                if (src.op == .xor64) {
-                    inst.op = .cmp64;
-                    inst.aux = @intFromEnum(Cmp.eq);
-                    inst.a = src.a;
-                    inst.b = src.b;
-                    buf.uses[inst.a] +|= 1;
-                    buf.uses[inst.b] +|= 1;
-                    buf.zmask[i] = 1;
-                    continue;
-                }
-                if (src.op == .add64 and buf.uses[inst.a] == 1 and canMutateConst(buf, src.b) and buf.n_imm < ir_mod.max_imm) {
-                    if (buf.constVal(src.b)) |kv| {
-                        buf.insts[inst.a].op = .nop;
-                        setK64(buf, src.b, 0 -% kv);
-                        inst.op = .cmp64;
-                        inst.aux = @intFromEnum(Cmp.eq);
-                        inst.a = src.a;
-                        inst.b = src.b;
-                        buf.uses[inst.a] +|= 1;
-                        buf.zmask[i] = 1;
-                        continue;
-                    }
-                }
-                // eqz64(and64(shr_u64(x, s), m)) -> eqz64(and64(x, m << s)) (or cmp64(.ge_s, x, 0) / k32(1))
-                // eqz64(and64(x, 1 << 63)) -> cmp64(.ge_s, x, 0)
-                if (src.op == .and64 and buf.uses[inst.a] == 1 and canMutateConst(buf, src.b) and buf.n_imm < ir_mod.max_imm) {
-                    if (buf.constVal(src.b)) |mv| {
-                        const inner = buf.insts[src.a];
-                        if (inner.op == .shr_u64) {
-                            if (buf.constVal(inner.b)) |sv| {
-                                const s: u6 = @intCast(sv & 63);
-                                const sm: u64 = mv << s;
-                                if (sm == 0) {
-                                    setK32(buf, i, 1);
-                                    any_k32 = @intCast(i);
-                                    continue;
-                                } else if (sm == (@as(u64, 1) << 63)) {
-                                    buf.insts[inst.a].op = .nop;
-                                    setK64(buf, src.b, 0);
-                                    zero64 = src.b;
-                                    inst.op = .cmp64;
-                                    inst.aux = @intFromEnum(Cmp.ge_s);
-                                    inst.a = inner.a;
-                                    inst.b = src.b;
-                                    buf.uses[inst.a] +|= 1;
-                                    buf.zmask[i] = 1;
-                                    continue;
-                                } else {
-                                    setK64(buf, src.b, sm);
-                                    buf.insts[inst.a].a = inner.a;
-                                    buf.uses[inner.a] +|= 1;
-                                    buf.zmask[inst.a] = buf.zmask[inner.a] & sm;
-                                    ivs.s.idx[inst.a] = no_iv;
-                                    if (buf.zmask[inst.a] == 0) {
-                                        setK32(buf, i, 1);
-                                        any_k32 = @intCast(i);
-                                        continue;
-                                    }
-                                }
-                            }
-                        } else if (mv == (@as(u64, 1) << 63)) {
-                            buf.insts[inst.a].op = .nop;
-                            setK64(buf, src.b, 0);
-                            zero64 = src.b;
-                            inst.op = .cmp64;
-                            inst.aux = @intFromEnum(Cmp.ge_s);
-                            inst.a = src.a;
-                            inst.b = src.b;
-                            buf.uses[inst.a] +|= 1;
-                            buf.zmask[i] = 1;
-                            continue;
-                        }
-                    }
-                }
-                // eqz64(shr_u64(x, s)) -> cmp64(.ge_s, x, 0) (s==63) or cmp64(.lt_u, x, 1 << s)
-                if (src.op == .shr_u64 and buf.uses[inst.a] == 1 and canMutateConst(buf, src.b) and buf.n_imm < ir_mod.max_imm) {
-                    if (buf.constVal(src.b)) |sv| {
-                        const s: u6 = @intCast(sv & 63);
-                        buf.insts[inst.a].op = .nop;
-                        if (s == 63) {
-                            setK64(buf, src.b, 0);
-                            zero64 = src.b;
-                            inst.aux = @intFromEnum(Cmp.ge_s);
-                        } else {
-                            setK64(buf, src.b, @as(u64, 1) << s);
-                            inst.aux = @intFromEnum(Cmp.lt_u);
-                        }
-                        inst.op = .cmp64;
-                        inst.a = src.a;
-                        inst.b = src.b;
-                        buf.uses[inst.a] +|= 1;
-                        buf.zmask[i] = 1;
-                        continue;
-                    }
-                }
-                buf.zmask[i] = 1;
-                continue;
-            },
-            .cmp32 => {
-                if (ka != null and kb != null) {
-                    const r: u32 = @bitCast(evalCmp32(@enumFromInt(inst.aux), @truncate(ka.?), @truncate(kb.?)));
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                var cc32: Cmp = @enumFromInt(inst.aux);
-                // Reflexive comparison: `x cc x` is compile-time constant!
-                if (inst.a == inst.b) {
-                    const eq_true = switch (cc32) {
-                        .eq, .le_s, .le_u, .ge_s, .ge_u => true,
-                        else => false,
-                    };
-                    const r: u32 = @intFromBool(eq_true);
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                if (evalCmpInterval(cc32, ivs.get32(buf, inst.a), ivs.get32(buf, inst.b), true)) |bit| {
-                    setK32(buf, i, bit);
-                    any_k32 = @intCast(i);
-                    if (bit == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                if (kb) |kv| {
-                    const k32: u32 = @truncate(kv);
-                    const zm32: u32 = @truncate(buf.zmask[inst.a]);
-                    // Exact zmask constant-compare folds!
-                    if (cc32 == .eq and (k32 & ~zm32) != 0) {
-                        setK32(buf, i, 0);
-                        any_k32 = @intCast(i);
-                        zero32 = @intCast(i);
-                        continue;
-                    }
-                    if (cc32 == .ne and (k32 & ~zm32) != 0) {
-                        setK32(buf, i, 1);
-                        any_k32 = @intCast(i);
-                        continue;
-                    }
-                    if (cc32 == .lt_u and (k32 == 0 or zm32 < k32)) {
-                        const r: u32 = @intFromBool(k32 != 0);
-                        setK32(buf, i, r);
-                        any_k32 = @intCast(i);
-                        if (r == 0) zero32 = @intCast(i);
-                        continue;
-                    }
-                    if (cc32 == .ge_u and (k32 == 0 or zm32 < k32)) {
-                        const r: u32 = @intFromBool(k32 == 0);
-                        setK32(buf, i, r);
-                        any_k32 = @intCast(i);
-                        if (r == 0) zero32 = @intCast(i);
-                        continue;
-                    }
-                    if (cc32 == .gt_u and zm32 <= k32) {
-                        setK32(buf, i, 0);
-                        any_k32 = @intCast(i);
-                        zero32 = @intCast(i);
-                        continue;
-                    }
-                    if (cc32 == .le_u and zm32 <= k32) {
-                        setK32(buf, i, 1);
-                        any_k32 = @intCast(i);
-                        continue;
-                    }
-                    if (cc32 == .gt_u and k32 == 0) {
-                        cc32 = .ne;
-                        inst.aux = @intFromEnum(Cmp.ne);
-                    }
-                    if ((cc32 == .eq and k32 == 0) or (cc32 == .le_u and k32 == 0) or (cc32 == .lt_u and k32 == 1)) {
-                        inst.op = .eqz32;
-                        inst.b = no_val;
-                        inst.aux = 0;
-                        foldEqz32(buf, alias, &ivs, i);
-                        continue;
-                    }
-                    if (cc32 == .ge_u and k32 == 1 and canMutateConst(buf, inst.b)) {
-                        setK32(buf, inst.b, 0);
-                        cc32 = .ne;
-                        inst.aux = @intFromEnum(Cmp.ne);
-                    }
-                    // Boolean operand (0/1) folds!
-                    if ((zm32 & ~@as(u32, 1)) == 0) {
-                        if ((cc32 == .ne and k32 == 0) or (cc32 == .eq and k32 == 1) or (cc32 == .ge_u and k32 == 1)) {
-                            alias[i] = inst.a;
-                            inst.op = .nop;
-                            buf.zmask[i] = 1;
-                            ivs.s.idx[i] = ivs.s.idx[inst.a];
-                            continue;
-                        }
-                        if (cc32 == .ne and k32 == 1) {
-                            inst.op = .eqz32;
-                            inst.b = no_val;
-                            inst.aux = 0;
-                            foldEqz32(buf, alias, &ivs, i);
-                            continue;
-                        }
-                    }
-                }
-                // cmp32(ne, sub32/xor32/and32(shr_u32)/shr_u32, 0) & cmp32(eq/ne, add32/sub32/xor32(x, k1), k2)
-                if (cc32 == .ne and kb != null and @as(u32, @truncate(kb.?)) == 0) {
-                    const sa = buf.insts[inst.a];
-                    if (sa.op == .sub32) {
-                        if (buf.constVal(sa.a) != null and @as(u32, @truncate(buf.constVal(sa.a).?)) == 0) {
-                            inst.a = sa.b;
-                            buf.uses[inst.a] +|= 1;
-                            buf.zmask[i] = 1;
-                            continue;
-                        }
-                        inst.a = sa.a;
-                        inst.b = sa.b;
-                        buf.uses[inst.a] +|= 1;
-                        buf.uses[inst.b] +|= 1;
-                        buf.zmask[i] = 1;
-                        continue;
-                    } else if (sa.op == .xor32) {
-                        inst.a = sa.a;
-                        inst.b = sa.b;
-                        buf.uses[inst.a] +|= 1;
-                        buf.uses[inst.b] +|= 1;
-                        buf.zmask[i] = 1;
-                        continue;
-                    } else if (sa.op == .and32 and buf.uses[inst.a] == 1 and canMutateConst(buf, sa.b)) {
-                        if (buf.constVal(sa.b)) |mv| {
-                            const m32: u32 = @truncate(mv);
-                            const inner = buf.insts[sa.a];
-                            if (inner.op == .shr_u32) {
-                                if (buf.constVal(inner.b)) |sv| {
-                                    const s: u5 = @intCast(sv & 31);
-                                    const sm: u32 = m32 << s;
-                                    if (sm == 0) {
-                                        setK32(buf, i, 0);
-                                        any_k32 = @intCast(i);
-                                        zero32 = @intCast(i);
-                                        continue;
-                                    } else if (sm == 0x8000_0000) {
-                                        buf.insts[inst.a].op = .nop;
-                                        inst.aux = @intFromEnum(Cmp.lt_s);
-                                        inst.a = inner.a;
-                                        buf.uses[inst.a] +|= 1;
-                                        buf.zmask[i] = 1;
-                                        continue;
-                                    } else {
-                                        setK32(buf, sa.b, sm);
-                                        buf.insts[inst.a].a = inner.a;
-                                        buf.uses[inner.a] +|= 1;
-                                        buf.zmask[inst.a] = (buf.zmask[inner.a] & sm) & u32_mask;
-                                        ivs.s.idx[inst.a] = no_iv;
-                                        if (buf.zmask[inst.a] == 0) {
-                                            setK32(buf, i, 0);
-                                            any_k32 = @intCast(i);
-                                            zero32 = @intCast(i);
-                                            continue;
-                                        }
-                                    }
-                                }
-                            } else if (m32 == 0x8000_0000) {
-                                buf.insts[inst.a].op = .nop;
-                                inst.aux = @intFromEnum(Cmp.lt_s);
-                                inst.a = sa.a;
-                                buf.uses[inst.a] +|= 1;
-                                buf.zmask[i] = 1;
-                                continue;
-                            }
-                        }
-                    } else if (sa.op == .shr_u32 and canMutateConst(buf, inst.b)) {
-                        if (buf.constVal(sa.b)) |sv| {
-                            const s: u5 = @intCast(sv & 31);
-                            inst.a = sa.a;
-                            buf.uses[inst.a] +|= 1;
-                            if (s == 31) {
-                                inst.aux = @intFromEnum(Cmp.lt_s);
-                            } else {
-                                inst.aux = @intFromEnum(Cmp.ge_u);
-                                setK32(buf, inst.b, @as(u32, 1) << s);
-                            }
-                            buf.zmask[i] = 1;
-                            continue;
-                        }
-                    }
-                }
-                if ((cc32 == .eq or cc32 == .ne) and kb != null and canMutateConst(buf, inst.b)) {
-                    const sa = buf.insts[inst.a];
-                    if (sa.op == .add32 or sa.op == .sub32 or sa.op == .xor32) {
-                        if (buf.constVal(sa.b)) |k1| {
-                            const k2u: u32 = @truncate(kb.?);
-                            const k1u: u32 = @truncate(k1);
-                            const nk: u32 = switch (sa.op) {
-                                .add32 => k2u -% k1u,
-                                .sub32 => k2u +% k1u,
-                                else => k2u ^ k1u,
-                            };
-                            inst.a = sa.a;
-                            buf.uses[inst.a] +|= 1;
-                            if (nk == 0 and cc32 == .eq) {
-                                inst.op = .eqz32;
-                                inst.b = no_val;
-                                inst.aux = 0;
-                                foldEqz32(buf, alias, &ivs, i);
-                            } else {
-                                setK32(buf, inst.b, nk);
-                                buf.zmask[i] = 1;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                // cmp32(cc, wrap32(ax), wrap32(bx) or k32) -> cmp64(cc, ax, bx/k64) when already zero-extended!
-                // Skip `ne 0` (pushCond drops `i32.const 0; i32.ne` to 2 ops vs 3 ops for `i64.ne 0`).
-                {
-                    const sa = buf.insts[inst.a];
-                    const sb = buf.insts[inst.b];
-                    const lim: u64 = switch (cc32) {
-                        .eq, .ne, .lt_u, .le_u, .gt_u, .ge_u => u32_mask,
-                        .lt_s, .le_s, .gt_s, .ge_s => 0x7fff_ffff,
-                    };
-                    if (sa.op == .wrap32 and sb.op == .wrap32 and buf.zmask[sa.a] <= lim and buf.zmask[sb.a] <= lim) {
-                        inst.op = .cmp64;
-                        inst.a = sa.a;
-                        inst.b = sb.a;
-                        buf.uses[inst.a] +|= 1;
-                        buf.uses[inst.b] +|= 1;
-                    } else if (sa.op == .wrap32 and kb != null and !(cc32 == .ne and @as(u32, @truncate(kb.?)) == 0) and buf.zmask[sa.a] <= lim and (@as(u32, @truncate(kb.?)) <= lim) and canMutateConst(buf, inst.b) and buf.n_imm < ir_mod.max_imm) {
-                        setK64(buf, inst.b, @as(u32, @truncate(kb.?)));
-                        inst.op = .cmp64;
-                        inst.a = sa.a;
-                        buf.uses[inst.a] +|= 1;
-                    }
-                }
-                buf.zmask[i] = 1;
-                continue;
-            },
-            .cmp64 => {
-                if (ka != null and kb != null) {
-                    const r: u32 = @bitCast(evalCmp64(@enumFromInt(inst.aux), ka.?, kb.?));
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                var cc: Cmp = @enumFromInt(inst.aux);
-                if (inst.a == inst.b) {
-                    const eq_true = switch (cc) {
-                        .eq, .le_s, .le_u, .ge_s, .ge_u => true,
-                        else => false,
-                    };
-                    const r: u32 = @intFromBool(eq_true);
-                    setK32(buf, i, r);
-                    any_k32 = @intCast(i);
-                    if (r == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                if (evalCmpInterval(cc, ivs.get(buf, inst.a), ivs.get(buf, inst.b), false)) |bit| {
-                    setK32(buf, i, bit);
-                    any_k32 = @intCast(i);
-                    if (bit == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                const sa = buf.insts[inst.a];
-                if (kb) |kv| {
-                    const zma = buf.zmask[inst.a];
-                    if (cc == .eq and (kv & ~zma) != 0) {
-                        setK32(buf, i, 0);
-                        any_k32 = @intCast(i);
-                        zero32 = @intCast(i);
-                        continue;
-                    }
-                    if (cc == .ne and (kv & ~zma) != 0) {
-                        setK32(buf, i, 1);
-                        any_k32 = @intCast(i);
-                        continue;
-                    }
-                    if (cc == .lt_u and (kv == 0 or zma < kv)) {
-                        const r: u32 = @intFromBool(kv != 0);
-                        setK32(buf, i, r);
-                        any_k32 = @intCast(i);
-                        if (r == 0) zero32 = @intCast(i);
-                        continue;
-                    }
-                    if (cc == .ge_u and (kv == 0 or zma < kv)) {
-                        const r: u32 = @intFromBool(kv == 0);
-                        setK32(buf, i, r);
-                        any_k32 = @intCast(i);
-                        if (r == 0) zero32 = @intCast(i);
-                        continue;
-                    }
-                    if (cc == .gt_u and zma <= kv) {
-                        setK32(buf, i, 0);
-                        any_k32 = @intCast(i);
-                        zero32 = @intCast(i);
-                        continue;
-                    }
-                    if (cc == .le_u and zma <= kv) {
-                        setK32(buf, i, 1);
-                        any_k32 = @intCast(i);
-                        continue;
-                    }
-                    if (cc == .gt_u and kv == 0) {
-                        cc = .ne;
-                        inst.aux = @intFromEnum(Cmp.ne);
-                    }
-                    // cmp64(eq/le_u 0 or lt_u 1) -> eqz64(x) (or eqz32(a) when x = zext32/sext32(a))
-                    if ((cc == .eq and kv == 0) or (cc == .le_u and kv == 0) or (cc == .lt_u and kv == 1)) {
-                        if (sa.op == .zext32 or sa.op == .sext32) {
-                            inst.op = .eqz32;
-                            inst.a = sa.a;
-                            inst.b = no_val;
-                            inst.aux = 0;
-                            buf.uses[inst.a] +|= 1;
-                            foldEqz32(buf, alias, &ivs, i);
-                        } else {
-                            inst.op = .eqz64;
-                            inst.b = no_val;
-                            inst.aux = 0;
-                            buf.zmask[i] = 1;
-                        }
-                        continue;
-                    }
-                    if (cc == .ge_u and kv == 1 and canMutateConst(buf, inst.b)) {
-                        setK64(buf, inst.b, 0);
-                        cc = .ne;
-                        inst.aux = @intFromEnum(Cmp.ne);
-                    }
-                }
-                // cmp64(ne, sub64/xor64/and64(shr_u64)/shr_u64, 0) & cmp64(eq/ne, add64/sub64/xor64(x, k1), k2)
-                if (cc == .ne and kb != null and kb.? == 0) {
-                    if (sa.op == .sub64) {
-                        if (buf.constVal(sa.a) == 0) {
-                            inst.a = sa.b;
-                            buf.uses[inst.a] +|= 1;
-                            buf.zmask[i] = 1;
-                            continue;
-                        }
-                        inst.a = sa.a;
-                        inst.b = sa.b;
-                        buf.uses[inst.a] +|= 1;
-                        buf.uses[inst.b] +|= 1;
-                        buf.zmask[i] = 1;
-                        continue;
-                    } else if (sa.op == .xor64) {
-                        inst.a = sa.a;
-                        inst.b = sa.b;
-                        buf.uses[inst.a] +|= 1;
-                        buf.uses[inst.b] +|= 1;
-                        buf.zmask[i] = 1;
-                        continue;
-                    } else if (sa.op == .and64 and buf.uses[inst.a] == 1 and canMutateConst(buf, sa.b) and buf.n_imm < ir_mod.max_imm) {
-                        if (buf.constVal(sa.b)) |mv| {
-                            const inner = buf.insts[sa.a];
-                            if (inner.op == .shr_u64) {
-                                if (buf.constVal(inner.b)) |sv| {
-                                    const s: u6 = @intCast(sv & 63);
-                                    const sm: u64 = mv << s;
-                                    if (sm == 0) {
-                                        setK32(buf, i, 0);
-                                        any_k32 = @intCast(i);
-                                        zero32 = @intCast(i);
-                                        continue;
-                                    } else if (sm == (@as(u64, 1) << 63)) {
-                                        buf.insts[inst.a].op = .nop;
-                                        inst.aux = @intFromEnum(Cmp.lt_s);
-                                        inst.a = inner.a;
-                                        buf.uses[inst.a] +|= 1;
-                                        buf.zmask[i] = 1;
-                                        continue;
-                                    } else {
-                                        setK64(buf, sa.b, sm);
-                                        buf.insts[inst.a].a = inner.a;
-                                        buf.uses[inner.a] +|= 1;
-                                        buf.zmask[inst.a] = buf.zmask[inner.a] & sm;
-                                        ivs.s.idx[inst.a] = no_iv;
-                                        if (buf.zmask[inst.a] == 0) {
-                                            setK32(buf, i, 0);
-                                            any_k32 = @intCast(i);
-                                            zero32 = @intCast(i);
-                                            continue;
-                                        }
-                                    }
-                                }
-                            } else if (mv == (@as(u64, 1) << 63)) {
-                                buf.insts[inst.a].op = .nop;
-                                inst.aux = @intFromEnum(Cmp.lt_s);
-                                inst.a = sa.a;
-                                buf.uses[inst.a] +|= 1;
-                                buf.zmask[i] = 1;
-                                continue;
-                            }
-                        }
-                    } else if (sa.op == .shr_u64 and canMutateConst(buf, inst.b) and buf.n_imm < ir_mod.max_imm) {
-                        if (buf.constVal(sa.b)) |sv| {
-                            const s: u6 = @intCast(sv & 63);
-                            inst.a = sa.a;
-                            buf.uses[inst.a] +|= 1;
-                            if (s == 63) {
-                                inst.aux = @intFromEnum(Cmp.lt_s);
-                            } else {
-                                inst.aux = @intFromEnum(Cmp.ge_u);
-                                setK64(buf, inst.b, @as(u64, 1) << s);
-                            }
-                            buf.zmask[i] = 1;
-                            continue;
-                        }
-                    }
-                }
-                if ((cc == .eq or cc == .ne) and kb != null and canMutateConst(buf, inst.b) and buf.n_imm < ir_mod.max_imm) {
-                    if (sa.op == .add64 or sa.op == .sub64 or sa.op == .xor64) {
-                        if (buf.constVal(sa.b)) |k1| {
-                            const nk = switch (sa.op) {
-                                .add64 => kb.? -% k1,
-                                .sub64 => kb.? +% k1,
-                                else => kb.? ^ k1,
-                            };
-                            inst.a = sa.a;
-                            buf.uses[inst.a] +|= 1;
-                            if (nk == 0 and cc == .eq) {
-                                inst.op = .eqz64;
-                                inst.b = no_val;
-                                inst.aux = 0;
-                            } else {
-                                setK64(buf, inst.b, nk);
-                            }
-                            buf.zmask[i] = 1;
-                            continue;
-                        }
-                    }
-                }
-                // cmp64(eq/ne/unsigned, zext32(a), zext32(b) or k64<=u32_mask) -> cmp32
-                const sb = buf.insts[inst.b];
-                if (sa.op == .zext32 and sb.op == .zext32) {
-                    switch (cc) {
-                        .eq, .ne, .lt_u, .le_u, .gt_u, .ge_u => {
-                            inst.op = .cmp32;
-                            inst.a = sa.a;
-                            inst.b = sb.a;
-                            buf.uses[inst.a] +|= 1;
-                            buf.uses[inst.b] +|= 1;
-                        },
-                        else => {},
-                    }
-                } else if (sa.op == .zext32 and kb != null and kb.? <= u32_mask and canMutateConst(buf, inst.b)) {
-                    switch (cc) {
-                        .eq, .ne, .lt_u, .le_u, .gt_u, .ge_u => {
-                            const k32: u32 = @truncate(kb.?);
-                            const zm32: u32 = @truncate(buf.zmask[sa.a]);
-                            if ((zm32 & ~@as(u32, 1)) == 0 and ((cc == .ne and k32 == 0) or (cc == .eq and k32 == 1))) {
-                                alias[i] = sa.a;
-                                inst.op = .nop;
-                                buf.zmask[i] = 1;
-                                ivs.s.idx[i] = ivs.s.idx[sa.a];
-                                continue;
-                            }
-                            setK32(buf, inst.b, k32);
-                            inst.op = .cmp32;
-                            inst.a = sa.a;
-                            buf.uses[inst.a] +|= 1;
-                        },
-                        else => {},
-                    }
-                } else if (sa.op == .sext32 and sb.op == .sext32) {
-                    switch (cc) {
-                        .eq, .ne, .lt_s, .le_s, .gt_s, .ge_s => {
-                            inst.op = .cmp32;
-                            inst.a = sa.a;
-                            inst.b = sb.a;
-                            buf.uses[inst.a] +|= 1;
-                            buf.uses[inst.b] +|= 1;
-                        },
-                        else => {},
-                    }
-                } else if (sa.op == .sext32 and kb != null and canMutateConst(buf, inst.b)) {
-                    const ks: i64 = @bitCast(kb.?);
-                    if (ks >= std.math.minInt(i32) and ks <= std.math.maxInt(i32)) {
-                        switch (cc) {
-                            .eq, .ne, .lt_s, .le_s, .gt_s, .ge_s => {
-                                setK32(buf, inst.b, @truncate(kb.?));
-                                inst.op = .cmp32;
-                                inst.a = sa.a;
-                                buf.uses[inst.a] +|= 1;
-                            },
-                            else => {},
-                        }
-                    }
-                }
-                buf.zmask[i] = 1;
-                continue;
-            },
-            .sel32 => {
-                if (inst.a == inst.b) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a] & u32_mask;
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (buf.constVal(inst.c)) |kc| {
-                    const pick = if (@as(u32, @truncate(kc)) != 0) inst.a else inst.b;
-                    alias[i] = pick;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[pick] & u32_mask;
-                    ivs.s.idx[i] = ivs.s.idx[pick];
-                    continue;
-                }
-                // sel32(a, b, eqz32(x)) -> sel32(b, a, x) (drops i32.eqz!)
-                if (buf.insts[inst.c].op == .eqz32) {
-                    const tmp = inst.a;
-                    inst.a = inst.b;
-                    inst.b = tmp;
-                    inst.c = buf.insts[inst.c].a;
-                    buf.uses[inst.c] +|= 1;
-                }
-                // sel32(1, 0, c) -> c; sel32(0, 1, c) -> eqz32(c) (folded!);
-                // sel32(-1, 0, c) -> sub32(0, c); sel32(0, -1, c) -> add32(c, -1) when c is boolean (0/1)
-                if ((buf.zmask[inst.c] & ~@as(u64, 1)) == 0) {
-                    const cka = buf.constVal(inst.a);
-                    const ckb = buf.constVal(inst.b);
-                    if (cka != null and ckb != null) {
-                        const va: u32 = @truncate(cka.?);
-                        const vb: u32 = @truncate(ckb.?);
-                        if (va == 1 and vb == 0) {
-                            alias[i] = inst.c;
-                            inst.op = .nop;
-                            buf.zmask[i] = 1;
-                            ivs.s.idx[i] = ivs.s.idx[inst.c];
-                            continue;
-                        }
-                        if (va == 0 and vb == 1) {
-                            inst.op = .eqz32;
-                            inst.a = inst.c;
-                            inst.b = no_val;
-                            inst.c = no_val;
-                            foldEqz32(buf, alias, &ivs, i);
-                            continue;
-                        }
-                        if (va == 0xffff_ffff and vb == 0) {
-                            inst.op = .sub32;
-                            inst.a = inst.b;
-                            inst.b = inst.c;
-                            inst.c = no_val;
-                            buf.zmask[i] = u32_mask;
-                            continue;
-                        }
-                        if (va == 0 and vb == 0xffff_ffff) {
-                            inst.op = .add32;
-                            inst.a = inst.c;
-                            inst.c = no_val;
-                            buf.zmask[i] = u32_mask;
-                            continue;
-                        }
-                    }
-                }
-                buf.zmask[i] = (buf.zmask[inst.a] | buf.zmask[inst.b]) & u32_mask;
-                _ = ivs.set(buf, i, ivSel(ivs.get32(buf, inst.a), ivs.get32(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .sel64 => {
-                if (inst.a == inst.b) {
-                    alias[i] = inst.a;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[inst.a];
-                    ivs.s.idx[i] = ivs.s.idx[inst.a];
-                    continue;
-                }
-                if (buf.constVal(inst.c)) |kc| {
-                    const pick = if (@as(u32, @truncate(kc)) != 0) inst.a else inst.b;
-                    alias[i] = pick;
-                    inst.op = .nop;
-                    buf.zmask[i] = buf.zmask[pick];
-                    ivs.s.idx[i] = ivs.s.idx[pick];
-                    continue;
-                }
-                // sel64(a, b, eqz32(x)) -> sel64(b, a, x) (drops i32.eqz!)
-                if (buf.insts[inst.c].op == .eqz32) {
-                    const tmp = inst.a;
-                    inst.a = inst.b;
-                    inst.b = tmp;
-                    inst.c = buf.insts[inst.c].a;
-                    buf.uses[inst.c] +|= 1;
-                }
-                // sel64(1, 0, c) -> zext32(c); sel64(0, 1, single_use_cmp/tc) -> zext32(inverted) when c is 0/1
-                if ((buf.zmask[inst.c] & ~@as(u64, 1)) == 0) {
-                    const cka = buf.constVal(inst.a);
-                    const ckb = buf.constVal(inst.b);
-                    if (cka != null and ckb != null) {
-                        if (cka.? == 1 and ckb.? == 0) {
-                            inst.op = .zext32;
-                            inst.a = inst.c;
-                            inst.b = no_val;
-                            inst.c = no_val;
-                            buf.zmask[i] = 1;
-                            continue;
-                        }
-                        if (cka.? == 0 and ckb.? == 1 and buf.uses[inst.c] == 1) {
-                            const ci = &buf.insts[inst.c];
-                            if (ci.op == .cmp32 or ci.op == .cmp64) {
-                                ci.aux = @intFromEnum(@as(Cmp, @enumFromInt(ci.aux)).invert());
-                                inst.op = .zext32;
-                                inst.a = inst.c;
-                                inst.b = no_val;
-                                inst.c = no_val;
-                                buf.zmask[i] = 1;
-                                continue;
-                            } else if (ci.op == .test_cond) {
-                                ci.aux16 = ~ci.aux16;
-                                inst.op = .zext32;
-                                inst.a = inst.c;
-                                inst.b = no_val;
-                                inst.c = no_val;
-                                buf.zmask[i] = 1;
-                                continue;
-                            }
-                        }
-                    }
-                }
-                buf.zmask[i] = buf.zmask[inst.a] | buf.zmask[inst.b];
-                _ = ivs.set(buf, i, ivSel(ivs.get(buf, inst.a), ivs.get(buf, inst.b)), true, &zero32, &zero64, &any_k32, &any_k64);
-                continue;
-            },
-            .flags_sub => {
-                _ = tryFoldFlagsSubSelf(buf, i, any_k32, any_k64, true);
-                continue;
-            },
-            .flags_ccmp => {
-                if (ka) |kc| {
-                    if (@as(u32, @truncate(kc)) != 0) {
-                        alias[i] = inst.b;
-                        inst.op = .nop;
-                        continue;
-                    }
-                }
-                continue;
-            },
-            .rev1 => {
-                buf.zmask[i] = if (inst.fl.w32) u32_mask else u64_all;
-                continue;
-            },
-            .test_cond => {
-                if (evalFlags(buf, inst.a)) |nzcv| {
-                    const bit: u32 = (inst.aux16 >> @intCast((nzcv >> 28) & 15)) & 1;
-                    setK32(buf, i, bit);
-                    any_k32 = @intCast(i);
-                    if (bit == 0) zero32 = @intCast(i);
-                    continue;
-                }
-                buf.zmask[i] = 1;
-                continue;
-            },
-            .pack_nzcv => {
-                if (evalFlags(buf, inst.a)) |nzcv| {
-                    setK64(buf, i, nzcv);
-                    any_k64 = @intCast(i);
-                    if (nzcv == 0) zero64 = @intCast(i);
-                    continue;
-                }
-                while (buf.insts[inst.a].op == .flags_ccmp) {
-                    const cf = buf.insts[inst.a];
-                    if (buf.constVal(cf.a)) |kc| {
-                        if (@as(u32, @truncate(kc)) != 0) {
-                            inst.a = cf.b;
-                            buf.uses[inst.a] +|= 1;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                buf.zmask[i] = 0xf000_0000;
-                continue;
-            },
-            .refund_jl => {
-                if (ka) |kc| {
-                    if (@as(u32, @truncate(kc)) == 0) {
-                        inst.op = .nop;
-                        inst.fl.side_fx = false;
-                        inst.fl.dead = true;
-                        continue;
-                    }
-                }
-                continue;
-            },
+            .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64 => fwdExtWrap(&st, i, ka),
+            .add64, .sub64, .mul64, .mulhu64, .and64, .or64, .xor64 => fwdAddMulBit64(&st, i, ka, kb),
+            .shl64, .shr_u64, .shr_s64, .rotr64, .udiv64, .sdiv64 => fwdShiftDiv64(&st, i, ka, kb),
+            .add32, .sub32, .mul32, .and32, .or32, .xor32 => fwdAddMulBit32(&st, i, ka, kb),
+            .shl32, .shr_u32, .shr_s32, .rotr32, .udiv32, .sdiv32, .clz32, .ctz32, .clz64, .ctz64, .eqz32 => fwdShiftDivBitcnt32(&st, i, ka, kb),
+            .eqz64, .cmp32 => fwdEqz64Cmp32(&st, i, ka, kb),
+            .cmp64 => fwdCmp64(&st, i, ka, kb),
+            .sel32, .sel64, .flags_sub, .flags_ccmp, .rev1, .test_cond, .pack_nzcv, .refund_jl => fwdSelMisc(&st, i, ka, kb),
             .side_exit => {
                 if (ka) |kc| {
                     if (@as(u32, @truncate(kc)) == 0) {
@@ -4348,7 +4445,7 @@ fn forward(buf: *IrBuf) void {
                     break;
                 } else {
                     // Dominating guard: on fallthrough (`i+1..n`), `inst.a == 0` holds!
-                    refineSideExitFalse(&ivs, buf, inst.a, 4);
+                    refineSideExitFalse(&st.ivs, buf, inst.a, 4);
                 }
             },
             else => {},
