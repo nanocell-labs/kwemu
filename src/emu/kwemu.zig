@@ -205,9 +205,9 @@ const emit_extra_ops = if (jc.enabled and jc.emit_size > 8 * 1024) (jc.emit_size
 /// Ops given up for the exec TLB beyond 256 sets and its fill log (48.3
 /// KiB: 3K ops), so that KW_CPU_SIZE stays. The nursery shrinks by as much.
 const xtlb_extra_ops = (2 * (tlb_n - 256) * @sizeOf(XTlb) + @sizeOf(XLog) + @sizeOf(Slot) - 1) / @sizeOf(Slot);
-/// Ops given up for region members as 32-bit block indexes instead of 16-bit
-/// ones (jitcore.zig `PoolEntry.members`), so `KW_CPU_SIZE` stays unchanged.
-const members_extra_ops = if (jc.enabled) jc.npool_default * (jc.max_members * 6 - 64) / @sizeOf(Slot) + (if (stats_on) @as(usize, 640) else 0) else 0;
+/// Ops given up for region members as 32-bit block indexes and 32-bit op
+/// numbers (jitcore.zig `PoolEntry.members`/`member_op`), so `KW_CPU_SIZE` stays unchanged.
+const members_extra_ops = if (jc.enabled) jc.npool_default * (jc.max_members * 8 - 64) / @sizeOf(Slot) + (if (stats_on) @as(usize, 640) else 0) else 0;
 /// Ops given up for the JIT transfer cache (`jc.xfer_n` 16-byte entries + log + page filter)
 /// so `KW_CPU_SIZE` stays unchanged.
 const xfer_extra_ops = if (jc.enabled) jc.xfer_n + 64 else 0;

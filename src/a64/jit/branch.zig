@@ -1142,12 +1142,13 @@ const guest_loop: Loop = .{ .p0 = &(.{ movz(3, 3), encCbz(true, false, 9, 0x1000
 /// code copied into a module that is not its home).
 fn guestAt(m: *Machine, pc: u64) bool {
     if (!jc.enabled) return false;
-    for (m.cpu.blocks(), 0..) |*b, i| {
+    for (m.cpu.blocks()) |*b| {
         if (b.pc != pc or b.jx.st < jc.compiled) continue;
         const home = b.jx.st & 0xffff;
+        const me = jc.memberEntry(m.cpu, b);
         for (jc.pool(m.cpu), 0..) |e, s| {
             if (e.owner == 0 or s == home) continue;
-            for (e.members) |x| if (x == i + 1) return true;
+            for (e.members) |x| if (x == me) return true;
         }
     }
     return false;
