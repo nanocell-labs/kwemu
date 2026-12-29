@@ -418,10 +418,11 @@ fn dpImm(inst: u32, pc: u64) Decoded {
     const rd = c.rd(inst);
     const rn = c.rn(inst);
     switch (bits(inst, 25, 23)) {
-        0b000, 0b001 => { // ADR, ADRP
+        0b000, 0b001 => { // ADR, ADRP (tag `d = 1` so relocatable JIT emits PC-relative delta)
             if (rd == 31) return nop();
             const imm = c.sextN((bits(inst, 23, 5) << 2) | bits(inst, 30, 29), 21);
-            return movi(xz(rd), if (bit(inst, 31)) (pc & ~@as(u64, 0xfff)) +% (imm << 12) else pc +% imm);
+            const va = if (bit(inst, 31)) (pc & ~@as(u64, 0xfff)) +% (imm << 12) else pc +% imm;
+            return mk(.movi, xz(rd), 0, 0, 1, 0, 0, 0, va);
         },
         0b010 => { // ADD, ADDS, SUB, SUBS (immediate)
             const sub = bit(inst, 30);

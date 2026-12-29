@@ -123,6 +123,8 @@ pub const Op = enum(u8) {
     k32,
     /// `i64` constant: `imm64[aux16]`.
     k64,
+    /// PC-base-relative `i64` guest VA: `pc_base +% imm64[aux16]`.
+    pc_rel,
 
     // ---- Explicit architectural state -------------------------------------
     /// Read X0..X30, SP (31), or TPIDR_EL0 (35) from its Wasm local -> `i64`.
@@ -366,6 +368,15 @@ pub const IrBuf = struct {
         });
     }
 
+    pub fn pcRel(self: *IrBuf, delta: u64) Val {
+        const idx = self.addImm(delta);
+        return self.append(.{
+            .op = .pc_rel,
+            .ty = .i64,
+            .aux16 = idx,
+        });
+    }
+
     pub fn un(self: *IrBuf, op: Op, ty: Ty, a: Val) Val {
         return self.append(.{ .op = op, .ty = ty, .a = a });
     }
@@ -416,7 +427,7 @@ pub const IrBuf = struct {
     /// Whether `inst` takes operand `a` as a `Val` (not encoded immediate).
     pub fn hasA(op: Op) bool {
         return switch (op) {
-            .nop, .k32, .k64, .get_x, .get_nzcv, .legacy_op, .term_goto => false,
+            .nop, .k32, .k64, .pc_rel, .get_x, .get_nzcv, .legacy_op, .term_goto => false,
             else => true,
         };
     }

@@ -182,10 +182,19 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 const t_fall = rg.memberAt(at.b.end_pc);
                 if (t_taken == null and t_fall == null) {
                     jit.sync(e);
-                    e.k64(o.imm);
-                    e.k64(at.b.end_pc);
-                    takenInv(e, o, false);
-                    e.op(W.select);
+                    if (e.pic_pc) {
+                        e.k64(o.imm -% e.pc_base);
+                        e.k64(at.b.end_pc -% e.pc_base);
+                        takenInv(e, o, false);
+                        e.op(W.select);
+                        e.emitPcBase();
+                        e.op(W.i64_add);
+                    } else {
+                        e.k64(o.imm);
+                        e.k64(at.b.end_pc);
+                        takenInv(e, o, false);
+                        e.op(W.select);
+                    }
                     e.set(cm.l_npc);
                     e.k64(jc.code_done);
                     e.set(cm.l_code);
@@ -223,10 +232,19 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 }
             } else {
                 jit.sync(e);
-                e.k64(o.imm);
-                e.k64(at.b.end_pc);
-                takenInv(e, o, false);
-                e.op(W.select);
+                if (e.pic_pc) {
+                    e.k64(o.imm -% e.pc_base);
+                    e.k64(at.b.end_pc -% e.pc_base);
+                    takenInv(e, o, false);
+                    e.op(W.select);
+                    e.emitPcBase();
+                    e.op(W.i64_add);
+                } else {
+                    e.k64(o.imm);
+                    e.k64(at.b.end_pc);
+                    takenInv(e, o, false);
+                    e.op(W.select);
+                }
                 e.set(cm.l_npc);
                 e.k64(jc.code_done);
                 e.set(cm.l_code);
@@ -234,7 +252,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .b_f => {},
         .bl_f => {
-            e.k64(link(o));
+            e.emitPc(link(o));
             cm.set(e, 30);
         },
         .b, .bl, .goto => {
@@ -242,7 +260,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             // emitted an unconditional `exit(pc + 4, code_syscall); brExit();`.
             if (o.h == .goto and at.k > 0 and isSvc(jit.ops(e.cpu(), at.b)[at.k - 1])) return;
             if (o.h == .bl) {
-                e.k64(at.b.end_pc);
+                e.emitPc(at.b.end_pc);
                 cm.set(e, 30);
             }
             if (at.self_loop) {
@@ -272,7 +290,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.op(W.i64_and);
             e.set(cm.l_npc);
             if (o.h == .blr) {
-                e.k64(at.b.end_pc);
+                e.emitPc(at.b.end_pc);
                 cm.set(e, 30);
                 if (e.rg) |rg| e.emitRasPush(rg, at.b.end_pc);
             }
@@ -374,7 +392,7 @@ fn dispatchRange(e: *Emit, rg: *Region, cands: []const u8) void {
     const mid = cands.len / 2;
     const mid_pc = rg.block(cands[mid]).pc;
     e.get(cm.l_npc);
-    e.k64(mid_pc);
+    e.emitPc(mid_pc);
     e.op(W.i64_lt_u);
     e.open(W.@"if", W.void_t);
     dispatchRange(e, rg, cands[0..mid]);
@@ -496,7 +514,7 @@ fn dispatchIndirect(e: *Emit, rg: *Region, ret_only: bool) void {
             };
             if (dense_ok and table_len <= max_table and e.pos + table_len + nc * 16 + 1024 < jc.buf_size) {
                 e.get(cm.l_npc);
-                e.k64(min_pc);
+                e.emitPc(min_pc);
                 e.op(W.i64_sub);
                 e.k64(shift);
                 e.op(W.i64_rotr);
@@ -544,7 +562,7 @@ fn dispatchIndirect(e: *Emit, rg: *Region, ret_only: bool) void {
         }
     }
     e.get(cm.l_npc);
-    e.k64(min_pc);
+    e.emitPc(min_pc);
     e.op(W.i64_sub);
     if (use_rotr) {
         e.k64(2);

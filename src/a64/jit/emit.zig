@@ -414,7 +414,7 @@ fn generic(e: *Emit, o: Op, at: At) void {
     e.get(jc.l_x);
     e.get(jc.l_cpu);
     e.k64(o.aux());
-    e.k64(at.pc);
+    e.emitPc(at.pc);
     // FP and AdvSIMD arithmetic: straight into their group file (jitFp)
     const g = @import("../decode.zig").route(@truncate(o.aux()));
     e.callTable(if (g == .fp or g == .simd_arith) @intFromPtr(&opexec.jitFp) else @intFromPtr(&opexec.jitGeneric));

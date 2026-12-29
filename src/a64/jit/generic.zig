@@ -1422,7 +1422,7 @@ fn fpSlow(e: *Emit, f: Fast, at: At) void {
     e.get(jc.l_x);
     e.get(jc.l_cpu);
     e.k64(f.raw);
-    e.k64(at.pc);
+    e.emitPc(at.pc);
     e.callTable(@intFromPtr(&opexec.jitFp));
     e.op(W.drop);
     if ((f.kind != .cvtz and f.kind != .cvta and f.kind != .cvtr) or f.vr) return cm.loadV(e, f.d);

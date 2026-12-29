@@ -1863,8 +1863,20 @@ noinline fn fwdAddMulBit64(st: *FwdState, i: usize, ka: ?u64, kb: ?u64) void {
                 st.ivs.s.idx[i] = st.ivs.s.idx[inst.b];
                 return;
             } else if (kb != null) {
-                // Fold / cancel chained add/sub constants: (x + k1) + k2 -> x + (k1 + k2)
+                // Fold `add64(pc_rel(d1), k2) -> pc_rel(d1 + k2)` (ADRP+ADD!).
                 const src = buf.insts[inst.a];
+                if (src.op == .pc_rel) {
+                    const idx = buf.addImm(buf.immOf(src) +% kb.?);
+                    if (!buf.overflow) {
+                        inst.op = .pc_rel;
+                        inst.a = 0;
+                        inst.b = 0;
+                        inst.aux16 = idx;
+                        buf.zmask[i] = u64_all;
+                        return;
+                    }
+                }
+                // Fold / cancel chained add/sub constants: (x + k1) + k2 -> x + (k1 + k2)
                 if (src.op == .add64 or src.op == .sub64) {
                     if (buf.constVal(src.b)) |k1| {
                         const comb = if (src.op == .add64) k1 +% kb.? else kb.? -% k1;
@@ -1878,6 +1890,19 @@ noinline fn fwdAddMulBit64(st: *FwdState, i: usize, ka: ?u64, kb: ?u64) void {
                             setK64(buf, inst.b, comb);
                             inst.a = src.a;
                         }
+                    }
+                }
+            } else if (ka != null) {
+                const src = buf.insts[inst.b];
+                if (src.op == .pc_rel) {
+                    const idx = buf.addImm(buf.immOf(src) +% ka.?);
+                    if (!buf.overflow) {
+                        inst.op = .pc_rel;
+                        inst.a = 0;
+                        inst.b = 0;
+                        inst.aux16 = idx;
+                        buf.zmask[i] = u64_all;
+                        return;
                     }
                 }
             } else {
@@ -1937,6 +1962,29 @@ noinline fn fwdAddMulBit64(st: *FwdState, i: usize, ka: ?u64, kb: ?u64) void {
                 st.any_k64 = @intCast(i);
                 st.zero64 = @intCast(i);
                 return;
+            }
+            {
+                const sa0 = buf.insts[inst.a];
+                const sb0 = buf.insts[inst.b];
+                if (sa0.op == .pc_rel) {
+                    if (kb != null) {
+                        const idx = buf.addImm(buf.immOf(sa0) -% kb.?);
+                        if (!buf.overflow) {
+                            inst.op = .pc_rel;
+                            inst.a = 0;
+                            inst.b = 0;
+                            inst.aux16 = idx;
+                            buf.zmask[i] = u64_all;
+                            return;
+                        }
+                    } else if (sb0.op == .pc_rel) {
+                        const r = buf.immOf(sa0) -% buf.immOf(sb0);
+                        setK64(buf, i, r);
+                        st.any_k64 = @intCast(i);
+                        if (r == 0) st.zero64 = @intCast(i);
+                        return;
+                    }
+                }
             }
             // sub64(add64(x, y), y) -> x; sub64(add64(x, y), x) -> y
             // sub64(0, sub64(a, b)) -> sub64(b, a); sub64(x, sub64(0, y)) -> add64(x, y)
@@ -2257,6 +2305,29 @@ noinline fn fwdAddMulBit64(st: *FwdState, i: usize, ka: ?u64, kb: ?u64) void {
                 st.any_k64 = @intCast(i);
                 st.zero64 = @intCast(i);
                 return;
+            }
+            {
+                const sa0 = buf.insts[inst.a];
+                const sb0 = buf.insts[inst.b];
+                if (sa0.op == .pc_rel) {
+                    if (kb != null) {
+                        const idx = buf.addImm(buf.immOf(sa0) -% kb.?);
+                        if (!buf.overflow) {
+                            inst.op = .pc_rel;
+                            inst.a = 0;
+                            inst.b = 0;
+                            inst.aux16 = idx;
+                            buf.zmask[i] = u64_all;
+                            return;
+                        }
+                    } else if (sb0.op == .pc_rel) {
+                        const r = buf.immOf(sa0) -% buf.immOf(sb0);
+                        setK64(buf, i, r);
+                        st.any_k64 = @intCast(i);
+                        if (r == 0) st.zero64 = @intCast(i);
+                        return;
+                    }
+                }
             }
             if (kb != null) {
                 const src = buf.insts[inst.a];
@@ -4407,6 +4478,9 @@ fn forward(buf: *IrBuf) void {
                 st.any_k64 = @intCast(i);
                 if (kv == 0) st.zero64 = @intCast(i);
             },
+            .pc_rel => {
+                buf.zmask[i] = u64_all;
+            },
             .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64 => fwdExtWrap(&st, i, ka),
             .add64, .sub64, .mul64, .mulhu64, .and64, .or64, .xor64 => fwdAddMulBit64(&st, i, ka, kb),
             .shl64, .shr_u64, .shr_s64, .rotr64, .udiv64, .sdiv64 => fwdShiftDiv64(&st, i, ka, kb),
@@ -5048,6 +5122,10 @@ fn backward(buf: *IrBuf, cfg: OptConfig) void {
             inst.fl.tree = true;
             continue;
         }
+        if (inst.op == .pc_rel and (buf.immOf(inst.*) == 0 or buf.uses[i] == 1)) {
+            inst.fl.tree = true;
+            continue;
+        }
         if (inst.ty == .flags) {
             inst.fl.tree = true;
         } else if (inst.op == .get_x) {
@@ -5484,7 +5562,7 @@ pub fn verify(buf: *const IrBuf, after_opt: bool) void {
         switch (inst.op) {
             .nop => unreachable,
             .k32 => std.debug.assert(inst.ty == .i32),
-            .k64 => {
+            .k64, .pc_rel => {
                 std.debug.assert(inst.ty == .i64);
                 std.debug.assert(inst.aux16 < buf.n_imm);
             },
