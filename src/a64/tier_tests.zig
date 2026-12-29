@@ -1620,3 +1620,58 @@ test "a64 tier: hybrid RO runtime + self-JIT buffer 100x patch and IC IVAU keeps
     try t.expectEqual(ref.cpu.icount, m_ic_p1);
     try t.expect(std.mem.eql(u8, std.mem.asBytes(&m_regs_p1), std.mem.asBytes(&ref.regs)));
 }
+
+test "a64 tier: FIFO ring nursery preserves recent and warm blocks across wraparound" {
+    var m = try Machine.initSize(t.allocator, 4 << 20);
+    defer m.deinit();
+    m.cpu.priv.nursery = 600;
+    m.cpu.resetCache();
+    if (jc.enabled) m.cpu.priv.jit.threshold = 10000;
+
+    // Warm block A at 0x10000 (executed 3 times so it qualifies for warm rescue).
+    const warm_va: u64 = 0x10000;
+    m.code(warm_va, &.{ A.addi(0, 0, 1), A.addi(0, 0, 1), A.svc });
+    for (0..3) |_| {
+        m.regs.pc = warm_va;
+        try expectEv(&m, mach.EV_SYSCALL, m.run(1000));
+    }
+    const warm_set = m.cpu.blockSet(warm_va);
+    const warm_blk = for (m.cpu.blocks()[warm_set..][0..kwemu.block_ways]) |*b| {
+        if (b.pc == warm_va) break b;
+    } else return error.TestUnexpectedResult;
+    const warm_tgen = warm_blk.tgen;
+    try t.expect(warm_blk.op < m.cpu.priv.nursery);
+
+    // Stream 15 cold 1-shot blocks (~52 slots each = ~780 slots > 600 nursery),
+    // forcing a full ring wraparound past warm block A.
+    var cold_words: [41]u32 = undefined;
+    for (0..40) |i| cold_words[i] = A.addi(1, 1, 1);
+    cold_words[40] = A.svc;
+    for (0..15) |p| {
+        const va: u64 = 0x20000 + @as(u64, p) * 4096;
+        m.code(va, &cold_words);
+        m.regs.pc = va;
+        try expectEv(&m, mach.EV_SYSCALL, m.run(1000));
+    }
+    // The most recent cold block (p=14) MUST still be live in the ring nursery
+    // (a bump+wipe resetNursery would have wiped recent blocks!).
+    const recent_va: u64 = 0x20000 + 14 * 4096;
+    const rec_set = m.cpu.blockSet(recent_va);
+    const rec_blk = for (m.cpu.blocks()[rec_set..][0..kwemu.block_ways]) |*b| {
+        if (b.pc == recent_va) break b;
+    } else return error.TestUnexpectedResult;
+    try t.expect(rec_blk.op < m.cpu.priv.nursery);
+
+    // Under JIT (countdown tracks execution heat), warm block A MUST have been
+    // rescued in-place across the wraparound with its `tgen` still valid!
+    if (jc.enabled) {
+        try t.expectEqual(warm_tgen, warm_blk.tgen);
+        try t.expect(warm_blk.op < m.cpu.priv.nursery);
+        try t.expect((warm_blk.end_off & kwemu.block_flag_rescued) != 0);
+    }
+    // Re-running warm block A produces exact architectural result.
+    m.regs.pc = warm_va;
+    try expectEv(&m, mach.EV_SYSCALL, m.run(1000));
+    try t.expectEqual(@as(u64, 8), m.regs.x[0]);
+    try t.expectEqual(@as(u64, 15 * 40), m.regs.x[1]);
+}
