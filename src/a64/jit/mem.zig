@@ -3059,7 +3059,7 @@ fn planMemberScanPhase(raw: *anyopaque) void {
             next_id += 32;
             continue;
         }
-        const guest_smp = e.shared and (core.smp or builtin.is_test);
+        const guest_smp = e.shared and !e.up and (core.smp or builtin.is_test);
         const op_mi = memDesc(op);
         var ld_track = false;
         var ld_is_const = false;

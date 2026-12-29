@@ -219,6 +219,11 @@ pub const cap_no_warm: u32 = 1 << 20; // 1048576
 /// growth checks from `chainOut` / `$xfer_exit`. Keeps all growth logic intact
 /// for opt-in re-enablement.
 pub const cap_no_grow: u32 = 1 << 21; // 2097152
+/// Single guest vCPU (UP) runtime guarantee on a shared-memory SMP kernel:
+/// keeps `(memory ... shared)` import and atomic loop `irqWord` polls for host
+/// I/O/timer threads, while eliding guest SMP `0xfe` atomics/barriers, enabling
+/// intra-block `memoSymLoad` CSE, and skipping cross-CPU `a64.epoch_ptr` polling.
+pub const cap_up: u32 = 1 << 22; // 4194304
 /// Modest region limit for `cap_fast_jit` single-pass backends.
 pub const fast_jit_max_members: u32 = 15;
 /// Exits that stay in compiled code (`chainOut`) cost little, so a region
@@ -2234,6 +2239,10 @@ pub fn Jit(comptime I: type) type {
             mem32: bool,
             /// The kernel's memory is shared (cap_shared): the import says so.
             shared: bool = false,
+            /// Host guarantees only 1 guest vCPU is active (`cap_up`): elides guest
+            /// SMP `0xfe` atomics/fences, enables `memoSymLoad`, and skips cross-CPU
+            /// `a64.epoch_ptr` polling even on `-Dkwemu-atomics=true` SMP kernels.
+            up: bool = false,
             /// The module imports the kernel's function table (cap_table).
             table: bool = false,
             /// The engine compiles SIMD (cap_simd).
@@ -2353,6 +2362,7 @@ pub fn Jit(comptime I: type) type {
                     .buf = &st.buf,
                     .mem32 = st.caps & cap_mem32 != 0,
                     .shared = st.caps & cap_shared != 0,
+                    .up = st.caps & cap_up != 0,
                     .table = st.caps & cap_table != 0,
                     .simd = has_simd,
                     .sdot = has_simd and st.caps & cap_sdot != 0,
@@ -8141,7 +8151,7 @@ pub fn Jit(comptime I: type) type {
         /// so writable-code SMP `IC IVAU` coherence checks stay untouched.
         fn computeSkipPoll(e: *Emit, cpu: *Cpu, rg: *const Region, list: []const u8) [max_members]bool {
             var skip: [max_members]bool = @splat(false);
-            if (!(e.ro_sealed or !a64_multi_cpu) or list.len < 2) return skip;
+            if (!(e.ro_sealed or !a64_multi_cpu or e.up) or list.len < 2) return skip;
             var has_non_fwd: [max_members]bool = @splat(false);
             var fwd_pred_mask: [max_members]u32 = @splat(0);
             has_non_fwd[0] = true;
