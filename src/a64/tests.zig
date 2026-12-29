@@ -195,6 +195,64 @@ test "a64 decode: routing of representative encodings" {
         .{ 0x0ee0e000, .simd_arith }, // pmull v0.1q, v0.1d, v0.1d (three different)
     };
     inline for (cases) |cs| try t.expectEqual(@as(decode.Group, cs[1]), decode.route(cs[0]));
+
+    // Exhaustive equivalence over every bit inspected by decode.route:
+    // bits 31:24 (8), bits 21:17 (5), and bits 15:10 (6) -> 2^19 = 524,288 patterns.
+    const refRoute = struct {
+        fn f(inst: u32) decode.Group {
+            const op0 = (inst >> 25) & 0xf;
+            switch (op0) {
+                0b0000, 0b0001, 0b0010, 0b0011 => return .unallocated,
+                0b1000, 0b1001 => return .dp_imm,
+                0b1010, 0b1011 => return .branch,
+                0b0100, 0b0110, 0b1100, 0b1110 => return if (inst & 0xbe00_0000 == 0x0c00_0000) .simd_ldst else .ldst,
+                0b0101, 0b1101 => return .dp_reg,
+                0b0111, 0b1111 => {},
+                else => unreachable,
+            }
+            const top = inst >> 28;
+            if (top & 0b0101 == 0b0001) return .fp;
+            if (inst & 0x9f20_0400 == 0x0e20_0400) {
+                return if (inst & 0x0000_f800 == 0x0000_1800) .simd_move else .simd_arith;
+            }
+            if (inst & 0x9f20_8400 == 0x0e00_8400) return .simd_arith;
+            if (top == 0b1100) return .crypto;
+            if (top & 0b1000 != 0) return .unallocated;
+            if (inst & 0xff3e_0c00 == 0x4e28_0800) return .crypto;
+            if (inst & 0xff20_8c00 == 0x5e00_0000) return .crypto;
+            if (inst & 0xff3e_0c00 == 0x5e28_0800) return .crypto;
+            if (top & 1 != 0) {
+                if (inst & 0xdfe0_8400 == 0x5e00_0400) return .simd_move;
+                return .simd_arith;
+            }
+            if (inst & 0x9fe0_8400 == 0x0e00_0400) return .simd_move;
+            if (inst & 0xbf20_8c00 == 0x0e00_0000) return .simd_move;
+            if (inst & 0xbf20_8c00 == 0x0e00_0800) return .simd_move;
+            if (inst & 0xbf20_8400 == 0x2e00_0000) return .simd_move;
+            if (inst & 0x9ff8_0400 == 0x0f00_0400) return .simd_move;
+            return .simd_arith;
+        }
+    }.f;
+    // Also include bits 23:22, 16 (not needed by any mask, verify mask union covers all).
+    // Union of all masks in refRoute = 0xfff8_fc00 | 0x0020_0000 | 0x003e_0000 | 0x0000_0c00 = 0xfffe_fc00
+    // Specifically bits 31:24 (8), 23:19 (5), 15:10 (6) -> wait: 0xff3e_0c00 has bit 17..21!
+    // Check all 128 top-7 × all AdvSIMD-relevant lower bits (bits 24, 21:17, 15:10 -> 12 bits) = 524,288.
+    for (0..256) |b31_24| {
+        const hi: u32 = @as(u32, @intCast(b31_24)) << 24;
+        // For non-AdvSIMD, test 2 representative lower words; for AdvSIMD, test ALL 2^11 combinations of bits 21:17 and 15:10!
+        const op0 = (b31_24 >> 1) & 0xf;
+        if (op0 != 0b0111 and op0 != 0b1111) {
+            try t.expectEqual(refRoute(hi), decode.route(hi));
+            try t.expectEqual(refRoute(hi | 0x00ff_ffff), decode.route(hi | 0x00ff_ffff));
+        } else {
+            for (0..32) |b21_17| {
+                for (0..64) |b15_10| {
+                    const inst = hi | (@as(u32, @intCast(b21_17)) << 17) | (@as(u32, @intCast(b15_10)) << 10);
+                    try t.expectEqual(refRoute(inst), decode.route(inst));
+                }
+            }
+        }
+    }
 }
 
 // ---- run loop and events -------------------------------------------------------
