@@ -235,13 +235,10 @@ pub const LocalMap = struct {
         for (0..4) |i| self.map[i] = @intCast(i);
         // Optional v2 cross-cluster `v128` Reg-ABI params 4..4+kv-1
         var pidx: u16 = 4;
-        if (pvm != 0) {
-            for (0..8) |n| {
-                if (pvm & (@as(u32, 1) << @intCast(n)) != 0) {
-                    self.map[cm.vloc(@intCast(n))] = pidx;
-                    pidx += 1;
-                }
-            }
+        var pvm_rem = pvm;
+        while (pvm_rem != 0) : (pvm_rem &= pvm_rem - 1) {
+            self.map[cm.vloc(@intCast(@ctz(pvm_rem)))] = pidx;
+            pidx += 1;
         }
         var next: u16 = 4 + kv;
         // Core locals 4..7 (l_npc, l_code, l_va, l_e; always i64).
@@ -258,11 +255,10 @@ pub const LocalMap = struct {
         if (use_hints) {
             var order: [32]u8 = undefined;
             var cnt: usize = 0;
-            for (0..32) |s| {
-                if (x_live & (@as(u32, 1) << @intCast(s)) != 0) {
-                    order[cnt] = @intCast(s);
-                    cnt += 1;
-                }
+            var xm = x_live;
+            while (xm != 0) : (xm &= xm - 1) {
+                order[cnt] = @intCast(@ctz(xm));
+                cnt += 1;
             }
             // Stable insertion sort descending by `gpr_freq` (hottest GPRs get indices 8..15!).
             var i: usize = 1;
@@ -284,19 +280,17 @@ pub const LocalMap = struct {
             if (spec.need_region) self.assignRange(cm.l_region, jc.n_region_locals, &next);
             if (spec.need_flags) self.assign(cm.l_nzcv, &next);
             if (spec.need_tpidr) self.assign(cm.l_tpidr, &next);
-            for (0..32) |s| {
-                if (x_live & (@as(u32, 1) << @intCast(s)) != 0) {
-                    self.assign(cm.local(@intCast(s)), &next);
-                }
+            var xm = x_live;
+            while (xm != 0) : (xm &= xm - 1) {
+                self.assign(cm.local(@intCast(@ctz(xm))), &next);
             }
         }
         if (!spec.simd and v_used) {
-            for (0..32) |n| {
-                if (v_live & (@as(u32, 1) << @intCast(n)) != 0) {
-                    const lo = cm.local(ops.v0_slot + @as(u8, @intCast(2 * n)));
-                    self.assign(lo, &next);
-                    self.assign(lo + 1, &next);
-                }
+            var vm = v_live;
+            while (vm != 0) : (vm &= vm - 1) {
+                const lo = cm.local(ops.v0_slot + @as(u8, @intCast(2 * @ctz(vm))));
+                self.assign(lo, &next);
+                self.assign(lo + 1, &next);
             }
         }
         if (alloc_n_t > 0) self.assignRange(cm.l_t, alloc_n_t, &next);
@@ -348,26 +342,18 @@ pub const LocalMap = struct {
 
         // ---- Group 2: f64 -------------------------------------------------
         const start_f64 = next;
-        if (d_live != 0) {
-            for (0..32) |n| {
-                if (d_live & (@as(u32, 1) << @intCast(n)) != 0) {
-                    self.assign(cm.vloc(@intCast(n)), &next);
-                }
-            }
-            if (spec.n_irf64 > 0) self.assignRange(cm.l_irf64, spec.n_irf64, &next);
-        } else if (spec.n_irf64 > 0) {
-            self.assignRange(cm.l_irf64, spec.n_irf64, &next);
+        var dm = d_live;
+        while (dm != 0) : (dm &= dm - 1) {
+            self.assign(cm.vloc(@intCast(@ctz(dm))), &next);
         }
+        if (spec.n_irf64 > 0) self.assignRange(cm.l_irf64, spec.n_irf64, &next);
         self.n_f64 = next - start_f64;
 
         // ---- Group 3: f32 -------------------------------------------------
         const start_f32 = next;
-        if (s_live != 0) {
-            for (0..32) |n| {
-                if (s_live & (@as(u32, 1) << @intCast(n)) != 0) {
-                    self.assign(cm.vloc(@intCast(n)), &next);
-                }
-            }
+        var sm = s_live;
+        while (sm != 0) : (sm &= sm - 1) {
+            self.assign(cm.vloc(@intCast(@ctz(sm))), &next);
         }
         if (spec.n_irf32 > 0) self.assignRange(cm.l_irf32, spec.n_irf32, &next);
         self.n_f32 = next - start_f32;
@@ -376,11 +362,9 @@ pub const LocalMap = struct {
         const start_v128 = next;
         if (spec.simd) {
             if (v_vec_used) {
-                const v_vec_local = v_vec_live & ~pvm;
-                for (0..32) |n| {
-                    if (v_vec_local & (@as(u32, 1) << @intCast(n)) != 0) {
-                        self.assign(cm.vloc(@intCast(n)), &next);
-                    }
+                var vm = v_vec_live & ~pvm;
+                while (vm != 0) : (vm &= vm - 1) {
+                    self.assign(cm.vloc(@intCast(@ctz(vm))), &next);
                 }
             }
             const eff_n_q: u8 = if (forced_scalar) @max(spec.n_q, 2) else spec.n_q;
