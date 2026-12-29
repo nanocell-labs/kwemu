@@ -176,11 +176,15 @@ pub fn decode(raw: u32) ?A {
     return null;
 }
 
-/// True when guest memory is shared across concurrent host threads (`CAP_SHARED`).
-/// When false (single-vCPU UP mode), all atomics and barriers elide `0xfe` Wasm
-/// atomic ops and hardware fences, even on `-Dkwemu-atomics` binaries.
+/// True when guest memory is shared across concurrent guest vCPUs (`CAP_SHARED`
+/// AND a multi-vCPU SMP build `core.smp`). On UP kernels (`!core.smp`, e.g.
+/// `vmlinux32-up.wasm` running on host `SharedMemory` for host I/O only), only
+/// one guest vCPU executes A64 code, so guest atomics/barriers safely elide
+/// `0xfe` Wasm atomics and hardware fences while the Wasm memory import and
+/// loop `irqWord` still follow `e.shared`. Unit tests keep `builtin.is_test`
+/// so both UP and SMP test matrices stay exercised.
 inline fn isShared(e: *const Emit) bool {
-    return e.shared;
+    return e.shared and (core.smp or builtin.is_test);
 }
 
 /// Whether the CPU that compiles runs this form (the LSE ones need FEAT_LSE
