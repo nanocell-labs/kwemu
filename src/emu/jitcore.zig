@@ -1142,7 +1142,62 @@ pub fn invalidateRoSealed(cpu: *Cpu) void {
     clearXfer(cpu);
 }
 
-/// Free cross-page RO-sealed JIT slots on `flushAll` (context switch / large unmap).
+/// Revalidate every sibling member of a surviving RO-sealed JIT slot (single-page
+/// OR cross-page) on `lookupSlow` re-entry after a TLB flush (`setPgd`/`flushAll`/
+/// `flushRange`). Checks both current page-table RO+X VA->PA identity (for cross-page
+/// siblings) and exact guest instruction bytes via `D.validate`. Drops the slot
+/// atomically if any sibling changed or is no longer mapped RO+X at the same PA.
+pub fn validateRoSlot(cpu: *Cpu, comptime D: type, b: *Block, gen: u64) bool {
+    if (!enabled or b.jx.st < compiled) return true;
+    const i = b.jx.st & slot_mask;
+    const e = &pool(cpu)[i];
+    if (e.owner == 0 or (e.page & page_ro_sealed) == 0) return true;
+    const b_vpn = b.pc >> 12;
+    for (e.members) |m| {
+        if (m == 0) continue;
+        const mb = memberBlock(cpu, m);
+        if (mb == b) continue;
+        if (mb.op == kwemu.op_gone) {
+            freeSlot(cpu, i, .other);
+            return false;
+        }
+        const same_page = (mb.pc >> 12) == b_vpn;
+        if (same_page) {
+            if (mb.tgen == gen) continue;
+            if (!D.validate(cpu, mb)) {
+                freeSlot(cpu, i, .other);
+                return false;
+            }
+            mb.tgen = gen;
+            cpu.recordExecBlock(mb.pc, mb.mask);
+        } else {
+            if (!cpu.checkRoExecHost(mb.pc, mb.host)) {
+                freeSlot(cpu, i, .other);
+                return false;
+            }
+            if (!D.validate(cpu, mb)) {
+                freeSlot(cpu, i, .other);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+pub fn dropRoCrossIfCompiled(cpu: *Cpu, b: *Block) void {
+    if (!enabled) return;
+    if (b.jx.st >= compiled) {
+        const i = b.jx.st & slot_mask;
+        const e = &pool(cpu)[i];
+        if (e.owner != 0 and (e.page & page_ro_cross) != 0) {
+            freeSlot(cpu, i, .other);
+        }
+    }
+    if (cpu.priv.jit.ro_guest_slots != 0) {
+        dropRoGuests(cpu, b, .other);
+    }
+}
+
 pub fn invalidateRoCross(cpu: *Cpu) void {
     for (pool(cpu), 0..) |e, i| {
         if (e.owner != 0 and e.page & page_ro_cross != 0) freeSlot(cpu, i, .other);
@@ -3433,22 +3488,31 @@ pub fn Jit(comptime I: type) type {
                     e.ptrX();
                     e.ptrCpu();
                     e.ptrIrq();
+                    e.op(W.i64_ext_u);
+                    if (e.v2_xfer_has_pos) {
+                        e.get(l_next);
+                        e.k64(0xff00);
+                        e.op(W.i64_and);
+                        e.k64(25);
+                        e.op(W.i64_shl);
+                        e.op(W.i64_or);
+                    }
+                    if (e.no_budget) e.k64(0) else e.get(l_jl);
                 } else {
                     e.get(l_x);
                     e.get(l_cpu);
                     e.get(l_irq);
-                }
-                if (e.no_budget) e.k64(0) else e.get(l_jl);
-                // Private cluster param 4 (`i32`): `entry_idx = 2 * pos` (unchecked = 0).
-                if (e.v2_xfer_has_pos) {
-                    e.get(l_next);
-                    e.op(W.i32_wrap);
-                    e.k32(7);
-                    e.op(W.i32_shr_u);
-                    e.k32(-2);
-                    e.op(W.i32_and);
-                } else {
-                    e.k32(0);
+                    if (e.no_budget) e.k64(0) else e.get(l_jl);
+                    if (e.v2_xfer_has_pos) {
+                        e.get(l_next);
+                        e.op(W.i32_wrap);
+                        e.k32(7);
+                        e.op(W.i32_shr_u);
+                        e.k32(-2);
+                        e.op(W.i32_and);
+                    } else {
+                        e.k32(0);
+                    }
                 }
                 if (vmask != 0) {
                     if (comptime @hasField(@TypeOf(e.x), "lm")) {
@@ -4366,10 +4430,304 @@ pub fn Jit(comptime I: type) type {
                 e.hint_len += written;
             }
 
+            const AbiExitSite = struct {
+                target_pc: u64,
+                site_off: u32,
+                site_len: u16,
+                site_kind: u8,
+                site_flags: u8,
+            };
+
+            fn classifyAbiExit(c_cpu: *Cpu, b: *const Block, rg: ?*const Region, single_u: usize, target_pc: u64, code_val: i64) u8 {
+                if (code_val != code_done) return 0; // side exit -> chain_branch
+                const OpT = @typeInfo(@TypeOf(I.ops(c_cpu, b))).pointer.child;
+                const H = @FieldType(OpT, "h");
+                const n_members: usize = if (rg) |r| r.n else 1;
+                var saw_b = false;
+                for (0..n_members) |m| {
+                    const blk = if (rg) |r| r.block(m) else b;
+                    const all = I.ops(c_cpu, blk);
+                    const max_u = if (rg == null) single_u else all.len;
+                    var u: usize = 0;
+                    while (u < all.len and u < max_u and I.supported(all[u])) u += 1;
+                    for (all[0..u]) |o| {
+                        if (comptime @hasField(H, "bl")) {
+                            if (o.h == .bl and o.imm == target_pc) return 1; // direct_bl_call
+                        }
+                        if (comptime @hasField(H, "b")) {
+                            if (o.h == .b and o.imm == target_pc) saw_b = true;
+                        }
+                    }
+                }
+                return if (saw_b) 2 else 0; // 2 = tail_call, 0 = chain_branch
+            }
+
+            fn isRoTargetPc(e: *const Emit, c_cpu: *const Cpu, b: *const Block, target_pc: u64) bool {
+                if (e.ro_sealed and (target_pc >> 12) == (b.pc >> 12)) return true;
+                const bset = c_cpu.blockSet(target_pc);
+                for (c_cpu.blocks()[bset..][0..kwemu.block_ways]) |*c| {
+                    if (c.pc == target_pc and c_cpu.isBlockRoSealed(c)) return true;
+                }
+                return false;
+            }
+
+            /// Append `"kwemu.abi"` v1 custom section for relocatable modules
+            /// (`cap_relocatable`), right after `"kwemu.fn"`. Never overflows
+            /// `e.buf` or causes a compile failure.
+            noinline fn abiSection(
+                e: *Emit,
+                b: *const Block,
+                rg: ?*const Region,
+                single_u: usize,
+                use: Use,
+                is_single_fn: bool,
+                fn0_start: usize,
+                fn0_end: usize,
+            ) void {
+                if (!e.relocatable) return;
+                const c_cpu = e.cpu();
+
+                const gpr_live_in: u32 = if (comptime @hasField(Use, "read")) use.read else 0;
+                const gpr_dirty: u32 = if (comptime @hasField(Use, "write")) use.write else 0;
+
+                const inv: u16 = 0xffff;
+                const phys_x: u16 = 0;
+                const phys_cpu: u16 = 1;
+                const phys_irq: u16 = 2;
+                const phys_jl: u16 = 3;
+                var phys_npc: u16 = inv;
+                var phys_code: u16 = inv;
+                var phys_nzcv: u16 = inv;
+                var phys_tpidr: u16 = inv;
+                var gpr_locals: [32]u16 = @splat(inv);
+                var vreg_locals: [32]u16 = @splat(inv);
+                var n_vreg_locals: u16 = 0;
+
+                if (!e.v2 and is_single_fn) {
+                    if (comptime @hasField(@TypeOf(e.x), "lm")) {
+                        const cm_a64 = @import("../a64/jit/common.zig");
+                        const lm = &e.x.lm;
+                        const resolve = struct {
+                            fn f(m: *const @TypeOf(e.x.lm), vloc: u32) u16 {
+                                if (!m.active) return @intCast(vloc);
+                                if (vloc >= m.map.len) return 0xffff;
+                                return m.map[vloc];
+                            }
+                        }.f;
+                        phys_npc = resolve(lm, I.l_npc);
+                        phys_code = resolve(lm, I.l_code);
+                        if (comptime @hasField(Use, "flags_read") and @hasField(Use, "flags_write")) {
+                            if (use.flags_read or use.flags_write) phys_nzcv = resolve(lm, cm_a64.l_nzcv);
+                        }
+                        if (comptime @hasField(Use, "tpidr_read") and @hasField(Use, "tpidr_write")) {
+                            if (use.tpidr_read or use.tpidr_write) phys_tpidr = resolve(lm, cm_a64.l_tpidr);
+                        }
+                        const x_live = gpr_live_in | gpr_dirty;
+                        for (0..32) |s| {
+                            if ((x_live & (@as(u32, 1) << @intCast(s))) != 0) {
+                                gpr_locals[s] = resolve(lm, cm_a64.local(@intCast(s)));
+                            }
+                        }
+                        if (comptime @hasField(Use, "vread") and @hasField(Use, "vwrite")) {
+                            const v_live = use.vread | use.vwrite;
+                            if (e.simd and v_live != 0) {
+                                n_vreg_locals = 32;
+                                for (0..32) |vn| {
+                                    if ((v_live & (@as(u32, 1) << @intCast(vn))) != 0) {
+                                        vreg_locals[vn] = resolve(lm, cm_a64.vloc(@intCast(vn)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Overlay `exit_sites` onto `e.x.ir` (dead after code emission) for zero stack cost.
+                const max_abi_exits = 64;
+                const use_ir_for_sites = comptime @hasField(@TypeOf(e.x), "ir") and
+                    @sizeOf([max_abi_exits]AbiExitSite) <= @sizeOf(@FieldType(@TypeOf(e.x), "ir")) and
+                    @alignOf([max_abi_exits]AbiExitSite) <= @alignOf(@FieldType(@TypeOf(e.x), "ir"));
+                var sites_fallback: if (use_ir_for_sites) void else [max_abi_exits]AbiExitSite = undefined;
+                const sites: *[max_abi_exits]AbiExitSite = if (use_ir_for_sites) blk_s: {
+                    if (comptime @hasField(@TypeOf(e.x), "ir_cached")) e.x.ir_cached = false;
+                    break :blk_s @ptrCast(@alignCast(&e.x.ir));
+                } else &sites_fallback;
+                var n_exit_sites: u16 = 0;
+                var prologue_end: u32 = 0;
+                var epilogue_start: u32 = 0;
+
+                if (!e.v2 and is_single_fn and fn0_end > fn0_start and fn0_end <= e.pos) {
+                    const fn_bytes = e.buf[fn0_start..fn0_end];
+                    const fn_len = fn_bytes.len;
+                    var lp: usize = 0;
+                    if (finReadUleb(fn_bytes, &lp, fn_len)) |ng| {
+                        var ok_decl = true;
+                        for (0..@intCast(@min(ng, 64))) |_| {
+                            if (finReadUleb(fn_bytes, &lp, fn_len) == null or lp >= fn_len) {
+                                ok_decl = false;
+                                break;
+                            }
+                            lp += 1;
+                        }
+                        if (ok_decl and ng <= 64) {
+                            const code_start = lp;
+                            var exit_open: usize = 0;
+                            var exit_close_end: usize = 0;
+                            var nest: u32 = 0;
+                            var sp: usize = code_start;
+                            while (sp < fn_len) {
+                                const in0 = finDecodeInsn(fn_bytes, sp, fn_len) orelse break;
+                                // Match constant-PC exit sequence inside `$exit`:
+                                //   i64.const <target_pc>; local.set l_npc;
+                                //   i64.const <code_val>;  local.set l_code;
+                                //   [optional br <nest - 1>]
+                                if (exit_open != 0 and exit_close_end == 0 and
+                                    in0.op == W.i64_const and phys_npc != inv and phys_code != inv and
+                                    n_exit_sites < max_abi_exits)
+                                {
+                                    if (finDecodeInsn(fn_bytes, in0.end, fn_len)) |in1| {
+                                        if (in1.op == W.local_set and @as(u64, @bitCast(in1.val)) == phys_npc) {
+                                            if (finDecodeInsn(fn_bytes, in1.end, fn_len)) |in2| {
+                                                if (in2.op == W.i64_const and in2.val >= code_done and in2.val != code_syscall and in2.val != code_done_stop) {
+                                                    if (finDecodeInsn(fn_bytes, in2.end, fn_len)) |in3| {
+                                                        if (in3.op == W.local_set and @as(u64, @bitCast(in3.val)) == phys_code) {
+                                                            var site_end: usize = in3.end;
+                                                            if (finDecodeInsn(fn_bytes, in3.end, fn_len)) |in4| {
+                                                                if (in4.op == W.br and nest > 0 and @as(u64, @bitCast(in4.val)) == nest - 1) {
+                                                                    site_end = in4.end;
+                                                                }
+                                                            }
+                                                            const target_pc: u64 = @bitCast(in0.val);
+                                                            const kind = classifyAbiExit(c_cpu, b, rg, single_u, target_pc, in2.val);
+                                                            const sflags: u8 = if (isRoTargetPc(e, c_cpu, b, target_pc)) 0x01 else 0x00;
+                                                            sites[n_exit_sites] = .{
+                                                                .target_pc = target_pc,
+                                                                .site_off = @intCast(in0.start - code_start),
+                                                                .site_len = @intCast(site_end - in0.start),
+                                                                .site_kind = kind,
+                                                                .site_flags = sflags,
+                                                            };
+                                                            n_exit_sites += 1;
+                                                            sp = site_end;
+                                                            continue;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                sp = in0.end;
+                                switch (in0.op) {
+                                    W.block, W.loop, W.@"if" => {
+                                        if (nest == 0 and in0.op == W.block and in0.imm2 == W.void_t and exit_open == 0) {
+                                            exit_open = in0.start;
+                                        }
+                                        nest += 1;
+                                    },
+                                    W.end => {
+                                        if (nest > 0) {
+                                            nest -= 1;
+                                            if (nest == 0 and exit_open != 0 and exit_close_end == 0) {
+                                                exit_close_end = in0.end;
+                                            }
+                                        }
+                                    },
+                                    else => {},
+                                }
+                            }
+                            if (exit_open >= code_start and exit_close_end > exit_open) {
+                                prologue_end = @intCast(exit_open - code_start);
+                                epilogue_start = @intCast(exit_close_end - code_start);
+                            }
+                        }
+                    }
+                }
+
+                const inlineable_callee = !e.v2 and is_single_fn and e.ro_sealed and
+                    prologue_end > 0 and epilogue_start > prologue_end and
+                    e.pool_ptr == 0;
+                var flags: u8 = 0;
+                if (e.mem32) flags |= 0x01;
+                if (e.hw_mmu) flags |= 0x02;
+                if (e.simd) flags |= 0x04;
+                if (e.ro_sealed) flags |= 0x08;
+                if (e.v2) flags |= 0x10;
+                if (e.no_budget) flags |= 0x20;
+                if (inlineable_callee) flags |= 0x40;
+
+                const sec_name = "kwemu.abi";
+                const payload_len: usize = 116 + 2 * @as(usize, n_vreg_locals) + 16 * @as(usize, n_exit_sites);
+                const body_len: usize = 1 + sec_name.len + payload_len;
+                var uleb_tmp: [5]u8 = undefined;
+                var uleb_len: usize = 0;
+                finWriteUleb(&uleb_tmp, &uleb_len, body_len);
+                const total_sec_len = 1 + uleb_len + body_len;
+                if (e.pos + total_sec_len > buf_size) return;
+
+                const start_pos = e.pos;
+                var out = start_pos;
+                e.buf[out] = 0x00; // custom section
+                out += 1;
+                @memcpy(e.buf[out .. out + uleb_len], uleb_tmp[0..uleb_len]);
+                out += uleb_len;
+                e.buf[out] = sec_name.len;
+                out += 1;
+                @memcpy(e.buf[out .. out + sec_name.len], sec_name);
+                out += sec_name.len;
+
+                // Fixed 116-byte header (little-endian).
+                @memcpy(e.buf[out .. out + 4], "KWAB");
+                e.buf[out + 4] = 1; // version = 1
+                e.buf[out + 5] = flags;
+                std.mem.writeInt(u16, e.buf[out + 6 ..][0..2], 0, .little); // reserved
+                std.mem.writeInt(u64, e.buf[out + 8 ..][0..8], b.pc, .little);
+                std.mem.writeInt(u32, e.buf[out + 16 ..][0..4], gpr_live_in, .little);
+                std.mem.writeInt(u32, e.buf[out + 20 ..][0..4], gpr_dirty, .little);
+                std.mem.writeInt(u32, e.buf[out + 24 ..][0..4], prologue_end, .little);
+                std.mem.writeInt(u32, e.buf[out + 28 ..][0..4], epilogue_start, .little);
+                std.mem.writeInt(u16, e.buf[out + 32 ..][0..2], phys_x, .little);
+                std.mem.writeInt(u16, e.buf[out + 34 ..][0..2], phys_cpu, .little);
+                std.mem.writeInt(u16, e.buf[out + 36 ..][0..2], phys_irq, .little);
+                std.mem.writeInt(u16, e.buf[out + 38 ..][0..2], phys_jl, .little);
+                std.mem.writeInt(u16, e.buf[out + 40 ..][0..2], phys_npc, .little);
+                std.mem.writeInt(u16, e.buf[out + 42 ..][0..2], phys_code, .little);
+                std.mem.writeInt(u16, e.buf[out + 44 ..][0..2], phys_nzcv, .little);
+                std.mem.writeInt(u16, e.buf[out + 46 ..][0..2], phys_tpidr, .little);
+                std.mem.writeInt(u16, e.buf[out + 48 ..][0..2], n_exit_sites, .little);
+                std.mem.writeInt(u16, e.buf[out + 50 ..][0..2], n_vreg_locals, .little);
+                for (0..32) |s| {
+                    std.mem.writeInt(u16, e.buf[out + 52 + 2 * s ..][0..2], gpr_locals[s], .little);
+                }
+                out += 116;
+
+                for (0..n_vreg_locals) |vn| {
+                    std.mem.writeInt(u16, e.buf[out ..][0..2], vreg_locals[vn], .little);
+                    out += 2;
+                }
+                for (sites[0..n_exit_sites]) |site| {
+                    std.mem.writeInt(u64, e.buf[out ..][0..8], site.target_pc, .little);
+                    std.mem.writeInt(u32, e.buf[out + 8 ..][0..4], site.site_off, .little);
+                    std.mem.writeInt(u16, e.buf[out + 12 ..][0..2], site.site_len, .little);
+                    e.buf[out + 14] = site.site_kind;
+                    e.buf[out + 15] = site.site_flags;
+                    out += 16;
+                }
+                std.debug.assert(out == start_pos + total_sec_len);
+                e.pos = out;
+                e.hint_len += total_sec_len;
+            }
+
+
             fn tailCallSlot(e: *Emit, lt: u32) void {
                 e.get(l_x);
                 e.get(l_cpu);
-                e.get(l_irq);
+                if (e.priv_mem32) {
+                    e.ptrIrq();
+                    e.op(W.i64_ext_u);
+                } else {
+                    e.get(l_irq);
+                }
                 e.get(l_jl);
                 e.get(lt);
                 e.k64(48);
@@ -5310,11 +5668,13 @@ pub fn Jit(comptime I: type) type {
             e.patch(body);
             e.body = 0;
             I.emitHelpers(e);
+            var fn0_end: usize = 0;
             if (nfn == 1) {
                 finalizeFnBody(e, fn_start, .{
                     .orig_cpu32 = orig_cpu32_v1,
                 });
                 e.patch(body);
+                fn0_end = e.pos;
             }
             e.patch(code_sec);
             if (!e.ok) return error.Overflow;
@@ -5326,6 +5686,7 @@ pub fn Jit(comptime I: type) type {
             const moved = e.hintSection(code_at);
             e.roSection();
             e.fnSection(b, rg, u);
+            e.abiSection(b, rg, u, use, nfn == 1, fn_start + moved, fn0_end + moved);
             // `install` patches the members' op numbers in afterwards.
             if (rg) |r| for (r.op_patch[0..r.n]) |*at| {
                 if (at.* != 0) at.* += moved;
@@ -5581,15 +5942,24 @@ pub fn Jit(comptime I: type) type {
             const tsec = e.reserve();
             e.uleb(n_types);
             e.ops(&.{ 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
-            e.ops(&.{ 0x60, 0x05, p_ty, p_ty, p_ty, W.i64_t, W.i32_t, 0x01, W.i64_t });
+            if (priv_mem32) {
+                e.ops(&.{ 0x60, 0x04, W.i32_t, W.i32_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
+            } else {
+                e.ops(&.{ 0x60, 0x05, p_ty, p_ty, p_ty, W.i64_t, W.i32_t, 0x01, W.i64_t });
+            }
             if (n_types > 2) {
                 var ti: u8 = 2;
                 while (ti < n_types) : (ti += 1) {
                     for (1..9) |kv| {
                         if (kv_type_idx[kv] == ti) {
                             e.op(0x60);
-                            e.uleb(5 + kv);
-                            e.ops(&.{ p_ty, p_ty, p_ty, W.i64_t, W.i32_t });
+                            if (priv_mem32) {
+                                e.uleb(4 + kv);
+                                e.ops(&.{ W.i32_t, W.i32_t, W.i64_t, W.i64_t });
+                            } else {
+                                e.uleb(5 + kv);
+                                e.ops(&.{ p_ty, p_ty, p_ty, W.i64_t, W.i32_t });
+                            }
                             for (0..kv) |_| e.op(0x7b); // v128
                             e.ops(&.{ 0x01, W.i64_t });
                             break;
@@ -5657,14 +6027,15 @@ pub fn Jit(comptime I: type) type {
                     if (priv_mem32) {
                         e.k32(0);
                         e.k32(0);
-                        e.k32(0);
+                        e.k64(0);
+                        e.k64(0);
                     } else {
                         e.k64(0);
                         e.k64(0);
                         e.k64(0);
+                        e.k64(0);
+                        e.k32(0);
                     }
-                    e.k64(0); // jl
-                    e.k32(0); // entry_idx
                     const kv: usize = @popCount(cl_vmask[c]);
                     for (0..kv) |_| {
                         e.vop(0x0c); // v128.const 0
@@ -5677,14 +6048,15 @@ pub fn Jit(comptime I: type) type {
                     if (priv_mem32) {
                         e.k32(0);
                         e.k32(0);
-                        e.k32(0);
+                        e.k64(0);
+                        e.k64(0);
                     } else {
                         e.k64(0);
                         e.k64(0);
                         e.k64(0);
+                        e.k64(0);
+                        e.k32(0);
                     }
-                    e.k64(0);
-                    e.k32(0);
                     e.call(@intCast(1 + nc));
                     e.op(W.drop);
                 }
@@ -5710,17 +6082,22 @@ pub fn Jit(comptime I: type) type {
 
             const emitCall0 = struct {
                 fn go(em: *Emit, pm32: bool, mc: u8, pos_m: u8) void {
+                    const entry_val: u64 = 2 * @as(u64, pos_m) + 1;
                     if (pm32) {
                         em.getRaw(4);
                         em.getRaw(5);
                         em.getRaw(6);
+                        em.op(W.i64_ext_u);
+                        em.k64(entry_val << 32);
+                        em.op(W.i64_or);
+                        if (em.no_budget) em.k64(0) else em.get(l_jl);
                     } else {
                         em.get(l_x);
                         em.get(l_cpu);
                         em.get(l_irq);
+                        if (em.no_budget) em.k64(0) else em.get(l_jl);
+                        em.k32(@intCast(entry_val));
                     }
-                    if (em.no_budget) em.k64(0) else em.get(l_jl);
-                    em.k32(@intCast(2 * @as(u32, pos_m) + 1));
                     if (em.tail) {
                         em.op(W.return_call);
                         em.uleb(1 + @as(u64, mc));
@@ -5836,13 +6213,20 @@ pub fn Jit(comptime I: type) type {
                         e.getRaw(l_f_x32);
                         e.getRaw(l_f_cpu32);
                         e.getRaw(l_f_irq32);
+                        e.op(W.i64_ext_u);
+                        e.getRaw(l_f_entry);
+                        e.op(W.i64_ext_u);
+                        e.k64(32);
+                        e.op(W.i64_shl);
+                        e.op(W.i64_or);
+                        if (e.no_budget) e.k64(0) else e.get(l_jl);
                     } else {
                         e.get(l_x);
                         e.get(l_cpu);
                         e.get(l_irq);
+                        if (e.no_budget) e.k64(0) else e.get(l_jl);
+                        e.getRaw(l_f_entry);
                     }
-                    if (e.no_budget) e.k64(0) else e.get(l_jl);
-                    e.getRaw(l_f_entry);
                     if (comptime @hasField(@TypeOf(e.x), "lm")) {
                         const locals_a64 = @import("../a64/jit/locals.zig");
                         for (0..8) |vn| {
@@ -5895,13 +6279,20 @@ pub fn Jit(comptime I: type) type {
                             e.getRaw(l_f_x32);
                             e.getRaw(l_f_cpu32);
                             e.getRaw(l_f_irq32);
+                            e.op(W.i64_ext_u);
+                            e.getRaw(l_f_entry);
+                            e.op(W.i64_ext_u);
+                            e.k64(32);
+                            e.op(W.i64_shl);
+                            e.op(W.i64_or);
+                            if (e.no_budget) e.k64(0) else e.get(l_jl);
                         } else {
                             e.get(l_x);
                             e.get(l_cpu);
                             e.get(l_irq);
+                            if (e.no_budget) e.k64(0) else e.get(l_jl);
+                            e.getRaw(l_f_entry);
                         }
-                        if (e.no_budget) e.k64(0) else e.get(l_jl);
-                        e.getRaw(l_f_entry);
                         for (0..kv) |vi| e.getRaw(l_f_vbase + @as(u32, @intCast(vi)));
                         if (e.tail) {
                             e.op(W.return_call);
@@ -6109,8 +6500,16 @@ pub fn Jit(comptime I: type) type {
                     e.close();
                 }
                 if (priv_mem32) {
-                    // Params 0/1/2 already carry wrapped i32 (x32, cpu32, irqp32);
-                    // skip the 3 redundant `i32.wrap_i64`s and only load `hw_perm_base` if needed.
+                    if (orig_irq32 != 0xffff) {
+                        e.get(l_irq);
+                        e.op(W.i32_wrap);
+                        e.setRaw(orig_irq32);
+                    }
+                    e.get(l_irq);
+                    e.k64(32);
+                    e.op(W.i64_shr_u);
+                    e.op(W.i32_wrap);
+                    e.setRaw(orig_entry);
                     if (@hasDecl(I, "hasPerm32") and I.hasPerm32(e)) {
                         e.ptrCpu();
                         e.mem(W.i32_load, 2, hw_perm_base_off);
@@ -6326,14 +6725,20 @@ pub fn Jit(comptime I: type) type {
                         e.ptrX();
                         e.ptrCpu();
                         e.ptrIrq();
+                        e.op(W.i64_ext_u);
+                        e.get(I.l_code);
+                        e.k64(32);
+                        e.op(W.i64_shl);
+                        e.op(W.i64_or);
+                        if (e.no_budget) e.k64(0) else e.get(l_jl);
                     } else {
                         e.get(l_x);
                         e.get(l_cpu);
                         e.get(l_irq);
+                        if (e.no_budget) e.k64(0) else e.get(l_jl);
+                        e.get(I.l_code);
+                        e.op(W.i32_wrap);
                     }
-                    if (e.no_budget) e.k64(0) else e.get(l_jl);
-                    e.get(I.l_code);
-                    e.op(W.i32_wrap);
                     if (e.tail) {
                         e.op(W.return_call);
                         e.uleb(1 + @as(u64, nc));
@@ -6416,7 +6821,18 @@ pub fn Jit(comptime I: type) type {
                     e.op(W.@"return");
                     e.close();
                 }
-                if (!priv_mem32) {
+                if (priv_mem32) {
+                    if (orig_irq32 != 0xffff) {
+                        e.get(l_irq);
+                        e.op(W.i32_wrap);
+                        e.setRaw(orig_irq32);
+                    }
+                    e.get(l_irq);
+                    e.k64(32);
+                    e.op(W.i64_shr_u);
+                    e.op(W.i32_wrap);
+                    e.setRaw(orig_code);
+                } else {
                     if (@hasDecl(I, "initPtrs")) I.initPtrs(e);
                 }
                 // Fast-path non-chain exits (`code_done_stop`, `code_syscall`, `handBack`)
@@ -6466,6 +6882,12 @@ pub fn Jit(comptime I: type) type {
             const moved = e.hintSectionMulti(code_at, fn_hint_end[0 .. 1 + nc + @as(usize, @intFromBool(use_xfer_helper))]);
             e.roSection();
             e.fnSection(rg.block(0), rg, 0);
+            var abi_mod_use: Use = .{};
+            for (0..nc) |ci| {
+                if (comptime @hasField(Use, "read")) abi_mod_use.read |= cl_use[ci].read;
+                if (comptime @hasField(Use, "write")) abi_mod_use.write |= cl_use[ci].write;
+            }
+            e.abiSection(rg.block(0), rg, 0, abi_mod_use, false, 0, 0);
             for (rg.op_patch[0..rg.n]) |*at| {
                 if (at.* != 0) at.* += moved;
             }
@@ -8186,7 +8608,7 @@ pub fn Jit(comptime I: type) type {
 
             // 1) Parse old local declarations (recording exact valtypes per old index).
             const old_nparams: u32 = 4 + @as(u32, cfg.kv);
-            const new_nparams: u32 = (if (cfg.v2_priv) @as(u32, 5) else @as(u32, 4)) + @as(u32, cfg.kv);
+            const new_nparams: u32 = (if (cfg.v2_priv and !cfg.priv_mem32) @as(u32, 5) else @as(u32, 4)) + @as(u32, cfg.kv);
             var lp: usize = 0;
             const old_ng = finReadUleb(fn_bytes, &lp, fn_len) orelse {
                 if (cfg.v2_priv) e.ok = false;
@@ -8324,7 +8746,7 @@ pub fn Jit(comptime I: type) type {
                             return;
                         }
                         used_loc[oi >> 6] |= @as(u64, 1) << @intCast(oi & 63);
-                        if (cfg.priv_mem32 and insn.op == W.local_get and oi <= 2) {
+                        if (cfg.priv_mem32 and insn.op == W.local_get and oi <= 1) {
                             ext_cnt += 1;
                         } else if (oi >= 120 and oi < 128) {
                             hi_loc_refs += 1;
@@ -8344,7 +8766,7 @@ pub fn Jit(comptime I: type) type {
             // 2.5) Build compacted local remap table (0 unused declared locals!).
             var remap: [512]u16 = @splat(0xffff);
             for (0..4) |i| remap[i] = @intCast(i);
-            for (0..cfg.kv) |i| remap[4 + i] = @intCast((if (cfg.v2_priv) @as(usize, 5) else @as(usize, 4)) + i);
+            for (0..cfg.kv) |i| remap[4 + i] = @intCast((if (cfg.v2_priv and !cfg.priv_mem32) @as(usize, 5) else @as(usize, 4)) + i);
 
             var new_grp_cnt: [18]u32 = undefined;
             var new_grp_ty: [18]u8 = undefined;
@@ -8357,9 +8779,7 @@ pub fn Jit(comptime I: type) type {
                     remap[oi] = 0;
                 } else if (cfg.priv_mem32 and oi == cfg.orig_cpu32) {
                     remap[oi] = 1;
-                } else if (cfg.priv_mem32 and oi == cfg.orig_irq32) {
-                    remap[oi] = 2;
-                } else if (cfg.v2_priv and oi == cfg.orig_entry) {
+                } else if (cfg.v2_priv and !cfg.priv_mem32 and oi == cfg.orig_entry) {
                     remap[oi] = 4;
                 } else if (((used_loc[oi >> 6] >> @intCast(oi & 63)) & 1) == 0) {
                     dead_local_cnt += 1;
@@ -8439,7 +8859,7 @@ pub fn Jit(comptime I: type) type {
             var rp: usize = code_start;
             prev_uncond = false;
             while (rp < fn_len) {
-                if (rp == exit_open) {
+                if (exit_open != 0 and rp == exit_open + 2) {
                     if (do_ep) {
                         const ep_off = a64_epoch_ptr_off.?;
                         if (e.mem32) {
@@ -8505,7 +8925,7 @@ pub fn Jit(comptime I: type) type {
                     prev_uncond = false;
                 }
 
-                if (do_ep and rp >= exit_open) {
+                if (do_ep and rp >= exit_open + 2) {
                     if (matchEpochPtrSeq(e.buf[src_start..src_end], rp, fn_len, e.mem32, cfg.orig_cpu32)) |ep_end| {
                         e.buf[out] = W.local_get;
                         out += 1;
@@ -8516,7 +8936,7 @@ pub fn Jit(comptime I: type) type {
                         continue;
                     }
                 }
-                if (do_se and rp >= exit_open) {
+                if (do_se and rp >= exit_open + 2) {
                     if (matchSeenEpochSeq(e.buf[src_start..src_end], rp, fn_len, e.mem32, cfg.orig_cpu32)) |se_end| {
                         e.buf[out] = W.local_get;
                         out += 1;
@@ -8635,7 +9055,7 @@ pub fn Jit(comptime I: type) type {
 
                 if (insn.op == W.local_get or insn.op == W.local_set or insn.op == W.local_tee) {
                     const oi: u32 = @truncate(@as(u64, @bitCast(insn.val)));
-                    if (cfg.priv_mem32 and insn.op == W.local_get and oi <= 2) {
+                    if (cfg.priv_mem32 and insn.op == W.local_get and oi <= 1) {
                         e.buf[out] = W.local_get;
                         out += 1;
                         finWriteUleb(e.buf, &out, oi);

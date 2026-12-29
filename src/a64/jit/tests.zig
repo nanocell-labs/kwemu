@@ -6372,14 +6372,15 @@ test "a64 jit: v2 mem32 private cluster signatures, cap_no_warm, and i32 entry_i
         const len = try emit.C.emitModule(m.cpu, rg.block(0), &rg, &lim);
         const wasm = m.cpu.priv.jit.buf[0..len];
 
-        // Verify Type section: type 0 = (i64,i64,i64,i64)->i64, type 1 = (i32,i32,i32,i64,i32)->i64.
+        // Verify Type section: type 0 = (i64,i64,i64,i64)->i64,
+        // type 1 = (i32,i32,i64,i64)->i64 (4-param pure-register packed irq32|extra32 ABI).
         const tsec = WasmScan.findSection(wasm, 0x01) orelse return error.TestUnexpectedResult;
         var tp: usize = 0;
         const ntypes = WasmScan.readUleb(tsec, &tp) orelse return error.TestUnexpectedResult;
         try t.expect(ntypes >= 2);
         try t.expectEqualSlices(u8, &.{ 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t }, tsec[tp .. tp + 8]);
         tp += 8;
-        try t.expectEqualSlices(u8, &.{ 0x60, 0x05, W.i32_t, W.i32_t, W.i32_t, W.i64_t, W.i32_t, 0x01, W.i64_t }, tsec[tp .. tp + 9]);
+        try t.expectEqualSlices(u8, &.{ 0x60, 0x04, W.i32_t, W.i32_t, W.i64_t, W.i64_t, 0x01, W.i64_t }, tsec[tp .. tp + 8]);
 
         // Verify Function section: func 0 uses type 0, all clusters func 1..N use type >= 1.
         const fsec = WasmScan.findSection(wasm, 0x03) orelse return error.TestUnexpectedResult;
@@ -6413,8 +6414,9 @@ test "a64 jit: v2 mem32 private cluster signatures, cap_no_warm, and i32 entry_i
                     try t.expect(in.val != max_jl_i64);
                 }
                 if (fi >= 1) {
-                    // Zero param 0/1/2 `i32.wrap_i64` in any private cluster func!
-                    if (prev.op == W.local_get and prev.val <= 2) {
+                    // Zero param 0/1 (`x`, `cpu` are already i32) `i32.wrap_i64` in any private cluster func!
+                    // (param 2 is packed `irq32 | (extra32 << 32)` so `i32.wrap_i64` unpacks `irq32`).
+                    if (prev.op == W.local_get and prev.val <= 1) {
                         try t.expect(in.op != W.i32_wrap);
                     }
                     // Zero `i32.wrap_i64` immediately before cluster-loop `br_table`!
@@ -6961,7 +6963,7 @@ test "a64 jit: module-shared $xfer_exit deduplicates multi-cluster chainOut tail
         for (1..nf) |fi| {
             const loops = try countBodyLoops(bodies[fi]);
             try t.expectEqual(@as(usize, 0), loops.phantom);
-            const locs = try countDeadLocals(bodies[fi], 5);
+            const locs = try countDeadLocals(bodies[fi], 4);
             try t.expectEqual(@as(u32, 0), locs.dead);
             var p = WasmScan.skipLocals(bodies[fi]) orelse return error.TestUnexpectedResult;
             while (WasmScan.nextInsn(bodies[fi], &p)) |in| {
@@ -7504,4 +7506,192 @@ test "a64 jit: size-budgeted small-function batching packs warm siblings up to b
             }
         }
     }
+}
+
+fn readWasmUleb(buf: []const u8, pos: *usize) !u64 {
+    var v: u64 = 0;
+    var sh: u7 = 0;
+    while (pos.* < buf.len) {
+        const byte = buf[pos.*];
+        pos.* += 1;
+        if (sh < 64) v |= @as(u64, byte & 0x7f) << @intCast(sh);
+        if ((byte & 0x80) == 0) return v;
+        if (sh >= 63) return error.InvalidWasm;
+        sh += 7;
+    }
+    return error.InvalidWasm;
+}
+
+
+test "a64 jit abi: kwemu.abi v1 custom section roundtrip, exact offsets, locals, and exit sites" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const base: u64 = 0x10000;
+    // Single-block RO-sealed function at `base`:
+    //   add x0, x0, x1
+    //   adds x2, x0, #5
+    //   cbz x3, target_side   (side exit -> site_kind 0 = chain_branch)
+    //   bl  target_callee     (cross-page direct BL -> site_kind 1 = direct_bl_call)
+    // target_side @ base + 0x40: add x0, x0, #9; svc
+    // target_callee @ base + 0x1000 (second RO-sealed page): add x0, x0, #3; ret
+    const target_side: u64 = base + 0x40;
+    const target_callee: u64 = base + 0x1000;
+    const off19 = @as(u32, @truncate((target_side -% (base + 8)) >> 2)) & 0x7ffff;
+    const off26 = @as(u32, @truncate((target_callee -% (base + 12)) >> 2)) & 0x03ff_ffff;
+    var page0: [32]u32 = @splat(svc);
+    page0[0] = 0x8b01_0000; // add x0, x0, x1
+    page0[1] = 0xb100_1402; // adds x2, x0, #5
+    page0[2] = 0xb400_0000 | (off19 << 5) | 3; // cbz x3, target_side
+    page0[3] = 0x9400_0000 | off26; // bl target_callee
+    page0[4] = svc; // return site
+    page0[16] = 0x9100_2400; // add x0, x0, #9
+    page0[17] = svc;
+    const page1 = [_]u32{
+        0x9100_0c00, // add x0, x0, #3
+        0xd65f_03c0, // ret
+    };
+
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const pa0 = m.frame();
+    @memcpy(m.bytes(pa0)[0 .. page0.len * 4], std.mem.sliceAsBytes(&page0));
+    m.map(base, pa0, 2 | 8); // RX RO-sealed
+    const pa1 = m.frame();
+    @memcpy(m.bytes(pa1)[0 .. page1.len * 4], std.mem.sliceAsBytes(&page1));
+    m.map(target_callee, pa1, 2 | 8); // RX RO-sealed
+
+    const saved_caps = m.cpu.priv.jit.caps;
+    // Force single-function relocatable compile (`region_max = 1`, `cap_relocatable`, `cap_ro_zero_smc`).
+    jc.applyCaps(m.cpu, (saved_caps | jc.cap_relocatable | jc.cap_ro_zero_smc | jc.cap_chain) & ~(jc.cap_v2 | jc.cap_eager | jc.cap_fast_jit));
+    defer jc.applyCaps(m.cpu, saved_caps);
+    m.cpu.priv.jit.region_max = 1;
+    m.cpu.priv.jit.threshold = 16;
+
+    // Run until entry block compiles as a single-function relocatable module.
+    // Note: first run decodes `target_callee` as RO-sealed before `base` compiles on run 4.
+    var captured: [jc.buf_size]u8 = undefined;
+    var captured_len: usize = 0;
+    for (0..10) |_| {
+        const b0_pre = try m.cpu.lookupIn(tier.Blocks, base);
+        const had_slot = jc.slotOf(b0_pre) != 0;
+        m.cpu.priv.jit.max_bytes = 0;
+        m.regs = .{ .pc = base };
+        m.regs.x[0] = 10;
+        m.regs.x[1] = 20;
+        m.regs.x[3] = 1; // fall through past cbz to bl target_callee -> ret -> svc
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        try t.expectEqual(@as(u64, 33), m.regs.x[0]);
+        const b0 = try m.cpu.lookupIn(tier.Blocks, base);
+        if (!had_slot and jc.slotOf(b0) != 0 and captured_len == 0) {
+            captured_len = m.cpu.priv.jit.max_bytes;
+            @memcpy(captured[0..captured_len], m.cpu.priv.jit.buf[0..captured_len]);
+            break;
+        }
+    }
+    try t.expect(captured_len > 128);
+    const wbuf = captured[0..captured_len];
+
+    // Parse Code section (func 0 code bytes after local declarations) and "kwemu.abi".
+    var pos: usize = 8;
+    var func0_code: []const u8 = &.{};
+    var abi_pay: []const u8 = &.{};
+    while (pos < wbuf.len) {
+        const sid = wbuf[pos];
+        pos += 1;
+        const ssz: usize = @intCast(try readWasmUleb(wbuf, &pos));
+        const send = pos + ssz;
+        if (sid == 10) {
+            var p = pos;
+            const nfn = try readWasmUleb(wbuf, &p);
+            try t.expectEqual(@as(u64, 1), nfn);
+            const bsz: usize = @intCast(try readWasmUleb(wbuf, &p));
+            const bend = p + bsz;
+            const ng = try readWasmUleb(wbuf, &p);
+            for (0..@intCast(ng)) |_| {
+                _ = try readWasmUleb(wbuf, &p);
+                p += 1;
+            }
+            func0_code = wbuf[p..bend];
+        } else if (sid == 0) {
+            var p = pos;
+            const nlen: usize = @intCast(try readWasmUleb(wbuf, &p));
+            const sname = wbuf[p .. p + nlen];
+            p += nlen;
+            if (std.mem.eql(u8, sname, "kwemu.abi")) {
+                abi_pay = wbuf[p..send];
+            }
+        }
+        pos = send;
+    }
+    try t.expect(func0_code.len > 16);
+    try t.expect(abi_pay.len >= 116);
+
+    // Validate exact header fields.
+    try t.expectEqualSlices(u8, "KWAB", abi_pay[0..4]);
+    try t.expectEqual(@as(u8, 1), abi_pay[4]);
+    const flags = abi_pay[5];
+    try t.expect((flags & 0x08) != 0); // ro_sealed
+    try t.expect((flags & 0x10) == 0); // !is_v2
+    try t.expect((flags & 0x40) != 0); // inlineable_callee
+    try t.expectEqual(@as(u16, 0), std.mem.readInt(u16, abi_pay[6..8], .little));
+    try t.expectEqual(base, std.mem.readInt(u64, abi_pay[8..16], .little));
+    const gpr_live_in = std.mem.readInt(u32, abi_pay[16..20], .little);
+    const gpr_dirty = std.mem.readInt(u32, abi_pay[20..24], .little);
+    try t.expect((gpr_live_in & 0b1011) == 0b1011); // x0, x1, x3 read
+    try t.expect((gpr_dirty & ((@as(u32, 1) << 30) | 0b0101)) == ((@as(u32, 1) << 30) | 0b0101)); // x0, x2, x30 written
+
+    const prologue_end = std.mem.readInt(u32, abi_pay[24..28], .little);
+    const epilogue_start = std.mem.readInt(u32, abi_pay[28..32], .little);
+    try t.expect(prologue_end > 0);
+    try t.expect(epilogue_start > prologue_end);
+    try t.expect(epilogue_start < func0_code.len);
+    // Exact bytecode boundaries: `prologue_end` is `block (void)` (`0x02 0x40`) and
+    // `epilogue_start - 1` is its matching `end` (`0x0b`) right before register stores!
+    try t.expectEqual(@as(u8, 0x02), func0_code[prologue_end]);
+    try t.expectEqual(@as(u8, 0x40), func0_code[prologue_end + 1]);
+    try t.expectEqual(@as(u8, 0x0b), func0_code[epilogue_start - 1]);
+
+    // Core param locals and physical GPR locals.
+    try t.expectEqual(@as(u16, 0), std.mem.readInt(u16, abi_pay[32..34], .little)); // l_x
+    try t.expectEqual(@as(u16, 1), std.mem.readInt(u16, abi_pay[34..36], .little)); // l_cpu
+    try t.expectEqual(@as(u16, 2), std.mem.readInt(u16, abi_pay[36..38], .little)); // l_irq
+    try t.expectEqual(@as(u16, 3), std.mem.readInt(u16, abi_pay[38..40], .little)); // l_jl
+    const l_npc = std.mem.readInt(u16, abi_pay[40..42], .little);
+    const l_code = std.mem.readInt(u16, abi_pay[42..44], .little);
+    const l_nzcv = std.mem.readInt(u16, abi_pay[44..46], .little);
+    try t.expect(l_npc != 0xffff and l_code != 0xffff and l_nzcv != 0xffff);
+    // x0, x1, x2, x3, x30 mapped; x19 unused (0xffff).
+    for ([_]usize{ 0, 1, 2, 3, 30 }) |r| {
+        try t.expect(std.mem.readInt(u16, abi_pay[52 + 2 * r ..][0..2], .little) != 0xffff);
+    }
+    try t.expectEqual(@as(u16, 0xffff), std.mem.readInt(u16, abi_pay[52 + 2 * 19 ..][0..2], .little));
+
+    // Exit sites: must record BOTH `target_side` (chain_branch=0) and `target_callee` (direct_bl_call=1).
+    const n_exits = std.mem.readInt(u16, abi_pay[48..50], .little);
+    const n_vregs = std.mem.readInt(u16, abi_pay[50..52], .little);
+    try t.expectEqual(@as(u16, 0), n_vregs);
+    try t.expectEqual(@as(usize, 116 + 16 * n_exits), abi_pay.len);
+    try t.expect(n_exits >= 2);
+    var saw_side = false;
+    var saw_bl = false;
+    for (0..n_exits) |ei| {
+        const off = 116 + 16 * ei;
+        const tpc = std.mem.readInt(u64, abi_pay[off..][0..8], .little);
+        const soff = std.mem.readInt(u32, abi_pay[off + 8 ..][0..4], .little);
+        const slen = std.mem.readInt(u16, abi_pay[off + 12 ..][0..2], .little);
+        const skind = abi_pay[off + 14];
+        const sflags = abi_pay[off + 15];
+        try t.expect(soff >= prologue_end and soff + slen <= epilogue_start);
+        try t.expectEqual(@as(u8, 0x42), func0_code[soff]); // i64.const <target_pc>
+        try t.expect((sflags & 0x01) != 0); // is_ro_target
+        if (tpc == target_side) {
+            try t.expectEqual(@as(u8, 0), skind); // chain_branch
+            saw_side = true;
+        }
+        if (tpc == target_callee) {
+            try t.expectEqual(@as(u8, 1), skind); // direct_bl_call
+            saw_bl = true;
+        }
+    }
+    try t.expect(saw_side);
+    try t.expect(saw_bl);
 }

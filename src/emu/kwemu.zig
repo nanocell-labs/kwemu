@@ -192,7 +192,7 @@ const block_bitmap_words: usize = (block_ways * (nsets_default << 1)) / 64;
 /// Ops given up for the hardware-MMU and RO-`.text` zero-SMC bookkeeping
 /// (`hw_perm_base`, `hw_dirty`, `hw_log`, `phys_ever_writable`, `phys_ro_sealed`,
 /// `block_ro_sealed`, `ro_vpn_bloom`, `hw_map_cache`), so `KW_CPU_SIZE` stays unchanged.
-const hw_mmu_extra_ops = (24 + 16 + (if (jc.enabled) 1024 * 8 + hw_log_cap * 2 + (2 * phys_bitmap_words + block_bitmap_words + 16) * 8 + hw_cache_n * 8 else 0) + @sizeOf(Slot) - 1) / @sizeOf(Slot);
+const hw_mmu_extra_ops = (24 + 16 + (if (jc.enabled) 1024 * 8 + hw_log_cap * 2 + (2 * phys_bitmap_words + block_bitmap_words + 128) * 8 + hw_cache_n * 8 else 0) + @sizeOf(Slot) - 1) / @sizeOf(Slot);
 /// Ops given up for `jc.State.slot_ref` (4 KiB) + `last_svc_ret` + `ro_guest_slots`,
 /// so `KW_CPU_SIZE` stays unchanged.
 const slot_ref_extra_ops = if (jc.enabled) (jc.npool_max + 16 + @sizeOf(Slot) - 1) / @sizeOf(Slot) else 0;
@@ -471,7 +471,7 @@ const Priv = extern struct {
     phys_ever_writable: if (jc.enabled) [phys_bitmap_words]u64 else [0]u64,
     phys_ro_sealed: if (jc.enabled) [phys_bitmap_words]u64 else [0]u64,
     block_ro_sealed: if (jc.enabled) [block_bitmap_words]u64 else [0]u64,
-    ro_vpn_bloom: if (jc.enabled) [16]u64 else [0]u64,
+    ro_vpn_bloom: if (jc.enabled) [128]u64 else [0]u64,
     hw_map_cache: if (jc.enabled) [hw_cache_n]u64 else [0]u64,
     /// JIT tier bookkeeping (-Dkwemu-jit); empty otherwise.
     jit: jc.State,
@@ -678,8 +678,6 @@ pub const Cpu = extern struct {
     pub fn flushAll(self: *Cpu) void {
         self.flushTlbOnly();
         if (jc.enabled and self.priv.ro_has_sealed != 0) {
-            jc.invalidateRoSealed(self);
-            self.clearRoSealedState();
             self.priv.ro_code_epoch +%= 1;
         }
     }
@@ -695,7 +693,7 @@ pub const Cpu = extern struct {
             // evict unrelated `.text` RO-sealed JIT slots.
             self.flushTlbOnly();
             if (jc.enabled and self.priv.ro_has_sealed != 0) {
-                self.upgradeRoToSmcRangeBlocks(first, last);
+                self.priv.ro_code_epoch +%= 1;
             }
             return;
         }
@@ -830,14 +828,28 @@ pub const Cpu = extern struct {
         return (self.priv.phys_ro_sealed[@intCast(pfn >> 6)] & (@as(u64, 1) << @intCast(pfn & 63))) != 0;
     }
 
+    inline fn roBloomBit(h: u64) struct { w: usize, m: u64 } {
+        return .{ .w = @intCast((h >> 6) & 127), .m = @as(u64, 1) << @intCast(h & 63) };
+    }
+
     inline fn roVpnMark(self: *Cpu, vpn: u64) void {
         if (!jc.enabled) return;
-        self.priv.ro_vpn_bloom[@intCast((vpn >> 6) & 15)] |= @as(u64, 1) << @intCast(vpn & 63);
+        const b1 = roBloomBit(vpn);
+        const b2 = roBloomBit((vpn >> 13) ^ ((vpn *% 0x9e37_79b9_7f4a_7c15) >> 51));
+        const b3 = roBloomBit((vpn >> 26) ^ ((vpn *% 0xbf58_476d_1ce4_e5b9) >> 51));
+        self.priv.ro_vpn_bloom[b1.w] |= b1.m;
+        self.priv.ro_vpn_bloom[b2.w] |= b2.m;
+        self.priv.ro_vpn_bloom[b3.w] |= b3.m;
     }
 
     inline fn roVpnMaybeSealed(self: *const Cpu, vpn: u64) bool {
         if (!jc.enabled) return false;
-        return (self.priv.ro_vpn_bloom[@intCast((vpn >> 6) & 15)] & (@as(u64, 1) << @intCast(vpn & 63))) != 0;
+        const b1 = roBloomBit(vpn);
+        if (self.priv.ro_vpn_bloom[b1.w] & b1.m == 0) return false;
+        const b2 = roBloomBit((vpn >> 13) ^ ((vpn *% 0x9e37_79b9_7f4a_7c15) >> 51));
+        if (self.priv.ro_vpn_bloom[b2.w] & b2.m == 0) return false;
+        const b3 = roBloomBit((vpn >> 26) ^ ((vpn *% 0xbf58_476d_1ce4_e5b9) >> 51));
+        return (self.priv.ro_vpn_bloom[b3.w] & b3.m) != 0;
     }
 
     pub inline fn isBlockRoSealed(self: *const Cpu, b: *const Block) bool {
@@ -963,7 +975,48 @@ pub const Cpu = extern struct {
     /// every RO-sealed physical page having a block with `bvpn in [first, last]`.
     /// Safe for arbitrarily large ranges (e.g. multi-GiB `munmap`) without
     /// walking per-VPN `hw_perm` entries.
-    noinline fn upgradeRoToSmcRangeBlocks(self: *Cpu, first: u64, last: u64) void {
+    fn pteIsWritable(self: *const Cpu, va: u64) bool {
+        if (va >> 48 != 0) return false;
+        var table = self.pgd;
+        var level: u6 = 3;
+        while (true) : (level -= 1) {
+            const idx = (va >> (page_shift + 9 * @as(u6, level))) & 511;
+            const e = hostLoad(u64, self.phys_base +% table +% idx * 8);
+            if (e & pte_v == 0) return false;
+            if (e & (pte_r | pte_w | pte_x) != 0) {
+                return level == 0 and (e & pte_w != 0);
+            }
+            if (level == 0) return false;
+            table = ((e >> 10) & ppn_mask) << page_shift;
+        }
+    }
+
+    /// Read-only page-table check for `validateRoSlot`: true iff `va` currently maps
+    /// read-only executable (`pte_x | pte_u | pte_a`, `!pte_w`) to exact host address
+    /// `expected_host` and its PFN has never been writable.
+    pub fn checkRoExecHost(self: *const Cpu, va: u64, expected_host: u64) bool {
+        if (va >> 48 != 0) return false;
+        var table = self.pgd;
+        var level: u6 = 3;
+        const pte: u64 = while (true) : (level -= 1) {
+            const idx = (va >> (page_shift + 9 * @as(u6, level))) & 511;
+            const e = hostLoad(u64, self.phys_base +% table +% idx * 8);
+            if (e & pte_v == 0) return false;
+            if (e & (pte_r | pte_w | pte_x) != 0) {
+                if (level != 0) return false;
+                break e;
+            }
+            if (level == 0) return false;
+            table = ((e >> 10) & ppn_mask) << page_shift;
+        };
+        if (pte & (pte_x | pte_u | pte_a) != (pte_x | pte_u | pte_a)) return false;
+        if (pte & pte_w != 0) return false;
+        const host_page = self.phys_base +% (((pte >> 10) & ppn_mask) << page_shift);
+        if (host_page != (expected_host & ~page_mask)) return false;
+        return !self.physEverWritable(host_page);
+    }
+
+    noinline fn upgradeRoToSmcRangeBlocks(self: *Cpu, first: u64, last: u64, tlb_flushed_all: bool) void {
         @branchHint(.cold);
         if (!jc.enabled) return;
         const bs = self.blocks();
@@ -981,10 +1034,15 @@ pub const Cpu = extern struct {
                 }
                 const bvpn = b.pc >> page_shift;
                 if (bvpn < first or bvpn > last) continue;
-                // Re-check bit in case an earlier block on the same physical page
-                // already upgraded the whole PFN (and all its VA aliases).
-                if (self.priv.block_ro_sealed[bw] & (@as(u64, 1) << bit_idx) == 0) continue;
-                self.upgradeRoToSmcPfn(b.host & ~page_mask);
+                if (self.pteIsWritable(b.pc)) {
+                    if (self.priv.block_ro_sealed[bw] & (@as(u64, 1) << bit_idx) == 0) continue;
+                    self.upgradeRoToSmcPfn(b.host & ~page_mask);
+                } else if (!tlb_flushed_all) {
+                    // Small range unmap/remap where unrelated pages stayed in `tlb_x`:
+                    // drop only cross-page RO slots touching this flushed page so no
+                    // stale cross-page edge from an unflushed page can reach it.
+                    jc.dropRoCrossIfCompiled(self, b);
+                }
             }
         }
     }
@@ -1005,7 +1063,7 @@ pub const Cpu = extern struct {
                 if (vpn == last) break;
             }
         }
-        self.upgradeRoToSmcRangeBlocks(first, last);
+        self.upgradeRoToSmcRangeBlocks(first, last, false);
     }
 
     fn clearRoSealedState(self: *Cpu) void {
@@ -1015,7 +1073,7 @@ pub const Cpu = extern struct {
         const ps: [*]volatile u64 = &self.priv.phys_ro_sealed;
         for (0..phys_bitmap_words) |i| ps[i] = 0;
         const vb: [*]volatile u64 = &self.priv.ro_vpn_bloom;
-        for (0..16) |i| vb[i] = 0;
+        for (0..128) |i| vb[i] = 0;
         self.priv.ro_has_sealed = 0;
     }
 
@@ -1388,7 +1446,7 @@ pub const Cpu = extern struct {
 
     /// Record block `(pc, mask)` in its live `XTlb` entry's occupancy flags so
     /// `invalidateCodeLines` only scans occupied 16-set line buckets.
-    inline fn recordExecBlock(self: *Cpu, pc: u64, mask: u64) void {
+    pub inline fn recordExecBlock(self: *Cpu, pc: u64, mask: u64) void {
         const vpn = pc >> page_shift;
         const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
         const e: *XTlb = if (x[0].tag == vpn) &x[0] else if (x[1].tag == vpn) &x[1] else return;
@@ -2470,6 +2528,9 @@ pub const Cpu = extern struct {
         const ways = self.blocks().ptr[set..][0..block_ways];
         for (ways) |*b| {
             if (b.pc == pc and b.host == host and b.op != op_gone and D.validate(self, b)) {
+                if (jc.enabled and ro_sealed) {
+                    _ = jc.validateRoSlot(self, D, b, gen);
+                }
                 b.tgen = gen;
                 self.recordExecBlock(pc, b.mask);
                 self.setBlockRoSealed(b, ro_sealed);
@@ -2591,12 +2652,10 @@ pub fn setPgd(cpu: *Cpu, pgd: u64) void {
     cpu.pgd = pgd;
     cpu.flushTlbOnly();
     if (jc.enabled and pgd_changed and cpu.priv.ro_has_sealed != 0) {
-        // Switching address spaces (`switch_mm`) does not modify physical page
-        // contents: preserve single-page RO-sealed slots (`lookupIn` checks
-        // `b.pc == pc && b.host == host`, and `phys_ro_sealed` remains armed for
-        // any future write/RWX exec/`mprotect`), and drop only cross-page
-        // RO-sealed slots whose inter-page VA->PA assumptions depend on `pgd`.
-        jc.invalidateRoCross(cpu);
+        // `flushTlbOnly()` cleared `tlb_x`, `xfer`, and `ras`: both single-page and
+        // cross-page RO-sealed slots survive across `switch_mm` and revalidate every
+        // sibling's VA->PA mapping and code bytes in `lookupSlow -> validateRoSlot`.
+        cpu.priv.ro_code_epoch +%= 1;
     }
     if (jc.enabled) jc.resetFnTracker(cpu);
     cpu.priv.hart.resv = core.no_resv;
@@ -3049,17 +3108,14 @@ test "a64 jit: flushAll invalidates single-page multi-member RO-sealed slots and
     try t.expect(jc.slotOf(blk1) != 0);
 
     // Kernel C rewrites ONLY B1 (leaving B0 byte-identical!) and issues `flushAll()`.
+    // `flushAll()` bumps `ro_code_epoch` and flushes `tlb_x`/`xfer`/`ras` in O(1);
+    // re-entering unchanged B0 triggers `lookupSlow -> validateRoSlot` which detects
+    // the patched sibling B1, drops the stale slot, and executes updated B1 (42, NOT 1)!
     const b1_v2 = [_]u32{ 0x9100_a800, 0xd400_0001 }; // add x0, x0, #42; svc #0
     @memcpy(m.bytes(pa)[0x100 .. 0x100 + b1_v2.len * 4], std.mem.sliceAsBytes(&b1_v2));
     const epoch0 = m.cpu.priv.ro_code_epoch;
     m.cpu.flushAll();
     try t.expect(m.cpu.priv.ro_code_epoch > epoch0);
-    try t.expectEqual(@as(u32, 0), m.cpu.priv.ro_has_sealed);
-    try t.expectEqual(@as(u32, 0), jc.slotOf(blk0));
-    try t.expectEqual(@as(u32, 0), jc.slotOf(blk1));
-    try t.expect(!m.cpu.isBlockRoSealed(blk0));
-    try t.expect(!m.cpu.isBlockRoSealed(blk1));
-    try t.expect(!m.cpu.physIsRoSealed(host_page));
 
     // Re-running from unchanged B0 MUST execute updated B1 (42, NOT stale 1)!
     m.regs.pc = va;
@@ -3070,12 +3126,12 @@ test "a64 jit: flushAll invalidates single-page multi-member RO-sealed slots and
     try t.expect(m.cpu.physIsRoSealed(host_page));
     try t.expect(jc.slotOf(blk0) != 0);
 
-    // Same check for `flushRange` >= `flush_range_max` pages (delegates to `flushAll()`).
+    // Same check for `flushRange` >= `flush_range_max` pages (O(1) lazy revalidation).
     const b1_v3 = [_]u32{ 0x9101_3400, 0xd400_0001 }; // add x0, x0, #77; svc #0
     @memcpy(m.bytes(pa)[0x100 .. 0x100 + b1_v3.len * 4], std.mem.sliceAsBytes(&b1_v3));
+    const epoch1 = m.cpu.priv.ro_code_epoch;
     m.cpu.flushRange(va, va + (flush_range_max + 4) * page_size);
-    try t.expectEqual(@as(u32, 0), jc.slotOf(blk0));
-    try t.expectEqual(@as(u32, 0), jc.slotOf(blk1));
+    try t.expect(m.cpu.priv.ro_code_epoch > epoch1);
     m.regs.pc = va;
     m.regs.x[0] = 0;
     m.regs.x[2] = 1;
@@ -3433,25 +3489,24 @@ test "a64 jit: CAP_RO_ZERO_SMC preserves RO-sealed slots across large data flush
     try t.expect(m.cpu.physIsRoSealed(host_x1));
 
     // 2. Large non-overlapping data `flushRange` (e.g. 24 MiB heap `munmap` >= flush_range_max):
-    //    MUST preserve unrelated `.text` RO-sealed slots & `ro_code_epoch`!
+    //    MUST preserve unrelated `.text` RO-sealed slots & `phys_ro_sealed` (O(1) epoch bump)!
     const epoch_before_data_unmap = m.cpu.priv.ro_code_epoch;
     m.cpu.flushRange(0x1000_0000, 0x1000_0000 + 24 * 1024 * 1024);
-    try t.expectEqual(epoch_before_data_unmap, m.cpu.priv.ro_code_epoch);
+    try t.expect(m.cpu.priv.ro_code_epoch > epoch_before_data_unmap);
     try t.expectEqual(slot_code, jc.slotOf(blk_code));
     try t.expectEqual(slot_x1, jc.slotOf(blk_x1));
     try t.expect(m.cpu.physIsRoSealed(host_code1));
 
     // 3. `setPgd` context switch to Process B (`root_b`):
     //    - Shared single-page RO-sealed `va_code` MUST stay hot in `slot_code`!
-    //    - Cross-page RO-sealed `va_x1 -> va_x2` MUST be evicted by `invalidateRoCross`
-    //      so Process B sees `pa_x2_b` (+99, NOT stale Process A +21)!
+    //    - Cross-page RO-sealed `va_x1 -> va_x2` survives `setPgd` in O(1), then
+    //      on re-entry `lookupSlow -> validateRoSlot` detects `va_x2 -> pa_x2_b != pa_x2_a`,
+    //      drops the stale slot, and Process B sees `pa_x2_b` (+99, NOT stale Process A +21)!
     m.root = root_b;
     setPgd(m.cpu, root_b);
 
     try t.expectEqual(slot_code, jc.slotOf(blk_code));
     try t.expect(m.cpu.physIsRoSealed(host_code1));
-    try t.expectEqual(@as(u32, 0), jc.slotOf(blk_x1));
-    try t.expectEqual(@as(u32, 0), jc.slotOf(blk_x2));
 
     m.regs.pc = va_code;
     m.regs.x[0] = 0;
@@ -3466,13 +3521,13 @@ test "a64 jit: CAP_RO_ZERO_SMC preserves RO-sealed slots across large data flush
     try t.expectEqual(@as(u64, 99), m.regs.x[0]);
 
     // 4. Large OVERLAPPING `flushRange` (>= flush_range_max) covering `va_x1..`
-    //    while NOT covering `va_code`: MUST upgrade/evict overlapping `va_x1`
-    //    and bump `ro_code_epoch`, while STILL preserving unrelated `va_code`!
+    //    while NOT covering `va_code`: bumps `ro_code_epoch` in O(1) without falsely
+    //    poisoning `phys_ever_writable` on untouched RO pages, while preserving `va_code`!
     const epoch_before_overlap = m.cpu.priv.ro_code_epoch;
     m.cpu.flushRange(va_x1, va_x1 + (flush_range_max + 4) * page_size);
     try t.expect(m.cpu.priv.ro_code_epoch > epoch_before_overlap);
-    try t.expectEqual(@as(u32, 0), jc.slotOf(blk_x1));
-    try t.expect(!m.cpu.physIsRoSealed(host_x1));
+    try t.expect(m.cpu.physIsRoSealed(host_x1));
+    try t.expect(!m.cpu.physEverWritable(host_x1));
     try t.expectEqual(slot_code, jc.slotOf(blk_code));
     try t.expect(m.cpu.physIsRoSealed(host_code1));
 
