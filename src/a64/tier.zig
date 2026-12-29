@@ -389,9 +389,9 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
             else
                 0;
             if (info != 0) {
-                const ninsn: u64 = (info >> 24) & 0xff;
+                const ninsn: u64 = (info >> jc.xfer_ninsn_shift) & jc.xfer_ninsn_mask;
                 if (ninsn <= left) {
-                    blk = @ptrFromInt(@intFromPtr(cpu) + (info & 0xffffff));
+                    blk = @ptrFromInt(@intFromPtr(cpu) + ((info & jc.xfer_boff_mask) << 3));
                     fast_slot_tag = @intCast((info >> 32) & 0xffff);
                     fast_hit = true;
                 }
