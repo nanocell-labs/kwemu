@@ -25,6 +25,8 @@
 //! memory, as the tier's fast path takes plain host accesses.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const core = @import("../../cpu/core.zig");
 const ops = @import("../ops.zig");
 const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
@@ -3057,12 +3059,13 @@ fn planMemberScanPhase(raw: *anyopaque) void {
             next_id += 32;
             continue;
         }
+        const guest_smp = e.shared and (core.smp or builtin.is_test);
         const op_mi = memDesc(op);
         var ld_track = false;
         var ld_is_const = false;
         var ld_root: u16 = 0;
         var ld_off: i64 = 0;
-        if (!e.shared) if (op_mi) |mi| {
+        if (!guest_smp) if (op_mi) |mi| {
             if (!mi.is_write and !mi.is_reg and (op.h == .ldr64_i or op.h == .ldr64_w or op.h == .ldp64 or op.h == .ldp64_w)) {
                 if (mi.base == ops.zr) {
                     ld_track = true;
@@ -3120,7 +3123,7 @@ fn planMemberScanPhase(raw: *anyopaque) void {
             seen_store = true;
         }
         stepSym(syms, op, &next_id, e.pic_pc);
-        if (!e.shared) {
+        if (!guest_smp) {
             if (op_mi) |mi| {
                 if (mi.is_write) {
                     n_loads = 0;
