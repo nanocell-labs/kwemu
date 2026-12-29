@@ -1902,6 +1902,9 @@ const OptScratch = struct {
     ng: u64,
     total_locals: u32,
     code_start: usize,
+    l_npc_id: u32,
+    l_code_id: u32,
+    l_va_id: u32,
     l_next_id: u32,
     span_flag_off: u64,
     is_v1: bool,
@@ -2012,7 +2015,7 @@ const Z32Tracker = struct {
 /// `span_flag` store (9/10 ops) so that identical trailing architectural
 /// flushes (e.g. lazy NZCV materialization) after different refunds/spans
 /// still match and share a single cold prefix sink.
-fn trimColdPrefixStart(buf: []const u8, start: usize, end: usize, span_flag_off: u64) usize {
+fn trimColdPrefixStart(buf: []const u8, start: usize, end: usize, span_flag_off: u64, l_va_id: u32) usize {
     var w: [10]WasmInsn = undefined;
     var n: usize = 0;
     var p = start;
@@ -2043,7 +2046,7 @@ fn trimColdPrefixStart(buf: []const u8, start: usize, end: usize, span_flag_off:
         return w[8].end;
     }
     if (span_flag_off != 0 and n >= 10 and
-        w[0].op == W.local_get and w[1].op == W.local_get and w[1].val == cm.l_va and
+        w[0].op == W.local_get and w[1].op == W.local_get and w[1].val == l_va_id and
         w[2].op == W.i32_wrap and
         w[3].op == W.i32_const and w[3].val == 4095 and
         w[4].op == W.i32_and and
@@ -2137,9 +2140,9 @@ fn optMatchColdSitePhase(raw: *anyopaque) void {
             w7.op == W.i32_shr_u and
             w8.op == W.i32_store and (w8.imm2 & 0x40) == 0 and w8.memOff() == span_flag_off and
             w9.op == W.i64_const and
-            w10.op == W.local_set and w10.val == cm.l_npc and
+            w10.op == W.local_set and w10.val == sc.l_npc_id and
             w11.op == W.i64_const and w11.val >= 0 and w11.val < 64 and
-            w12.op == W.local_set and w12.val == cm.l_code and
+            w12.op == W.local_set and w12.val == sc.l_code_id and
             !rangeHasPatchFast(sc, fn_start + w0.start, fn_start + insn.end))
         {
             const pc: u64 = @bitCast(w9.val);
@@ -2180,7 +2183,7 @@ fn optMatchColdSitePhase(raw: *anyopaque) void {
         const w11 = winTail(win, wh, 14, 11);
         const w12 = winTail(win, wh, 14, 12);
         const w13 = winTail(win, wh, 14, 13);
-        if (w0.op == W.local_get and w1.op == W.local_get and w1.val == cm.l_va and
+        if (w0.op == W.local_get and w1.op == W.local_get and w1.val == sc.l_va_id and
             w2.op == W.i32_wrap and
             w3.op == W.i32_const and w3.val == 4095 and
             w4.op == W.i32_and and
@@ -2190,9 +2193,9 @@ fn optMatchColdSitePhase(raw: *anyopaque) void {
             w8.op == W.i32_shr_u and
             w9.op == W.i32_store and (w9.imm2 & 0x40) == 0 and w9.memOff() == span_flag_off and
             w10.op == W.i64_const and
-            w11.op == W.local_set and w11.val == cm.l_npc and
+            w11.op == W.local_set and w11.val == sc.l_npc_id and
             w12.op == W.i64_const and w12.val >= 0 and w12.val < 64 and
-            w13.op == W.local_set and w13.val == cm.l_code and
+            w13.op == W.local_set and w13.val == sc.l_code_id and
             !rangeHasPatchFast(sc, fn_start + w0.start, fn_start + insn.end))
         {
             const pc: u64 = @bitCast(w10.val);
@@ -2224,14 +2227,14 @@ fn optMatchColdSitePhase(raw: *anyopaque) void {
         const w2 = winTail(win, wh, 4, 2);
         const w3 = winTail(win, wh, 4, 3);
         if (w0.op == W.i64_const and w0.val == jc.code_done + 6 and
-            w1.op == W.local_set and w1.val == cm.l_code and
+            w1.op == W.local_set and w1.val == sc.l_code_id and
             w2.op == W.i64_const and w2.val >= 0 and w2.val <= 0xffff and
             w3.op == W.local_set and w3.val == l_next_id and
             !rangeHasPatchFast(sc, fn_start + w0.start, fn_start + insn.end))
         {
             var pstart: u16 = 0;
             if (sc.blk_straight[nest - 1] and (sc.blk_kind[nest - 1] == W.@"if" or sc.blk_kind[nest - 1] == W.@"else")) {
-                const trimmed = trimColdPrefixStart(fn_bytes, sc.blk_body_start[nest - 1], w0.start, span_flag_off);
+                const trimmed = trimColdPrefixStart(fn_bytes, sc.blk_body_start[nest - 1], w0.start, span_flag_off, sc.l_va_id);
                 if (w0.start > trimmed + 12 and
                     !rangeHasPatchFast(sc, fn_start + trimmed, fn_start + w0.start) and
                     isVoidStraightLine(fn_bytes, trimmed, w0.start))
@@ -2258,14 +2261,14 @@ fn optMatchColdSitePhase(raw: *anyopaque) void {
         const w2 = winTail(win, wh, 4, 2);
         const w3 = winTail(win, wh, 4, 3);
         if (w0.op == W.i64_const and
-            w1.op == W.local_set and w1.val == cm.l_npc and
+            w1.op == W.local_set and w1.val == sc.l_npc_id and
             w2.op == W.i64_const and w2.val >= 0 and w2.val < 256 and
-            w3.op == W.local_set and w3.val == cm.l_code and
+            w3.op == W.local_set and w3.val == sc.l_code_id and
             !rangeHasPatchFast(sc, fn_start + w0.start, fn_start + insn.end))
         {
             var pstart: u16 = 0;
             if (sc.blk_straight[nest - 1] and (sc.blk_kind[nest - 1] == W.@"if" or sc.blk_kind[nest - 1] == W.@"else")) {
-                const trimmed = trimColdPrefixStart(fn_bytes, sc.blk_body_start[nest - 1], w0.start, span_flag_off);
+                const trimmed = trimColdPrefixStart(fn_bytes, sc.blk_body_start[nest - 1], w0.start, span_flag_off, sc.l_va_id);
                 if (w0.start > trimmed + 12 and
                     !rangeHasPatchFast(sc, fn_start + trimmed, fn_start + w0.start) and
                     isVoidStraightLine(fn_bytes, trimmed, w0.start))
@@ -2834,12 +2837,12 @@ fn optEmitSinkBodiesPhase(raw: *anyopaque) void {
             .hb => {
                 e.buf[out.*] = W.i64_ext_u;
                 out.* += 1;
-                writeLocBuf(e.buf, out, W.local_tee, cm.l_npc);
+                writeLocBuf(e.buf, out, W.local_tee, sc.l_npc_id);
                 writeK64Buf(e.buf, out, 0xff);
                 e.buf[out.*] = W.i64_and;
                 out.* += 1;
-                writeLocBuf(e.buf, out, W.local_set, cm.l_code);
-                writeLocBuf(e.buf, out, W.local_get, cm.l_npc);
+                writeLocBuf(e.buf, out, W.local_set, sc.l_code_id);
+                writeLocBuf(e.buf, out, W.local_get, sc.l_npc_id);
                 writeK64Buf(e.buf, out, 8);
                 e.buf[out.*] = W.i64_shr_u;
                 out.* += 1;
@@ -2852,7 +2855,7 @@ fn optEmitSinkBodiesPhase(raw: *anyopaque) void {
                     e.buf[out.*] = W.i64_add;
                     out.* += 1;
                 }
-                writeLocBuf(e.buf, out, W.local_set, cm.l_npc);
+                writeLocBuf(e.buf, out, W.local_set, sc.l_npc_id);
                 if (j_rev > 0) {
                     e.buf[out.*] = W.br;
                     out.* += 1;
@@ -2864,7 +2867,7 @@ fn optEmitSinkBodiesPhase(raw: *anyopaque) void {
                 out.* += 1;
                 writeLocBuf(e.buf, out, W.local_set, sc.l_next_id);
                 writeK64Buf(e.buf, out, jc.code_done + 6);
-                writeLocBuf(e.buf, out, W.local_set, cm.l_code);
+                writeLocBuf(e.buf, out, W.local_set, sc.l_code_id);
                 if (j_rev > 0) {
                     e.buf[out.*] = W.br;
                     out.* += 1;
@@ -2875,11 +2878,11 @@ fn optEmitSinkBodiesPhase(raw: *anyopaque) void {
                 // Stack: [i32: (pc_words << 18) | (len_m1 << 6) | k]
                 e.buf[out.*] = W.i64_ext_u;
                 out.* += 1;
-                writeLocBuf(e.buf, out, W.local_set, cm.l_npc);
+                writeLocBuf(e.buf, out, W.local_set, sc.l_npc_id);
                 // Store `(((len_m1 & 4095) + (va & 4095)) >> 12)` into `cpu->span_flag`
                 // directly on the stack (no clobber of `span_e32`, never raw `l_va`).
                 writeLocBuf(e.buf, out, W.local_get, sc.span_cpu32);
-                writeLocBuf(e.buf, out, W.local_get, cm.l_npc);
+                writeLocBuf(e.buf, out, W.local_get, sc.l_npc_id);
                 writeK64Buf(e.buf, out, 6);
                 e.buf[out.*] = W.i64_shr_u;
                 out.* += 1;
@@ -2889,7 +2892,7 @@ fn optEmitSinkBodiesPhase(raw: *anyopaque) void {
                 e.buf[out.*] = W.i32_and;
                 out.* += 1;
                 if (sc.span_from_va) {
-                    writeLocBuf(e.buf, out, W.local_get, cm.l_va);
+                    writeLocBuf(e.buf, out, W.local_get, sc.l_va_id);
                     e.buf[out.*] = W.i32_wrap;
                     out.* += 1;
                 } else {
@@ -2907,12 +2910,12 @@ fn optEmitSinkBodiesPhase(raw: *anyopaque) void {
                 out.* += 1;
                 writeUlebBuf(e.buf, out, 2);
                 writeUlebBuf(e.buf, out, sc.span_flag_off);
-                writeLocBuf(e.buf, out, W.local_get, cm.l_npc);
+                writeLocBuf(e.buf, out, W.local_get, sc.l_npc_id);
                 writeK64Buf(e.buf, out, 63);
                 e.buf[out.*] = W.i64_and;
                 out.* += 1;
-                writeLocBuf(e.buf, out, W.local_set, cm.l_code);
-                writeLocBuf(e.buf, out, W.local_get, cm.l_npc);
+                writeLocBuf(e.buf, out, W.local_set, sc.l_code_id);
+                writeLocBuf(e.buf, out, W.local_get, sc.l_npc_id);
                 writeK64Buf(e.buf, out, 18);
                 e.buf[out.*] = W.i64_shr_u;
                 out.* += 1;
@@ -2928,7 +2931,7 @@ fn optEmitSinkBodiesPhase(raw: *anyopaque) void {
                     e.buf[out.*] = W.i64_add;
                     out.* += 1;
                 }
-                writeLocBuf(e.buf, out, W.local_set, cm.l_npc);
+                writeLocBuf(e.buf, out, W.local_set, sc.l_npc_id);
                 if (j_rev > 0) {
                     e.buf[out.*] = W.br;
                     out.* += 1;
@@ -3264,7 +3267,8 @@ noinline fn optimizeFnBody(e: *Emit) void {
     var lp: usize = 0;
     const ng = readUleb(fn_bytes, &lp, fn_len) orelse return;
     if (ng > 8) return;
-    var total_locals: u32 = 4; // params 0..3
+    const extra_params: u32 = if (e.x.lm.active) e.x.lm.v2_n_extra_params else 0;
+    var total_locals: u32 = 4 + extra_params; // params 0..3 + optional v2 Reg-ABI params
     for (0..@intCast(ng)) |_| {
         const cnt = readUleb(fn_bytes, &lp, fn_len) orelse return;
         if (lp >= fn_len) return;
@@ -3288,6 +3292,18 @@ noinline fn optimizeFnBody(e: *Emit) void {
     sc.ng = ng;
     sc.total_locals = total_locals;
     sc.code_start = code_start;
+    sc.l_npc_id = if (e.x.lm.active and e.x.lm.map[cm.l_npc] != locals_mod.invalid)
+        e.x.lm.map[cm.l_npc]
+    else
+        cm.l_npc;
+    sc.l_code_id = if (e.x.lm.active and e.x.lm.map[cm.l_code] != locals_mod.invalid)
+        e.x.lm.map[cm.l_code]
+    else
+        cm.l_code;
+    sc.l_va_id = if (e.x.lm.active and e.x.lm.map[cm.l_va] != locals_mod.invalid)
+        e.x.lm.map[cm.l_va]
+    else
+        cm.l_va;
     sc.l_next_id = if (e.x.lm.active and e.x.lm.map[cm.l_region] != locals_mod.invalid)
         e.x.lm.map[cm.l_region]
     else
