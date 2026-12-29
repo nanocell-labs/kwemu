@@ -1471,7 +1471,7 @@ fn beginRegionCfgPhase(raw: *anyopaque) void {
                     }
                 },
                 .bcond, .cbz, .tbz => {
-                    for ([_]u64{ op.imm, blk.end_pc }) |pt| {
+                    for ([_]u64{ op.imm, blk.endPc() }) |pt| {
                         if (rg.memberAt(pt)) |t| {
                             const tb = @as(u32, 1) << @intCast(t);
                             all_in_deg |= tb;

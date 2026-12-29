@@ -2246,8 +2246,8 @@ pub fn Jit(comptime I: type) type {
         fn edgeScore(prof: *const trace_prof.Table, m: *const Block, o: Op, k: usize, ti: usize) u8 {
             return switch (condBranchKind(o)) {
                 .none => 255,
-                .side => trace_prof.edgeScore(prof, trace_prof.branchKey(m.pc, m.end_pc, k, false), true),
-                .term => trace_prof.edgeScore(prof, trace_prof.branchKey(m.pc, m.end_pc, k, true), ti == 0),
+                .side => trace_prof.edgeScore(prof, trace_prof.branchKey(m.pc, m.endPc(), k, false), true),
+                .term => trace_prof.edgeScore(prof, trace_prof.branchKey(m.pc, m.endPc(), k, true), ti == 0),
             };
         }
 
@@ -2724,7 +2724,7 @@ pub fn Jit(comptime I: type) type {
                         const k: usize = @intCast(code - code_side);
                         const all = I.ops(e.cpu(), b);
                         if (k < all.len and condBranchKind(all[k]) == .side) {
-                            const key = trace_prof.branchKey(b.pc, b.end_pc, k, false);
+                            const key = trace_prof.branchKey(b.pc, b.endPc(), k, false);
                             e.consumeEnclosingIf(trace_prof.branchHint(&e.cpu().priv.jit.branch_prof, key, false));
                         } else {
                             e.consumeEnclosingIf(.none);
@@ -3459,7 +3459,7 @@ pub fn Jit(comptime I: type) type {
             pub fn backEdge(e: *Emit, b: *const Block) void {
                 const all = I.ops(e.cpu(), b);
                 if (all.len > 0 and condBranchKind(all[all.len - 1]) == .term) {
-                    const key = trace_prof.branchKey(b.pc, b.end_pc, all.len - 1, true);
+                    const key = trace_prof.branchKey(b.pc, b.endPc(), all.len - 1, true);
                     e.consumeEnclosingIf(trace_prof.branchHint(&e.cpu().priv.jit.branch_prof, key, false));
                 }
                 if (e.rg) |rg| return e.toMember(rg, rg.cur);
@@ -3509,10 +3509,10 @@ pub fn Jit(comptime I: type) type {
                     if (all.len > 0 and condBranchKind(all[all.len - 1]) == .term) {
                         const last = all[all.len - 1];
                         const tk_pc = last.imm;
-                        const ft_pc = cur_b.end_pc;
+                        const ft_pc = cur_b.endPc();
                         if (tk_pc != ft_pc) {
                             const target_pc = rg.block(t).pc;
-                            const key = trace_prof.branchKey(cur_b.pc, cur_b.end_pc, all.len - 1, true);
+                            const key = trace_prof.branchKey(cur_b.pc, cur_b.endPc(), all.len - 1, true);
                             if (target_pc == tk_pc) {
                                 e.consumeEnclosingIf(trace_prof.branchHint(&e.cpu().priv.jit.branch_prof, key, false));
                             } else if (target_pc == ft_pc) {
@@ -3765,7 +3765,7 @@ pub fn Jit(comptime I: type) type {
             pub fn regionSide(e: *Emit, rg: *Region, pc: u64, k: usize, b: *const Block) void {
                 const all = I.ops(e.cpu(), b);
                 if (k < all.len and condBranchKind(all[k]) == .side) {
-                    const key = trace_prof.branchKey(b.pc, b.end_pc, k, false);
+                    const key = trace_prof.branchKey(b.pc, b.endPc(), k, false);
                     e.consumeEnclosingIf(trace_prof.branchHint(&e.cpu().priv.jit.branch_prof, key, false));
                 } else {
                     e.consumeEnclosingIf(.none);
@@ -5981,7 +5981,7 @@ pub fn Jit(comptime I: type) type {
                     if (comptime @hasField(@TypeOf(o.h), "bl")) {
                         if (o.h == .bl) {
                             if (rg.memberAt(o.imm)) |callee_m| {
-                                if (rg.memberAt(b.end_pc)) |ret_m| {
+                                if (rg.memberAt(b.endPc())) |ret_m| {
                                     if (240 > edge_w[m][callee_m]) edge_w[m][callee_m] = 240;
                                     if (240 > edge_w[callee_m][ret_m]) edge_w[callee_m][ret_m] = 240;
                                 }
@@ -6647,7 +6647,7 @@ pub fn Jit(comptime I: type) type {
                     }
                     pc = I.nextPc(o, pc);
                 }
-                if (rg.memberAt(b.end_pc)) |x| {
+                if (rg.memberAt(b.endPc())) |x| {
                     if (rg.cl[x] != mc) cl_out[mc] |= @as(u32, 1) << @intCast(rg.cl[x]);
                 }
             }
@@ -7204,7 +7204,7 @@ pub fn Jit(comptime I: type) type {
                     const is_call = (comptime @hasField(H, "bl") and @hasField(H, "blr")) and
                         ((o.h == .bl and rg.memberAt(o.imm) == null) or o.h == .blr);
                     if (is_call) {
-                        if (rg.memberAt(b.end_pc)) |ret_m| {
+                        if (rg.memberAt(b.endPc())) |ret_m| {
                             if (rg.isHomeMember(ret_m) and rg.block(ret_m).ninsn < 256) return true;
                         }
                     }
@@ -7870,7 +7870,7 @@ pub fn Jit(comptime I: type) type {
                         // For `BL`, lay out `caller -> callee -> ret_site` so
                         // both the call and leaf `RET` become forward branches.
                         const is_term_edge = bk == .term;
-                        const is_static_fall = ti == 1 and pc == blk.end_pc;
+                        const is_static_fall = ti == 1 and pc == blk.endPc();
                         if (is_bl_call) {
                             if (ti == 0) {
                                 if (fall_m) |prev_f| {

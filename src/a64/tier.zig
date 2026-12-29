@@ -48,11 +48,30 @@ pub const Blocks = struct {
 
     /// Same raw words at the same pcs (pc, host address: checked by the caller).
     pub fn validate(cpu: *Cpu, b: *const Block) bool {
-        const page = b.host & ~page_mask;
         const arena = cpu.opArena(Op);
         const at = cpu.opIndex(b.op);
-        const o = arena[at..][0..b.ninsn];
         const raw: [*]const u32 = @ptrCast(arena + at + b.n);
+        const ninsn: usize = b.ninsn;
+        if (b.isContiguous()) {
+            @branchHint(.likely);
+            const raw64: [*]const u64 = @ptrCast(@alignCast(raw));
+            var k: usize = 0;
+            while (k + 2 <= ninsn) : (k += 2) {
+                if (Cpu.hostRead(u64, b.host + 4 * k) != raw64[k >> 1]) {
+                    @branchHint(.unlikely);
+                    return false;
+                }
+            }
+            if (k < ninsn) {
+                if (Cpu.hostRead(u32, b.host + 4 * k) != raw[k]) {
+                    @branchHint(.unlikely);
+                    return false;
+                }
+            }
+            return true;
+        }
+        const page = b.host & ~page_mask;
+        const o = arena[at..][0..ninsn];
         var pc = b.pc;
         for (o, 0..) |*op, k| {
             if (Cpu.hostRead(u32, page + (pc & page_mask)) != raw[k]) {
@@ -74,6 +93,7 @@ pub const Blocks = struct {
         var n: usize = 0;
         var cur = pc;
         var end = false;
+        var straight = true;
         var last_h: ops.H = .nop;
         var mask: u64 = 0;
         while (n < max_block) {
@@ -104,6 +124,7 @@ pub const Blocks = struct {
                             const link = (next -% vpage); // 4..4096: may be the next page
                             d.lo = ops.opLo(.bl_f, 0, 0, 0, @truncate(link), @truncate(link >> 8), 0, 0);
                         } else d.lo = @intFromEnum(ops.H.b_f);
+                        if (t != next) straight = false;
                         cur = t;
                         end = false;
                     }
@@ -134,21 +155,23 @@ pub const Blocks = struct {
         }
         cpu.priv.ops_used += n + (ninsn + 3) / 4;
         ar(cpu, Ar.dec_slots, n + (ninsn + 3) / 4);
+        const end_off: u16 = @intCast(cur -% vpage);
         b.* = .{
             .pc = pc,
             .tgen = 0,
             .host = host,
-            .end_pc = cur,
+            .mask = mask,
             .op = start,
+            .end_off = end_off | (if (straight) kwemu.block_flag_contiguous else 0),
             .n = @intCast(n),
             .ninsn = @intCast(ninsn),
-            .mask = mask,
         };
     }
 };
 
 /// pc of the op `k` instructions into block `b`.
 pub fn pcAt(cpu: *Cpu, b: *const Block, k: usize) u64 {
+    if (b.isContiguous()) return b.pc +% 4 * k;
     var pc = b.pc;
     for (cpu.opArena(Op)[cpu.opIndex(b.op)..][0..k]) |o| pc = ops.nextPc(o, pc);
     return pc;

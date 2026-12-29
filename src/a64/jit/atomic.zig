@@ -1574,13 +1574,13 @@ fn emitCasMismatchNzcv(e: *Emit, m: LlscMatch) void {
 
 fn emitFallthrough(e: *Emit, b: *const kwemu.Block) void {
     if (e.rg) |rg| {
-        if (rg.memberAt(b.end_pc)) |t| {
+        if (rg.memberAt(b.endPc())) |t| {
             e.toMember(rg, t);
         } else {
-            e.exit(b.end_pc, jc.code_done);
+            e.exit(b.endPc(), jc.code_done);
         }
     } else {
-        e.exit(b.end_pc, jc.code_done);
+        e.exit(b.endPc(), jc.code_done);
     }
 }
 
@@ -2021,7 +2021,7 @@ test "a64 jit atomic: UP !CAP_SHARED elision vs SMP CAP_SHARED atomics" {
 
     const dummy_b = std.mem.zeroInit(kwemu.Block, .{
         .pc = kt.code_va,
-        .end_pc = kt.code_va + 4,
+        .end_off = 4,
         .n = 1,
         .ninsn = 1,
     });

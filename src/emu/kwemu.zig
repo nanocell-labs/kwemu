@@ -176,7 +176,10 @@ const nsets_default: u32 = 8192;
 /// compiled (`tenure`). A full nursery is reset without touching compiled
 /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
 /// make room (their code is dropped).
-const nops_default = 448 * 1024 - dtlb_extra_ops - xfer_extra_ops - fp_extra_ops - iv_extra_ops - pool_extra_ops - xtlb_extra_ops - members_extra_ops - emit_extra_ops - hw_mmu_extra_ops - slot_ref_extra_ops - fn_tag_extra_ops;
+/// Total op-arena slots at `cpu_size`: automatically gives 100% of remaining
+/// bytes after `Cpu`, `blocks`, `pool`, and `victim` to the op arena so any
+/// metadata shrinkage immediately grows the nursery.
+const nops_default: u32 = @intCast((cpu_size - Layout.grown(0, 0).ops) / @sizeOf(Slot));
 /// Fast log of dirty 64 KiB VA chunks mapped into memory 1 (`CAP_HW_MMU`).
 const hw_log_cap = 128;
 /// Direct-mapped cache of active `memory 1` `hw_gran` mappings so A/D upgrades
@@ -189,44 +192,6 @@ const phys_bitmap_words: usize = phys_bitmap_pages / 64;
 /// Exact 1-bit-per-block RO-sealed bitmap covering all `Layout.of(cpu_size_max).nblocks`
 /// (`65,536` blocks = 8 KiB).
 const block_bitmap_words: usize = (block_ways * (nsets_default << 1)) / 64;
-/// Ops given up for the hardware-MMU and RO-`.text` zero-SMC bookkeeping
-/// (`hw_perm_base`, `hw_dirty`, `hw_log`, `phys_ever_writable`, `phys_ro_sealed`,
-/// `block_ro_sealed`, `ro_vpn_bloom`, `hw_map_cache`), so `KW_CPU_SIZE` stays unchanged.
-const hw_mmu_extra_ops = (24 + 16 + (if (jc.enabled) 1024 * 8 + hw_log_cap * 2 + (2 * phys_bitmap_words + block_bitmap_words + 128) * 8 + hw_cache_n * 8 else 0) + @sizeOf(Slot) - 1) / @sizeOf(Slot);
-/// Ops given up for `jc.State.slot_ref` (4 KiB) + `ro_guest_bits` (512 B) + `last_svc_ret` + `ro_guest_slots` + `cur_base`,
-/// so `KW_CPU_SIZE` stays unchanged.
-const slot_ref_extra_ops = if (jc.enabled) (jc.npool_max + ((jc.npool_max + 63) / 64) * 8 + 24 + @sizeOf(Slot) - 1) / @sizeOf(Slot) else 0;
-/// Ops given up for `jc.State.fn_tracker_raw` (`fn_tag.FnTracker`, ~30.6 KiB),
-/// so `KW_CPU_SIZE` stays unchanged at 9 MiB.
-const fn_tag_extra_ops = if (jc.enabled) (jc.fn_tracker_size + @sizeOf(Slot) - 1) / @sizeOf(Slot) else 0;
-/// Ops given up for the expanded JIT EmitArea (Flat IR + LocalMap scratch)
-/// beyond its original 8 KiB, so `KW_CPU_SIZE` stays unchanged.
-const emit_extra_ops = if (jc.enabled and jc.emit_size > 8 * 1024) (jc.emit_size - 8 * 1024 + @sizeOf(Slot) - 1) / @sizeOf(Slot) else 0;
-/// Ops given up for the exec TLB beyond 256 sets and its fill log (48.3
-/// KiB: 3K ops), so that KW_CPU_SIZE stays. The nursery shrinks by as much.
-const xtlb_extra_ops = (2 * (tlb_n - 256) * @sizeOf(XTlb) + @sizeOf(XLog) + @sizeOf(Slot) - 1) / @sizeOf(Slot);
-/// Ops given up for region members as 32-bit block indexes and 32-bit op
-/// numbers (jitcore.zig `PoolEntry.members`/`member_op`), so `KW_CPU_SIZE` stays unchanged.
-const members_extra_ops = if (jc.enabled) jc.npool_default * (jc.max_members * 8 - 64) / @sizeOf(Slot) + (if (stats_on) @as(usize, 640) else 0) else 0;
-/// Ops given up for the JIT transfer cache (`jc.xfer_n` 16-byte entries + log + page filter)
-/// so `KW_CPU_SIZE` stays unchanged.
-const xfer_extra_ops = if (jc.enabled) jc.xfer_n + 64 else 0;
-/// Ops given up for the JIT's FP levels (`jc.fp_cap`), so `KW_CPU_SIZE` stays
-/// unchanged.
-const fp_extra_ops = if (jc.enabled) (@sizeOf(jc.FpCap) * jc.fp_caps + 32 + 15) / 16 else 0;
-/// Ops given up for the JIT's page-window bookkeeping (`jc.iv_trips`), so
-/// `KW_CPU_SIZE` stays unchanged.
-const iv_extra_ops = if (jc.enabled) (8 * jc.iv_trips_n + 32 + 15) / 16 else 0;
-/// Ops given up for what both keep per pool entry (jitcore.zig `PoolEntry`:
-/// 22 bytes, 24 with the padding), so `KW_CPU_SIZE` stays unchanged.
-const pool_extra_ops = if (jc.enabled) 24 * jc.npool_default / @sizeOf(Slot) else 0;
-/// Ops given up for the data TLBs beyond 1024 entries each, the fill log and
-/// the write-TLB reverse map (544.5 KiB), in steps of 1024 ops: 35K, so that
-/// KW_CPU_SIZE stays. The nursery shrinks by as much.
-const dtlb_extra_ops = blk: {
-    const extra: usize = 2 * (dtlb_n - 1024) * @sizeOf(Tlb) + @sizeOf(DLog) + @sizeOf(WRmap);
-    break :blk (extra + 16 * 1024 - 1) / (16 * 1024) * 1024;
-};
 /// The tenured ring's size in ops (the nursery has the rest, 275K): it holds
 /// the compiled set of one run of a Bun-based program, and a smaller
 /// nursery made npm slower (a64/performance.md, Tenured ring).
@@ -256,24 +221,49 @@ pub const Slot = extern struct { lo: u64, hi: u64 };
 /// The ISA-neutral JIT core (block state, slots, cache hooks).
 const jc = @import("jitcore.zig");
 
+/// Bit 15 of `Block.end_off`: block instructions are contiguous (`pc + 4*k`),
+/// enabling O(N/2) u64 `Blocks.validate` and O(1) `pcAt` without reading `Op`.
+pub const block_flag_contiguous: u16 = 1 << 15;
+/// Bit 14 of `Block.end_off`: warm nursery block already rescued once by ring wrap.
+pub const block_flag_rescued: u16 = 1 << 14;
+/// Low 13 bits of `Block.end_off`: page offset (`0..4096`) of `end_pc` from `pc & ~0xfff`.
+pub const block_end_off_mask: u16 = 0x1fff;
+
 pub const Block = extern struct {
     pc: u64,
     tgen: u64,
     /// Host address of the first instruction.
     host: u64,
-    /// pc after the last instruction (terminator fall-through / link value).
-    end_pc: u64,
-    op: u32,
-    /// Ops (incl. a trailing `goto` when the block does not end in a jump).
-    n: u16,
-    /// Guest instructions.
-    ninsn: u16,
     /// 64-byte chunks of the page the block's instructions occupy.
     mask: u64,
     /// JIT tier (-Dkwemu-jit): compile countdown / compiled slot (see
     /// jitcore.zig); empty otherwise.
     jx: jc.BlockState = .{},
+    op: u32,
+    /// Page offset (`0..4096`) of `end_pc` from `pc & ~0xfff`, plus upper flag bits.
+    end_off: u16 = 0,
+    /// Ops (incl. a trailing `goto` when the block does not end in a jump).
+    n: u8 = 0,
+    /// Guest instructions.
+    ninsn: u8 = 0,
+
+    pub inline fn endPc(self: *const Block) u64 {
+        return (self.pc & ~@as(u64, 0xfff)) +% @as(u64, self.end_off & block_end_off_mask);
+    }
+
+    pub inline fn setEndPc(self: *Block, end_pc: u64) void {
+        const off: u16 = @intCast(end_pc -% (self.pc & ~@as(u64, 0xfff)));
+        self.end_off = (self.end_off & ~block_end_off_mask) | off;
+    }
+
+    pub inline fn isContiguous(self: *const Block) bool {
+        return (self.end_off & block_flag_contiguous) != 0;
+    }
 };
+
+comptime {
+    std.debug.assert(@sizeOf(Block) == (if (jc.enabled) 48 else 40));
+}
 
 /// A page's code mark: `key` is the host page | 1, with the count of stores
 /// that missed its marked chunks in `miss_bits` (`codeStore`); `mask` has a

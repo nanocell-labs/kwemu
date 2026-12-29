@@ -12,7 +12,7 @@
 //!    refunds the rest of the member and continues at a member (through its
 //!    checked entry: poll, budget, decode and generation checks) or leaves;
 //!  - terminators set l_npc and the code (`e.exit(target, jc.code_done)`, or
-//!    a `select` between the target and b.end_pc for a conditional one, the
+//!    a `select` between the target and b.endPc() for a conditional one, the
 //!    register for br/blr) and fall through to the block's end; in a region
 //!    the core then calls `memberTail`, which branches to the members the
 //!    terminator may reach (br/blr compare l_npc with every member's pc; a
@@ -22,7 +22,7 @@
 //!    block compiled on its own, or such a block as a region's guest) is
 //!    `e.backEdge(at.b)`: poll (*irqp, and the code epoch where several CPUs
 //!    exist), budget, charge, loop (in a region: the member's own loop); a
-//!    conditional one only on the taken path, then it leaves to b.end_pc
+//!    conditional one only on the taken path, then it leaves to b.endPc()
 //!    (in a region: `memberTail`);
 //!  - b_f emits nothing, bl_f and bl set x30, blr sets x30 after reading
 //!    its target (BLR X30 jumps to the old x30).
@@ -169,29 +169,29 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 e.backEdge(at.b);
                 e.close();
                 if (e.rg) |rg| {
-                    if (rg.memberAt(at.b.end_pc)) |t| {
+                    if (rg.memberAt(at.b.endPc())) |t| {
                         e.toMember(rg, t);
                     } else {
-                        e.exit(at.b.end_pc, jc.code_done);
+                        e.exit(at.b.endPc(), jc.code_done);
                     }
                 } else {
-                    e.exit(at.b.end_pc, jc.code_done);
+                    e.exit(at.b.endPc(), jc.code_done);
                 }
             } else if (e.rg) |rg| {
                 const t_taken = rg.memberAt(o.imm);
-                const t_fall = rg.memberAt(at.b.end_pc);
+                const t_fall = rg.memberAt(at.b.endPc());
                 if (t_taken == null and t_fall == null) {
                     jit.sync(e);
                     if (e.pic_pc) {
                         e.k64(o.imm -% e.pc_base);
-                        e.k64(at.b.end_pc -% e.pc_base);
+                        e.k64(at.b.endPc() -% e.pc_base);
                         takenInv(e, o, false);
                         e.op(W.select);
                         e.emitPcBase();
                         e.op(W.i64_add);
                     } else {
                         e.k64(o.imm);
-                        e.k64(at.b.end_pc);
+                        e.k64(at.b.endPc());
                         takenInv(e, o, false);
                         e.op(W.select);
                     }
@@ -222,7 +222,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     e.open(W.@"if", W.void_t);
                     e.toMember(rg, t);
                     e.close();
-                    e.exit(at.b.end_pc, jc.code_done);
+                    e.exit(at.b.endPc(), jc.code_done);
                 } else {
                     takenInv(e, o, true);
                     e.open(W.@"if", W.void_t);
@@ -234,14 +234,14 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 jit.sync(e);
                 if (e.pic_pc) {
                     e.k64(o.imm -% e.pc_base);
-                    e.k64(at.b.end_pc -% e.pc_base);
+                    e.k64(at.b.endPc() -% e.pc_base);
                     takenInv(e, o, false);
                     e.op(W.select);
                     e.emitPcBase();
                     e.op(W.i64_add);
                 } else {
                     e.k64(o.imm);
-                    e.k64(at.b.end_pc);
+                    e.k64(at.b.endPc());
                     takenInv(e, o, false);
                     e.op(W.select);
                 }
@@ -260,7 +260,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             // emitted an unconditional `exit(pc + 4, code_syscall); brExit();`.
             if (o.h == .goto and at.k > 0 and isSvc(jit.ops(e.cpu(), at.b)[at.k - 1])) return;
             if (o.h == .bl) {
-                e.emitPc(at.b.end_pc);
+                e.emitPc(at.b.endPc());
                 cm.set(e, 30);
             }
             if (at.self_loop) {
@@ -269,7 +269,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 if (rg.memberAt(o.imm)) |t| {
                     e.toMember(rg, t);
                 } else {
-                    if (o.h == .bl) e.emitRasPush(rg, at.b.end_pc);
+                    if (o.h == .bl) e.emitRasPush(rg, at.b.endPc());
                     e.exit(o.imm, jc.code_done);
                 }
             } else {
@@ -290,9 +290,9 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.op(W.i64_and);
             e.set(cm.l_npc);
             if (o.h == .blr) {
-                e.emitPc(at.b.end_pc);
+                e.emitPc(at.b.endPc());
                 cm.set(e, 30);
-                if (e.rg) |rg| e.emitRasPush(rg, at.b.end_pc);
+                if (e.rg) |rg| e.emitRasPush(rg, at.b.endPc());
             }
             e.k64(jc.code_done);
             e.set(cm.l_code);
@@ -332,26 +332,26 @@ fn isSvc(o: Op) bool {
 
 /// Actual intra-region branch targets emitted via `toMember`/`regionSide`
 /// (unlike `targets`, excludes `bl_f`, `svc`, `blr`, and `bl`'s return site
-/// `b.end_pc` which never emit a direct intra-region jump).
+/// `b.endPc()` which never emit a direct intra-region jump).
 pub fn directTargets(o: Op, b: *const Block) [2]?u64 {
     return switch (o.h) {
         .bcond_x, .cbz_x, .tbz_x, .b, .bl, .goto => .{ o.imm, null },
-        .bcond, .cbz, .tbz => .{ o.imm, b.end_pc },
+        .bcond, .cbz, .tbz => .{ o.imm, b.endPc() },
         else => .{ null, null },
     };
 }
 
 /// Where op o of block b may continue that could join b's region: branch
 /// targets, the fall-through of a conditional terminator, call return sites,
-/// and the post-SVC continuation block (`b.end_pc`, so syscall return stubs
+/// and the post-SVC continuation block (`b.endPc()`, so syscall return stubs
 /// join the caller's region and return directly on re-entry).
 pub fn targets(o: Op, b: *const Block) [2]?u64 {
     return switch (o.h) {
         .bcond_x, .cbz_x, .tbz_x, .b, .goto => .{ o.imm, null },
-        .bcond, .cbz, .tbz, .bl => .{ o.imm, b.end_pc },
+        .bcond, .cbz, .tbz, .bl => .{ o.imm, b.endPc() },
         .bl_f => .{ link(o), null },
-        .blr => .{ b.end_pc, null },
-        .generic => if (isSvc(o)) .{ b.end_pc, null } else .{ null, null },
+        .blr => .{ b.endPc(), null },
+        .generic => if (isSvc(o)) .{ b.endPc(), null } else .{ null, null },
         else => .{ null, null },
     };
 }
@@ -366,9 +366,9 @@ pub const Edges = struct { t: [2]?u64 = .{ null, null }, all: bool = false };
 pub fn clusterEdges(o: Op, b: *const Block) Edges {
     return switch (o.h) {
         .bcond_x, .cbz_x, .tbz_x, .b, .goto => .{ .t = .{ o.imm, null } },
-        .bcond, .cbz, .tbz => .{ .t = .{ o.imm, b.end_pc } },
-        .bl => .{ .t = .{ b.end_pc, o.imm } },
-        .blr => .{ .t = .{ b.end_pc, null } },
+        .bcond, .cbz, .tbz => .{ .t = .{ o.imm, b.endPc() } },
+        .bl => .{ .t = .{ b.endPc(), o.imm } },
+        .blr => .{ .t = .{ b.endPc(), null } },
         .br => .{ .all = !isRetX30(o) },
         else => .{},
     };
@@ -614,8 +614,8 @@ pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) bool {
         .b, .bl, .goto => return last.imm == b.pc or rg.memberAt(last.imm) != null or
             (last.h == .goto and b.n >= 2 and isSvc(jit.ops(rg.cpu, b)[b.n - 2])),
         .bcond, .cbz, .tbz => {
-            if (last.imm == b.pc) return rg.memberAt(b.end_pc) != null;
-            return rg.memberAt(last.imm) != null and rg.memberAt(b.end_pc) != null;
+            if (last.imm == b.pc) return rg.memberAt(b.endPc()) != null;
+            return rg.memberAt(last.imm) != null and rg.memberAt(b.endPc()) != null;
         },
         .br => {
             const ret30 = isRetX30(last);
@@ -1544,7 +1544,7 @@ test "a64 jit branch: SVC #0 targets continuation block & slims region memberTai
     const T = &p.m[0];
     const R_m = &p.m[1];
 
-    // Verify `targets` returns `b.end_pc` (0x10008) for the SVC #0 op.
+    // Verify `targets` returns `b.endPc()` (0x10008) for the SVC #0 op.
     const blk_svc = try T.cpu.lookupIn(tier.Blocks, 0x10000);
     const ops_svc = jit.ops(T.cpu, blk_svc);
     const ts = targets(ops_svc[ops_svc.len - 1], blk_svc);

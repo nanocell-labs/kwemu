@@ -259,7 +259,7 @@ pub fn runOps(o0: [*]const Op, x: [*]u64, cpu: *Cpu, blk0: *const Block, left0: 
     // structurally distinct from block chaining so Wasm JITs do not pull
     // `fastLookup` phis into hot self-loops.
     while (true) {
-        const end_pc = blk.end_pc;
+        const end_pc = blk.endPc();
 
         // Inner self-loop: keeps tight loops isolated from block-chaining phis.
         const next_pc: u64 = pass: while (true) {
