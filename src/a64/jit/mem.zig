@@ -79,7 +79,8 @@ const Plan = packed struct(u32) {
     is_write: bool = false,
     is_const: bool = false,
     use_imm: bool = false,
-    _pad: u3 = 0,
+    is_pic: bool = false,
+    _pad: u2 = 0,
     cluster: u4 = 0,
     delta: u16 = 0,
 };
@@ -120,6 +121,7 @@ const IvGroup = struct {
 
 const RgHoist = struct {
     is_const: bool = false,
+    is_pic: bool = false,
     is_write: bool = false,
     reg: u8 = 0, // 0..31 when !is_const
     span: u16 = 0,
@@ -247,7 +249,7 @@ pub fn usage(o: Op) Use {
 /// Push slot b + off onto the stack (b = XZR: a literal's absolute address).
 fn vaImmPush(e: *Emit, b: u8, off: u64) void {
     if (b == ops.zr) {
-        e.k64(off);
+        e.emitPc(off);
     } else {
         cm.get(e, b);
         if (off != 0) {
@@ -356,13 +358,14 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
         .normal => {
             if (p.is_const) {
                 const va: u64 = @bitCast(e.x.mem.head_lo[p.cluster]);
-                if (e.hw_mmu)
-                    e.hwPermCheckConst(at.k, at.pc, is_write, va, size)
-                else
-                    e.tlbCheckConst(at.k, at.pc, tlb_off, va, size);
+                if (e.hw_mmu) {
+                    if (p.is_pic) e.hwPermCheckPic(at.k, at.pc, is_write, va, size) else e.hwPermCheckConst(at.k, at.pc, is_write, va, size);
+                } else {
+                    if (p.is_pic) e.tlbCheckPic(at.k, at.pc, tlb_off, va, size) else e.tlbCheckConst(at.k, at.pc, tlb_off, va, size);
+                }
                 return .{ .off = 0, .base = lHost(e) };
             }
-            if (!is_reg and !wb and o.b == ops.zr and (e.hw_mmu or (o.imm & 4095) + size <= 4096)) {
+            if (!e.pic_pc and !is_reg and !wb and o.b == ops.zr and (e.hw_mmu or (o.imm & 4095) + size <= 4096)) {
                 if (e.hw_mmu)
                     e.hwPermCheckConst(at.k, at.pc, is_write, o.imm, size)
                 else
@@ -413,10 +416,17 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
                     e.tlbCheckSpan(at.k, at.pc, chk_off, @as(u64, span) + 1);
                 }
             } else if (p.is_const) {
-                if (e.hw_mmu)
-                    e.hwPermCheckConst(at.k, at.pc, p.is_write, @bitCast(lo), @as(u64, span) + 1)
-                else
-                    e.tlbCheckConst(at.k, at.pc, chk_off, @bitCast(lo), @as(u64, span) + 1);
+                if (e.hw_mmu) {
+                    if (p.is_pic)
+                        e.hwPermCheckPic(at.k, at.pc, p.is_write, @bitCast(lo), @as(u64, span) + 1)
+                    else
+                        e.hwPermCheckConst(at.k, at.pc, p.is_write, @bitCast(lo), @as(u64, span) + 1);
+                } else {
+                    if (p.is_pic)
+                        e.tlbCheckPic(at.k, at.pc, chk_off, @bitCast(lo), @as(u64, span) + 1)
+                    else
+                        e.tlbCheckConst(at.k, at.pc, chk_off, @bitCast(lo), @as(u64, span) + 1);
+                }
             } else {
                 vaImm(e, o.b, @bitCast(lo));
                 if (e.hw_mmu) {
@@ -447,7 +457,12 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             if (p.slot == no_cache_slot) {
                 if (p.is_const) {
                     const va: u64 = @as(u64, @bitCast(e.x.mem.head_lo[p.cluster])) +% p.delta;
-                    e.k32(@bitCast(@as(u32, @truncate(va))));
+                    if (p.is_pic) {
+                        e.emitPc(va);
+                        e.op(W.i32_wrap);
+                    } else {
+                        e.k32(@bitCast(@as(u32, @truncate(va))));
+                    }
                 } else {
                     normalVaPush(e, o, .{ .mode = .normal }, is_reg, wb, pre);
                     e.op(W.i32_wrap);
@@ -486,13 +501,19 @@ fn emitAddr(e: *Emit, o: Op, at: At, tlb_off: u64, size: u64, is_reg: bool, wb: 
             const chk_off: u64 = if (h.is_write) jc.tlb_w_off else jc.tlb_r_off;
             if (e.hw_mmu) {
                 if (h.is_const) {
-                    e.hwPermCheckConst(at.k, at.pc, h.is_write, @bitCast(h.min_off), 1);
+                    if (h.is_pic)
+                        e.hwPermCheckPic(at.k, at.pc, h.is_write, @bitCast(h.min_off), 1)
+                    else
+                        e.hwPermCheckConst(at.k, at.pc, h.is_write, @bitCast(h.min_off), 1);
                 } else {
                     vaImm(e, h.reg, @bitCast(h.min_off));
                     e.hwPermCheckSpan(at.k, at.pc, h.is_write, @as(u64, h.span) + 1);
                 }
             } else if (h.is_const) {
-                e.tlbCheckConst(at.k, at.pc, chk_off, @bitCast(h.min_off), 1);
+                if (h.is_pic)
+                    e.tlbCheckPic(at.k, at.pc, chk_off, @bitCast(h.min_off), 1)
+                else
+                    e.tlbCheckConst(at.k, at.pc, chk_off, @bitCast(h.min_off), 1);
             } else {
                 vaImm(e, h.reg, @bitCast(h.min_off));
                 e.tlbCheckSpan(at.k, at.pc, chk_off, @as(u64, h.span) + 1);
@@ -515,7 +536,8 @@ fn normalVaPush(e: *Emit, o: Op, p: Plan, is_reg: bool, wb: bool, pre: u8) void 
     if (is_reg) {
         if (o.h == .ldr_v) vaRegPush(e, o.b, o.c, o.f, o.g, o.imm) else vaRegPush(e, o.b, o.c, o.e, o.f, o.imm);
     } else if (p.is_const) {
-        e.k64(@bitCast(e.x.mem.head_lo[p.cluster]));
+        const va: u64 = @bitCast(e.x.mem.head_lo[p.cluster]);
+        if (p.is_pic) e.emitPc(va) else e.k64(va);
     } else if (wb) {
         vaImmPush(e, o.b, if (pre != 0) o.imm else 0);
     } else {
@@ -765,6 +787,7 @@ const SymKind = enum(u8) { reg_off, constant };
 
 const SymVal = struct {
     kind: SymKind = .reg_off,
+    is_pic: bool = false,
     root: u16 = 0,
     off: i64 = 0,
     val: u64 = 0,
@@ -880,7 +903,7 @@ fn invalidateSymMask(syms: *[32]SymVal, mask: u32, next_id: *u16) void {
 fn stepSymAddConst(syms: *[32]SymVal, dst: u8, sb: SymVal, delta_u: u64, next_id: *u16) void {
     const delta: i64 = @bitCast(delta_u);
     if (sb.kind == .constant) {
-        syms[dst] = .{ .kind = .constant, .val = sb.val +% delta_u };
+        syms[dst] = .{ .kind = .constant, .is_pic = sb.is_pic, .val = sb.val +% delta_u };
         return;
     } else if (sb.kind == .reg_off and inSymRange(delta)) {
         const noff = sb.off + delta;
@@ -893,16 +916,18 @@ fn stepSymAddConst(syms: *[32]SymVal, dst: u8, sb: SymVal, delta_u: u64, next_id
     next_id.* += 1;
 }
 
-noinline fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16) void {
+noinline fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16, pic_pc: bool) void {
     switch (o.h) {
         .nop, .b_f => return,
         .movi => {
-            if (o.a < 32) syms[o.a] = .{ .kind = .constant, .val = o.imm };
+            if (o.a < 32) {
+                syms[o.a] = .{ .kind = .constant, .is_pic = pic_pc and o.d != 0, .val = o.imm };
+            }
             return;
         },
         .movk => {
             if (o.a < 32) {
-                if (syms[o.a].kind == .constant) {
+                if (syms[o.a].kind == .constant and !syms[o.a].is_pic) {
                     const piece: u64 = @as(u64, o.e) | (@as(u64, o.f) << 8);
                     syms[o.a].val = (syms[o.a].val & o.imm) | (piece << @intCast(o.d & 63));
                 } else {
@@ -929,7 +954,7 @@ noinline fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16) void {
                     const sv = syms[o.b];
                     const delta: i64 = @bitCast(o.imm);
                     if (sv.kind == .constant) {
-                        syms[o.a] = .{ .kind = .constant, .val = sv.val +% o.imm };
+                        syms[o.a] = .{ .kind = .constant, .is_pic = sv.is_pic, .val = sv.val +% o.imm };
                         return;
                     } else if (sv.kind == .reg_off and inSymRange(delta)) {
                         const noff = sv.off + delta;
@@ -951,7 +976,7 @@ noinline fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16) void {
                     const delta_u = o.imm +% @as(u64, o.e & 1);
                     const delta: i64 = @bitCast(delta_u);
                     if (sv.kind == .constant) {
-                        syms[o.a] = .{ .kind = .constant, .val = sv.val +% delta_u };
+                        syms[o.a] = .{ .kind = .constant, .is_pic = sv.is_pic, .val = sv.val +% delta_u };
                         return;
                     } else if (sv.kind == .reg_off and inSymRange(delta)) {
                         const noff = sv.off + delta;
@@ -971,11 +996,14 @@ noinline fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16) void {
                 if (o.g == 0 or o.g == 1) {
                     if (symOf(syms, o.b)) |sb| if (symOf(syms, o.c)) |sc| {
                         const sub = (o.g & 1) != 0;
-                        if (sc.kind == .constant) {
+                        if (sc.kind == .constant and !sc.is_pic) {
                             stepSymAddConst(syms, o.a, sb, if (sub) 0 -% sc.val else sc.val, next_id);
                             return;
-                        } else if (!sub and sb.kind == .constant) {
+                        } else if (!sub and sb.kind == .constant and !sb.is_pic) {
                             stepSymAddConst(syms, o.a, sc, sb.val, next_id);
+                            return;
+                        } else if (sub and sb.kind == .constant and sc.kind == .constant and sb.is_pic and sc.is_pic) {
+                            syms[o.a] = .{ .kind = .constant, .is_pic = false, .val = sb.val -% sc.val };
                             return;
                         }
                     };
@@ -989,7 +1017,7 @@ noinline fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16) void {
             if (o.a < 32) {
                 if (o.g == 0 or o.g == 1) {
                     if (symOf(syms, o.b)) |sb| if (symOf(syms, o.c)) |sc| {
-                        if (sc.kind == .constant) {
+                        if (sc.kind == .constant and !sc.is_pic) {
                             const op2_u = evalOp2Const(sc.val, o.d, o.e, o.imm);
                             stepSymAddConst(syms, o.a, sb, if ((o.g & 1) != 0) 0 -% op2_u else op2_u, next_id);
                             return;
@@ -1006,11 +1034,14 @@ noinline fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16) void {
                 if ((o.g & 8) == 0) {
                     if (symOf(syms, o.b)) |sb| if (symOf(syms, o.c)) |sc| {
                         const sub = (o.g & 1) != 0;
-                        if (sc.kind == .constant) {
+                        if (sc.kind == .constant and !sc.is_pic) {
                             stepSymAddConst(syms, o.a, sb, if (sub) 0 -% sc.val else sc.val, next_id);
                             return;
-                        } else if (!sub and sb.kind == .constant) {
+                        } else if (!sub and sb.kind == .constant and !sb.is_pic) {
                             stepSymAddConst(syms, o.a, sc, sb.val, next_id);
+                            return;
+                        } else if (sub and sb.kind == .constant and sc.kind == .constant and sb.is_pic and sc.is_pic) {
+                            syms[o.a] = .{ .kind = .constant, .is_pic = false, .val = sb.val -% sc.val };
                             return;
                         }
                     };
@@ -1024,7 +1055,7 @@ noinline fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16) void {
             if (o.a < 32 and (o.g & 2) != 0) {
                 if ((o.g & 8) == 0) {
                     if (symOf(syms, o.b)) |sb| if (symOf(syms, o.c)) |sc| {
-                        if (sc.kind == .constant) {
+                        if (sc.kind == .constant and !sc.is_pic) {
                             const op2_u = evalOp2Const(sc.val, o.d, o.e, o.imm);
                             stepSymAddConst(syms, o.a, sb, if ((o.g & 1) != 0) 0 -% op2_u else op2_u, next_id);
                             return;
@@ -1038,7 +1069,7 @@ noinline fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16) void {
         },
         .logic_i => {
             if (o.a < 32) {
-                if (symOf(syms, o.b)) |sb| if (sb.kind == .constant) {
+                if (symOf(syms, o.b)) |sb| if (sb.kind == .constant and !sb.is_pic) {
                     const mask: u64 = if (o.d >= 64) 0 else (~@as(u64, 0)) >> @intCast(o.d & 63);
                     const res: u64 = switch (o.e) {
                         1 => sb.val & o.imm,
@@ -1062,7 +1093,7 @@ noinline fn stepSym(syms: *[32]SymVal, o: Op, next_id: *u16) void {
             if (o.a < 32) {
                 if ((o.imm & ((@as(u64, 1) << 16) | (@as(u64, 1) << 17) | (@as(u64, 1) << 18))) == 0) {
                     if (symOf(syms, o.b)) |sb| if (symOf(syms, o.c)) |sc| {
-                        if (sb.kind == sc.kind and ((sb.kind == .constant and sb.val == sc.val) or
+                        if (sb.kind == sc.kind and ((sb.kind == .constant and sb.is_pic == sc.is_pic and sb.val == sc.val) or
                             (sb.kind == .reg_off and sb.root == sc.root and sb.off == sc.off)))
                         {
                             syms[o.a] = sb;
@@ -1116,6 +1147,7 @@ const Node = struct {
     eligible: bool = false,
     is_write: bool = false,
     is_const: bool = false,
+    is_pic: bool = false,
     is_reg: bool = false,
     use_imm: bool = false, // is_reg op folded to constant-offset reg_off/const via sym[idx]
     from_reg_const: bool = false, // base != zr and sym[base] was constant
@@ -1141,6 +1173,7 @@ const Cluster = struct {
     seg: u8 = 0,
     is_write: bool = false,
     is_const: bool = false,
+    is_pic: bool = false,
     is_reg: bool = false,
     s1: u8 = 0,
     s2: u8 = 0,
@@ -1162,6 +1195,7 @@ const Cluster = struct {
 const Cand = struct {
     valid: bool = false,
     is_const: bool = false,
+    is_pic: bool = false,
     is_write: bool = false,
     has_loop: bool = false,
     loop_is_write: bool = false,
@@ -1179,6 +1213,7 @@ const Cand = struct {
 const HoistCand = struct {
     valid: bool = false,
     is_const: bool = false,
+    is_pic: bool = false,
     is_write: bool = false,
     from_seg0: bool = false,
     reg: u8 = 0,
@@ -1307,7 +1342,7 @@ fn hasReachableReuse(member_mask: u32, reach: *const [jc.max_members]u32, n_m: u
 fn candSubsumedBy(cr: Cand, cw: Cand) bool {
     if (cr.is_write or !cw.is_write or cr.is_const != cw.is_const) return false;
     if ((cr.member_mask & ~cw.member_mask) != 0) return false;
-    if (cw.is_const) return cr.const_page == cw.const_page;
+    if (cw.is_const) return cr.const_page == cw.const_page and cr.is_pic == cw.is_pic;
     return cr.reg == cw.reg and cr.min_off >= cw.min_off and cr.max_off <= cw.max_off;
 }
 
@@ -1527,13 +1562,14 @@ fn beginRegionRecordConst(raw: *anyopaque) void {
     const syms = &e.x.mem.tmp.region.syms;
     const cands = &e.x.mem.tmp.region.cands;
     const addr: u64 = if (mi.base == ops.zr) @bitCast(mi.off) else syms[mi.base].val +% @as(u64, @bitCast(mi.off));
-    if (e.x.mem.spec_hwperm and !mi.is_write and constPageUniformRo(st.cpu, addr, mi.size)) return;
+    const is_pic = if (mi.base == ops.zr) e.pic_pc else syms[mi.base].is_pic;
+    if (!is_pic and e.x.mem.spec_hwperm and !mi.is_write and constPageUniformRo(st.cpu, addr, mi.size)) return;
     if ((addr & 0xfff) + mi.size > 4096) return;
     const pg = addr >> 12;
     const n_cand = r.n_cand.*;
     for (0..n_cand) |ci| {
         const c = &cands[ci];
-        if (c.is_const and c.const_page == pg and (c.is_write == mi.is_write or e.hw_mmu)) {
+        if (c.is_const and c.is_pic == is_pic and c.const_page == pg and (c.is_write == mi.is_write or e.hw_mmu)) {
             if (mi.is_write) c.is_write = true;
             if (r.in_loop) {
                 c.has_loop = true;
@@ -1548,6 +1584,7 @@ fn beginRegionRecordConst(raw: *anyopaque) void {
         cands[n_cand] = .{
             .valid = true,
             .is_const = true,
+            .is_pic = is_pic,
             .is_write = mi.is_write,
             .has_loop = r.in_loop,
             .loop_is_write = r.in_loop and mi.is_write,
@@ -1722,7 +1759,7 @@ fn beginRegionScanPhase(raw: *anyopaque) void {
                     }
                 }
             }
-            stepSym(syms, op, &next_id);
+            stepSym(syms, op, &next_id, e.pic_pc);
         }
     }
     st.n_cand = n_cand;
@@ -1815,6 +1852,7 @@ fn beginRegionPickPhase(raw: *anyopaque) void {
         if (!c.is_const and c.reg == 31) picked_sp = true;
         e.x.mem.rg_hoist[picked] = if (c.is_const) .{
             .is_const = true,
+            .is_pic = c.is_pic,
             .is_write = c.is_write,
             .reg = 0,
             .span = 0,
@@ -1955,7 +1993,8 @@ fn invHoistScanPhase(raw: *anyopaque) void {
             if (!mi.is_reg) {
                 if (seg <= 1 and (mi.base == ops.zr or (mi.base < 32 and syms[mi.base].kind == .constant))) {
                     const addr: u64 = if (mi.base == ops.zr) @bitCast(mi.off) else syms[mi.base].val +% @as(u64, @bitCast(mi.off));
-                    if (e.x.mem.spec_hwperm and !mi.is_write and constPageUniformRo(e.cpu(), addr, mi.size)) {
+                    const is_pic = if (mi.base == ops.zr) e.pic_pc else syms[mi.base].is_pic;
+                    if (!is_pic and e.x.mem.spec_hwperm and !mi.is_write and constPageUniformRo(e.cpu(), addr, mi.size)) {
                         // Directly elided in `planMember`.
                     } else if ((addr & 0xfff) + mi.size <= 4096) {
                         const pg = addr >> 12;
@@ -1963,7 +2002,7 @@ fn invHoistScanPhase(raw: *anyopaque) void {
                         for (0..n_cand) |ci| {
                             const c = &cands[ci];
                             const rw_ok = c.is_write == mi.is_write or (c.is_write and !mi.is_write) or (!c.is_write and mi.is_write and seg == 0);
-                            if (c.is_const and c.const_page == pg and rw_ok) {
+                            if (c.is_const and c.is_pic == is_pic and c.const_page == pg and rw_ok) {
                                 if (mi.is_write) c.is_write = true;
                                 if (seg == 0) c.from_seg0 = true;
                                 c.count += 1;
@@ -1977,7 +2016,7 @@ fn invHoistScanPhase(raw: *anyopaque) void {
                         } else if (n_cand < cands.len) {
                             const ci = n_cand;
                             n_cand += 1;
-                            cands[ci] = .{ .valid = true, .is_const = true, .is_write = mi.is_write, .from_seg0 = seg == 0, .const_page = pg, .count = 1 };
+                            cands[ci] = .{ .valid = true, .is_const = true, .is_pic = is_pic, .is_write = mi.is_write, .from_seg0 = seg == 0, .const_page = pg, .count = 1 };
                             op_cand[k] = @intCast(ci);
                             op_const_off[k] = @intCast(addr & 0xfff);
                         }
@@ -2032,7 +2071,7 @@ fn invHoistScanPhase(raw: *anyopaque) void {
                 }
             }
         };
-        stepSym(syms, op, &next_id);
+        stepSym(syms, op, &next_id, e.pic_pc);
         if (op.h == .bcond_x or op.h == .cbz_x or op.h == .tbz_x) seg +|= 1;
     }
     ctx.n_cand = n_cand;
@@ -2067,14 +2106,20 @@ fn invHoistEmitPhase(raw: *anyopaque) void {
         if (!use_slot and !e.hw_mmu) break;
         if (e.hw_mmu) {
             if (c.is_const) {
-                e.hwPermCheckConst(0, b.pc, c.is_write, c.const_page << 12, 1);
+                if (c.is_pic)
+                    e.hwPermCheckPic(0, b.pc, c.is_write, c.const_page << 12, 1)
+                else
+                    e.hwPermCheckConst(0, b.pc, c.is_write, c.const_page << 12, 1);
             } else {
                 vaImm(e, c.reg, @bitCast(c.min_off));
                 const span: u64 = @intCast(c.max_off - c.min_off);
                 e.hwPermCheckSpan(0, b.pc, c.is_write, span + 1);
             }
         } else if (c.is_const) {
-            e.tlbCheckConst(0, b.pc, if (c.is_write) jc.tlb_w_off else jc.tlb_r_off, c.const_page << 12, 1);
+            if (c.is_pic)
+                e.tlbCheckPic(0, b.pc, if (c.is_write) jc.tlb_w_off else jc.tlb_r_off, c.const_page << 12, 1)
+            else
+                e.tlbCheckConst(0, b.pc, if (c.is_write) jc.tlb_w_off else jc.tlb_r_off, c.const_page << 12, 1);
         } else {
             vaImm(e, c.reg, @bitCast(c.min_off));
             const span: u64 = @intCast(c.max_off - c.min_off);
@@ -2161,12 +2206,12 @@ fn affShl(a: Aff, s: u8) Aff {
 }
 
 /// One op of the loop body on the affine register values (head-relative).
-fn ivStep(vals: *[32]Aff, o: Op) void {
+fn ivStep(vals: *[32]Aff, o: Op, pic_pc: bool) void {
     const all_ones = std.math.maxInt(u64);
     var result: ?Aff = null;
     switch (o.h) {
         .nop, .b_f => return,
-        .movi => result = affConst(o.imm),
+        .movi => result = if (pic_pc and o.d != 0) Aff{} else affConst(o.imm),
         .mov => result = if (o.imm == all_ones) affOf(vals, o.b) else Aff{},
         .add_i => result = if (o.d == 0) affAdd(affOf(vals, o.b), affConst(o.imm)) else Aff{},
         .adds_i => result = if (o.d == 0 and o.f != 0) affAdd(affOf(vals, o.b), affConst(o.imm +% @as(u64, o.e & 1))) else Aff{},
@@ -2253,7 +2298,7 @@ fn ivPlan(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
             diam_end1 = d.join_k;
             continue;
         }
-        ivStep(vals, op);
+        ivStep(vals, op, e.pic_pc);
     }
     var delta: [32]i64 = @splat(0);
     var delta_known: u32 = 0;
@@ -2274,7 +2319,7 @@ fn ivPlan(e: *Emit, b: *const kwemu.Block, o: []const Op) void {
     t.site_group = @splat(0xff);
     for (o[0..n], 0..) |op, k| {
         if (ops.isSide(op.h)) break;
-        defer ivStep(vals, op);
+        defer ivStep(vals, op, e.pic_pc);
         if (jit.family(op.h) != .mem) continue;
         switch (e.x.mem.plan[k].mode) {
             .hoist_use, .rg_hoist_head, .rg_hoist_use => continue,
@@ -2417,22 +2462,48 @@ pub fn loopHead(e: *Emit, b: *const kwemu.Block) void {
         } else if (e.table) {
             // This group or an earlier one missed again before a pass's
             // probes all hit: hand the pass back.
-            const key: u64 = b.pc << 4 | 8 | gi;
-            e.get(jc.l_cpu);
-            e.addr();
-            e.mem(W.i64_load, 3, fill_key_off);
-            e.k64(key);
-            e.op(W.i64_sub);
-            e.k64(8 - gi);
-            e.op(W.i64_lt_u);
-            e.open(W.@"if", W.void_t);
-            ivFlag(e);
-            e.handBack(0, b.pc);
-            e.close();
-            e.get(jc.l_cpu);
-            e.addr();
-            e.k64(key);
-            e.mem(W.i64_store, 3, fill_key_off);
+            if (e.pic_pc) {
+                e.get(jc.l_cpu);
+                e.addr();
+                e.mem(W.i64_load, 3, fill_key_off);
+                e.emitPc(b.pc);
+                e.k64(4);
+                e.op(W.i64_shl);
+                e.k64(8 | gi);
+                e.op(W.i64_or);
+                e.op(W.i64_sub);
+                e.k64(8 - gi);
+                e.op(W.i64_lt_u);
+                e.open(W.@"if", W.void_t);
+                ivFlag(e);
+                e.handBack(0, b.pc);
+                e.close();
+                e.get(jc.l_cpu);
+                e.addr();
+                e.emitPc(b.pc);
+                e.k64(4);
+                e.op(W.i64_shl);
+                e.k64(8 | gi);
+                e.op(W.i64_or);
+                e.mem(W.i64_store, 3, fill_key_off);
+            } else {
+                const key: u64 = b.pc << 4 | 8 | gi;
+                e.get(jc.l_cpu);
+                e.addr();
+                e.mem(W.i64_load, 3, fill_key_off);
+                e.k64(key);
+                e.op(W.i64_sub);
+                e.k64(8 - gi);
+                e.op(W.i64_lt_u);
+                e.open(W.@"if", W.void_t);
+                ivFlag(e);
+                e.handBack(0, b.pc);
+                e.close();
+                e.get(jc.l_cpu);
+                e.addr();
+                e.k64(key);
+                e.mem(W.i64_store, 3, fill_key_off);
+            }
             e.get(jc.l_jl);
             e.k64(b.ninsn);
             e.op(W.i64_add);
@@ -2629,12 +2700,13 @@ noinline fn planTryClaimRgHoist(
     if (mi.is_reg) return false;
     if (mi.base == ops.zr or (mi.base < 32 and syms[mi.base].kind == .constant)) {
         const addr: u64 = if (mi.base == ops.zr) @bitCast(mi.off) else syms[mi.base].val +% @as(u64, @bitCast(mi.off));
+        const is_pic = if (mi.base == ops.zr) e.pic_pc else syms[mi.base].is_pic;
         if ((addr & 0xfff) + mi.size <= 4096) {
             const pg_va: i64 = @bitCast(addr & ~@as(u64, 0xfff));
             for (0..ext.n_rg_hoist) |s| {
                 const h = ext.rg_hoist[s];
                 if ((h.member_mask & cur_mbit) == 0) continue;
-                if (h.is_const and h.min_off == pg_va and (h.is_write == mi.is_write or (h.is_write and !mi.is_write))) {
+                if (h.is_const and h.is_pic == is_pic and h.min_off == pg_va and (h.is_write == mi.is_write or (h.is_write and !mi.is_write))) {
                     const sbit = @as(u8, 1) << @intCast(s);
                     const is_first = (rg_hoist_seen.* & sbit) == 0;
                     rg_hoist_seen.* |= sbit;
@@ -2702,7 +2774,7 @@ noinline fn planTrySpecElide(
     var elide_const: ?u64 = null;
     var elide_dyn = false;
     if (!mi.is_reg) {
-        if (mi.base == ops.zr) {
+        if (!e.pic_pc and mi.base == ops.zr) {
             const addr: u64 = @bitCast(mi.off);
             if (!mi.is_write and constPageUniformRo(e.cpu(), addr, mi.size)) {
                 elide_const = addr;
@@ -2711,7 +2783,7 @@ noinline fn planTrySpecElide(
             }
         } else if (mi.base < 32) {
             const sv = syms[mi.base];
-            if (sv.kind == .constant) {
+            if (sv.kind == .constant and !sv.is_pic) {
                 const addr = sv.val +% @as(u64, @bitCast(mi.off));
                 if (!mi.is_write and constPageUniformRo(e.cpu(), addr, mi.size)) {
                     elide_const = addr;
@@ -2767,7 +2839,7 @@ noinline fn planRecordNode(
         const si = syms[op.c];
         const s1: u8 = if (op.h == .ldr_v) op.f else op.e;
         const s2: u8 = if (op.h == .ldr_v) op.g else op.f;
-        if (si.kind == .constant) {
+        if (si.kind == .constant and !si.is_pic) {
             const op2_u = evalOp2Const(si.val, s1, s2, op.imm);
             const op2_s: i64 = @bitCast(op2_u);
             if (sb.kind == .constant) {
@@ -2776,8 +2848,9 @@ noinline fn planRecordNode(
                     .eligible = (addr & 0xfff) + mi.size <= 4096,
                     .is_write = mi.is_write,
                     .is_const = true,
+                    .is_pic = sb.is_pic,
                     .use_imm = true,
-                    .from_reg_const = true,
+                    .from_reg_const = !sb.is_pic,
                     .size = mi.size,
                     .seg = seg,
                     .epoch = epoch,
@@ -2805,6 +2878,7 @@ noinline fn planRecordNode(
                 .eligible = true,
                 .is_write = mi.is_write,
                 .is_const = sb.kind == .constant,
+                .is_pic = sb.kind == .constant and sb.is_pic,
                 .is_reg = true,
                 .size = mi.size,
                 .seg = seg,
@@ -2828,6 +2902,7 @@ noinline fn planRecordNode(
                     .eligible = true,
                     .is_write = mi.is_write,
                     .is_const = true,
+                    .is_pic = e.pic_pc,
                     .size = mi.size,
                     .seg = seg,
                     .epoch = epoch,
@@ -2843,7 +2918,8 @@ noinline fn planRecordNode(
                     .eligible = (addr & 0xfff) + mi.size <= 4096,
                     .is_write = mi.is_write,
                     .is_const = true,
-                    .from_reg_const = true,
+                    .is_pic = sv.is_pic,
+                    .from_reg_const = !sv.is_pic,
                     .size = mi.size,
                     .seg = seg,
                     .epoch = epoch,
@@ -2991,12 +3067,14 @@ fn planMemberScanPhase(raw: *anyopaque) void {
                 if (mi.base == ops.zr) {
                     ld_track = true;
                     ld_is_const = true;
+                    ld_root = if (e.pic_pc) 1 else 0;
                     ld_off = mi.off;
                 } else if (mi.base < 32) {
                     const bsv = syms[mi.base];
                     if (bsv.kind == .constant) {
                         ld_track = true;
                         ld_is_const = true;
+                        ld_root = if (bsv.is_pic) 1 else 0;
                         ld_off = @bitCast(bsv.val +% @as(u64, @bitCast(mi.off)));
                     } else if (inSymRange(mi.off) and inSymRange(bsv.off + mi.off)) {
                         ld_track = true;
@@ -3041,7 +3119,7 @@ fn planMemberScanPhase(raw: *anyopaque) void {
         } else if (jit.family(op.h) == .none and gen_ops.decode(op.aux()) == null and crc.decode(op.aux()) == null) {
             seen_store = true;
         }
-        stepSym(syms, op, &next_id);
+        stepSym(syms, op, &next_id, e.pic_pc);
         if (!e.shared) {
             if (op_mi) |mi| {
                 if (mi.is_write) {
@@ -3078,7 +3156,7 @@ fn planMemberClusterPhase(raw: *anyopaque) void {
         var matched: ?usize = null;
         for (0..n_cl) |ci| {
             const c = &clusters[ci];
-            if (c.epoch != nd.epoch or c.is_reg != nd.is_reg or c.is_const != nd.is_const) continue;
+            if (c.epoch != nd.epoch or c.is_reg != nd.is_reg or c.is_const != nd.is_const or c.is_pic != nd.is_pic) continue;
             const need_rw_upgrade = (!c.is_write and nd.is_write);
             const allow_xseg_rw = e.hw_mmu and !own and !nd.is_const and !nd.is_reg and
                 (nd.root == 31 or (nd.eff_off >= c.min_off and nd.eff_off + @as(i64, nd.size) - 1 <= c.max_off));
@@ -3163,6 +3241,7 @@ fn planMemberClusterPhase(raw: *anyopaque) void {
                 .seg = nd.seg,
                 .is_write = nd.is_write,
                 .is_const = nd.is_const,
+                .is_pic = nd.is_pic,
                 .is_reg = nd.is_reg,
                 .s1 = nd.s1,
                 .s2 = nd.s2,
@@ -3267,6 +3346,7 @@ fn planMemberAssignPhase(raw: *anyopaque) void {
                     .slot = @intCast(c.slot),
                     .is_write = c.is_write,
                     .is_const = c.is_const and !c.is_reg,
+                    .is_pic = c.is_pic and !c.is_reg,
                     .use_imm = nd.use_imm,
                     .cluster = @intCast(hi),
                     .delta = delta,

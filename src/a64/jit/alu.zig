@@ -669,11 +669,12 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
         while (idx + 1 < max_c) : (idx += 1) {
             const cur = o[idx];
             const nxt = o[idx + 1];
+            const is_pic_adr = e.pic_pc and cur.h == .movi and cur.d != 0;
             const is_head = cur.h == .movi or (cur.h == .movk and idx > 0 and (x.const_skip & (@as(u64, 1) << @intCast(idx - 1))) != 0);
             if (!is_head or cur.a >= 31) continue;
-            if (nxt.h == .movk and nxt.a == cur.a) {
+            if (!is_pic_adr and nxt.h == .movk and nxt.a == cur.a) {
                 x.const_skip |= @as(u64, 1) << @intCast(idx);
-            } else if (cur.h == .movi and nxt.h == .add_i and nxt.a == cur.a and nxt.b == cur.a and (nxt.d == 0 or nxt.d == 32)) {
+            } else if (cur.h == .movi and nxt.h == .add_i and nxt.a == cur.a and nxt.b == cur.a and (nxt.d == 0 or (!is_pic_adr and nxt.d == 32))) {
                 x.const_skip |= @as(u64, 1) << @intCast(idx);
             }
         }
@@ -1661,7 +1662,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         .nop => {},
         .movi => {
             if (isConstSkip(e, at)) return;
-            e.k64(o.imm);
+            if (e.pic_pc and o.d != 0) e.emitPc(o.imm) else e.k64(o.imm);
             cm.set(e, o.a);
         },
         .movk => {
@@ -1702,6 +1703,11 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             if (at.k > 0 and isConstSkipK(e, at.k - 1) and at.k < e.x.member.len) {
                 const prev = e.x.member[at.k - 1];
                 if (prev.h == .movi and prev.a == o.b) {
+                    if (e.pic_pc and prev.d != 0 and o.d == 0) {
+                        e.emitPc(prev.imm +% o.imm);
+                        cm.set(e, o.a);
+                        return;
+                    }
                     var val = prev.imm +% o.imm;
                     if (o.d == 32) val &= 0xffff_ffff else if (o.d != 0) val &= ones >> @intCast(o.d);
                     e.k64(val);
@@ -2948,6 +2954,10 @@ pub fn planRoFolds(e: *Emit, b: *const kwemu.Block, member_ops: []const Op, out:
     const is_loop = member_ops.len > 0 and jit.branch.selfLoop(member_ops[member_ops.len - 1], b);
     for (cands[0..n_cands]) |cand| {
         if (!cand.same_page) {
+            // Cross-page `.rodata` guards bake absolute VA (`vpn`), host PA (`expected_add`),
+            // and host PFN (`pfn_byte`); skip under `pic_pc` (`cap_relocatable`) so generated
+            // Wasm stays 100% PIE/ASLR-invariant while preserving same-page literal folding.
+            if (e.pic_pc) continue;
             var pg_cnt: usize = 0;
             for (cands[0..n_cands]) |oc| {
                 if (!oc.same_page and oc.vpn == cand.vpn) pg_cnt += 1;

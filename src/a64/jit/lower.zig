@@ -1146,7 +1146,7 @@ const LiftState = struct {
                 else if (wb)
                     (if (o.f != 0 and o.imm != 0) self.ir.bin(.add64, .i64, old_b, self.ir.k64(o.imm)) else old_b)
                 else if (o.b == O.zr)
-                    self.ir.k64(o.imm)
+                    (if (self.e.pic_pc) self.ir.pcRel(o.imm -% self.e.pc_base) else self.ir.k64(o.imm))
                 else if (o.imm == 0)
                     self.getX(o.b)
                 else
@@ -1187,7 +1187,7 @@ const LiftState = struct {
                 else if (wb)
                     (if (pre and o.imm != 0) self.ir.bin(.add64, .i64, old_b, self.ir.k64(o.imm)) else old_b)
                 else if (o.b == O.zr)
-                    self.ir.k64(o.imm)
+                    (if (self.e.pic_pc) self.ir.pcRel(o.imm -% self.e.pc_base) else self.ir.k64(o.imm))
                 else if (o.imm == 0)
                     self.getX(o.b)
                 else
@@ -1244,7 +1244,7 @@ const LiftState = struct {
                 else if (wb)
                     (if (pre and o.imm != 0) self.ir.bin(.add64, .i64, old_b, self.ir.k64(o.imm)) else old_b)
                 else if (o.b == O.zr)
-                    self.ir.k64(o.imm)
+                    (if (self.e.pic_pc) self.ir.pcRel(o.imm -% self.e.pc_base) else self.ir.k64(o.imm))
                 else if (o.imm == 0)
                     self.getX(o.b)
                 else
@@ -1308,7 +1308,7 @@ const LiftState = struct {
                 else if (wb)
                     (if (o.f != 0 and o.imm != 0) self.ir.bin(.add64, .i64, old_b, self.ir.k64(o.imm)) else old_b)
                 else if (o.b == O.zr)
-                    self.ir.k64(o.imm)
+                    (if (self.e.pic_pc) self.ir.pcRel(o.imm -% self.e.pc_base) else self.ir.k64(o.imm))
                 else if (o.imm == 0)
                     self.getX(o.b)
                 else
@@ -1340,7 +1340,7 @@ const LiftState = struct {
     fn liftAlu(self: *LiftState, o: Op, k: usize) void {
         switch (o.h) {
             .nop => {},
-            .movi => self.setX(o.a, self.ir.k64(o.imm)),
+            .movi => self.setX(o.a, if (self.e.pic_pc and o.d != 0) self.ir.pcRel(o.imm -% self.e.pc_base) else self.ir.k64(o.imm)),
             .movk => {
                 const piece: u64 = (@as(u64, o.e) | (@as(u64, o.f) << 8)) << @intCast(o.d);
                 const cur = self.getX(o.a);
@@ -1994,7 +1994,7 @@ const LiftState = struct {
             .b_f => {},
             .bl_f => {
                 const lnk = (o.imm & ~@as(u64, 0xfff)) +% (@as(u64, o.d) | (@as(u64, o.e) << 8));
-                self.setX(30, self.ir.k64(lnk));
+                self.setX(30, if (self.e.pic_pc) self.ir.pcRel(lnk -% self.e.pc_base) else self.ir.k64(lnk));
             },
             .bcond_x, .cbz_x, .tbz_x => {
                 const cnd = self.branchCond(o);
@@ -2061,7 +2061,7 @@ const LiftState = struct {
                 self.flags_dirty = false;
             },
             .b, .bl, .goto => {
-                if (o.h == .bl) self.setX(30, self.ir.k64(self.b.end_pc));
+                if (o.h == .bl) self.setX(30, if (self.e.pic_pc) self.ir.pcRel(self.b.end_pc -% self.e.pc_base) else self.ir.k64(self.b.end_pc));
                 self.flushRegs();
                 const live_f = if (self.flags_dirty) self.cur_flags else no_val;
                 _ = self.ir.append(.{
@@ -2077,7 +2077,7 @@ const LiftState = struct {
             .br, .blr => {
                 // Read target before BLR overwrites x30!
                 const target = self.getX(o.b);
-                if (o.h == .blr) self.setX(30, self.ir.k64(self.b.end_pc));
+                if (o.h == .blr) self.setX(30, if (self.e.pic_pc) self.ir.pcRel(self.b.end_pc -% self.e.pc_base) else self.ir.k64(self.b.end_pc));
                 self.flushRegsPreferLast(self.dirty_x, o.b);
                 const live_f = if (self.flags_dirty) self.cur_flags else no_val;
                 _ = self.ir.append(.{
@@ -3087,6 +3087,7 @@ const LowerState = struct {
         switch (inst.op) {
             .k32 => self.e.k32(IrBuf.k32Val(inst)),
             .k64 => self.e.k64(self.ir.immOf(inst)),
+            .pc_rel => self.e.emitPcDelta(self.ir.immOf(inst)),
             .get_x => cm.get(self.e, inst.aux),
             .get_nzcv => self.e.get(cm.l_nzcv),
             .wrap32 => {
@@ -3480,10 +3481,11 @@ const LowerState = struct {
                     self.releaseTree(va);
                     self.emitMemFlags(inst_v, lazy_f, k);
                     const cva: u64 = @bitCast(e.x.mem.head_lo[p.cluster]);
-                    if (e.hw_mmu)
-                        e.hwPermCheckConst(k, pc, is_write, cva, size)
-                    else
-                        e.tlbCheckConst(k, pc, tlb_off, cva, size);
+                    if (e.hw_mmu) {
+                        if (p.is_pic) e.hwPermCheckPic(k, pc, is_write, cva, size) else e.hwPermCheckConst(k, pc, is_write, cva, size);
+                    } else {
+                        if (p.is_pic) e.tlbCheckPic(k, pc, tlb_off, cva, size) else e.tlbCheckConst(k, pc, tlb_off, cva, size);
+                    }
                     return .{ .off = 0 };
                 }
                 if (self.ir.constVal(va)) |cva| {
@@ -3539,10 +3541,17 @@ const LowerState = struct {
                 } else if (p.is_const) {
                     self.releaseTree(va);
                     self.emitMemFlags(inst_v, lazy_f, k);
-                    if (e.hw_mmu)
-                        e.hwPermCheckConst(k, pc, p.is_write, @bitCast(lo), @as(u64, span) + 1)
-                    else
-                        e.tlbCheckConst(k, pc, chk_off, @bitCast(lo), @as(u64, span) + 1);
+                    if (e.hw_mmu) {
+                        if (p.is_pic)
+                            e.hwPermCheckPic(k, pc, p.is_write, @bitCast(lo), @as(u64, span) + 1)
+                        else
+                            e.hwPermCheckConst(k, pc, p.is_write, @bitCast(lo), @as(u64, span) + 1);
+                    } else {
+                        if (p.is_pic)
+                            e.tlbCheckPic(k, pc, chk_off, @bitCast(lo), @as(u64, span) + 1)
+                        else
+                            e.tlbCheckConst(k, pc, chk_off, @bitCast(lo), @as(u64, span) + 1);
+                    }
                 } else {
                     if (!p.use_imm and !wb and o.b != O.zr and @as(u64, @bitCast(lo)) == o.imm) {
                         if (e.hw_mmu) {
@@ -3610,7 +3619,12 @@ const LowerState = struct {
                     if (p.is_const) {
                         self.releaseTree(va);
                         const cva: u64 = @as(u64, @bitCast(e.x.mem.head_lo[p.cluster])) +% p.delta;
-                        e.k32(@bitCast(@as(u32, @truncate(cva))));
+                        if (p.is_pic) {
+                            e.emitPc(cva);
+                            e.op(W.i32_wrap);
+                        } else {
+                            e.k32(@bitCast(@as(u32, @truncate(cva))));
+                        }
                         return .{ .off = 0 };
                     }
                     return .{ .off = self.pushVa32Mem1(va) };
@@ -3651,13 +3665,19 @@ const LowerState = struct {
                 const chk_off: u64 = if (h.is_write) jc.tlb_w_off else jc.tlb_r_off;
                 if (e.hw_mmu) {
                     if (h.is_const) {
-                        e.hwPermCheckConst(k, pc, h.is_write, @bitCast(h.min_off), 1);
+                        if (h.is_pic)
+                            e.hwPermCheckPic(k, pc, h.is_write, @bitCast(h.min_off), 1)
+                        else
+                            e.hwPermCheckConst(k, pc, h.is_write, @bitCast(h.min_off), 1);
                     } else {
                         vaImmToLocal(e, h.reg, @bitCast(h.min_off));
                         e.hwPermCheckSpan(k, pc, h.is_write, @as(u64, h.span) + 1);
                     }
                 } else if (h.is_const) {
-                    e.tlbCheckConst(k, pc, chk_off, @bitCast(h.min_off), 1);
+                    if (h.is_pic)
+                        e.tlbCheckPic(k, pc, chk_off, @bitCast(h.min_off), 1)
+                    else
+                        e.tlbCheckConst(k, pc, chk_off, @bitCast(h.min_off), 1);
                 } else {
                     vaImmToLocal(e, h.reg, @bitCast(h.min_off));
                     e.tlbCheckSpan(k, pc, chk_off, @as(u64, h.span) + 1);
@@ -4023,10 +4043,19 @@ const LowerState = struct {
                     if (t_taken == null and t_fall == null) {
                         jit.syncDw(e);
                         self.syncFlagsForExit(inst.b);
-                        e.k64(target);
-                        e.k64(self.b.end_pc);
-                        self.pushCond(inst.a);
-                        e.op(W.select);
+                        if (e.pic_pc) {
+                            e.k64(target -% e.pc_base);
+                            e.k64(self.b.end_pc -% e.pc_base);
+                            self.pushCond(inst.a);
+                            e.op(W.select);
+                            e.emitPcBase();
+                            e.op(W.i64_add);
+                        } else {
+                            e.k64(target);
+                            e.k64(self.b.end_pc);
+                            self.pushCond(inst.a);
+                            e.op(W.select);
+                        }
                         e.set(cm.l_npc);
                         e.k64(jc.code_done);
                         e.set(cm.l_code);
@@ -4088,10 +4117,19 @@ const LowerState = struct {
                 } else {
                     jit.syncDw(e);
                     self.syncFlagsForExit(inst.b);
-                    e.k64(target);
-                    e.k64(self.b.end_pc);
-                    self.pushCond(inst.a);
-                    e.op(W.select);
+                    if (e.pic_pc) {
+                        e.k64(target -% e.pc_base);
+                        e.k64(self.b.end_pc -% e.pc_base);
+                        self.pushCond(inst.a);
+                        e.op(W.select);
+                        e.emitPcBase();
+                        e.op(W.i64_add);
+                    } else {
+                        e.k64(target);
+                        e.k64(self.b.end_pc);
+                        self.pushCond(inst.a);
+                        e.op(W.select);
+                    }
                     e.set(cm.l_npc);
                     e.k64(jc.code_done);
                     e.set(cm.l_code);
@@ -4521,6 +4559,7 @@ const LowerState = struct {
         switch (inst.op) {
             .k32 => e.k32(IrBuf.k32Val(inst)),
             .k64 => e.k64(self.ir.immOf(inst)),
+            .pc_rel => e.emitPcDelta(self.ir.immOf(inst)),
             .get_x => cm.get(e, inst.aux),
             .get_nzcv => e.get(cm.l_nzcv),
 
