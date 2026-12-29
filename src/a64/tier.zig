@@ -280,6 +280,56 @@ pub fn trapEvent(cpu: *Cpu, regs: *Regs) u32 {
     };
 }
 
+/// Cold budget-tail single-step via the reference decoder (`decode.step`).
+/// Returns `(spent_bit << 32) | event_code` where `event_code == 0` means
+/// continue the run loop (valid because `core.Kind.budget == 0` is never
+/// returned here), keeping `left` in a Wasm local register in `run`.
+noinline fn runSingleStep(cpu: *Cpu, regs: *Regs, irq: ?*const volatile u32, b_pc: u64, icount_now: u64) u64 {
+    kwemu.count(cpu, "single_steps", 1);
+    const h = &cpu.priv.hart;
+    const s: c.St = .{ .r = regs, .h = h, .m = cpu };
+    const e = decode.step(s) catch {
+        cpu.priv.smc = 0;
+        return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
+    };
+    cpu.priv.smc = 0;
+    return switch (e) {
+        .next => @as(u64, 1) << 32,
+        .jump => blk: {
+            if (irq) |p| if (p.* != 0) break :blk (@as(u64, 1) << 32) | stopEvent(cpu, .interrupt, .reference, b_pc);
+            break :blk @as(u64, 1) << 32;
+        },
+        .trap => blk: {
+            if (h.trap == .counter) {
+                branch.finishCounter(s, icount_now);
+                break :blk @as(u64, 1) << 32;
+            }
+            const spent: u64 = if (h.trap == .syscall) (@as(u64, 1) << 32) else 0; // SVC retires
+            break :blk spent | trapEvent(cpu, regs);
+        },
+    };
+}
+
+/// Cold JIT hand-back bookkeeping (FP check failure, page-window/span/hwMMU
+/// deopt recording, and optional stats), outlined so `tier.run`'s hot JIT
+/// dispatch loop stays compact and register-clean.
+noinline fn handleJitHandBack(cpu: *Cpu, xs: u32, blk: *const Block, first: [*]const Op, code: u32, insns_now: u64) void {
+    jc.handedBack(cpu);
+    // A failed FP check is no page-window hand-back, and the
+    // reverse (both may hand op 0 back).
+    const fp_fail = jc.fpHandBack(cpu, xs, blk, insns_now);
+    jc.ivHandBack(cpu, xs, blk, jc.missedOp(cpu, code), fp_fail);
+    if (!jc.spanHandBack(cpu, xs, blk, code, insns_now)) {
+        jc.hwMmuHandBack(cpu, xs, blk, code, insns_now, fp_fail, jit.supported(first[code]));
+    }
+    if (kwemu.stats_on) {
+        const dyn = jit.supported(first[code]);
+        axReason(cpu, if (dyn) Ax.tail_dyn else Ax.tail_static);
+        ax(cpu, if (dyn) Ax.hb_dyn else Ax.hb_static, 1);
+        if (first[code].h == .generic) ax(cpu, Ax.hb_class + genClass(first[code].aux()), 1);
+    }
+}
+
 /// kw_run: blocks run compiled (`-Dkwemu-jit`, once hot: jit.C.ready) or
 /// through `runOps`. Compiled code returns "done" (pc set; a side exit
 /// refunds the rest of its block here, a region's own side exits did it
@@ -362,28 +412,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
             if (b.ninsn > left) {
                 @branchHint(.unlikely);
                 // Single-step: the budget ends inside this block.
-                kwemu.count(cpu, "single_steps", 1);
-                const e = decode.step(s) catch {
-                    cpu.priv.smc = 0;
-                    return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
-                };
-                cpu.priv.smc = 0;
-                switch (e) {
-                    .next => left -= 1,
-                    .jump => {
-                        left -= 1;
-                        if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .reference, b.pc);
-                    },
-                    .trap => {
-                        if (h.trap == .counter) {
-                            branch.finishCounter(s, cpu.icount +% (start - left));
-                            left -= 1;
-                            continue;
-                        }
-                        if (h.trap == .syscall) left -= 1; // SVC retires
-                        return trapEvent(cpu, regs);
-                    },
-                }
+                const sr = runSingleStep(cpu, regs, irq, b.pc, cpu.icount +% (start - left));
+                left -= sr >> 32;
+                const ev: u32 = @truncate(sr);
+                if (ev != 0) return ev;
                 continue;
             }
             blk = b;
@@ -465,23 +497,9 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                     continue;
                 }
                 // Handed back before op `code`: the ops finish the pass.
-                jc.handedBack(cpu);
-                // A failed FP check is no page-window hand-back, and the
-                // reverse (both may hand op 0 back).
-                const insns_now = cpu.icount +% (start - left);
-                const fp_fail = jc.fpHandBack(cpu, xs, blk, insns_now);
-                jc.ivHandBack(cpu, xs, blk, jc.missedOp(cpu, code), fp_fail);
-                if (!jc.spanHandBack(cpu, xs, blk, code, insns_now)) {
-                    jc.hwMmuHandBack(cpu, xs, blk, code, insns_now, fp_fail, jit.supported(first[code]));
-                }
+                handleJitHandBack(cpu, xs, blk, first, code, cpu.icount +% (start - left));
                 o = first + code;
                 cap = 0;
-                if (kwemu.stats_on) {
-                    const dyn = jit.supported(first[code]);
-                    axReason(cpu, if (dyn) Ax.tail_dyn else Ax.tail_static);
-                    ax(cpu, if (dyn) Ax.hb_dyn else Ax.hb_static, 1);
-                    if (first[code].h == .generic) ax(cpu, Ax.hb_class + genClass(first[code].aux()), 1);
-                }
             } else {
                 first = arena + cpu.opIndex(blk.op);
                 o = first;
