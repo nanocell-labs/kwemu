@@ -424,25 +424,68 @@ pub const IrBuf = struct {
         };
     }
 
+    pub const op_has_a: u8 = 1 << 0;
+    pub const op_has_b: u8 = 1 << 1;
+    pub const op_has_c: u8 = 1 << 2;
+    pub const op_comm: u8 = 1 << 3;
+    pub const op_gvn: u8 = 1 << 4;
+
+    /// Compact 1-byte-per-op property table (`hasA`, `hasB`, `hasC`, commutative, GVN-eligible),
+    /// replacing dozens of switch dispatches per IR instruction across `opt.zig`.
+    pub const op_info: [@typeInfo(Op).@"enum".fields.len]u8 = blk: {
+        var t: [@typeInfo(Op).@"enum".fields.len]u8 = @splat(0);
+        for (@typeInfo(Op).@"enum".fields, 0..) |f, idx| {
+            const op: Op = @enumFromInt(f.value);
+            var m: u8 = 0;
+            const ha = switch (op) {
+                .nop, .k32, .k64, .pc_rel, .get_x, .get_nzcv, .legacy_op, .term_goto => false,
+                else => true,
+            };
+            const hb = switch (op) {
+                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .udiv32, .sdiv32, .cmp32, .sel32,
+                .add64, .sub64, .mul64, .mulhu64, .mulhs64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .udiv64, .sdiv64, .cmp64, .sel64,
+                .flags_sub, .flags_add, .flags_ccmp, .mem_load, .mem_store, .legacy_op, .side_exit, .term_goto, .term_cond, .term_indirect => true,
+                else => false,
+            };
+            const hc = switch (op) {
+                .sel32, .sel64, .mem_store => true,
+                else => false,
+            };
+            const cm = switch (op) {
+                .add32, .mul32, .and32, .or32, .xor32, .add64, .mul64, .and64, .or64, .xor64 => true,
+                else => false,
+            };
+            const gv = switch (op) {
+                .k32, .k64,
+                .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .clz32, .ctz32, .eqz32, .cmp32, .sel32,
+                .add64, .sub64, .mul64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .clz64, .ctz64, .eqz64, .cmp64, .sel64,
+                .wrap32, .zext32, .sext32, .sext8_64, .sext16_64, .sext32_64, .rev1 => true,
+                else => false,
+            };
+            if (ha) m |= op_has_a;
+            if (hb) m |= op_has_b;
+            if (hc) m |= op_has_c;
+            if (cm) m |= op_comm;
+            if (gv) m |= op_gvn;
+            t[idx] = m;
+        }
+        break :blk t;
+    };
+
     /// Whether `inst` takes operand `a` as a `Val` (not encoded immediate).
-    pub fn hasA(op: Op) bool {
-        return switch (op) {
-            .nop, .k32, .k64, .pc_rel, .get_x, .get_nzcv, .legacy_op, .term_goto => false,
-            else => true,
-        };
+    pub inline fn hasA(op: Op) bool {
+        return (op_info[@intFromEnum(op)] & op_has_a) != 0;
     }
-    pub fn hasB(op: Op) bool {
-        return switch (op) {
-            .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .udiv32, .sdiv32, .cmp32, .sel32,
-            .add64, .sub64, .mul64, .mulhu64, .mulhs64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .udiv64, .sdiv64, .cmp64, .sel64,
-            .flags_sub, .flags_add, .flags_ccmp, .mem_load, .mem_store, .legacy_op, .side_exit, .term_goto, .term_cond, .term_indirect => true,
-            else => false,
-        };
+    pub inline fn hasB(op: Op) bool {
+        return (op_info[@intFromEnum(op)] & op_has_b) != 0;
     }
-    pub fn hasC(op: Op) bool {
-        return switch (op) {
-            .sel32, .sel64, .mem_store => true,
-            else => false,
-        };
+    pub inline fn hasC(op: Op) bool {
+        return (op_info[@intFromEnum(op)] & op_has_c) != 0;
+    }
+    pub inline fn isCommutative(op: Op) bool {
+        return (op_info[@intFromEnum(op)] & op_comm) != 0;
+    }
+    pub inline fn isGvnEligible(op: Op) bool {
+        return (op_info[@intFromEnum(op)] & op_gvn) != 0;
     }
 };
