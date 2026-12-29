@@ -1452,6 +1452,16 @@ pub const Cpu = extern struct {
         e.flags |= add_flags;
     }
 
+    /// Occupancy bitmask (`XTlb.flags & xtlb_occ_mask`) of starting 64-byte
+    /// cache lines with live blocks under `page_va`'s current exec-TLB entry.
+    pub inline fn execOccMask(self: *const Cpu, page_va: u64) u64 {
+        const vpn = page_va >> page_shift;
+        const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
+        if (x[0].tag == vpn and x[0].gen != 0) return x[0].flags & xtlb_occ_mask;
+        if (x[1].tag == vpn and x[1].gen != 0) return x[1].flags & xtlb_occ_mask;
+        return 0;
+    }
+
     /// Retire every exec-TLB generation: each block is revalidated (same
     /// pc, host address and raw bits) before it runs again. Decoded code
     /// stays in the arena, so blocks that did not change cost one compare

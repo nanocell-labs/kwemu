@@ -2681,6 +2681,7 @@ const PlanMemberCtx = struct {
     spec_on: bool,
     mem_count: usize = 0,
     n_cl: usize = 0,
+    node_mask: u64 = 0,
 };
 
 noinline fn planTryClaimRgHoist(
@@ -3027,7 +3028,7 @@ fn planMemberScanPhase(raw: *anyopaque) void {
     var load_ring: usize = 0;
 
     const nodes = &t.nodes;
-    nodes.* = @splat(.{});
+    var node_mask: u64 = 0;
     var mem_count: usize = 0;
     const cur_b: ?*const kwemu.Block = if (e.rg) |rg|
         (if (rg.cur < rg.n) rg.block(rg.cur) else null)
@@ -3089,6 +3090,8 @@ fn planMemberScanPhase(raw: *anyopaque) void {
 
         if ((eff_skip & (@as(u64, 1) << @intCast(k))) == 0) {
             if (op_mi) |mi| {
+                nodes[k] = .{};
+                node_mask |= @as(u64, 1) << @intCast(k);
                 var sctx: PlanMemStepCtx = .{
                     .e = e,
                     .op = op,
@@ -3138,20 +3141,22 @@ fn planMemberScanPhase(raw: *anyopaque) void {
         if (op.h == .bcond_x or op.h == .cbz_x or op.h == .tbz_x) seg +|= 1;
     }
     ctx.mem_count = mem_count;
+    ctx.node_mask = node_mask;
 }
 
 fn planMemberClusterPhase(raw: *anyopaque) void {
     const ctx: *PlanMemberCtx = @ptrCast(@alignCast(raw));
-    if ((ctx.mem_count == 0 and !ctx.spec_on) or (ctx.n < 2 and !ctx.spec_on)) return;
+    if (ctx.node_mask == 0 or (ctx.mem_count == 0 and !ctx.spec_on) or (ctx.n < 2 and !ctx.spec_on)) return;
     const e = ctx.e;
     const own = ctx.own;
-    const n = ctx.n;
     const t = &e.x.mem.tmp.member;
     const nodes = &t.nodes;
     const clusters = &t.clusters;
     var n_cl: usize = 0;
 
-    for (0..n) |k| {
+    var nm = ctx.node_mask;
+    while (nm != 0) : (nm &= nm - 1) {
+        const k: usize = @ctz(nm);
         const nd = &nodes[k];
         if (!nd.eligible) continue;
         var matched: ?usize = null;
@@ -3266,10 +3271,9 @@ fn planMemberClusterPhase(raw: *anyopaque) void {
 
 fn planMemberAssignPhase(raw: *anyopaque) void {
     const ctx: *PlanMemberCtx = @ptrCast(@alignCast(raw));
-    if ((ctx.mem_count == 0 and !ctx.spec_on) or (ctx.n < 2 and !ctx.spec_on)) return;
+    if (ctx.node_mask == 0 or (ctx.mem_count == 0 and !ctx.spec_on) or (ctx.n < 2 and !ctx.spec_on)) return;
     const e = ctx.e;
     const ext = &e.x.mem;
-    const n = ctx.n;
     const n_cl = ctx.n_cl;
     const t = &ext.tmp.member;
     const nodes = &t.nodes;
@@ -3310,7 +3314,9 @@ fn planMemberAssignPhase(raw: *anyopaque) void {
         }
     }
 
-    for (0..n) |k| {
+    var nm = ctx.node_mask;
+    while (nm != 0) : (nm &= nm - 1) {
+        const k: usize = @ctz(nm);
         const nd = &nodes[k];
         if (nd.spec_elide) {
             if (nd.is_const) {
