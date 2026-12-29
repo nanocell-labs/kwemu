@@ -342,7 +342,7 @@ pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region) void {
                             src_of[t] = @intCast(m);
                         };
                     }
-                    if (rg.memberAt(blk.end_pc)) |t| if (t != m) {
+                    if (rg.memberAt(blk.endPc())) |t| if (t != m) {
                         sites[t] +|= 1;
                         src_of[t] = @intCast(m);
                     };
@@ -630,7 +630,7 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
                         .bcond, .cbz, .tbz => term.imm != blk.pc and blk_t: {
                             var any = false;
                             if (rg.memberAt(term.imm)) |t| any = any or (sd & (@as(u32, 1) << @intCast(t)) != 0);
-                            if (rg.memberAt(blk.end_pc)) |t| any = any or (sd & (@as(u32, 1) << @intCast(t)) != 0);
+                            if (rg.memberAt(blk.endPc())) |t| any = any or (sd & (@as(u32, 1) << @intCast(t)) != 0);
                             break :blk_t any;
                         },
                         else => false,
