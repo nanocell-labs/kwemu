@@ -1598,7 +1598,7 @@ test "a64 jit: compile_ret_no_inline slot is never absorbed by noteExit or expan
             if (pe.owner == 0 or pi == callee_slot) continue;
             for (pe.members) |mb| {
                 if (mb == 0) continue;
-                try t.expect(ms[0].cpu.blocks()[mb - 1].pc != 0x20000);
+                try t.expect(jc.memberBlock(ms[0].cpu, mb).pc != 0x20000);
             }
         }
     }
@@ -1667,7 +1667,7 @@ test "a64 jit: compile_ret_no_inline slot is never absorbed by noteExit or expan
             if (pe.owner == 0 or pi == callee_slot) continue;
             for (pe.members) |mb| {
                 if (mb == 0) continue;
-                try t.expect(ms[0].cpu.blocks()[mb - 1].pc != 0x20000);
+                try t.expect(jc.memberBlock(ms[0].cpu, mb).pc != 0x20000);
             }
         }
     }
@@ -1807,7 +1807,7 @@ test "a64 jit: the last block of the largest block table is a region member like
     try t.expect(std.mem.indexOfScalar(u64, &pcs, last.pc) != null);
     const slot = jc.slotOf(last);
     try t.expect(slot != 0);
-    try t.expect(std.mem.indexOfScalar(u32, &jc.pool(m.cpu)[slot - 1].members, @intCast(blocks.len)) != null);
+    try t.expect(std.mem.indexOfScalar(u32, &jc.pool(m.cpu)[slot - 1].members, jc.memberEntry(m.cpu, last)) != null);
 }
 
 /// -Dkwemu-cache-grow-after grows every cache that can after a fixed number of compiles, whatever these tests set up.
@@ -7072,5 +7072,436 @@ test "a64 jit: single_load_straddle uses i32.load16_u+select on coalesced spans 
         try t.expectEqual(tc.ev, m.run(100));
         try t.expectEqual(tc.ev, ref.runRef(100));
         try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m.regs));
+    }
+}
+
+test "a64 jit: cap_relocatable emits byte-for-byte identical regions across different Block arena slots, b.op indices, and CPU addresses" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const blEnc = struct {
+        fn f(pc: u64, dst: u64) u32 {
+            return 0x9400_0000 | (@as(u32, @truncate((dst -% pc) >> 2)) & 0x3ff_ffff);
+        }
+    }.f;
+    const cbzEnc = struct {
+        fn f(nz: bool, rt: u32, pc: u64, dst: u64) u32 {
+            const off19 = @as(u32, @truncate((dst -% pc) >> 2)) & 0x7ffff;
+            return 0xb400_0000 | (@as(u32, @intFromBool(nz)) << 24) | (off19 << 5) | rt;
+        }
+    }.f;
+
+    // Multi-block region with conditional branches, cross-region BL + home return site
+    // (exercises emitMember l_cur, checkedEntry/checkedEntryPrePrologue, AND emitRasPush),
+    // plus an external callee on page 1 (0x20000).
+    var page0: [0x60]u32 = @splat(svc);
+    // 0x10000 (m0): add x0, x0, #1; cbz x1, 0x10014; fallthrough -> 0x10008
+    page0[0] = 0x9100_0400; // add x0, x0, #1
+    page0[1] = cbzEnc(false, 1, 0x10004, 0x10014);
+    // 0x10008 (m1): subs x1, x1, #1; bl 0x20000 (external callee -> emitRasPush for ret_pc = 0x10010!)
+    page0[2] = 0xf100_0421; // subs x1, x1, #1
+    page0[3] = blEnc(0x1000c, 0x20000);
+    // 0x10010 (m2, return site): b 0x10000
+    page0[4] = b(0x10010, 0x10000);
+    // 0x10014 (m3): add x0, x0, #7; ldr x2, [x20]; add x0, x0, x2; svc #0
+    page0[5] = 0x9100_1c00; // add x0, x0, #7
+    page0[6] = 0xf940_0282; // ldr x2, [x20]
+    page0[7] = 0x8b02_0000; // add x0, x0, x2
+    page0[8] = svc;
+
+    // External callee at 0x20000: add x0, x0, #3; ret x30
+    const page1 = [_]u32{
+        0x9100_0c00, // add x0, x0, #3
+        0xd65f_03c0, // ret x30
+    };
+    // Dummy colliding blocks at 0x18000 (same blockSet as 0x10000: (0x8000 >> 2) == 8192 == nsets_default,
+    // wait: blockSet folds (pc >> 2) ^ (pc >> 15); 0x10000 ^ 0x18000 differs in bit 15 ->
+    // 0x10000 and 0x10000 + 0x4000000? Let's compute exact colliding PCs dynamically!).
+    const dummy_page = [_]u32{ 0xd503_201f, svc }; // nop; svc
+
+    const pcs = [_]u64{ 0x10000, 0x10008, 0x10010, 0x10014 };
+
+    // 1) Direct emitModule byte-for-byte identity across BOTH mem32/mem64, BOTH v1/v2,
+    //    AND BOTH ro_sealed=true and ro_sealed=false when m1 and m2 have DIFFERENT
+    //    CPU addresses, DIFFERENT Block arena slots (ways), AND DIFFERENT b.op indices!
+    for ([_]bool{ false, true }) |ro_sealed| {
+        var m1 = try Machine.init(t.allocator);
+        defer m1.deinit();
+        var m2 = try Machine.init(t.allocator);
+        defer m2.deinit();
+        try t.expect(@intFromPtr(m1.cpu) != @intFromPtr(m2.cpu));
+
+        for ([_]*Machine{ &m1, &m2 }) |m| {
+            const pa0 = m.frame();
+            @memcpy(m.bytes(pa0)[0 .. page0.len * 4], std.mem.sliceAsBytes(&page0));
+            // R|X (2|8) for RO-sealed, R|W|X (2|4|8) for non-RO-sealed.
+            m.map(0x10000, pa0, if (ro_sealed) (2 | 8) else (2 | 4 | 8));
+            const pa1 = m.frame();
+            @memcpy(m.bytes(pa1)[0 .. page1.len * 4], std.mem.sliceAsBytes(&page1));
+            m.map(0x20000, pa1, if (ro_sealed) (2 | 8) else (2 | 4 | 8));
+        }
+
+        // Pollute m2's block sets with a colliding VA (bit 28: shifted right by 2 and 15, both bits clear in 13-bit set_mask)
+        // AND bump m2's nursery/tenured op counter so every block in m2 gets a DIFFERENT way AND a DIFFERENT b.op!
+        const coll_base: u64 = 0x10000 + (@as(u64, 1) << 28);
+        const dpa = m2.frame();
+        @memcpy(m2.bytes(dpa)[0 .. dummy_page.len * 4], std.mem.sliceAsBytes(&dummy_page));
+        m2.map(coll_base, dpa, 2 | 8);
+        for (pcs) |pc| {
+            const cpc = pc + (@as(u64, 1) << 28);
+            try t.expectEqual(m2.cpu.blockSet(pc), m2.cpu.blockSet(cpc));
+            const dbl = try m2.cpu.lookupIn(tier.Blocks, cpc);
+            m2.cpu.tenure(dbl, emit.slots(dbl));
+        }
+
+        var rg1: jc.Region = .{ .cpu = m1.cpu };
+        var rg2: jc.Region = .{ .cpu = m2.cpu };
+        for (pcs) |pc| {
+            const b1 = try m1.cpu.lookupIn(tier.Blocks, pc);
+            const b2 = try m2.cpu.lookupIn(tier.Blocks, pc);
+            const idx1: u32 = @intCast((@intFromPtr(b1) - @intFromPtr(m1.cpu.blocks().ptr)) / @sizeOf(kwemu.Block));
+            const idx2: u32 = @intCast((@intFromPtr(b2) - @intFromPtr(m2.cpu.blocks().ptr)) / @sizeOf(kwemu.Block));
+            try t.expect(idx1 != idx2);
+            try t.expect(b1.op != b2.op);
+            rg1.idx[rg1.n] = idx1;
+            rg1.n += 1;
+            rg2.idx[rg2.n] = idx2;
+            rg2.n += 1;
+        }
+
+        const host_caps = m1.cpu.priv.jit.caps;
+        var wasm1_copy: [jc.buf_size]u8 = undefined;
+        for ([_]bool{ false, true }) |mem32| {
+            for ([_]bool{ false, true }) |v2| {
+                const base_c = (host_caps & ~(jc.cap_mem32 | jc.cap_v2 | jc.cap_relocatable | jc.cap_ro_zero_smc | jc.cap_fast_jit)) |
+                    (if (mem32) jc.cap_mem32 else 0) |
+                    (if (v2) jc.cap_v2 else 0) |
+                    jc.cap_chain | jc.cap_tail | jc.cap_no_branch_hint | jc.cap_no_warm |
+                    (if (ro_sealed) jc.cap_ro_zero_smc else 0);
+
+                // Relocatable: MUST produce byte-for-byte identical Wasm despite different
+                // CPU addresses, different Block arena slots, and different b.op indices!
+                jc.applyCaps(m1.cpu, base_c | jc.cap_relocatable);
+                jc.applyCaps(m2.cpu, base_c | jc.cap_relocatable);
+                m1.cpu.priv.jit.chain = true;
+                m2.cpu.priv.jit.chain = true;
+                var lim1: usize = rg1.block(0).n;
+                var lim2: usize = rg2.block(0).n;
+                const len1 = try emit.C.emitModule(m1.cpu, rg1.block(0), &rg1, &lim1);
+                @memcpy(wasm1_copy[0..len1], m1.cpu.priv.jit.buf[0..len1]);
+                const len2 = try emit.C.emitModule(m2.cpu, rg2.block(0), &rg2, &lim2);
+                try t.expectEqualSlices(u8, wasm1_copy[0..len1], m2.cpu.priv.jit.buf[0..len2]);
+
+                // Structural codegen check: `PoolEntry.members` stores precomputed
+                // `boff` (ZERO `mul @sizeOf(Block)` anywhere!) and `l_pool` is hoisted
+                // ONCE per function prologue (at most 1 `mul @sizeOf(PoolEntry)` per
+                // function; ZERO inside hot loops, `emitStaleCheck`, `emitRasPush`, or `storeCur`).
+                var bodies: [16][]const u8 = undefined;
+                const nf = WasmScan.funcBodies(wasm1_copy[0..len1], &bodies) orelse return error.TestUnexpectedResult;
+                for (0..nf) |fi| {
+                    var block_muls: usize = 0;
+                    var pool_muls: usize = 0;
+                    var prev_in: WasmScan.Insn = .{ .op = 0 };
+                    var p = WasmScan.skipLocals(bodies[fi]) orelse return error.TestUnexpectedResult;
+                    while (WasmScan.nextInsn(bodies[fi], &p)) |in| {
+                        if (in.op == jc.W.i32_mul or in.op == jc.W.i64_mul) {
+                            if ((prev_in.op == jc.W.i32_const or prev_in.op == jc.W.i64_const) and prev_in.val == @sizeOf(kwemu.Block)) {
+                                block_muls += 1;
+                            }
+                            if ((prev_in.op == jc.W.i32_const or prev_in.op == jc.W.i64_const) and prev_in.val == @sizeOf(jc.PoolEntry)) {
+                                pool_muls += 1;
+                            }
+                        }
+                        prev_in = in;
+                    }
+                    try t.expectEqual(@as(usize, 0), block_muls);
+                    try t.expect(pool_muls <= 1);
+                }
+
+                // Non-relocatable: MUST differ (proves the test actually exercises baked slot offsets).
+                jc.applyCaps(m1.cpu, base_c);
+                jc.applyCaps(m2.cpu, base_c);
+                m1.cpu.priv.jit.chain = true;
+                m2.cpu.priv.jit.chain = true;
+                lim1 = rg1.block(0).n;
+                lim2 = rg2.block(0).n;
+                const nlen1 = try emit.C.emitModule(m1.cpu, rg1.block(0), &rg1, &lim1);
+                @memcpy(wasm1_copy[0..nlen1], m1.cpu.priv.jit.buf[0..nlen1]);
+                const nlen2 = try emit.C.emitModule(m2.cpu, rg2.block(0), &rg2, &lim2);
+                try t.expect(!std.mem.eql(u8, wasm1_copy[0..nlen1], m2.cpu.priv.jit.buf[0..nlen2]));
+            }
+        }
+    }
+
+    // 2) End-to-end execution parity + byte-for-byte identical compiled Wasm via `m.run`
+    //    across different Block arena slots (both RO-sealed and non-RO-sealed)!
+    for ([_]bool{ false, true }) |ro_sealed| {
+        var m1 = try Machine.init(t.allocator);
+        defer m1.deinit();
+        var m2 = try Machine.init(t.allocator);
+        defer m2.deinit();
+        var ref = try Machine.init(t.allocator);
+        defer ref.deinit();
+
+        for ([_]*Machine{ &m1, &m2, &ref }) |m| {
+            const pa0 = m.frame();
+            @memcpy(m.bytes(pa0)[0 .. page0.len * 4], std.mem.sliceAsBytes(&page0));
+            m.map(0x10000, pa0, if (ro_sealed) (2 | 8) else (2 | 4 | 8));
+            const pa1 = m.frame();
+            @memcpy(m.bytes(pa1)[0 .. page1.len * 4], std.mem.sliceAsBytes(&page1));
+            m.map(0x20000, pa1, if (ro_sealed) (2 | 8) else (2 | 4 | 8));
+            m.mapData(0x40000, 1);
+            std.mem.writeInt(u64, m.at(0x40000)[0..8], 0x55aa, .little);
+        }
+
+        // Shift m2's block slots & op indices via colliding dummy blocks.
+        const coll_base: u64 = 0x10000 + (@as(u64, 1) << 28);
+        const dpa = m2.frame();
+        @memcpy(m2.bytes(dpa)[0 .. dummy_page.len * 4], std.mem.sliceAsBytes(&dummy_page));
+        m2.map(coll_base, dpa, 2 | 8);
+        for (pcs) |pc| {
+            const dbl = try m2.cpu.lookupIn(tier.Blocks, pc + (@as(u64, 1) << 28));
+            m2.cpu.tenure(dbl, emit.slots(dbl));
+        }
+
+        const host_caps = m1.cpu.priv.jit.caps;
+        const run_caps = (host_caps | jc.cap_relocatable | (if (ro_sealed) jc.cap_ro_zero_smc else 0)) &
+            ~(if (ro_sealed) @as(u32, 0) else jc.cap_ro_zero_smc);
+        var mod1_buf: [jc.buf_size]u8 = undefined;
+
+        jc.applyCaps(m1.cpu, run_caps);
+        for (pcs) |pc| _ = try m1.cpu.lookupIn(tier.Blocks, pc);
+        m1.cpu.priv.jit.max_bytes = 0;
+        m1.regs = .{ .pc = 0x10000 };
+        m1.regs.x[0] = 10;
+        m1.regs.x[1] = 12;
+        m1.regs.x[20] = 0x40000;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m1.run(5000));
+        const len1 = m1.cpu.priv.jit.max_bytes;
+        try t.expect(len1 > 0);
+        @memcpy(mod1_buf[0..len1], m1.cpu.priv.jit.buf[0..len1]);
+        m1.cpu.resetCache();
+
+        jc.applyCaps(m2.cpu, run_caps);
+        // Decode m2's blocks in REVERSE order too (tests orderRegionRpo canonicalization!).
+        var ri: usize = pcs.len;
+        while (ri > 0) {
+            ri -= 1;
+            _ = try m2.cpu.lookupIn(tier.Blocks, pcs[ri]);
+        }
+        m2.cpu.priv.jit.max_bytes = 0;
+        m2.regs = .{ .pc = 0x10000 };
+        m2.regs.x[0] = 10;
+        m2.regs.x[1] = 12;
+        m2.regs.x[20] = 0x40000;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m2.run(5000));
+        const len2 = m2.cpu.priv.jit.max_bytes;
+
+        ref.regs = .{ .pc = 0x10000 };
+        ref.regs.x[0] = 10;
+        ref.regs.x[1] = 12;
+        ref.regs.x[20] = 0x40000;
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(5000));
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m1.regs));
+        try t.expectEqualSlices(u8, std.mem.asBytes(&ref.regs), std.mem.asBytes(&m2.regs));
+        try t.expectEqualSlices(u8, mod1_buf[0..len1], m2.cpu.priv.jit.buf[0..len2]);
+        m2.cpu.resetCache();
+    }
+}
+
+test "a64 jit: size-budgeted small-function batching packs warm siblings up to budget while large functions compile standalone" {
+    if (!jc.enabled) return error.SkipZigTest;
+
+    // 1) 4 small independent warm functions (12 insns each = 48 insns < batch_small_insns_max)
+    //    on one 4 KiB RO page with CAP_V2 | CAP_CHAIN | CAP_RELOCATABLE | CAP_RO_ZERO_SMC:
+    //    compiling F0 batches F0..F3 into ONE multi-function Wasm module!
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var ref = try Machine.init(t.allocator);
+        defer ref.deinit();
+
+        var page0: [0x200]u32 = @splat(svc);
+        const fn_pcs = [_]u64{ 0x10000, 0x10040, 0x10080, 0x100c0 };
+        for (fn_pcs, 0..) |fpc, fi| {
+            const wi: usize = @intCast((fpc - 0x10000) >> 2);
+            for (0..11) |k| {
+                page0[wi + k] = 0x9100_0400 | (@as(u32, @intCast(fi + 1)) << 10); // add x0, x0, #(fi+1)
+            }
+            page0[wi + 11] = svc;
+        }
+        for ([_]*Machine{ &m, &ref }) |x| {
+            const pa = x.frame();
+            @memcpy(x.bytes(pa)[0 .. page0.len * 4], std.mem.sliceAsBytes(&page0));
+            x.map(0x10000, pa, 2 | 8);
+        }
+
+        const saved_caps = m.cpu.priv.jit.caps;
+        jc.applyCaps(m.cpu, (saved_caps | jc.cap_v2 | jc.cap_chain | jc.cap_tail | jc.cap_relocatable | jc.cap_ro_zero_smc) & ~(jc.cap_eager | jc.cap_fast_jit));
+        defer jc.applyCaps(m.cpu, saved_caps);
+        m.cpu.priv.jit.threshold = 1024;
+        m.cpu.priv.jit.chain = true;
+
+        // Warm F1, F2, F3 past `threshold >> 6` (16 insns) without hitting `threshold` (1024).
+        for (fn_pcs[1..]) |fpc| {
+            for (0..4) |_| {
+                m.regs = .{ .pc = fpc };
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+            }
+        }
+        try t.expectEqual(@as(u64, 0), m.cpu.priv.jit.compiles);
+
+        // Now drive F0 across threshold -> single compile MUST batch F0..F3 together!
+        for (0..90) |_| {
+            m.regs = .{ .pc = fn_pcs[0] };
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        }
+        try t.expectEqual(@as(u64, 1), m.cpu.priv.jit.compiles);
+
+        // Verify all 4 small functions share the exact same compiled pool slot!
+        const b0 = try m.cpu.lookupIn(tier.Blocks, fn_pcs[0]);
+        const s0 = jc.slotOf(b0);
+        try t.expect(s0 != 0);
+        for (fn_pcs[1..]) |fpc| {
+            const bf = try m.cpu.lookupIn(tier.Blocks, fpc);
+            try t.expectEqual(s0, jc.slotOf(bf));
+        }
+
+        // Verify parity executing each batched function out of the shared v2 module!
+        for (fn_pcs) |fpc| {
+            m.regs = .{ .pc = fpc };
+            m.regs.x[0] = 100;
+            ref.regs = .{ .pc = fpc };
+            ref.regs.x[0] = 100;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), ref.runRef(100));
+            try t.expectEqual(ref.regs.x[0], m.regs.x[0]);
+        }
+    }
+
+    // 2) Large function (`>= batch_small_insns_max = 256` insns across 6 blocks) compiles
+    //    STANDALONE without pulling an unrelated warm small sibling function on the same page!
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+
+        var page0: [0x380]u32 = @splat(svc);
+        // Large function L: 6 chained blocks of 48 insns each = 288 insns (> 256).
+        // Each block ends with `cbz x1, next_blk` (x1 != 0 -> falls through to next_blk, preventing inline merge).
+        const cbzEnc = struct {
+            fn f(rt: u32, pc: u64, dst: u64) u32 {
+                const off19 = @as(u32, @truncate((dst -% pc) >> 2)) & 0x7ffff;
+                return 0xb400_0000 | (off19 << 5) | rt;
+            }
+        }.f;
+        for (0..6) |bi| {
+            const base_w = bi * 48;
+            const blk_pc = 0x10000 + base_w * 4;
+            for (0..47) |k| page0[base_w + k] = 0x9100_0400; // add x0, x0, #1
+            if (bi < 5) {
+                page0[base_w + 47] = cbzEnc(1, blk_pc + 47 * 4, blk_pc + 48 * 4);
+            } else {
+                page0[base_w + 47] = svc;
+            }
+        }
+        // Unrelated small sibling function S at 0x10800 (16 insns).
+        const sib_pc: u64 = 0x10800;
+        const sib_w: usize = @intCast((sib_pc - 0x10000) >> 2);
+        for (0..15) |k| page0[sib_w + k] = 0x9100_0800; // add x0, x0, #2
+        page0[sib_w + 15] = svc;
+
+        const pa = m.frame();
+        @memcpy(m.bytes(pa)[0 .. page0.len * 4], std.mem.sliceAsBytes(&page0));
+        m.map(0x10000, pa, 2 | 8);
+
+        const saved_caps = m.cpu.priv.jit.caps;
+        jc.applyCaps(m.cpu, (saved_caps | jc.cap_v2 | jc.cap_chain | jc.cap_tail | jc.cap_relocatable | jc.cap_ro_zero_smc) & ~(jc.cap_eager | jc.cap_fast_jit));
+        defer jc.applyCaps(m.cpu, saved_caps);
+        m.cpu.priv.jit.threshold = 1024;
+        m.cpu.priv.jit.chain = true;
+
+        // Warm S past `threshold >> 6` without compiling it.
+        for (0..10) |_| {
+            m.regs = .{ .pc = sib_pc };
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+        }
+        // Run L once to decode all 6 blocks, then drive L[0] past threshold.
+        for (0..25) |_| {
+            m.regs = .{ .pc = 0x10000 };
+            m.regs.x[1] = 1;
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(500));
+        }
+        const bl0 = try m.cpu.lookupIn(tier.Blocks, 0x10000);
+        const bsib = try m.cpu.lookupIn(tier.Blocks, sib_pc);
+        try t.expect(jc.slotOf(bl0) != 0);
+        // Large function L MUST compile standalone: unrelated sibling S stays uncompiled!
+        try t.expectEqual(@as(u32, 0), jc.slotOf(bsib));
+    }
+
+    // 3) Budget cap `max(sum(f.size)) <= batch_small_insns_max` + coarse-bucket determinism:
+    //    10 warm small independent functions (40 insns each = 400 insns > 256, separated by
+    //    4-word gaps so `SVC #0` fallthrough does not statically chain them) on one page:
+    //    batch MUST cap total insns <= 256 AND emit byte-for-byte identical Wasm despite
+    //    jittered sibling warm counts within the same coarse heat bucket!
+    {
+        var page0: [0x200]u32 = @splat(0xd503_201f); // nop padding between functions
+        var fn_pcs: [10]u64 = undefined;
+        for (0..10) |fi| {
+            const base_w = fi * 44;
+            fn_pcs[fi] = 0x10000 + base_w * 4;
+            for (0..39) |k| page0[base_w + k] = 0x9100_0400 | (@as(u32, @intCast(fi + 1)) << 10);
+            page0[base_w + 39] = svc;
+        }
+
+        var wasm1: [jc.buf_size]u8 = undefined;
+        var len1: usize = 0;
+        for ([_]u32{ 0, 1 }) |run_idx| {
+            var m = try Machine.init(t.allocator);
+            defer m.deinit();
+            const pa = m.frame();
+            @memcpy(m.bytes(pa)[0 .. page0.len * 4], std.mem.sliceAsBytes(&page0));
+            m.map(0x10000, pa, 2 | 8);
+
+            const saved_caps = m.cpu.priv.jit.caps;
+            jc.applyCaps(m.cpu, (saved_caps | jc.cap_v2 | jc.cap_chain | jc.cap_tail | jc.cap_relocatable | jc.cap_ro_zero_smc | jc.cap_no_branch_hint) & ~(jc.cap_eager | jc.cap_fast_jit));
+            defer jc.applyCaps(m.cpu, saved_caps);
+            m.cpu.priv.jit.threshold = 4096;
+            m.cpu.priv.jit.chain = true;
+
+            // Warm F1..F9 with slightly different counts between run 0 and run 1
+            // (all inside the same coarse bucket `[threshold >> 6, threshold >> 2)`).
+            for (fn_pcs[1..], 1..) |fpc, fi| {
+                const iters: usize = if (run_idx == 0) (4 + (fi & 1)) else (5 - (fi & 1));
+                for (0..iters) |_| {
+                    m.regs = .{ .pc = fpc };
+                    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+                }
+            }
+            m.cpu.priv.jit.max_bytes = 0;
+            for (0..110) |_| {
+                m.regs = .{ .pc = fn_pcs[0] };
+                try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+            }
+            const b0 = try m.cpu.lookupIn(tier.Blocks, fn_pcs[0]);
+            const s0 = jc.slotOf(b0);
+            try t.expect(s0 != 0);
+            var batched_insns: u32 = 0;
+            var batched_fns: usize = 0;
+            for (fn_pcs) |fpc| {
+                const bf = try m.cpu.lookupIn(tier.Blocks, fpc);
+                if (jc.slotOf(bf) == s0) {
+                    batched_insns += bf.ninsn;
+                    batched_fns += 1;
+                }
+            }
+            // Packed multiple small functions, strictly within `batch_small_insns_max` (6 * 40 = 240 <= 256)!
+            try t.expect(batched_fns >= 4 and batched_fns <= 6);
+            try t.expect(batched_insns <= jc.batch_small_insns_max);
+            const cur_len = m.cpu.priv.jit.max_bytes;
+            if (run_idx == 0) {
+                len1 = cur_len;
+                @memcpy(wasm1[0..len1], m.cpu.priv.jit.buf[0..len1]);
+            } else {
+                try t.expectEqualSlices(u8, wasm1[0..len1], m.cpu.priv.jit.buf[0..cur_len]);
+            }
+        }
     }
 }
