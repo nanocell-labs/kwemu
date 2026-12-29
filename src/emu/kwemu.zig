@@ -193,9 +193,9 @@ const block_bitmap_words: usize = (block_ways * (nsets_default << 1)) / 64;
 /// (`hw_perm_base`, `hw_dirty`, `hw_log`, `phys_ever_writable`, `phys_ro_sealed`,
 /// `block_ro_sealed`, `ro_vpn_bloom`, `hw_map_cache`), so `KW_CPU_SIZE` stays unchanged.
 const hw_mmu_extra_ops = (24 + 16 + (if (jc.enabled) 1024 * 8 + hw_log_cap * 2 + (2 * phys_bitmap_words + block_bitmap_words + 128) * 8 + hw_cache_n * 8 else 0) + @sizeOf(Slot) - 1) / @sizeOf(Slot);
-/// Ops given up for `jc.State.slot_ref` (4 KiB) + `last_svc_ret` + `ro_guest_slots` + `cur_base`,
+/// Ops given up for `jc.State.slot_ref` (4 KiB) + `ro_guest_bits` (512 B) + `last_svc_ret` + `ro_guest_slots` + `cur_base`,
 /// so `KW_CPU_SIZE` stays unchanged.
-const slot_ref_extra_ops = if (jc.enabled) (jc.npool_max + 24 + @sizeOf(Slot) - 1) / @sizeOf(Slot) else 0;
+const slot_ref_extra_ops = if (jc.enabled) (jc.npool_max + ((jc.npool_max + 63) / 64) * 8 + 24 + @sizeOf(Slot) - 1) / @sizeOf(Slot) else 0;
 /// Ops given up for `jc.State.fn_tracker_raw` (`fn_tag.FnTracker`, ~30.6 KiB),
 /// so `KW_CPU_SIZE` stays unchanged at 9 MiB.
 const fn_tag_extra_ops = if (jc.enabled) (jc.fn_tracker_size + @sizeOf(Slot) - 1) / @sizeOf(Slot) else 0;

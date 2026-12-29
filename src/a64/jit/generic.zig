@@ -2549,15 +2549,125 @@ fn emitRangeRun(e: *Emit, first: Fast, at: At) bool {
 /// The cold path of FADD and FSUB (FPSR.IXC clear, or a zero result):
 /// a zero sum under RMode=nearest and FZ=0 is always exact (no flags);
 /// anything else (IXC clear, tiny/Inf/NaN, FZ/RMode) calls fpSlow.
-fn coldAddSub(e: *Emit, f: Fast, at: At, dbl: bool) void {
+fn pushRegF(e: *Emit, r: u8, dbl: bool, scratch: u32) void {
+    if (e.simd) {
+        if (dbl) cm.getF64(e, r) else cm.getF32(e, r);
+    } else {
+        pushF(e, srcLocal(e, vlo(r), scratch), dbl);
+    }
+}
+
+/// Push i32 "local l (raw IEEE bits) has biased exponent in [54..2046] (f64)
+/// or [25..254] (f32)": finite and large enough that any non-zero rounding
+/// error `a*b - fl(a*b)` is >= min_subnormal so `fma(a, b, -fl(a*b))` cannot
+/// underflow to 0.
+fn inMulExactRange(e: *Emit, l: u32, dbl: bool) void {
+    if (dbl) {
+        e.get(l);
+        e.k64(1);
+        e.op(W.i64_shl);
+        e.k64(@as(u64, 54) << 53);
+        e.op(W.i64_sub);
+        e.k64(@as(u64, 2047 - 54) << 53);
+        e.op(W.i64_lt_u);
+    } else {
+        e.get(l);
+        e.op(W.i32_wrap);
+        e.k32(1);
+        e.op(W.i32_shl);
+        e.k32(@bitCast(@as(u32, 25 << 24)));
+        e.op(W.i32_sub);
+        e.k32(@bitCast(@as(u32, (255 - 25) << 24)));
+        e.op(W.i32_lt_u);
+    }
+}
+
+/// Push i32 "fma(a, b, -p_raw) == 0.0" purely on the Wasm operand stack
+/// (never touches `cm.l_q` or `cm.l_irf*`, requires `e.simd and jc.fma_ok`).
+fn emitFmaMulErrZero(e: *Emit, rn: u8, rm: u8, lp: u32, dbl: bool) void {
+    if (dbl) {
+        cm.getF64(e, rn);
+        e.vop(0x14); // f64x2.splat
+        cm.getF64(e, rm);
+        e.vop(0x14);
+        pushF(e, lp, true);
+        e.op(Fo.f64_neg);
+        e.vop(0x14);
+        e.vop(cm.S.f64x2_relaxed_madd);
+        e.vlane(cm.S.f64x2_extract_lane, 0);
+        e.kf(0.0);
+        e.op(Fo.f64_eq);
+    } else {
+        cm.getF32(e, rn);
+        e.vop(0x13); // f32x4.splat
+        cm.getF32(e, rm);
+        e.vop(0x13);
+        pushF(e, lp, false);
+        e.op(Fo.f32_neg);
+        e.vop(0x13);
+        e.vop(cm.S.f32x4_relaxed_madd);
+        e.vlane(cm.S.f32x4_extract_lane, 0);
+        f32zero(e);
+        e.op(Fo.f32_eq);
+    }
+}
+
+noinline fn coldAddSub(e: *Emit, f: Fast, at: At, dbl: bool) void {
     const t0 = cm.l_t;
+    const t4 = cm.l_t + 4;
+    const t5 = cm.l_t + 5;
     const t7 = cm.l_t + 7;
-    isZero(e, t0, dbl);
+    // With default FPCR (`RMode=0, FZ=0`) and `FPSR.IXC == 0`:
+    // - An exact zero (`r == ±0.0`) never underflows for add/sub with gradual underflow.
+    // - A normal `inRange(r)` result is 100% exact over R iff:
+    //     FADD: fl(r - a) == b && fl(r - b) == a
+    //     FSUB: fl(r + b) == a && fl(a - r) == b  (Sterbenz's Lemma).
     fastFrom(e, t7);
-    e.op(W.i32_and);
+    e.open(W.@"if", W.void_t);
+    isZero(e, t0, dbl);
     e.open(W.@"if", W.void_t);
     e.get(t0);
     cm.setScalar(e, vlo(f.d));
+    e.op(W.@"else");
+    inRange(e, t0, dbl);
+    e.open(W.@"if", W.void_t);
+    if (f.op == 2) {
+        // FADD: (r - a == b) && (r - b == a)
+        pushF(e, t0, dbl);
+        pushRegF(e, f.n, dbl, t4);
+        fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
+        pushRegF(e, f.m, dbl, t5);
+        fop(e, dbl, Fo.f64_eq, Fo.f32_eq);
+        pushF(e, t0, dbl);
+        pushRegF(e, f.m, dbl, t5);
+        fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
+        pushRegF(e, f.n, dbl, t4);
+        fop(e, dbl, Fo.f64_eq, Fo.f32_eq);
+        e.op(W.i32_and);
+    } else {
+        // FSUB: (r + b == a) && (a - r == b)
+        pushF(e, t0, dbl);
+        pushRegF(e, f.m, dbl, t5);
+        fop(e, dbl, Fo.f64_add, Fo.f32_add);
+        pushRegF(e, f.n, dbl, t4);
+        fop(e, dbl, Fo.f64_eq, Fo.f32_eq);
+        pushRegF(e, f.n, dbl, t4);
+        pushF(e, t0, dbl);
+        fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
+        pushRegF(e, f.m, dbl, t5);
+        fop(e, dbl, Fo.f64_eq, Fo.f32_eq);
+        e.op(W.i32_and);
+    }
+    e.open(W.@"if", W.void_t);
+    e.get(t0);
+    cm.setScalar(e, vlo(f.d));
+    e.op(W.@"else");
+    fpSlow(e, f, at);
+    e.close();
+    e.op(W.@"else");
+    fpSlow(e, f, at);
+    e.close();
+    e.close();
     e.op(W.@"else");
     fpSlow(e, f, at);
     e.close();
@@ -4461,6 +4571,64 @@ fn fmaFused(e: *Emit, f: Fast, at: At) void {
     e.op(W.i32_and);
     e.op(W.i64_ext_u);
     e.set(t1);
+    e.op(W.@"else");
+    // Exact non-zero FMA when FPCR is default (RMode=0, FZ=0) and FPSR.IXC == 0:
+    //   1) p_raw = a * b is exact over R iff (p_raw == 0 && (a == 0 || b == 0))
+    //      or (inMulExactRange(p_raw) && fma(a, b, -p_raw) == 0.0).
+    //   2) With p = neg_p ? -p_raw : p_raw, sc = neg_a ? -c : c, and inRange(r),
+    //      p + sc == r is exact over R iff (r - p == sc) && (r - sc == p) [Sterbenz].
+    inRange(e, t0, dbl);
+    fastFrom(e, t7);
+    e.op(W.i32_and);
+    e.open(W.@"if", W.void_t);
+    const t2 = cm.l_t + 2;
+    const t3 = cm.l_t + 3;
+    const t4 = cm.l_t + 4;
+    if (dbl) cm.getF64(e, f.n) else cm.getF32(e, f.n);
+    if (dbl) cm.getF64(e, f.m) else cm.getF32(e, f.m);
+    fop(e, dbl, Fo.f64_mul, Fo.f32_mul);
+    popF(e, t2, dbl);
+    isZero(e, t2, dbl);
+    e.open(W.@"if", W.i32_t);
+    if (dbl) cm.getF64(e, f.n) else cm.getF32(e, f.n);
+    fzero(e, dbl);
+    fop(e, dbl, Fo.f64_eq, Fo.f32_eq);
+    if (f.m != f.n) {
+        if (dbl) cm.getF64(e, f.m) else cm.getF32(e, f.m);
+        fzero(e, dbl);
+        fop(e, dbl, Fo.f64_eq, Fo.f32_eq);
+        e.op(W.i32_or);
+    }
+    e.op(W.@"else");
+    inMulExactRange(e, t2, dbl);
+    e.open(W.@"if", W.i32_t);
+    emitFmaMulErrZero(e, f.n, f.m, t2, dbl);
+    e.op(W.@"else");
+    e.k32(0);
+    e.close();
+    e.close();
+    e.open(W.@"if", W.void_t);
+    pushF(e, t2, dbl);
+    if (neg_p) fop(e, dbl, Fo.f64_neg, Fo.f32_neg);
+    popF(e, t3, dbl);
+    if (dbl) cm.getF64(e, f.a) else cm.getF32(e, f.a);
+    if (neg_a) fop(e, dbl, Fo.f64_neg, Fo.f32_neg);
+    popF(e, t4, dbl);
+    pushF(e, t0, dbl);
+    pushF(e, t3, dbl);
+    fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
+    pushF(e, t4, dbl);
+    fop(e, dbl, Fo.f64_eq, Fo.f32_eq);
+    pushF(e, t0, dbl);
+    pushF(e, t4, dbl);
+    fop(e, dbl, Fo.f64_sub, Fo.f32_sub);
+    pushF(e, t3, dbl);
+    fop(e, dbl, Fo.f64_eq, Fo.f32_eq);
+    e.op(W.i32_and);
+    e.op(W.i64_ext_u);
+    e.set(t1);
+    e.close();
+    e.close();
     e.close();
     e.get(t1);
     e.op(W.i32_wrap);
@@ -4610,7 +4778,7 @@ fn fmaChecked(e: *Emit, f: Fast, at: At, dbl: bool) void {
 /// The cold path of FMUL, FDIV, FSQRT (t0 the result, t7 FPCR and FPSR):
 /// an exact zero from a zero first operand (either for FMUL) under RMode=0
 /// and FZ=0 needs no flag; anything else calls fpSlow.
-fn coldExactOrZero(e: *Emit, f: Fast, at: At, dbl: bool, ln: u32, lm: u32) void {
+noinline fn coldExactOrZero(e: *Emit, f: Fast, at: At, dbl: bool, ln: u32, lm: u32) void {
     const t0 = cm.l_t;
     const t7 = cm.l_t + 7;
     isZero(e, ln, dbl);
@@ -4627,7 +4795,26 @@ fn coldExactOrZero(e: *Emit, f: Fast, at: At, dbl: bool, ln: u32, lm: u32) void 
     e.open(W.@"if", W.void_t);
     putRes(e, f, t0);
     e.op(W.@"else");
-    fpSlow(e, f, at);
+    if (e.simd and jc.fma_ok and f.kind == .farith and f.op == 0) {
+        // Exact non-zero FMUL/FNMUL when FPCR is default and FPSR.IXC == 0:
+        // Dekker TwoProd: a*b == fl(a*b) over R iff fma(a, b, -fl(a*b)) == 0.0
+        // (for biased exponent >= 54 [f64] / 25 [f32] so residual cannot underflow).
+        inMulExactRange(e, t0, dbl);
+        fastFrom(e, t7);
+        e.op(W.i32_and);
+        e.open(W.@"if", W.void_t);
+        emitFmaMulErrZero(e, f.n, f.m, t0, dbl);
+        e.open(W.@"if", W.void_t);
+        putRes(e, f, t0);
+        e.op(W.@"else");
+        fpSlow(e, f, at);
+        e.close();
+        e.op(W.@"else");
+        fpSlow(e, f, at);
+        e.close();
+    } else {
+        fpSlow(e, f, at);
+    }
     e.close();
 }
 
