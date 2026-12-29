@@ -3000,20 +3000,26 @@ pub fn Jit(comptime I: type) type {
             /// `I.l_e`. Computing the full `i32` entry address once avoids both
             /// `i32 <-> i64` round-trips and re-materialising the large TLB
             /// base immediate twice on ARM64 hosts.
+            /// Push the 32-bit byte offset `dtlbIdx(l_va >> 12) << 4` onto the Wasm stack.
+            /// Matches `kwemu.dtlbIdx`: `((va >> 8) ^ ((va >> 15) & dtlb_hi_mask)) & dtlb_mask`.
+            fn emitDtlbByteOff32(e: *Emit) void {
+                e.get(I.l_va);
+                e.k64(8);
+                e.op(W.i64_shr_u);
+                e.get(I.l_va);
+                e.k64(15);
+                e.op(W.i64_shr_u);
+                e.k64(dtlb_hi_mask);
+                e.op(W.i64_and);
+                e.op(W.i64_xor);
+                e.op(W.i32_wrap);
+                e.k32(@intCast(dtlb_mask));
+                e.op(W.i32_and);
+            }
+
             fn tlbTag(e: *Emit, tlb_off: u64) void {
                 if (e.hasPtrs()) {
-                    e.get(I.l_va);
-                    e.k64(8);
-                    e.op(W.i64_shr_u);
-                    e.get(I.l_va);
-                    e.k64(15);
-                    e.op(W.i64_shr_u);
-                    e.k64(dtlb_hi_mask);
-                    e.op(W.i64_and);
-                    e.op(W.i64_xor);
-                    e.op(W.i32_wrap);
-                    e.k32(@intCast(dtlb_mask));
-                    e.op(W.i32_and);
+                    e.emitDtlbByteOff32();
                     if (e.relocatable) {
                         e.ptrCpu();
                         e.op(W.i32_add);
@@ -3033,33 +3039,13 @@ pub fn Jit(comptime I: type) type {
                         e.get(l_cpu);
                         e.op(W.i32_wrap);
                     }
-                    e.get(I.l_va);
-                    e.k64(8);
-                    e.op(W.i64_shr_u);
-                    e.get(I.l_va);
-                    e.k64(15);
-                    e.op(W.i64_shr_u);
-                    e.k64(dtlb_hi_mask);
-                    e.op(W.i64_and);
-                    e.op(W.i64_xor);
-                    e.op(W.i32_wrap);
-                    e.k32(@intCast(dtlb_mask));
-                    e.op(W.i32_and);
+                    e.emitDtlbByteOff32();
                     if (add_cpu) e.op(W.i32_add);
                     e.op(W.i64_ext_u);
                 } else {
                     if (add_cpu) e.get(l_cpu);
-                    e.get(I.l_va);
-                    e.k64(8);
-                    e.op(W.i64_shr_u);
-                    e.get(I.l_va);
-                    e.k64(15);
-                    e.op(W.i64_shr_u);
-                    e.k64(dtlb_hi_mask);
-                    e.op(W.i64_and);
-                    e.op(W.i64_xor);
-                    e.k64(dtlb_mask);
-                    e.op(W.i64_and);
+                    e.emitDtlbByteOff32();
+                    e.op(W.i64_ext_u);
                     if (add_cpu) e.op(W.i64_add);
                 }
                 e.tee(I.l_e);
@@ -3124,43 +3110,7 @@ pub fn Jit(comptime I: type) type {
             /// Push the data-TLB mismatch predicate (`tag != ((l_va + size - 1) >> 12)`)
             /// as an `i32` (nonzero on miss), leaving the entry address in `I.lE32()`
             /// (on `mem32` with `hasPtrs()`) or offset in `I.l_e`.
-            /// For `size == 1` on `hasPtrs()`, computes `vpn = l_va >> 12` once into
-            /// `I.l_e` and hashes in native `i32`, cutting `i64.shr_u` from 3 to 1.
-            /// For `size > 1`, keeps `va >> 8` and `va >> 15` independent in `tlbTag`
-            /// so OoO hosts execute both shifts in parallel on the critical path.
             fn tlbCompare(e: *Emit, tlb_off: u64, size: u64) void {
-                if (e.hasPtrs() and size == 1) {
-                    e.get(I.l_va);
-                    e.k64(12);
-                    e.op(W.i64_shr_u);
-                    e.tee(I.l_e);
-                    e.op(W.i32_wrap);
-                    e.tee(I.lE32());
-                    e.k32(4);
-                    e.op(W.i32_shl);
-                    e.get(I.lE32());
-                    e.k32(3);
-                    e.op(W.i32_shr_u);
-                    e.k32(@intCast(dtlb_hi_mask));
-                    e.op(W.i32_and);
-                    e.op(W.i32_xor);
-                    e.k32(@intCast(dtlb_mask));
-                    e.op(W.i32_and);
-                    if (e.relocatable) {
-                        e.ptrCpu();
-                        e.op(W.i32_add);
-                        e.tee(I.lE32());
-                        e.mem(W.i64_load, 3, tlb_off);
-                    } else {
-                        e.k32(@bitCast(@as(u32, @truncate(@intFromPtr(e.cpu()) + tlb_off))));
-                        e.op(W.i32_add);
-                        e.tee(I.lE32());
-                        e.mem(W.i64_load, 3, 0);
-                    }
-                    e.get(I.l_e);
-                    e.op(W.i64_ne);
-                    return;
-                }
                 e.tlbTag(tlb_off);
                 e.get(I.l_va);
                 if (size > 1) {
@@ -3177,7 +3127,7 @@ pub fn Jit(comptime I: type) type {
             /// constant VA add (zero `l_va`, zero shifts/masks/wraps).
             pub fn tlbCheckConst(e: *Emit, k: usize, pc: u64, tlb_off: u64, va: u64, size: u64) void {
                 const vpn = va >> 12;
-                const slot_off: u64 = ((vpn ^ ((vpn >> 15) << 8)) & (kwemu.dtlb_n - 1)) << 4;
+                const slot_off: u64 = @as(u64, kwemu.dtlbIdx(vpn)) << 4;
                 const end_vpn: u64 = if ((va & 4095) + size <= 4096) vpn else (@as(u64, 1) << 62);
                 const use_cpu = e.relocatable or @intFromPtr(e.cpu()) + tlb_off + slot_off + 8 >= (@as(usize, 1) << 31);
                 const base_off: u64 = (if (use_cpu) tlb_off else @intFromPtr(e.cpu()) + tlb_off) + slot_off;
@@ -5390,6 +5340,14 @@ pub fn Jit(comptime I: type) type {
             if (b.jx.hits < st.grow_threshold) return false;
             const pe = &pool(cpu)[s];
             const cur_n = pe.memberCount();
+            // Under `cap_relocatable`, already-large regions (`>= 8 KiB` Wasm or
+            // `>= 16` members) are already well-formed cached units: close them
+            // rather than tearing them down and thrashing `.cwasm` cache entries.
+            if ((st.caps & cap_relocatable != 0) and (pe.size >= 8192 or cur_n >= 16)) {
+                closePoolSlot(cpu, s);
+                clearXfer(cpu);
+                return false;
+            }
             // A grow recompiles the whole region: scale hysteresis with both
             // module KiB and current member count to prevent multi-step thrash.
             // Under `cap_relocatable` (one-shot delayed grow), enforce a minimum
@@ -7143,9 +7101,7 @@ pub fn Jit(comptime I: type) type {
                     }
                 }
                 e.op(W.end);
-                // `emitHelpers` (`optimizeFnBody`) assumes 4 params and `l_npc == 4`;
-                // run it on all KV == 0 clusters (unchanged!) and skip on KV > 0 Reg-ABI clusters.
-                if (cl_vmask[c] == 0) I.emitHelpers(e);
+                I.emitHelpers(e);
                 finalizeFnBody(e, fn_start, .{
                     .v2_priv = true,
                     .priv_mem32 = priv_mem32,
