@@ -79,8 +79,12 @@ const Cpu = kwemu.Cpu;
 const Block = kwemu.Block;
 
 pub const enabled = options.jit and builtin.cpu.arch == .wasm64;
-/// Footprint of `fn_tag.FnTracker` in `State` (0 when JIT is disabled).
-pub const fn_tracker_size: usize = if (enabled) @sizeOf(fn_tag.FnTracker) else 0;
+/// Comptime IR-only build (`-Dkwemu-jit-ir-only=true`): emits `KWIR` v1 SSA IR
+/// exclusively and dead-strips the legacy Wasm bytecode emitters (`lower.emitBody`,
+/// `emitRegionV2`, `optimizeFnBody`, `finalizeFnBody`, `opexec.jitFp`/`jitGeneric`).
+pub const ir_only = enabled and options.jit_ir_only;
+/// Footprint of `fn_tag.FnTracker` in `State` (0 when JIT is disabled or IR-only).
+pub const fn_tracker_size: usize = if (enabled and !ir_only) @sizeOf(fn_tag.FnTracker) else 0;
 
 /// Pool entries of the default `struct kw_cpu`, and the most a larger one has
 /// (kwemu.zig `Layout`): kwemu owns that many table slots (stub functions).
@@ -114,8 +118,10 @@ pub const Xfer = extern struct {
 pub const buf_size = 32 * 1024;
 /// Room for the emission state (`Jit(I).Emit`, the ISA's `EmitExt` with its
 /// Flat IR and planner scratch included), which lives in the CPU rather than
-/// on the kernel stack (16 KiB, no guard).
-pub const emit_size = 32 * 1024;
+/// on the kernel stack (16 KiB, no guard). In `ir_only` mode, all Wasm-only
+/// planner/local/family scratch fields are zero-sized (`void`), shrinking
+/// `Emit` to just `IrBuf` + header (~17.3 KiB).
+pub const emit_size = if (ir_only) 18 * 1024 else 32 * 1024;
 /// Largest `jl` passed in (keeps `jl << 8` in 63 bits).
 pub const max_jl: u64 = (1 << 55) - 1;
 /// Result codes (low 8 bits of `enter`'s result): below code_done, op k
@@ -225,6 +231,10 @@ pub const cap_no_grow: u32 = 1 << 21; // 2097152
 /// I/O/timer threads, while eliding guest SMP `0xfe` atomics/barriers, enabling
 /// intra-block `memoSymLoad` CSE, and skipping cross-CPU `a64.epoch_ptr` polling.
 pub const cap_up: u32 = 1 << 22; // 4194304
+/// Host accepts Phase 2 direct `KWIR` v1 SSA IR streams (bypassing Wasm
+/// stackification, bytecode rewriting, wasmparser validation, and CLIF
+/// de-stackification) for eligible single-block members.
+pub const cap_ir_wire: u32 = 1 << 23; // 8388608
 /// Modest region limit for `cap_fast_jit` single-pass backends.
 pub const fast_jit_max_members: u32 = 15;
 /// Exits that stay in compiled code (`chainOut`) cost little, so a region
@@ -409,6 +419,7 @@ pub const iv_not_loop: u32 = 0xffff_fc00;
 /// last op in `ops`, the ISA's, asked only while `hits` is 0: not yet
 /// decided).
 pub inline fn ivEnter(b: *Block, comptime is_loop: anytype, ops: anytype) void {
+    if (comptime ir_only) return;
     const h = b.jx.hits;
     if (h == iv_not_loop) return;
     if (h == 0 and !is_loop(ops[b.n - 1], b)) {
@@ -524,6 +535,11 @@ pub const State = if (enabled) extern struct {
     /// `func 0` (`emitV2HeaderAndEntry`) so private clusters load `pc_base` in
     /// one L1-hot load (`cur_base`) immune to `transferV2`'s negative `cur`.
     cur_base: u64,
+    /// Monotonic counter incremented whenever `xfer` entries are invalidated
+    /// (`clearXfer`, `dropXferByVpnRange`, `dropXferByHostPage`), allowing
+    /// native KWIR hosts to invalidate cached `TailLink`s / `native_xfer` /
+    /// `known_targets` across `setPgd` / `flushAll` / `flushRange` / `hostReset`.
+    xfer_epoch: u64,
     /// Regions recompiled with an added block (a block of their page that
     /// got hot / a block they often left towards), and member blocks
     /// compiled.
@@ -544,11 +560,11 @@ pub const State = if (enabled) extern struct {
     skips: u64,
     evictions: u64,
     /// AES tables the compiled AES ops read cpu-relative (`AesTab`;
-    /// A64's AESE/AESD/AESMC/AESIMC).
-    aes: AesTab,
+    /// A64's AESE/AESD/AESMC/AESIMC). Zero-sized under `ir_only`.
+    aes: if (ir_only) extern struct {} else AesTab,
     /// CRC tables the compiled CRC32/CRC32C ops read cpu-relative
-    /// (`CrcTab`; A64's CRC32B/H/W/X, CRC32CB/CH/CW/CX).
-    crc: CrcTab,
+    /// (`CrcTab`; A64's CRC32B/H/W/X, CRC32CB/CH/CW/CX). Zero-sized under `ir_only`.
+    crc: if (ir_only) extern struct {} else CrcTab,
     /// Address of the guest registers of the running `run` (A64: `struct
     /// kw_regs`), for the ISA's compile hooks; 0 outside `run`.
     run_regs: u64,
@@ -576,8 +592,8 @@ pub const State = if (enabled) extern struct {
     fill_key: u64,
     /// A self-loop's passes per entry as counted before its first compile,
     /// and what its windows did (`ivKey`), for compiles after `hits` took
-    /// its compiled meaning.
-    iv_trips: [iv_trips_n]u64,
+    /// its compiled meaning. Zero-sized under `ir_only`.
+    iv_trips: if (ir_only) [0]u64 else [iv_trips_n]u64,
     /// Set before a hand-back that the page windows caused, read by
     /// `ivHandBack`.
     iv_flag: u32,
@@ -612,10 +628,12 @@ pub const State = if (enabled) extern struct {
     branch_prof: trace_prof.Table,
     /// Zero-allocation O(1) online function tracker (`fn_tag.FnTracker`, ~30.6 KiB)
     /// stored as 8-byte-aligned words so `State` remains an `extern struct`.
-    fn_tracker_raw: [(@sizeOf(fn_tag.FnTracker) + 7) / 8]u64,
+    /// Zero-sized under `ir_only` (only used by Wasm `kwemu.fn` custom section).
+    fn_tracker_raw: if (ir_only) [0]u64 else [(@sizeOf(fn_tag.FnTracker) + 7) / 8]u64,
     buf: [buf_size]u8,
 
     pub inline fn fnTracker(self: *@This()) *fn_tag.FnTracker {
+        if (comptime ir_only) unreachable;
         return @ptrCast(&self.fn_tracker_raw);
     }
 } else extern struct {};
@@ -768,7 +786,7 @@ pub inline fn memberEntry(cpu: *const Cpu, b: *const Block) u32 {
     return @intCast(@intFromPtr(b) - @intFromPtr(cpu));
 }
 
-inline fn blockOffsetOfIdx(idx: u32) u32 {
+pub inline fn blockOffsetOfIdx(idx: u32) u32 {
     return @intCast(blocks_off + @as(usize, idx) * @sizeOf(Block));
 }
 
@@ -810,7 +828,46 @@ pub fn applyCaps(cpu: *Cpu, caps: u32) void {
         1
     else
         baseThreshold(st.caps);
-    st.region_max = if (st.caps & cap_fast_jit != 0) fast_jit_max_members else max_members;
+    st.region_max = if (ir_only or (st.caps & cap_ir_wire != 0))
+        16
+    else if (st.caps & cap_fast_jit != 0)
+        fast_jit_max_members
+    else
+        max_members;
+    if (ir_only or (st.caps & cap_ir_wire != 0)) {
+        // Register exact comptime Cpu/State offsets with the host once so
+        // native KWIR code can chain directly across regions via `st.xfer`
+        // without returning through Wasm `jitcore.zig`.
+        const xfer_off: u64 = jit_off + @offsetOf(State, "xfer");
+        const cur_slot_off: u64 = jit_off + @offsetOf(State, "cur_slot");
+        const cur_entry_off: u64 = jit_off + @offsetOf(State, "cur_entry");
+        const cur_off: u64 = jit_off + @offsetOf(State, "cur");
+        const slot_ref_off: u64 = jit_off + @offsetOf(State, "slot_ref");
+        const grow_thresh_off: u64 = jit_off + @offsetOf(State, "grow_threshold");
+        const hw_perm_off: u64 = priv_off + @offsetOf(@FieldType(Cpu, "priv"), "hw_perm_base");
+        const block_hits_off: u64 = @offsetOf(Block, "jx") + @offsetOf(BlockState, "hits");
+        _ = hostMmu(12, xfer_off | (cur_slot_off << 32), cur_entry_off | (cur_off << 32), slot_ref_off | (grow_thresh_off << 32));
+        _ = hostMmu(13, hw_perm_off | (block_hits_off << 32), @as(u64, npool_max) | (@as(u64, chain_grow_shift) << 32), 0);
+        _ = hostMmu(
+            14,
+            (@as(u64, tlb_w_off) << 32) | @as(u64, tlb_r_off),
+            (@as(u64, dtlb_len) << 32) | @as(u64, @intFromBool(st.caps & cap_mem32 != 0)),
+            0,
+        );
+        // Register exact `Block` + `XTlb` layout for non-`ro_sealed` `KWIR` v2
+        // intra-region staleness checks (`checked_mask` + `Block.op` + `Block.tgen`/`tlb_x`).
+        const block_op_off: u64 = @offsetOf(Block, "op");
+        const block_tgen_off: u64 = @offsetOf(Block, "tgen");
+        const xtlb_gen_off: u64 = @offsetOf(XTlb, "gen");
+        _ = hostMmu(
+            15,
+            block_op_off | (block_tgen_off << 32),
+            @as(u64, tlb_x_off) | (@as(u64, xtlb_sets) << 32),
+            @as(u64, @sizeOf(Block)) | (@as(u64, @sizeOf(XTlb)) << 16) | (xtlb_gen_off << 32),
+        );
+        const xfer_epoch_off: u64 = jit_off + @offsetOf(State, "xfer_epoch");
+        _ = hostMmu(16, xfer_epoch_off, 0, 0);
+    }
     stubRange(cpu);
 }
 
@@ -877,7 +934,7 @@ pub fn forgetHost(cpu: *Cpu) void {
 
 /// Reset `fn_tag.FnTracker` state using volatile stores (zero external memset imports).
 pub fn resetFnTracker(cpu: *Cpu) void {
-    if (!enabled) return;
+    if (comptime !enabled or ir_only) return;
     const st = &cpu.priv.jit;
     const w: [*]volatile u64 = &st.fn_tracker_raw;
     for (0..st.fn_tracker_raw.len) |i| w[i] = 0;
@@ -955,6 +1012,7 @@ pub fn dropRasPc(cpu: *Cpu, pc: u64) void {
 pub fn clearXfer(cpu: *Cpu) void {
     clearRas(cpu);
     const st = &cpu.priv.jit;
+    st.xfer_epoch +%= 1;
     const n = st.xfer_log_n;
     if (n == 0) return;
     const xs: [*]volatile [xfer_ways]Xfer = &st.xfer;
@@ -1011,27 +1069,29 @@ pub fn init(cpu: *Cpu) void {
     // 0: never (no member counts that many exits)
     st.grow_threshold = if (options.jit_grow == 0) std.math.maxInt(u32) else options.jit_grow;
     // Volatile stores: no memcpy import in the wasm object.
-    const t: *volatile AesTab = &st.aes;
-    const A = core.aes;
-    for (0..256) |i| {
-        t.te[i] = A.mixColumn(A.sbox[i]);
-        t.td[i] = A.invMixColumn(A.inv_sbox[i]);
-        t.im[i] = A.invMixColumn(@intCast(i));
-        t.s[i] = A.sbox[i];
-        t.is[i] = A.inv_sbox[i];
-        t.mc[i] = A.mixColumn(@intCast(i));
-    }
-    const ct: *volatile CrcTab = &st.crc;
-    for (crc_polys, 0..) |poly, p| {
-        for (0..256) |b| {
-            var x: u32 = @intCast(b);
-            for (0..8) |_| x = (x >> 1) ^ (poly & (0 -% (x & 1)));
-            ct.t[p][0][b] = x;
+    if (comptime !ir_only) {
+        const t: *volatile AesTab = &st.aes;
+        const A = core.aes;
+        for (0..256) |i| {
+            t.te[i] = A.mixColumn(A.sbox[i]);
+            t.td[i] = A.invMixColumn(A.inv_sbox[i]);
+            t.im[i] = A.invMixColumn(@intCast(i));
+            t.s[i] = A.sbox[i];
+            t.is[i] = A.inv_sbox[i];
+            t.mc[i] = A.mixColumn(@intCast(i));
         }
-        for (1..8) |k| for (0..256) |b| {
-            const v = ct.t[p][k - 1][b];
-            ct.t[p][k][b] = ct.t[p][0][v & 0xff] ^ (v >> 8);
-        };
+        const ct: *volatile CrcTab = &st.crc;
+        for (crc_polys, 0..) |poly, p| {
+            for (0..256) |b| {
+                var x: u32 = @intCast(b);
+                for (0..8) |_| x = (x >> 1) ^ (poly & (0 -% (x & 1)));
+                ct.t[p][0][b] = x;
+            }
+            for (1..8) |k| for (0..256) |b| {
+                const v = ct.t[p][k - 1][b];
+                ct.t[p][k][b] = ct.t[p][0][v & 0xff] ^ (v >> 8);
+            };
+        }
     }
 }
 
@@ -1213,8 +1273,12 @@ noinline fn dropMember(cpu: *Cpu, b: *Block, why: Why) void {
     // If any member is dropped or evicted, free the whole slot immediately so
     // no surviving caller can push a stale `boff` whose `jx.st >> 16` now
     // dispatches to the wrong member.
+    // Likewise, non-`ro_sealed` KWIR v2 regions bake each member's `expected_op`
+    // into native code; leaving a partially-evicted slot alive causes permanent
+    // `stop66` mismatches, so free the slot immediately to recompile fresh.
     const e = &pool(cpu)[i];
-    if (e.page & (page_ro_sealed | page_has_ras) == 0) {
+    const st = &cpu.priv.jit;
+    if (!ir_only and (st.caps & cap_ir_wire == 0) and e.page & (page_ro_sealed | page_has_ras) == 0) {
         for (e.members[0..e.memberCount()]) |m| {
             if (m != 0 and m != me and slotOf(memberBlock(cpu, m)) == i + 1) return;
         }
@@ -1614,6 +1678,7 @@ pub const fp_fail_value = 2;
 /// hand-back was a failed FP check (which `ivHandBack` must not count: an
 /// entry check hands op 0 back, which may be a page-window site).
 pub fn fpHandBack(cpu: *Cpu, s: u32, b: *const Block, insns: u64) bool {
+    if (comptime ir_only) return false;
     const st = &cpu.priv.jit;
     if (st.fp_flag == 0) return false;
     const value = st.fp_flag == fp_fail_value;
@@ -1648,6 +1713,7 @@ pub fn fpHandBack(cpu: *Cpu, s: u32, b: *const Block, insns: u64) bool {
 /// (`ivHandBack`) takes this op; what resumes, or counts the instructions
 /// left to the interpreter, takes `code`.
 pub inline fn missedOp(cpu: *Cpu, code: u32) u32 {
+    if (comptime ir_only) return code;
     const st = &cpu.priv.jit;
     const m = st.miss_op;
     if (m == 0) return code;
@@ -1668,6 +1734,7 @@ pub inline fn missedOp(cpu: *Cpu, code: u32) u32 {
 /// hands op 0 back, which may be a window site, and its own count lowers
 /// the module's FP level.
 pub fn ivHandBack(cpu: *Cpu, s: u32, b: *const Block, code: u32, fp: bool) void {
+    if (comptime ir_only) return;
     const st = &cpu.priv.jit;
     const window = st.iv_flag != 0;
     st.iv_flag = 0;
@@ -1696,6 +1763,7 @@ pub fn ivHandBack(cpu: *Cpu, s: u32, b: *const Block, code: u32, fp: bool) void 
 /// module; at `span_insns_limit` b keeps no span checks and the module is
 /// compiled again at the start of the next `run` (`fpRelevel`).
 pub fn spanHandBack(cpu: *Cpu, s: u32, b: *const Block, code: u32, insns: u64) bool {
+    if (comptime ir_only) return false;
     const st = &cpu.priv.jit;
     if (st.span_flag == 0) return false;
     st.span_flag = 0;
@@ -1719,12 +1787,12 @@ pub fn spanHandBack(cpu: *Cpu, s: u32, b: *const Block, code: u32, insns: u64) b
 
 /// Adaptive `CAP_HW_MMU` fallback for coarse host page granularities
 /// (`hw_gran > 4096`, e.g. macOS 16 KiB or Windows 64 KiB): when a `memory 1`
-/// module repeatedly hands back on fragmented 4 KiB guest pages whose
-/// `hw_perm[vpn] == 0`, mark the block `cap_no_hw_mmu` and trigger a
-/// `fpRelevel` recompile using the software D-TLB on `memory 0`. No-op on
-/// 4 KiB hosts (`hw_gran <= 4096`).
-pub fn hwMmuHandBack(cpu: *Cpu, s: u32, b: *const Block, code: u32, insns: u64, fp_fail: bool, supported: bool) void {
-    if (cpu.priv.hw_gran <= 4096 or fp_fail or !supported) return;
+/// module repeatedly hands back on a supported guest memory op (`mem_supported`)
+/// on fragmented 4 KiB guest pages whose `hw_perm[vpn] == 0`, mark the block
+/// `cap_no_hw_mmu` and trigger a `fpRelevel` recompile using the software D-TLB
+/// on `memory 0`. No-op on 4 KiB hosts (`hw_gran <= 4096`).
+pub fn hwMmuHandBack(cpu: *Cpu, s: u32, b: *const Block, code: u32, insns: u64, fp_fail: bool, mem_supported: bool) void {
+    if (cpu.priv.hw_gran <= 4096 or fp_fail or !mem_supported) return;
     const st = &cpu.priv.jit;
     if (st.caps & cap_hw_mmu == 0 or cpu.priv.hw_perm_base == 0) return;
     const p = &pool(cpu)[s];
@@ -1890,142 +1958,8 @@ inline fn jx(cpu: *Cpu, i: usize, n: u64) void {
 
 // ---- wasm encoding -------------------------------------------------------------------
 
-/// wasm opcodes (all MVP)
-pub const W = struct {
-    pub const block = 0x02;
-    pub const loop = 0x03;
-    pub const @"if" = 0x04;
-    pub const @"else" = 0x05;
-    pub const end = 0x0b;
-    pub const br = 0x0c;
-    pub const br_if = 0x0d;
-    pub const br_table = 0x0e;
-    pub const drop = 0x1a;
-    pub const select = 0x1b;
-    pub const local_get = 0x20;
-    pub const local_set = 0x21;
-    pub const local_tee = 0x22;
-    pub const i32_load = 0x28;
-    pub const i64_load = 0x29;
-    pub const i32_load16_u = 0x2f;
-    pub const i64_store = 0x37;
-    pub const i32_const = 0x41;
-    pub const i64_const = 0x42;
-    pub const i32_eqz = 0x45;
-    pub const i32_eq = 0x46;
-    pub const i64_eqz = 0x50;
-    pub const i64_eq = 0x51;
-    pub const i64_ne = 0x52;
-    pub const i64_lt_s = 0x53;
-    pub const i64_lt_u = 0x54;
-    pub const i64_ge_s = 0x59;
-    pub const i64_ge_u = 0x5a;
-    pub const i32_and = 0x71;
-    pub const i32_or = 0x72;
-    pub const i32_shl = 0x74;
-    pub const i32_shr_s = 0x75;
-    pub const i32_shr_u = 0x76;
-    pub const i32_div_s = 0x6d;
-    pub const i32_div_u = 0x6e;
-    pub const i32_rem_s = 0x6f;
-    pub const i32_rem_u = 0x70;
-    pub const i64_add = 0x7c;
-    pub const i64_sub = 0x7d;
-    pub const i64_mul = 0x7e;
-    pub const i64_div_s = 0x7f;
-    pub const i64_div_u = 0x80;
-    pub const i64_rem_s = 0x81;
-    pub const i64_rem_u = 0x82;
-    pub const i64_and = 0x83;
-    pub const i64_or = 0x84;
-    pub const i64_xor = 0x85;
-    pub const i64_shl = 0x86;
-    pub const i64_shr_s = 0x87;
-    pub const i64_shr_u = 0x88;
-    pub const i32_wrap = 0xa7;
-    pub const i64_ext_s = 0xac;
-    pub const i64_ext_u = 0xad;
-    pub const void_t = 0x40;
-    pub const i64_t = 0x7e;
-    pub const i32_t = 0x7f;
-    pub const f64_t = 0x7c;
-    pub const @"return" = 0x0f;
-    pub const call = 0x10;
-    pub const return_call = 0x12;
-    pub const i32_add = 0x6a;
-    pub const i32_sub = 0x6b;
-    pub const i32_mul = 0x6c;
-    pub const i32_ge_s = 0x4e;
-    pub const i32_ge_u = 0x4f;
-    pub const global_get = 0x23;
-    pub const global_set = 0x24;
-    pub const i32_store = 0x36;
-    pub const i32_store8 = 0x3a;
-    pub const i32_load8_u = 0x2d;
-    pub const i64_load8_s = 0x30;
-    pub const i64_load8_u = 0x31;
-    pub const i64_load16_s = 0x32;
-    pub const i64_load16_u = 0x33;
-    pub const i64_load32_s = 0x34;
-    pub const i64_load32_u = 0x35;
-    pub const i64_store8 = 0x3c;
-    pub const i64_store16 = 0x3d;
-    pub const i64_store32 = 0x3e;
-    pub const f64_const = 0x44;
-    pub const i32_ne = 0x47;
-    pub const i32_lt_u = 0x49;
-    pub const i32_gt_u = 0x4b;
-    pub const i64_gt_s = 0x55;
-    pub const i64_gt_u = 0x56;
-    pub const i64_le_s = 0x57;
-    pub const i64_le_u = 0x58;
-    pub const f32_eq = 0x5b;
-    pub const f32_lt = 0x5d;
-    pub const f32_le = 0x5f;
-    pub const f64_eq = 0x61;
-    pub const f64_ne = 0x62;
-    pub const f64_lt = 0x63;
-    pub const f64_gt = 0x64;
-    pub const f64_le = 0x65;
-    pub const f64_ge = 0x66;
-    pub const i32_xor = 0x73;
-    pub const i32_rotl = 0x77;
-    pub const i32_rotr = 0x78;
-    pub const i64_rotl = 0x89;
-    pub const i64_rotr = 0x8a;
-    pub const i64_clz = 0x79;
-    pub const i64_ctz = 0x7a;
-    pub const i64_popcnt = 0x7b;
-    pub const i32_clz = 0x67;
-    pub const i32_ctz = 0x68;
-    pub const i32_popcnt = 0x69;
-    pub const f32_sqrt = 0x91;
-    pub const f64_ceil = 0x9b;
-    pub const f64_floor = 0x9c;
-    pub const f64_trunc = 0x9d;
-    pub const f64_nearest = 0x9e;
-    pub const f64_sqrt = 0x9f;
-    pub const f64_add = 0xa0;
-    pub const f64_sub = 0xa1;
-    pub const f64_mul = 0xa2;
-    pub const f64_div = 0xa3;
-    pub const i64_trunc_f64_s = 0xb0;
-    pub const i64_trunc_f64_u = 0xb1;
-    pub const f32_convert_i32_s = 0xb2;
-    pub const f32_convert_i32_u = 0xb3;
-    pub const f32_convert_i64_s = 0xb4;
-    pub const f32_convert_i64_u = 0xb5;
-    pub const f32_demote = 0xb6;
-    pub const f64_convert_i32_s = 0xb7;
-    pub const f64_convert_i32_u = 0xb8;
-    pub const f64_convert_i64_s = 0xb9;
-    pub const f64_convert_i64_u = 0xba;
-    pub const f64_promote = 0xbb;
-    pub const i32_reinterpret = 0xbc;
-    pub const i64_reinterpret = 0xbd;
-    pub const f32_reinterpret = 0xbe;
-    pub const f64_reinterpret = 0xbf;
-};
+/// wasm opcodes (imported from standalone Zig package `kwemu-wasm-emit`)
+pub const W = @import("kwemu_wasm_emit").W;
 
 /// The generated function's parameters (locals 0..3); every other local is
 /// the ISA's (`I.locals`).
@@ -2462,7 +2396,7 @@ pub fn Jit(comptime I: type) type {
             last_if_nest: u8 = 0,
             /// Offsets of reserved 5-byte SLEB `i64.const (max(1, size >> 10) << chain_grow_shift)`
             /// immediates in `chainOut` (`can_grow`), patched once code size is known.
-            kb_patch: [max_members]usize = undefined,
+            kb_patch: if (ir_only) void else [max_members]usize = if (ir_only) {} else undefined,
             n_kb_patch: u8 = 0,
 
             fn init(c: *Cpu, region: ?*Region) Emit {
@@ -2754,6 +2688,7 @@ pub fn Jit(comptime I: type) type {
             /// Call the kwemu function at table index `f` (type 0: four i64
             /// arguments on the stack, an i64 result) through env.table.
             pub fn callTable(e: *Emit, f: u64) void {
+                if (comptime ir_only) unreachable;
                 std.debug.assert(e.table);
                 if (e.mem32) e.k32(@intCast(f)) else e.k64(f);
                 e.op(0x11); // call_indirect
@@ -2940,6 +2875,7 @@ pub fn Jit(comptime I: type) type {
             /// and v2 (`1 + nc` functions). `ends[fi]` is `e.nhints` after
             /// emitting function `fi`.
             fn hintSectionMulti(e: *Emit, code_at: usize, ends: []const u16) usize {
+                if (comptime ir_only) unreachable;
                 const name = "metadata.code.branch_hint";
                 const n = e.nhints;
                 const room = buf_size - 2 * n;
@@ -3101,6 +3037,7 @@ pub fn Jit(comptime I: type) type {
             /// (same test as Cpu.load/storeChk: tag == vpn of the last byte).
             /// `tlb_off`: tlb_r_off or tlb_w_off.
             pub fn tlbCheck(e: *Emit, k: usize, pc: u64, tlb_off: u64, size: u64) void {
+                if (comptime ir_only) unreachable;
                 e.tlbMiss(tlb_off, size);
                 e.handBack(k, pc);
                 e.close();
@@ -3201,6 +3138,7 @@ pub fn Jit(comptime I: type) type {
             /// there; a fault still hands op k back. Without env.table, plain
             /// `tlbCheck`.
             pub fn tlbCheckSplit(e: *Emit, k: usize, pc: u64, size: u64) void {
+                if (comptime ir_only) unreachable;
                 std.debug.assert(size <= split_max);
                 if (!e.table) return e.tlbCheck(k, pc, tlb_r_off, size);
                 e.tlbCompare(tlb_r_off, size);
@@ -4082,6 +4020,7 @@ pub fn Jit(comptime I: type) type {
             }
 
             pub fn chainOutImpl(e: *Emit, side_ninsn: ?u64, can_grow: bool, has_ret: bool, skip_code_check: bool) void {
+                if (comptime ir_only) unreachable;
                 if (!e.chain) return;
                 if (side_ninsn) |ni| {
                     e.get(I.l_code);
@@ -4458,6 +4397,7 @@ pub fn Jit(comptime I: type) type {
             /// `e.ro_sealed == true` so Super-Module AOT (`super_aot.rs`) has exact
             /// per-module RO-sealed provenance (zero runtime cost; ignored by engines).
             fn roSection(e: *Emit) void {
+                if (comptime ir_only) unreachable;
                 if (!e.ro_sealed or e.pos + 12 > buf_size) return;
                 e.ops(&.{ 0x00, 0x0a, 0x08, 'k', 'w', 'e', 'm', 'u', '.', 'r', 'o', 0x01 });
             }
@@ -4474,6 +4414,7 @@ pub fn Jit(comptime I: type) type {
             /// `metadata.code.branch_hint` offsets stay 100% untouched. Never overflows
             /// `e.buf` or causes a compile failure.
             noinline fn fnSection(e: *Emit, b: *const Block, rg: ?*const Region, single_u: usize) void {
+                if (comptime ir_only) unreachable;
                 if (!e.relocatable) return;
                 const c_cpu = e.cpu();
                 const tr = c_cpu.priv.jit.fnTracker();
@@ -4719,6 +4660,7 @@ pub fn Jit(comptime I: type) type {
                 fn0_start: usize,
                 fn0_end: usize,
             ) void {
+                if (comptime ir_only) unreachable;
                 if (!e.relocatable) return;
                 const c_cpu = e.cpu();
 
@@ -5103,7 +5045,7 @@ pub fn Jit(comptime I: type) type {
                     work_rg.grow_slot = grow;
                     if (work_rg.n > 1) orderRegionRpo(cpu, &work_rg);
                     const b0 = if (work_rg.n > 1) work_rg.block(0) else b;
-                    if (emitModuleClosed(cpu, b0, if (work_rg.n > 1) &work_rg else null, &limit, closed)) |n| {
+                    if (emitModuleClosed(cpu, b0, if (work_rg.n > 1) &work_rg else null, &limit, closed, true)) |n| {
                         if (work_rg.n > 1) {
                             rg.idx = work_rg.idx;
                             rg.op_patch = work_rg.op_patch;
@@ -5163,10 +5105,14 @@ pub fn Jit(comptime I: type) type {
                 // of this region; re-emit once with the surviving members.
                 rg.n = kept;
             }
-            if (rg.n > 1) {
-                for (0..rg.n) |m| {
-                    if (rg.op_patch[m] != 0) {
-                        Emit.patchSleb32(&st.buf, rg.op_patch[m], @bitCast(cpu.blocks()[rg.idx[m]].op));
+            const patched_ir_wire = rg.n > 1 and @hasDecl(I, "patchIrWireRegionOps") and
+                I.patchIrWireRegionOps(cpu, st.buf[0..len], rg);
+            if (comptime !ir_only) {
+                if (!patched_ir_wire and rg.n > 1) {
+                    for (0..rg.n) |m| {
+                        if (rg.op_patch[m] != 0) {
+                            Emit.patchSleb32(&st.buf, rg.op_patch[m], @bitCast(cpu.blocks()[rg.idx[m]].op));
+                        }
                     }
                 }
             }
@@ -5184,7 +5130,7 @@ pub fn Jit(comptime I: type) type {
             st.max_bytes = @max(st.max_bytes, @as(u32, @intCast(len)));
             // What a region's size decides (`noteHot`) is its code: the branch
             // hints, which an engine may skip, do not count.
-            pool(cpu)[i].size = @intCast(len - @as(*const Emit, @ptrCast(&cpu.priv.emit)).hint_len);
+            pool(cpu)[i].size = @intCast(if (comptime ir_only) len else len - @as(*const Emit, @ptrCast(&cpu.priv.emit)).hint_len);
             const compile_flags: u32 = if (st.caps & cap_no_warm != 0) 0 else compile_warm;
             const r = kw_host_jit_compile(&st.buf, len, tableSlot(i), compile_flags);
             if (r < 0) {
@@ -5205,14 +5151,14 @@ pub fn Jit(comptime I: type) type {
             }
             costShift(st, cost_r);
             pool(cpu)[i].owner = (rg.idx[0] + 1) | (@as(u32, @intCast(rg.n)) << 24);
-            pool(cpu)[i].fp_level = st.fp_emit_level;
+            pool(cpu)[i].fp_level = if (comptime ir_only) 0 else st.fp_emit_level;
             pool(cpu)[i].fp_miss = 0;
             pool(cpu)[i].span_insns = 0;
-            pool(cpu)[i].fp_up = if (!no_inline and st.fp_emit_can) 0 else fp_no_raise;
-            pool(cpu)[i].fp_hold = st.fp_emit_hold;
+            pool(cpu)[i].fp_up = if (comptime ir_only) fp_no_raise else if (!no_inline and st.fp_emit_can) 0 else fp_no_raise;
+            pool(cpu)[i].fp_hold = if (comptime ir_only) 0 else st.fp_emit_hold;
             pool(cpu)[i].iv_miss = 0;
             pool(cpu)[i].iv_up = 0;
-            pool(cpu)[i].iv_sites = if (@hasDecl(I, "ivSites")) I.ivSites(@ptrCast(&cpu.priv.emit)) else 0;
+            pool(cpu)[i].iv_sites = if (comptime !ir_only and @hasDecl(I, "ivSites")) I.ivSites(@ptrCast(&cpu.priv.emit)) else 0;
             // A self-loop's own module takes no members either: `findRegion` would
             // otherwise pull it into the next region of its page (kbench fp's dgemm
             // loop: 457 MIPS as a member, 540 on its own).
@@ -5243,7 +5189,7 @@ pub fn Jit(comptime I: type) type {
                     has_guest = true;
                 }
             }
-            const ro_guest = em_ro and has_guest;
+            const ro_guest = has_guest and (em_ro or em_has_ras or ir_only or (st.caps & cap_ir_wire != 0));
             const root_page: u64 = if (rg.n > 0) rg.block(0).pc >> 12 else page;
             pool(cpu)[i].page = (root_page & ~page_flags_mask) |
                 (if (closed) page_closed else 0) |
@@ -5446,6 +5392,7 @@ pub fn Jit(comptime I: type) type {
         /// have now, it is noted for `fpRelevel` at the fp_sample_limit-th
         /// stop. (Not compiled here: an interrupt may be waiting.)
         pub fn fpSample(cpu: *Cpu, s: u32) void {
+            if (comptime ir_only) return;
             if (!@hasDecl(I, "fpStateLevel") or s >= cpu.priv.lay.npool) return;
             const p = &pool(cpu)[s];
             if (p.owner == 0 or p.fp_up == fp_no_raise or p.fp_level >= I.fpStateLevel(cpu)) return;
@@ -5474,6 +5421,32 @@ pub fn Jit(comptime I: type) type {
             if (s >= cpu.priv.lay.npool) return; // (the pool never shrinks)
             const p = &pool(cpu)[s];
             if (p.owner == 0 or (p.page & page_no_inline) != 0) return;
+            if (comptime ir_only) {
+                const can_drop_hw = cpu.priv.hw_gran > 4096 and (p.page & page_no_hw_mmu) == 0 and p.span_insns >= hw_mmu_miss_limit;
+                if (!can_drop_hw) return;
+                var drop_hw = false;
+                var rg: Region = .{ .cpu = cpu };
+                for (p.members, p.member_op) |m, o| {
+                    if (m == 0) continue;
+                    const b = memberBlock(cpu, m);
+                    if (b.op != o or !usable(cpu, b)) continue;
+                    if (hwMmuDisabled(cpu, b.pc)) drop_hw = true;
+                    addMember(&rg, memberIdx(m));
+                }
+                if (!drop_hw) return;
+                const n = st.exit_grows;
+                if (rg.n != 0) {
+                    windowOpen(cpu);
+                    install(cpu, &rg, p.page & ~page_flags_mask, s, rg.n);
+                    _ = windowClose(cpu);
+                }
+                if (st.exit_grows != n) {
+                    st.exit_grows = n;
+                } else if (p.owner != 0) {
+                    freeSlot(cpu, s, .other);
+                }
+                return;
+            }
             const old = p.fp_level;
             // (Its blocks were capped, or one was marked `calls`.)
             const lower = p.fp_miss >= fp_miss_limit;
@@ -5653,7 +5626,7 @@ pub fn Jit(comptime I: type) type {
         /// returns its length. On error.Overflow, `limit.*` is the number of ops of
         /// b that were emitted.
         pub fn emitModule(cpu: *Cpu, b: *const Block, rg: ?*Region, limit: *usize) Error!usize {
-            return emitModuleClosed(cpu, b, rg, limit, false);
+            return emitModuleClosed(cpu, b, rg, limit, false, false);
         }
 
         /// A fresh Emit in cpu.priv.emit: the emission state (with the
@@ -5707,7 +5680,7 @@ pub fn Jit(comptime I: type) type {
             return false;
         }
 
-        fn emitModuleClosed(cpu: *Cpu, b: *const Block, rg: ?*Region, limit: *usize, closed: bool) Error!usize {
+        fn emitModuleClosed(cpu: *Cpu, b: *const Block, rg: ?*Region, limit: *usize, closed: bool, allow_ir_wire: bool) Error!usize {
             const all = I.ops(cpu, b);
             var u: usize = 0;
             const lim = if (rg != null) all.len else limit.*;
@@ -5717,7 +5690,62 @@ pub fn Jit(comptime I: type) type {
             cpu.priv.jit.fp_emit_level = 0;
             cpu.priv.jit.fp_emit_can = false;
             cpu.priv.jit.fp_emit_hold = 0;
+            if (comptime ir_only) {
+                const full_ir = u == all.len;
+                const self_loop_ir = rg == null and full_ir and I.selfLoop(all[all.len - 1], b);
+                const e_ir = newEmit(cpu, rg);
+                const root_pc_ir = if (rg) |r| r.block(0).pc else b.pc;
+                e_ir.pc_base = root_pc_ir & ~@as(u64, 0xfff);
+                e_ir.pc_base_cross = rg != null and regionCrossPage(rg.?);
+                e_ir.pic_pc = true;
+                if (e_ir.hw_mmu and anyHwMmuDisabled(cpu, b, rg)) {
+                    e_ir.hw_mmu = false;
+                    e_ir.hw_mmu_exact = false;
+                }
+                e_ir.ro_sealed = e_ir.ro_zero_smc and allRoSealed(cpu, b, rg);
+                if (rg) |r| {
+                    if (@hasDecl(I, "tryEmitIrWireRegion")) {
+                        if (I.tryEmitIrWireRegion(e_ir, cpu, r)) |wire_len| {
+                            return wire_len;
+                        }
+                    }
+                    return error.Overflow;
+                }
+                if (@hasDecl(I, "tryEmitIrWire")) {
+                    return I.tryEmitIrWire(e_ir, cpu, b, all[0..u], full_ir, self_loop_ir);
+                }
+                return error.Unsupported;
+            }
             if (rg) |r| r.op_patch = @splat(0);
+            // Phase 2 fast path: emit `KWIR` v1/v2 flat SSA wire directly when
+            // the host advertises `cap_ir_wire` — 100% no-Wasm (bypass Wasm
+            // `emitRegionV2` as well).
+            if (allow_ir_wire and (cpu.priv.jit.caps & cap_ir_wire != 0)) {
+                const full_ir = u == all.len;
+                const self_loop_ir = rg == null and full_ir and I.selfLoop(all[all.len - 1], b);
+                const e_ir = newEmit(cpu, rg);
+                const root_pc_ir = if (rg) |r| r.block(0).pc else b.pc;
+                e_ir.pc_base = root_pc_ir & ~@as(u64, 0xfff);
+                e_ir.pc_base_cross = rg != null and regionCrossPage(rg.?);
+                e_ir.pic_pc = true;
+                if (e_ir.hw_mmu and anyHwMmuDisabled(cpu, b, rg)) {
+                    e_ir.hw_mmu = false;
+                    e_ir.hw_mmu_exact = false;
+                }
+                e_ir.ro_sealed = e_ir.ro_zero_smc and allRoSealed(cpu, b, rg);
+                if (rg) |r| {
+                    if (@hasDecl(I, "tryEmitIrWireRegion")) {
+                        if (I.tryEmitIrWireRegion(e_ir, cpu, r)) |wire_len| {
+                            return wire_len;
+                        }
+                    }
+                    return error.Overflow;
+                }
+                if (@hasDecl(I, "tryEmitIrWire")) {
+                    return I.tryEmitIrWire(e_ir, cpu, b, all[0..u], full_ir, self_loop_ir);
+                }
+                return error.Unsupported;
+            }
             const max_m = @min(cpu.priv.jit.region_max, max_members);
             const eff_closed = closed or (cpu.priv.jit.caps & cap_no_grow != 0);
             if (rg) |r| if (cpu.priv.jit.caps & cap_v2 != 0) {
@@ -6645,6 +6673,7 @@ pub fn Jit(comptime I: type) type {
         }
 
         fn emitRegionV2(cpu: *Cpu, rg: *Region, closed: bool) Error!?usize {
+            if (comptime ir_only) unreachable;
             const n = rg.n;
             const nc = computeV2Clusters(cpu, rg);
             if (nc <= 1) return null;
@@ -7758,6 +7787,7 @@ pub fn Jit(comptime I: type) type {
             rg.idx[0] = blockIndex(cpu, b);
             rg.n = 1;
             if (limit <= 1 or selfLoop(cpu, b)) return;
+            if ((ir_only or (st.caps & cap_ir_wire != 0)) and core.smp and (st.caps & cap_up == 0) and !cpu.isBlockRoSealed(b)) return;
             if (st.caps & cap_no_grow == 0) {
                 if (findRegion(cpu, b, limit)) |i| {
                     const pe = &pool(cpu)[i];
@@ -8184,6 +8214,7 @@ pub fn Jit(comptime I: type) type {
         /// a checked entry falls through into its member, and a member never falls
         /// through (every path of it ends in a branch).
         fn emitMembers(e: *Emit, cpu: *Cpu, rg: *Region) void {
+            if (comptime ir_only) unreachable;
             var all: [max_members]u8 = undefined;
             for (0..rg.n) |m| all[m] = @intCast(m);
             const has_back = clusterHasBackEdge(e, cpu, rg, all[0..rg.n], false);
@@ -9017,6 +9048,7 @@ pub fn Jit(comptime I: type) type {
         ///    terminator (`br`, `br_table`, `return`, `return_call[_indirect]`).
         /// Preserves every `metadata.code.branch_hint`, `rg.op_patch`, and `e.kb_patch`.
         noinline fn finalizeFnBody(e: *Emit, fn_start: usize, cfg: FinalizeCfg) void {
+            if (comptime ir_only) unreachable;
             if (!e.ok) return;
             const fn_end = e.pos;
             if (fn_end <= fn_start + 2) return;
@@ -9671,7 +9703,7 @@ comptime {
     // occupies byte 2 of `BlockState.st` (little-endian Wasm linear memory).
     std.debug.assert(blocks_off > 0);
     std.debug.assert(member_shift == 16);
-    if (enabled) {
+    if (enabled and !ir_only) {
         std.debug.assert(@alignOf(fn_tag.FnTracker) <= 8);
         std.debug.assert(@sizeOf(fn_tag.FnTracker) <= @sizeOf(@FieldType(State, "fn_tracker_raw")));
     }

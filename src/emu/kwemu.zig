@@ -444,7 +444,7 @@ const Priv = extern struct {
     lay: Layout,
     grow: Grow,
     /// The bytes of a compiled load that crossed a page end (`jitLoadSplit`).
-    split: [jc.split_max / 8]u64,
+    split: if (jc.enabled and !jc.ir_only) [jc.split_max / 8]u64 else [0]u64,
     /// Hardware MMU (`CAP_HW_MMU`, memory 1): base address of the 1 MiB + 2 byte
     /// 4 KiB permission table in memory 0 (`0`: disabled), VA limit (`<= 4 GiB`),
     /// host alias granularity (`4096`/`16384`/`65536`), and dirty-chunk count.
@@ -726,7 +726,7 @@ pub const Cpu = extern struct {
             if (vpn == last) break;
         }
         if (ro_hit and jc.enabled) self.upgradeRoToSmcRange(first, last);
-        if (xhit and jc.enabled) self.dropXferByVpnRange(first, last);
+        if ((xhit or ro_hit) and jc.enabled) self.dropXferByVpnRange(first, last);
         if (jc.enabled) {
             jc.clearRas(self);
             self.hwFlushRange(start, end);
@@ -741,6 +741,7 @@ pub const Cpu = extern struct {
         if (!jc.enabled) return;
         jc.dropRasByVpnRange(self, first, last);
         const st = &self.priv.jit;
+        st.xfer_epoch +%= 1;
         const n = st.xfer_log_n;
         if (n == 0) return;
         if (n <= st.xfer_log.len) {
@@ -777,6 +778,7 @@ pub const Cpu = extern struct {
         if (!jc.enabled) return;
         jc.dropRasByHostPage(self, host_page);
         const st = &self.priv.jit;
+        st.xfer_epoch +%= 1;
         const n = st.xfer_log_n;
         if (n == 0) return;
         const cpu_addr = @intFromPtr(self);
@@ -1093,9 +1095,15 @@ pub const Cpu = extern struct {
     }
 
     /// Inspect the `hw_gran`-aligned VA slot at `va_base` in the current page table.
-    /// Returns null if unmapped, non-user, fragmented, or unaligned in memory 0.
-    fn hwInspectSlot(self: *Cpu, va_base: u64) ?HwSlotInfo {
+    /// For `hw_gran == 4096`, uses the single-page fast path.
+    /// For `hw_gran > 4096` (e.g. 16 KiB on Apple Silicon), uses majority-bucket
+    /// selection across aligned `host_base = host_p - k * 4096` candidates so a
+    /// minority of misaligned or fragmented 4 KiB outlier subpages keep
+    /// `sub_perm[k] = 0` (routed to SwDtlb) while the aligned majority runs at
+    /// full hardware `guest_va` speed.
+    fn hwInspectSlot(self: *Cpu, va_base: u64, pref_sub: ?usize) ?HwSlotInfo {
         const g: u64 = self.priv.hw_gran;
+        if (g < page_size or g > 16 * page_size) return null;
         if (va_base + g > self.priv.hw_va_limit) return null;
         const n_pages: usize = @intCast(g >> page_shift);
         var table = self.pgd;
@@ -1109,26 +1117,90 @@ pub const Cpu = extern struct {
         const idx0: usize = @intCast((va_base >> page_shift) & 511);
         const l0_base = self.phys_base +% table;
         var sub_perm: [16]u8 = @splat(0);
-        var host_base: u64 = 0;
-        var have_base = false;
-        var any_w = false;
-        for (0..n_pages) |k| {
-            const e = hostLoad(u64, l0_base +% (idx0 + k) * 8);
-            if (e & pte_v == 0) continue; // unmapped neighbor: sub_perm[k] stays 0
+
+        // 4 KiB fast path (untouched single-page behavior).
+        if (n_pages == 1) {
+            const e = hostLoad(u64, l0_base +% idx0 * 8);
+            if (e & pte_v == 0) return null;
             if (e & pte_u == 0) return null;
             if (e & (pte_r | pte_w | pte_x) == 0) return null;
             if (e & (pte_w | pte_r) == pte_w) return null;
             const host_p = self.phys_base +% (((e >> 10) & ppn_mask) << page_shift);
-            const page_off = @as(u64, k) * page_size;
-            if (!have_base) {
-                if (host_p < page_off) return null;
-                const cand = host_p - page_off;
-                if (cand & (g - 1) != 0) return null;
-                host_base = cand;
-                have_base = true;
-            } else if (host_p != host_base + page_off) {
-                return null;
+            if (host_p & (g - 1) != 0) return null;
+            var p: u8 = 0;
+            var any_w = false;
+            if (e & (pte_r | pte_a) == (pte_r | pte_a)) p |= 1;
+            if (e & pte_w != 0) {
+                any_w = true;
+                self.markPhysWritable(host_p);
             }
+            if (e & (pte_w | pte_a | pte_d) == (pte_w | pte_a | pte_d) and !self.isMarked(host_p)) p |= 2;
+            sub_perm[0] = p;
+            return .{ .host_base = host_p, .block_prot = if (any_w) 2 else 1, .sub_perm = sub_perm };
+        }
+
+        // Coarse host granularity (`g > 4096`): majority-bucket selection.
+        const no_cand: u64 = std.math.maxInt(u64);
+        var cand: [16]u64 = @splat(no_cand);
+        var ptes: [16]u64 = @splat(0);
+        var hosts: [16]u64 = @splat(0);
+        var has_perm: [16]bool = @splat(false);
+
+        for (0..n_pages) |k| {
+            const e = hostLoad(u64, l0_base +% (idx0 + k) * 8);
+            if (e & pte_v == 0) continue; // unmapped neighbor: sub_perm[k] stays 0
+            if (e & pte_u == 0) continue;
+            if (e & (pte_r | pte_w | pte_x) == 0) continue;
+            if (e & (pte_w | pte_r) == pte_w) continue;
+            const host_p = self.phys_base +% (((e >> 10) & ppn_mask) << page_shift);
+            const page_off = @as(u64, k) * page_size;
+            if (host_p < page_off) continue;
+            const cand_base = host_p - page_off;
+            if (cand_base & (g - 1) != 0) continue;
+            cand[k] = cand_base;
+            ptes[k] = e;
+            hosts[k] = host_p;
+            has_perm[k] = (e & (pte_r | pte_a) == (pte_r | pte_a)) or
+                (e & (pte_w | pte_a | pte_d) == (pte_w | pte_a | pte_d) and !self.isMarked(host_p));
+        }
+
+        const cached: u64 = if (comptime jc.enabled) self.priv.hw_map_cache[self.hwCacheIdx(va_base)] else 0;
+        const owns_cache = cached != 0 and (cached >> 44) == (va_base >> page_shift);
+        const cached_pfn: u64 = (cached >> 12) & 0xffff_ffff;
+
+        var host_base: u64 = 0;
+        var have_base = false;
+        var best_cnt: u8 = 0;
+        var best_cached = false;
+        var best_pref = false;
+
+        for (0..n_pages) |k| {
+            const cand_base = cand[k];
+            if (cand_base == no_cand or !has_perm[k]) continue;
+            var cnt: u8 = 0;
+            for (0..n_pages) |j| {
+                if (cand[j] == cand_base and has_perm[j]) cnt += 1;
+            }
+            const is_cached = owns_cache and ((cand_base >> page_shift) & 0xffff_ffff) == cached_pfn;
+            const is_pref = if (pref_sub) |ps| (ps < n_pages and cand[ps] == cand_base) else false;
+            const better = !have_base or
+                cnt > best_cnt or
+                (cnt == best_cnt and ((is_cached and !best_cached) or (is_cached == best_cached and is_pref and !best_pref)));
+            if (better) {
+                host_base = cand_base;
+                have_base = true;
+                best_cnt = cnt;
+                best_cached = is_cached;
+                best_pref = is_pref;
+            }
+        }
+        if (!have_base) return null;
+
+        var any_w = false;
+        for (0..n_pages) |k| {
+            if (cand[k] != host_base) continue;
+            const e = ptes[k];
+            const host_p = hosts[k];
             var p: u8 = 0;
             if (e & (pte_r | pte_a) == (pte_r | pte_a)) p |= 1;
             if (e & pte_w != 0) {
@@ -1138,7 +1210,6 @@ pub const Cpu = extern struct {
             if (e & (pte_w | pte_a | pte_d) == (pte_w | pte_a | pte_d) and !self.isMarked(host_p)) p |= 2;
             sub_perm[k] = p;
         }
-        if (!have_base) return null;
         return .{ .host_base = host_base, .block_prot = if (any_w) 2 else 1, .sub_perm = sub_perm };
     }
 
@@ -1224,7 +1295,7 @@ pub const Cpu = extern struct {
             const cached = self.priv.hw_map_cache[cidx];
             const owns_cache = cached != 0 and (cached >> 44) == (va >> page_shift);
             if (owns_cache) {
-                if (self.hwInspectSlot(va)) |info| {
+                if (self.hwInspectSlot(va, null)) |info| {
                     var any_new = false;
                     for (0..n_pages) |k| {
                         if (info.sub_perm[k] != 0) {
@@ -1383,6 +1454,9 @@ pub const Cpu = extern struct {
 
     /// Try to hardware-alias the `hw_gran`-aligned VA slot containing `va` into
     /// `memory 1` and populate per-4 KiB `hw_perm[vpn]` bytes (`0x01`=R, `0x02`=W+D+!code).
+    /// On coarse hosts (`hw_gran > 4096`), opportunistically coalesces up to 4
+    /// consecutive slots (64 KiB on macOS 16 KiB) with contiguous physical
+    /// backing and matching `block_prot` into a single `MMU_OP_MAP` host call.
     noinline fn hwMapBlock(self: *Cpu, va: u64, access: core.Access) void {
         if (!jc.enabled) return;
         const vpn: usize = @intCast(va >> page_shift);
@@ -1391,25 +1465,61 @@ pub const Cpu = extern struct {
         if (access == .read and (cur_p & 1) != 0) return;
         if (access == .write and (cur_p & 2) != 0) return;
         const g: u64 = self.priv.hw_gran;
+        const n_pages: usize = @intCast(g >> page_shift);
         const va_base = va & ~(g - 1);
-        const info = self.hwInspectSlot(va_base) orelse return;
+        const fault_sub: usize = @intCast((va >> page_shift) & (n_pages - 1));
+        const info = self.hwInspectSlot(va_base, fault_sub) orelse return;
         const cidx = self.hwCacheIdx(va_base);
         const want = hwCacheKey(va_base, info.host_base, info.block_prot);
         const cached = self.priv.hw_map_cache[cidx];
+        var slots: [4]HwSlotInfo = undefined;
+        slots[0] = info;
+        var n_slots: usize = 1;
         if (cached != want) {
             const prot_ok = (cached & ~@as(u64, 3)) == (want & ~@as(u64, 3)) and
                 jc.hostMmu(3, va_base, g, info.block_prot) == 1;
             if (!prot_ok) {
-                if (jc.hostMmu(1, va_base, info.host_base, (g << 8) | info.block_prot) != 1) {
+                if (g > page_size) {
+                    const pmd_base = va_base >> (page_shift + 9);
+                    var i: usize = 1;
+                    while (i < 4) : (i += 1) {
+                        const off = @as(u64, i) * g;
+                        const adj_va = va_base + off;
+                        if (adj_va + g > self.priv.hw_va_limit) break;
+                        if ((adj_va >> (page_shift + 9)) != pmd_base) break;
+                        const want_host = std.math.add(u64, info.host_base, off) catch break;
+                        const adj_cidx = self.hwCacheIdx(adj_va);
+                        const adj_want = hwCacheKey(adj_va, want_host, info.block_prot);
+                        if (self.priv.hw_map_cache[adj_cidx] == adj_want) break;
+                        const adj_info = self.hwInspectSlot(adj_va, null) orelse break;
+                        if (adj_info.host_base != want_host or adj_info.block_prot != info.block_prot) break;
+                        slots[i] = adj_info;
+                        n_slots = i + 1;
+                    }
+                }
+                var map_ok = jc.hostMmu(1, va_base, info.host_base, ((@as(u64, n_slots) * g) << 8) | info.block_prot) == 1;
+                if (!map_ok and n_slots > 1) {
+                    n_slots = 1;
+                    map_ok = jc.hostMmu(1, va_base, info.host_base, (g << 8) | info.block_prot) == 1;
+                }
+                if (!map_ok) {
                     if ((cached >> 44) == (va_base >> page_shift)) self.priv.hw_map_cache[cidx] = 0;
                     return;
                 }
                 self.priv.hw_mapped_any = 1;
             }
-            self.priv.hw_map_cache[cidx] = want;
+            for (0..n_slots) |s| {
+                const s_va = va_base + @as(u64, s) * g;
+                const s_info = slots[s];
+                self.priv.hw_map_cache[self.hwCacheIdx(s_va)] = hwCacheKey(s_va, s_info.host_base, s_info.block_prot);
+            }
         }
-        self.hwMarkDirtyChunk(va_base);
-        self.hwWritePerms(va_base, info.host_base, info.sub_perm, @intCast(g >> page_shift));
+        for (0..n_slots) |s| {
+            const s_va = va_base + @as(u64, s) * g;
+            const s_info = slots[s];
+            self.hwMarkDirtyChunk(s_va);
+            self.hwWritePerms(s_va, s_info.host_base, s_info.sub_perm, n_pages);
+        }
     }
 
     /// Drop a single target `pc` from `State.xfer` and `State.ras` in O(1).
@@ -2446,6 +2556,7 @@ pub const Cpu = extern struct {
     /// returns 0: compiled code hands the op back, and the interpreter raises
     /// it. Called through env.table (type 0); `x` is unused.
     pub fn jitLoadSplit(x: u64, cpu: u64, va: u64, size: u64) callconv(.c) u64 {
+        if (comptime jc.ir_only) unreachable;
         _ = x;
         const self: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu)));
         const second = (va | page_mask) +% 1;
@@ -2473,6 +2584,7 @@ pub const Cpu = extern struct {
     /// check would run on through `jitLoadSplit` (`jc.ivHandBack`). Called
     /// through env.table (type 0); `x` is unused.
     pub fn jitWindowFill(x: u64, cpu: u64, va: u64, req: u64) callconv(.c) u64 {
+        if (comptime jc.ir_only) unreachable;
         _ = x;
         const self: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu)));
         if (self.windowFill(va, req)) {
@@ -3642,4 +3754,120 @@ test "a64 jit: CAP_RO_ZERO_SMC preserves RO-sealed slots across large data flush
     // Restore root_a before teardown.
     m.root = root_a;
     setPgd(m.cpu, root_a);
+}
+
+test "a64 jit: hwInspectSlot majority-bucket partial 16 KiB mapping and tie-breaking" {
+    const t = std.testing;
+    const a64_mach = @import("../a64/machine.zig");
+    const m = try t.allocator.create(a64_mach.Machine);
+    defer t.allocator.destroy(m);
+    m.* = try a64_mach.Machine.init(t.allocator);
+    defer m.deinit();
+
+    // Align `m.next` so the next frame has an exact 16 KiB-aligned host address.
+    const mem_base = @intFromPtr(m.mem.ptr);
+    const align_delta = (16384 - ((mem_base + m.next) & 16383)) & 16383;
+    m.next += align_delta;
+
+    // 16 KiB-aligned block A (4 contiguous 4 KiB frames).
+    const pa_a0 = m.frame();
+    const pa_a1 = m.frame();
+    const pa_a2 = m.frame();
+    const pa_a3 = m.frame();
+    const host_a0 = @intFromPtr(m.bytes(pa_a0).ptr);
+    try t.expectEqual(@as(u64, 0), host_a0 & 16383);
+
+    // 16 KiB-aligned block B (4 contiguous 4 KiB frames).
+    const pa_b0 = m.frame();
+    _ = m.frame();
+    const pa_b2 = m.frame();
+    const pa_b3 = m.frame();
+    const host_b0 = @intFromPtr(m.bytes(pa_b0).ptr);
+    try t.expectEqual(@as(u64, 0), host_b0 & 16383);
+
+    m.cpu.priv.hw_va_limit = 4096 * page_size;
+    m.cpu.priv.hw_gran = 16384;
+    defer {
+        m.cpu.priv.hw_va_limit = 0;
+        m.cpu.priv.hw_gran = 0;
+    }
+
+    // 1. 3 aligned contiguous RO subpages (k=0,1,2 -> pa_a0..pa_a2) + 1 misaligned RW outlier
+    //    (k=3 -> pa_b0, where (host_b0 - 3*4096) & 16383 == 4096 != 0):
+    //    MUST return host_a0, block_prot == 1 (RO, NOT elevated to RW by outlier!),
+    //    and sub_perm == [1, 1, 1, 0]!
+    const va1: u64 = 0x100000;
+    m.map(va1 + 0 * page_size, pa_a0, pte_r);
+    m.map(va1 + 1 * page_size, pa_a1, pte_r);
+    m.map(va1 + 2 * page_size, pa_a2, pte_r);
+    m.map(va1 + 3 * page_size, pa_b0, pte_r | pte_w); // misaligned RW outlier!
+    const info1 = m.cpu.hwInspectSlot(va1, 3) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(host_a0, info1.host_base);
+    try t.expectEqual(@as(u64, 1), info1.block_prot);
+    try t.expectEqual([4]u8{ 1, 1, 1, 0 }, info1.sub_perm[0..4].*);
+    // Outlier RW page must NOT have been marked phys_ever_writable by hwInspectSlot.
+    if (comptime jc.enabled) {
+        if ((host_b0 >> page_shift) < phys_bitmap_pages) {
+            try t.expect(!m.cpu.physEverWritable(host_b0));
+        }
+    }
+
+    // 2. 3 aligned contiguous RO subpages (k=0,1,2 -> pa_a0..pa_a2) + 1 differently-aligned
+    //    RW outlier (k=3 -> pa_b3, aligned to host_b0 != host_a0):
+    //    Majority bucket host_a0 (count=3 > count=1) MUST still win with block_prot == 1
+    //    and sub_perm == [1, 1, 1, 0]!
+    const va2: u64 = 0x104000;
+    m.map(va2 + 0 * page_size, pa_a0, pte_r);
+    m.map(va2 + 1 * page_size, pa_a1, pte_r);
+    m.map(va2 + 2 * page_size, pa_a2, pte_r);
+    m.map(va2 + 3 * page_size, pa_b3, pte_r | pte_w);
+    const info2 = m.cpu.hwInspectSlot(va2, 3) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(host_a0, info2.host_base);
+    try t.expectEqual(@as(u64, 1), info2.block_prot);
+    try t.expectEqual([4]u8{ 1, 1, 1, 0 }, info2.sub_perm[0..4].*);
+
+    // 3. 2-vs-2 tie (k=0,1 -> host_a0 RO; k=2,3 -> host_b0 RW):
+    //    - pref_sub == null -> lowest k (host_a0) wins.
+    //    - pref_sub == 2 -> faulting subpage (host_b0) wins with block_prot == 2, [0, 0, 3, 3].
+    const va3: u64 = 0x108000;
+    m.map(va3 + 0 * page_size, pa_a0, pte_r);
+    m.map(va3 + 1 * page_size, pa_a1, pte_r);
+    m.map(va3 + 2 * page_size, pa_b2, pte_r | pte_w);
+    m.map(va3 + 3 * page_size, pa_b3, pte_r | pte_w);
+    const info3_lo = m.cpu.hwInspectSlot(va3, null) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(host_a0, info3_lo.host_base);
+    try t.expectEqual(@as(u64, 1), info3_lo.block_prot);
+    try t.expectEqual([4]u8{ 1, 1, 0, 0 }, info3_lo.sub_perm[0..4].*);
+
+    const info3_pref = m.cpu.hwInspectSlot(va3, 2) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(host_b0, info3_pref.host_base);
+    try t.expectEqual(@as(u64, 2), info3_pref.block_prot);
+    try t.expectEqual([4]u8{ 0, 0, 3, 3 }, info3_pref.sub_perm[0..4].*);
+
+    // When `hw_map_cache` already holds `host_b0` for `va3`, a 2-vs-2 tie sticks
+    // to `host_b0` even if `pref_sub == 0` (prevents `mach_vm_remap` ping-pong).
+    if (comptime jc.enabled) {
+        const cidx3 = m.cpu.hwCacheIdx(va3);
+        m.cpu.priv.hw_map_cache[cidx3] = Cpu.hwCacheKey(va3, host_b0, 2);
+        defer m.cpu.priv.hw_map_cache[cidx3] = 0;
+        const info3_cached = m.cpu.hwInspectSlot(va3, 0) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(host_b0, info3_cached.host_base);
+        try t.expectEqual(@as(u64, 2), info3_cached.block_prot);
+        try t.expectEqual([4]u8{ 0, 0, 3, 3 }, info3_cached.sub_perm[0..4].*);
+    }
+
+    // 4. All subpages misaligned -> MUST return null.
+    const va4: u64 = 0x10c000;
+    m.map(va4 + 0 * page_size, pa_a1, pte_r);
+    m.map(va4 + 1 * page_size, pa_a2, pte_r);
+    m.map(va4 + 2 * page_size, pa_a3, pte_r);
+    m.map(va4 + 3 * page_size, pa_a0, pte_r);
+    try t.expectEqual(@as(?Cpu.HwSlotInfo, null), m.cpu.hwInspectSlot(va4, 0));
+
+    // 5. 4 KiB fast path (`hw_gran == 4096`) unchanged.
+    m.cpu.priv.hw_gran = 4096;
+    const info_4k = m.cpu.hwInspectSlot(va1 + 3 * page_size, 0) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(host_b0, info_4k.host_base);
+    try t.expectEqual(@as(u64, 2), info_4k.block_prot);
+    try t.expectEqual(@as(u8, 3), info_4k.sub_perm[0]);
 }
