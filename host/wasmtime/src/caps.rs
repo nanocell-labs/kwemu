@@ -33,6 +33,7 @@ pub const CAP_NO_BUDGET: u32 = 1 << 16; // 65536
 pub const CAP_FAST_FP: u32 = 1 << 17; // 131072
 pub const CAP_RO_ZERO_SMC: u32 = 1 << 18; // 262144
 pub const CAP_HW_MMU_EXACT: u32 = 1 << 19; // 524288
+pub const CAP_IR_WIRE: u32 = 1 << 23; // 8388608
 
 /// Parse an optional boolean environment override (`"0"|"false"|"off"|"no"` -> false,
 /// `"1"|"true"|"on"|"yes"` -> true, unset/empty -> `default`).
@@ -174,10 +175,10 @@ impl ProbedCaps {
     ) -> u32 {
         let mut caps = CAP_AVAILABLE | CAP_TABLE;
         if mem32 {
-            caps |= CAP_MEM32;
+            caps |= CAP_MEM32 | CAP_RO_ZERO_SMC;
         }
         if mem32 && hw_mmu && self.multi_memory.supported {
-            caps |= CAP_HW_MMU | CAP_RO_ZERO_SMC;
+            caps |= CAP_HW_MMU;
             if hw_mmu_exact_enabled() {
                 caps |= CAP_HW_MMU_EXACT;
             }
@@ -233,6 +234,7 @@ pub fn cap_names(caps: u32) -> Vec<&'static str> {
         (CAP_FAST_FP, "fast_fp"),
         (CAP_RO_ZERO_SMC, "ro_zero_smc"),
         (CAP_HW_MMU_EXACT, "hw_mmu_exact"),
+        (CAP_IR_WIRE, "ir_wire"),
     ];
     table
         .iter()
@@ -832,17 +834,21 @@ mod tests {
             branch_hint_accepted: FeatureProbe::ok(),
             branch_hint_used: true,
         };
-        // CAP_RO_ZERO_SMC is default ON when hw_mmu + mem32 + multi_memory are active.
+        // CAP_RO_ZERO_SMC is default ON whenever mem32 is active (independent of hw_mmu).
         let with_hw = probed.base_caps(true, false, false, true);
         assert_ne!(with_hw & CAP_HW_MMU, 0);
         assert_ne!(with_hw & CAP_RO_ZERO_SMC, 0);
         assert_eq!(with_hw & CAP_NO_BUDGET, 0);
         assert_eq!(with_hw & CAP_FAST_FP, 0);
 
-        // Without hw_mmu, CAP_RO_ZERO_SMC is not enabled by default.
+        // Without hw_mmu, CAP_RO_ZERO_SMC is still enabled under mem32 while CAP_HW_MMU is off.
         let without_hw = probed.base_caps(true, false, false, false);
         assert_eq!(without_hw & CAP_HW_MMU, 0);
-        assert_eq!(without_hw & CAP_RO_ZERO_SMC, 0);
+        assert_ne!(without_hw & CAP_RO_ZERO_SMC, 0);
+
+        // Without mem32, CAP_RO_ZERO_SMC is not enabled by default.
+        let without_mem32 = probed.base_caps(false, false, false, false);
+        assert_eq!(without_mem32 & CAP_RO_ZERO_SMC, 0);
 
         let names = cap_names(CAP_NO_BUDGET | CAP_FAST_FP | CAP_RO_ZERO_SMC);
         assert_eq!(names, vec!["no_budget", "fast_fp", "ro_zero_smc"]);

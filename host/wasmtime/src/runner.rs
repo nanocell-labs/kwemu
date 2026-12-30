@@ -98,6 +98,7 @@ pub struct RunOptions {
     pub spec_zero_hwperm: bool,
     pub no_budget: bool,
     pub fast_fp: bool,
+    pub ir_wire: bool,
     pub ro_zero_smc: bool,
     pub no_ro_zero_smc: bool,
     pub epoch_timeout_ms: u64,
@@ -267,6 +268,9 @@ pub fn compute_caps(
     }
     if opts.fast_fp {
         caps |= CAP_FAST_FP;
+    }
+    if opts.ir_wire {
+        caps |= crate::caps::CAP_IR_WIRE;
     }
     if opts.ro_zero_smc {
         caps |= CAP_RO_ZERO_SMC;
@@ -584,12 +588,152 @@ fn register_spec_jit_tramp(linker: &mut Linker<HostState>) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the automatic harness `.cwasm` disk cache directory from a raw
+/// `KWEMU_HARNESS_CACHE_DIR` env value (`"0"` or `"none"` disables caching).
+fn resolve_harness_cache_dir_from_val(val: Option<&str>) -> Option<PathBuf> {
+    match val.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("none") => None,
+        Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
+        _ => Some(std::env::temp_dir().join("kwemu-harness-cache")),
+    }
+}
+
+/// Resolve the automatic harness `.cwasm` disk cache directory, honoring
+/// `KWEMU_HARNESS_CACHE_DIR` (defaults to `<temp_dir>/kwemu-harness-cache`;
+/// `"0"` or `"none"` disables caching).
+fn resolve_harness_cache_dir() -> Option<PathBuf> {
+    let env_val = std::env::var("KWEMU_HARNESS_CACHE_DIR").ok();
+    resolve_harness_cache_dir_from_val(env_val.as_deref())
+}
+
+/// Compute the deterministic 32-hex-char cache key for a harness Wasm module
+/// bound to an engine fingerprint: `sha256(harness_bytes || b"|fp|" || engine_fp)`.
+fn harness_cache_key(harness_bytes: &[u8], engine_fp: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(harness_bytes);
+    h.update(b"|fp|");
+    h.update(engine_fp.as_bytes());
+    hex::encode(h.finalize())[..32].to_string()
+}
+
+/// Atomically persist precompiled `.cwasm` bytes to `dest` via a unique private
+/// temp file (`<dir>/.tmp-<pid>-<tid>-<seq>.cwasm`) followed by `std::fs::rename`.
+fn persist_harness_cwasm(dir: &Path, dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::hash::{Hash, Hasher};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    std::fs::create_dir_all(dir)?;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut th = std::collections::hash_map::DefaultHasher::new();
+    std::thread::current().id().hash(&mut th);
+    let tid = th.finish();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".tmp-{}-{tid:x}-{seq}.cwasm", std::process::id()));
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = open_opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Load a precompiled harness `Module` from `cache_dir` (if present and valid),
+/// or compile from `harness_bytes` and atomically persist `<dir>/harness-<key>.cwasm`.
+/// Returns `(module, cache_hit)`.
+fn load_or_compile_harness_module_in_dir(
+    engine: &Engine,
+    harness_bytes: &[u8],
+    engine_fp: &str,
+    use_mmap: bool,
+    cache_dir: Option<&Path>,
+) -> Result<(Module, bool)> {
+    let cache_path = cache_dir.map(|dir| {
+        let key = harness_cache_key(harness_bytes, engine_fp);
+        dir.join(format!("harness-{key}.cwasm"))
+    });
+
+    if let Some(ref path) = cache_path {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+                let loaded = if use_mmap {
+                    // SAFETY: `path` was verified via `symlink_metadata` to be a
+                    // regular non-symlink file keyed by `sha256(harness_bytes |fp| engine_fp)`.
+                    unsafe { Module::deserialize_file(engine, path) }
+                } else {
+                    std::fs::read(path)
+                        .map_err(wasmtime::Error::from)
+                        .and_then(|bytes| {
+                            // SAFETY: Same verified regular file and engine fingerprint binding.
+                            unsafe { Module::deserialize(engine, &bytes) }
+                        })
+                };
+                match loaded {
+                    Ok(module) => return Ok((module, true)),
+                    Err(_) => {
+                        // Engine mismatch or corrupt cache entry: remove and heal below.
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+        }
+    }
+
+    let module = Module::new(engine, harness_bytes)?;
+
+    if let (Some(dir), Some(path)) = (cache_dir, cache_path.as_ref()) {
+        if let Ok(cwasm_bytes) = module.serialize() {
+            let _ = persist_harness_cwasm(dir, path, &cwasm_bytes);
+        }
+    }
+
+    Ok((module, false))
+}
+
+/// Automatic zero-copy `.cwasm` disk cache for harness/unit-test Wasm modules.
+fn load_or_compile_harness_module(
+    engine: &Engine,
+    harness_bytes: &[u8],
+    engine_fp: &str,
+    use_mmap: bool,
+) -> Result<Module> {
+    let cache_dir = resolve_harness_cache_dir();
+    let (module, _hit) = load_or_compile_harness_module_in_dir(
+        engine,
+        harness_bytes,
+        engine_fp,
+        use_mmap,
+        cache_dir.as_deref(),
+    )?;
+    Ok(module)
+}
+
 /// Load (compile or deserialize) the harness or unit-test module for the chosen backend.
 /// Also returns the harness Wasm bytes when loaded from disk (for optional
 /// background Cranelift precompilation during `--winch-to-aot`).
 fn load_harness_module(
     engine: &Engine,
     opts: &RunOptions,
+    engine_fp: &str,
     cache_subdir: Option<&Path>,
 ) -> Result<(Module, bool, u64, Option<Vec<u8>>)> {
     let t0 = Instant::now();
@@ -658,14 +802,8 @@ fn load_harness_module(
         wasm_bytes = inst_bytes;
     }
 
-    let module = if opts.backend == BackendKind::Aot {
-        let cwasm = engine.precompile_module(&wasm_bytes)?;
-        // SAFETY: Just produced by `engine.precompile_module`.
-        unsafe { Module::deserialize(engine, &cwasm) }?
-    } else {
-        Module::new(engine, &wasm_bytes)
-            .with_context(|| format!("failed to compile {}", opts.wasm_path.display()))?
-    };
+    let module = load_or_compile_harness_module(engine, &wasm_bytes, engine_fp, opts.mmap_cache)
+        .with_context(|| format!("failed to compile {}", opts.wasm_path.display()))?;
 
     let is_mem32 = module_is_mem32(&module);
     let keep_bytes = if opts.winch_to_aot.is_some() {
@@ -772,7 +910,7 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
     }
 
     let (module, actual_mem32, harness_load_ns, harness_wasm_bytes) =
-        load_harness_module(&engine, &effective_opts, cache_subdir.as_deref())?;
+        load_harness_module(&engine, &effective_opts, &fp, cache_subdir.as_deref())?;
 
     // Optional Whole-ELF AOT Pack seeding via `KWEMU_AOT_PACK=<path.kw-aot.wasm>`.
     let aot_pack_seed: Option<(PathBuf, String)> = match std::env::var_os("KWEMU_AOT_PACK") {
@@ -1016,6 +1154,7 @@ pub fn run_guest(opts: &RunOptions, guest_elf: &Path, guest_args: &[String]) -> 
         adaptive_cost: effective_opts.adaptive_cost,
         dump_jit_dir: effective_opts.dump_jit.clone(),
         super_aot_collect: need_super_build,
+        native_tuning: tuning.to_native_jit_tuning(),
     };
 
     let mut store = Store::new(
@@ -1519,7 +1658,7 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
     }
 
     let (module, actual_mem32, harness_load_ns, _) =
-        load_harness_module(&engine, &effective_opts, cache_subdir.as_deref())?;
+        load_harness_module(&engine, &effective_opts, &fp, cache_subdir.as_deref())?;
 
     let has_unkernel = module.imports().any(|i| i.module() == "unkernel");
     let has_spec_tramp = module
@@ -1552,6 +1691,7 @@ pub fn run_unit(opts: &RunOptions) -> Result<UnitReport> {
         adaptive_cost: effective_opts.adaptive_cost,
         dump_jit_dir: effective_opts.dump_jit.clone(),
         super_aot_collect: false,
+        native_tuning: tuning.to_native_jit_tuning(),
     };
 
     let mut store = Store::new(
@@ -2009,6 +2149,7 @@ mod tests {
             adaptive_cost: false,
             dump_jit_dir: None,
             super_aot_collect: false,
+            native_tuning: kwemu_clif::NativeJitTuning::default(),
         };
         let mut store = Store::new(&engine, HostState::new(jit_cfg, None, None, true));
         store.limiter(|s| &mut s.limits);
@@ -2114,5 +2255,182 @@ mod tests {
             0x1122_3344_5566_7788,
             "trapped store must not mutate guest memory"
         );
+    }
+
+    #[test]
+    fn harness_cwasm_cache_roundtrip_and_corrupt_heal() {
+        let tuning = EngineTuning {
+            opt_level: OptLevelArg::Speed,
+            regalloc: RegallocArg::Backtracking,
+            inlining: InliningArg::No,
+            enable_branch_hinting: true,
+            unwind_info: false,
+            address_map: false,
+            table_lazy_init: false,
+            guard_before_memory: true,
+            memory_init_cow: true,
+            alias_analysis: true,
+            licm: true,
+            func_align_log2: 0,
+            spectre_mitigations: false,
+            pauth: false,
+            parallel_compilation: false,
+            pooling: false,
+        };
+        let engine = build_engine(CompilerKind::Cranelift, tuning).unwrap();
+        let fp = engine_fingerprint(&engine, CompilerKind::Cranelift, tuning, None);
+
+        // Minimal standalone Wasm module exporting `add(i64, i64) -> i64`.
+        let wasm_bytes = {
+            let mut types = TypeSection::new();
+            types
+                .ty()
+                .function([ValType::I64, ValType::I64], [ValType::I64]);
+            let mut funcs = FunctionSection::new();
+            funcs.function(0);
+            let mut exports = ExportSection::new();
+            exports.export("add", ExportKind::Func, 0);
+            let mut codes = CodeSection::new();
+            let mut f = Function::new([]);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::I64Add);
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+            let mut m = EncModule::new();
+            m.section(&types);
+            m.section(&funcs);
+            m.section(&exports);
+            m.section(&codes);
+            m.finish()
+        };
+
+        let eval_add = |module: &Module| -> i64 {
+            let mut store = Store::new(&engine, ());
+            let inst = wasmtime::Instance::new(&mut store, module, &[]).unwrap();
+            let add = inst
+                .get_typed_func::<(i64, i64), i64>(&mut store, "add")
+                .unwrap();
+            add.call(&mut store, (17, 25)).unwrap()
+        };
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cache_dir = std::env::temp_dir().join(format!(
+            "kwemu-harness-cache-test-{}-{unique}",
+            std::process::id()
+        ));
+        let key = harness_cache_key(&wasm_bytes, &fp);
+        assert_eq!(key.len(), 32);
+        let expected_path = cache_dir.join(format!("harness-{key}.cwasm"));
+
+        // 1. Cold miss: compiles and atomically persists `.cwasm` with no leftover `.tmp-*`.
+        let (mod_miss, hit1) = load_or_compile_harness_module_in_dir(
+            &engine,
+            &wasm_bytes,
+            &fp,
+            true,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert!(!hit1, "first load must be a cache miss");
+        assert_eq!(eval_add(&mod_miss), 42);
+        assert!(expected_path.is_file(), "cache file must be persisted");
+        let leftovers: Vec<_> = std::fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files should remain");
+
+        // 2. Warm hit via zero-copy mmap (`use_mmap = true`).
+        let (mod_hit_mmap, hit2) = load_or_compile_harness_module_in_dir(
+            &engine,
+            &wasm_bytes,
+            &fp,
+            true,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert!(hit2, "second load (mmap) must be a cache hit");
+        assert_eq!(eval_add(&mod_hit_mmap), 42);
+
+        // 3. Warm hit via read + deserialize (`use_mmap = false`).
+        let (mod_hit_read, hit3) = load_or_compile_harness_module_in_dir(
+            &engine,
+            &wasm_bytes,
+            &fp,
+            false,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert!(hit3, "third load (read) must be a cache hit");
+        assert_eq!(eval_add(&mod_hit_read), 42);
+
+        // 4. Corrupt `.cwasm` cleanly falls back to fresh compile and heals the cache file.
+        std::fs::write(&expected_path, b"corrupted-not-a-cwasm-payload").unwrap();
+        let (mod_healed, hit4) = load_or_compile_harness_module_in_dir(
+            &engine,
+            &wasm_bytes,
+            &fp,
+            true,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert!(!hit4, "corrupted cache entry must trigger fallback compile");
+        assert_eq!(eval_add(&mod_healed), 42);
+
+        // 5. After healing, next load hits cleanly again!
+        let (mod_after_heal, hit5) = load_or_compile_harness_module_in_dir(
+            &engine,
+            &wasm_bytes,
+            &fp,
+            true,
+            Some(&cache_dir),
+        )
+        .unwrap();
+        assert!(hit5, "healed cache entry must hit on subsequent load");
+        assert_eq!(eval_add(&mod_after_heal), 42);
+
+        // 6. Symlink at cache path must not be followed (falls back and replaces with regular file).
+        #[cfg(unix)]
+        {
+            let target = cache_dir.join("symlink-target.cwasm");
+            std::fs::rename(&expected_path, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &expected_path).unwrap();
+            let (mod_sym, hit_sym) = load_or_compile_harness_module_in_dir(
+                &engine,
+                &wasm_bytes,
+                &fp,
+                true,
+                Some(&cache_dir),
+            )
+            .unwrap();
+            assert!(!hit_sym, "symlink must not be treated as a cache hit");
+            assert_eq!(eval_add(&mod_sym), 42);
+            let meta = std::fs::symlink_metadata(&expected_path).unwrap();
+            assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+        }
+
+        // 7. Disabled cache (`None`) compiles without error; env resolver honors `0`/`none`/override.
+        let (mod_nocache, hit_none) =
+            load_or_compile_harness_module_in_dir(&engine, &wasm_bytes, &fp, true, None).unwrap();
+        assert!(!hit_none);
+        assert_eq!(eval_add(&mod_nocache), 42);
+        assert_eq!(resolve_harness_cache_dir_from_val(Some("0")), None);
+        assert_eq!(resolve_harness_cache_dir_from_val(Some("none")), None);
+        assert_eq!(resolve_harness_cache_dir_from_val(Some(" NONE ")), None);
+        assert_eq!(
+            resolve_harness_cache_dir_from_val(Some("/tmp/custom-harness-cache")),
+            Some(PathBuf::from("/tmp/custom-harness-cache"))
+        );
+        assert_eq!(
+            resolve_harness_cache_dir_from_val(None),
+            Some(std::env::temp_dir().join("kwemu-harness-cache"))
+        );
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }
