@@ -196,6 +196,10 @@ struct CommonJitArgs {
     #[arg(long)]
     fast_fp: bool,
 
+    /// Enable Phase 2 direct `KWIR` v1 SSA IR -> Cranelift native JIT (bypasses Wasm stackification & FuncTranslator)
+    #[arg(long)]
+    ir_wire: bool,
+
     /// Enable immutable RO `.text` zero-SMC sealing (`CAP_RO_ZERO_SMC`; default ON when `--hw-mmu` is active)
     #[arg(long)]
     ro_zero_smc: bool,
@@ -610,6 +614,7 @@ fn common_to_run_options(
             && (c.spec_zero_hwperm || runner::spec_zero_hwperm_env_enabled()),
         no_budget: c.no_budget || c.fast_profile,
         fast_fp: c.fast_fp || c.fast_profile,
+        ir_wire: c.ir_wire,
         ro_zero_smc: (c.ro_zero_smc || c.fast_profile) && !c.no_ro_zero_smc,
         no_ro_zero_smc: c.no_ro_zero_smc,
         epoch_timeout_ms: c.epoch_timeout_ms,

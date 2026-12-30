@@ -152,6 +152,42 @@ pub struct EngineTuning {
     pub pooling: bool,
 }
 
+impl EngineTuning {
+    pub fn to_native_jit_tuning(self) -> kwemu_clif::NativeJitTuning {
+        kwemu_clif::NativeJitTuning {
+            // Keep the Wasm harness at `self.opt_level` (`speed`), while defaulting
+            // direct KWIR Cranelift codegen to `none` + `backtracking` (Zig `opt.zig`
+            // already optimizes the SSA IR; skipping egraph eliminates redundant
+            // compile latency and LICM register pressure across multi-block regions).
+            opt_level: match self.opt_level {
+                OptLevelArg::SpeedAndSize => "speed_and_size",
+                OptLevelArg::Speed | OptLevelArg::None => "none",
+            },
+            regalloc: match self.regalloc {
+                RegallocArg::Backtracking => "backtracking",
+                RegallocArg::SinglePass => "single_pass",
+            },
+            alias_analysis: self.alias_analysis,
+            licm: self.licm,
+            enable_verifier: cfg!(debug_assertions),
+            unwind_info: self.unwind_info,
+            preserve_frame_pointers: false,
+            enable_probestack: false,
+            spectre_mitigations: self.spectre_mitigations,
+            pauth: false,
+            func_align_log2: if self.func_align_log2 > 0 {
+                self.func_align_log2
+            } else {
+                4
+            },
+            bb_padding_log2_minus_one: 0,
+            full_hw_perm: true,
+            va_limit_is_4gib: true,
+            v1_tail_links: false,
+        }
+    }
+}
+
 pub fn effective_compiler(backend: BackendKind, aot_compiler: CompilerKind) -> CompilerKind {
     match backend {
         BackendKind::Winch => CompilerKind::Winch,
@@ -304,10 +340,12 @@ pub fn build_engine_with_options(
             }
             if !tuning.spectre_mitigations {
                 // SAFETY: Valid Cranelift boolean settings that omit speculative
-                // `csel` barriers on bounds-checked table/heap accesses.
+                // `csel`/`csdb` barriers on bounds-checked table/heap accesses.
                 unsafe {
                     config.cranelift_flag_set("enable_heap_access_spectre_mitigation", "false");
                     config.cranelift_flag_set("enable_table_access_spectre_mitigation", "false");
+                    #[cfg(target_arch = "aarch64")]
+                    config.cranelift_flag_set("use_csdb", "false");
                 }
             }
             if !tuning.pauth {
