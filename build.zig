@@ -42,6 +42,7 @@ pub fn build(b: *std.Build) void {
     // only; off by default (the object then has no `unkernel` imports). The
     // tests build a JIT-enabled harness and unit-test module regardless.
     const jit = b.option(bool, "kwemu-jit", "kwemu: wasm JIT tier, needs the unkernel.kw_host_jit_* host imports (default: false)") orelse false;
+    const jit_ir_only = b.option(bool, "kwemu-jit-ir-only", "kwemu: emit KWIR v1 SSA IR only, stripping legacy Wasm bytecode emitters and jitFp/jitGeneric bridges (default: false)") orelse false;
     const jit_threshold = b.option(u32, "kwemu-jit-threshold", "kwemu: retired instructions in a block before it is compiled (default: 131072)") orelse 1 << 17;
     const jit_grow = b.option(u32, "kwemu-jit-grow", "kwemu: exits from a region towards a compiled block before it joins the region (default: 32768 per KiB of the region's module; 0 = never)") orelse 32768;
     const jit_chain_grow_shift = b.option(u32, "kwemu-jit-chain-grow-shift", "kwemu: exits that stay in compiled code count 2^-N towards region growth (default 0)") orelse 0;
@@ -74,8 +75,9 @@ pub fn build(b: *std.Build) void {
         }
         break :blk found;
     };
-    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, a64_ref, a64_fuzz, a64_fuzz_seed);
-    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const kw_opts_mod = kwOptions(b, stats, jit, jit_ir_only, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_ir_only, jit_threshold, jit_grow, jit_chain_grow_shift, cache_grow_after, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const wasm_emit_mod = b.dependency("kwemu_wasm_emit", .{}).module("kwemu_wasm_emit");
     const wasm64 = b.resolveTargetQuery(.{
         .cpu_arch = .wasm64,
         .os_tag = .freestanding,
@@ -87,7 +89,7 @@ pub fn build(b: *std.Build) void {
     });
     const kw_h_wasm = kwHeader(b, wasm64, lib_optimize);
     const kw_h_native = kwHeader(b, native, optimize);
-    const lib_wasm_mod = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_mod, wasm_names);
+    const lib_wasm_mod = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_mod, wasm_emit_mod, wasm_names);
     const lib_wasm = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = lib_wasm_mod });
     const install_lib_wasm = b.addInstallArtifact(lib_wasm, .{});
     const install_kw_hdr = b.addInstallHeaderFile(b.path("include/kw_emu.h"), "kw_emu.h");
@@ -98,7 +100,7 @@ pub fn build(b: *std.Build) void {
     const kwemu_lib_step = b.step("kwemu-lib", "Build only wasm64 libkwemu.a and kw_emu.h");
     kwemu_lib_step.dependOn(&install_lib_wasm.step);
     kwemu_lib_step.dependOn(&install_kw_hdr.step);
-    const lib_native = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kwemuModule(b, native, optimize, kw_h_native, kw_opts_mod, false) });
+    const lib_native = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = kwemuModule(b, native, optimize, kw_h_native, kw_opts_mod, wasm_emit_mod, false) });
     b.getInstallStep().dependOn(&b.addInstallArtifact(lib_native, .{ .dest_dir = .{ .override = .{ .custom = "lib/native" } } }).step);
 
     // Test harness ("kernel" driving the C ABI only), native and wasm64.
@@ -108,7 +110,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/emu/harness_native.zig"),
             .target = native,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod } },
+            .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod }, .{ .name = "kwemu_wasm_emit", .module = wasm_emit_mod } },
         }),
     });
     harness_native.root_module.linkLibrary(lib_native);
@@ -133,7 +135,7 @@ pub fn build(b: *std.Build) void {
     const lib_wasm_jit = if (jit) lib_wasm else b.addLibrary(.{
         .name = "kwemu-jit",
         .linkage = .static,
-        .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod, wasm_names),
+        .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod, wasm_emit_mod, wasm_names),
     });
     const harness_jit = b.addExecutable(.{
         .name = "kwemu-harness-jit",
@@ -142,7 +144,7 @@ pub fn build(b: *std.Build) void {
             .target = wasm64,
             .optimize = lib_optimize,
             .strip = lib_optimize != .Debug and !wasm_names,
-            .imports = &.{ .{ .name = "kw_h", .module = kw_h_wasm }, .{ .name = "kwemu_options", .module = kw_opts_jit_mod } },
+            .imports = &.{ .{ .name = "kw_h", .module = kw_h_wasm }, .{ .name = "kwemu_options", .module = kw_opts_jit_mod }, .{ .name = "kwemu_wasm_emit", .module = wasm_emit_mod } },
         }),
     });
     harness_jit.entry = .disabled;
@@ -152,7 +154,7 @@ pub fn build(b: *std.Build) void {
     installWasmBin(b, harness_jit, "kwemu-harness-jit.wasm", wasm_opt_bin, wasm_tools_bin, atomics, wasm_names); // zig-out/bin/kwemu-harness-jit.wasm
     // The object a kernel links with the JIT (kernel/build.sh's default), so
     // that test/a64-test.mjs can check its imports too.
-    const obj_wasm_jit = if (jit) obj_wasm else b.addObject(.{ .name = "kwemu-jit", .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod, wasm_names) });
+    const obj_wasm_jit = if (jit) obj_wasm else b.addObject(.{ .name = "kwemu-jit", .root_module = kwemuModule(b, wasm64, lib_optimize, kw_h_wasm, kw_opts_jit_mod, wasm_emit_mod, wasm_names) });
     b.getInstallStep().dependOn(&b.addInstallLibFile(obj_wasm_jit.getEmittedBin(), "kwemu-jit.o").step);
 
     // A64 guests: ARMv8.0-A (the generic cpu: FP and AdvSIMD, no LSE), no
@@ -174,7 +176,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/a64_classify.zig"),
             .target = native,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod } },
+            .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod }, .{ .name = "kwemu_wasm_emit", .module = wasm_emit_mod } },
         }),
     });
     b.installArtifact(a64_classify);
@@ -195,7 +197,7 @@ pub fn build(b: *std.Build) void {
             // ReleaseSafe: the tier's block fuzz runs millions of
             // instructions on two machines; safety checks stay on.
             .optimize = .ReleaseSafe,
-            .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod } },
+            .imports = &.{ .{ .name = "kw_h", .module = kw_h_native }, .{ .name = "kwemu_options", .module = kw_opts_mod }, .{ .name = "kwemu_wasm_emit", .module = wasm_emit_mod } },
         }),
     });
     // The A64 unit tests that run code (the tier's and the JIT's) again as
@@ -208,7 +210,7 @@ pub fn build(b: *std.Build) void {
             .target = wasm64,
             .optimize = .ReleaseSafe,
             .single_threaded = true,
-            .imports = &.{ .{ .name = "kw_h", .module = kw_h_wasm }, .{ .name = "kwemu_options", .module = kw_opts_jit_mod } },
+            .imports = &.{ .{ .name = "kw_h", .module = kw_h_wasm }, .{ .name = "kwemu_options", .module = kw_opts_jit_mod }, .{ .name = "kwemu_wasm_emit", .module = wasm_emit_mod } },
         }),
         .test_runner = .{ .path = b.path("src/test_runner_wasm.zig"), .mode = .simple },
         // Only these: the rest (softfloat, AdvSIMD primitives) is pulled in
@@ -303,13 +305,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&a64_e2e.step);
 }
 
-fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, jit_chain_grow_shift: u32, cache_grow_after: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
+fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_ir_only: bool, jit_threshold: u32, jit_grow: u32, jit_chain_grow_shift: u32, cache_grow_after: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
     const o = b.addOptions();
     o.addOption(bool, "a64_ref", a64_ref);
     o.addOption(u32, "a64_fuzz", a64_fuzz);
     o.addOption(u64, "a64_fuzz_seed", a64_fuzz_seed);
     o.addOption(bool, "stats", stats);
     o.addOption(bool, "jit", jit);
+    o.addOption(bool, "jit_ir_only", jit_ir_only);
     o.addOption(u32, "jit_threshold", jit_threshold);
     o.addOption(u32, "jit_grow", jit_grow);
     o.addOption(u32, "cache_grow_after", cache_grow_after);
@@ -327,7 +330,7 @@ fn kwHeader(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
     return tc.createModule();
 }
 
-fn kwemuModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, kw_h: *std.Build.Module, opts: *std.Build.Module, keep_names: bool) *std.Build.Module {
+fn kwemuModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, kw_h: *std.Build.Module, opts: *std.Build.Module, wasm_emit: *std.Build.Module, keep_names: bool) *std.Build.Module {
     return b.createModule(.{
         .root_source_file = b.path("src/libkwemu.zig"),
         .target = target,
@@ -335,7 +338,7 @@ fn kwemuModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .single_threaded = true,
         .stack_protector = false,
         .strip = optimize != .Debug and !keep_names,
-        .imports = &.{ .{ .name = "kw_h", .module = kw_h }, .{ .name = "kwemu_options", .module = opts } },
+        .imports = &.{ .{ .name = "kw_h", .module = kw_h }, .{ .name = "kwemu_options", .module = opts }, .{ .name = "kwemu_wasm_emit", .module = wasm_emit } },
     });
 }
 
