@@ -333,6 +333,13 @@ noinline fn runSingleStep(cpu: *Cpu, regs: *Regs, irq: ?*const volatile u32, b_p
     };
 }
 
+fn blockHasMemOp(ops_slice: []const Op) bool {
+    for (ops_slice) |op| {
+        if (jit.touchesMem(op)) return true;
+    }
+    return false;
+}
+
 /// Cold JIT hand-back bookkeeping (FP check failure, page-window/span/hwMMU
 /// deopt recording, and optional stats), outlined so `tier.run`'s hot JIT
 /// dispatch loop stays compact and register-clean.
@@ -343,7 +350,13 @@ noinline fn handleJitHandBack(cpu: *Cpu, xs: u32, blk: *const Block, first: [*]c
     const fp_fail = jc.fpHandBack(cpu, xs, blk, insns_now);
     jc.ivHandBack(cpu, xs, blk, jc.missedOp(cpu, code), fp_fail);
     if (!jc.spanHandBack(cpu, xs, blk, code, insns_now)) {
-        jc.hwMmuHandBack(cpu, xs, blk, code, insns_now, fp_fail, jit.supported(first[code]));
+        const mem_op = if (jit.touchesMem(first[code]))
+            true
+        else if (code == 0)
+            blockHasMemOp(first[0..blk.ninsn])
+        else
+            false;
+        jc.hwMmuHandBack(cpu, xs, blk, code, insns_now, fp_fail, jit.supported(first[code]) and mem_op);
     }
     if (kwemu.stats_on) {
         const dyn = jit.supported(first[code]);
@@ -863,4 +876,29 @@ noinline fn jitStats(cpu: *Cpu, entry: *const Block, b: *const Block, extra: u64
         st.hb[@intFromEnum(cpu.opArena(Op)[cpu.opIndex(b.op + code)].h)] += 1;
     }
     return jit.C.countExit(cpu, b, code);
+}
+
+test "a64 tier: blockHasMemOp detects memory ops after ALU op 0" {
+    const t = std.testing;
+    const toOp = struct {
+        fn f(inst: u32, pc: u64) Op {
+            const d = ops.decode(inst, pc);
+            return @bitCast([2]u64{ d.lo, d.imm });
+        }
+    }.f;
+    // ALU op 0 (`add x0, x0, #1`) followed by `ldr x1, [x2]`
+    const ops_with_mem = [_]Op{
+        toOp(0x9100_0400, 0x1000), // add x0, x0, #1
+        toOp(0xf940_0041, 0x1004), // ldr x1, [x2]
+    };
+    try t.expect(!jit.touchesMem(ops_with_mem[0]));
+    try t.expect(jit.touchesMem(ops_with_mem[1]));
+    try t.expect(blockHasMemOp(&ops_with_mem));
+
+    // Pure ALU block (`add x0, x0, #1; add x1, x1, #2`)
+    const ops_alu_only = [_]Op{
+        toOp(0x9100_0400, 0x1000), // add x0, x0, #1
+        toOp(0x9100_0821, 0x1004), // add x1, x1, #2
+    };
+    try t.expect(!blockHasMemOp(&ops_alu_only));
 }
