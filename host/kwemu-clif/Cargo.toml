@@ -1,0 +1,9 @@
+[package]
+name = "kwemu-clif"
+version = "0.4.1"
+edition = "2024"
+license = "MIT"
+description = "Standalone Phase 2 KWIR v1 -> Cranelift CLIF -> native machine code JIT backend for kwemu"
+
+[dependencies]
+cranelift-codegen = { version = "0.139.1", default-features = false, features = ["std", "host-arch"] }
