@@ -1,0 +1,8 @@
+.{
+    .name = .kwemu_wasm_emit,
+    .version = "0.4.0",
+    .fingerprint = 0x527a6438b9be4fc5,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

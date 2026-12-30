@@ -4,3 +4,5 @@ vendor/
 tmp/
 .DS_Store
 tools/elf-aot/runner/target/
+host/kwemu-clif/target/
+host/wasmtime/target/
