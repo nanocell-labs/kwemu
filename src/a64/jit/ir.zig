@@ -245,6 +245,138 @@ pub const Op = enum(u8) {
     /// Indirect branch terminator (`a: i64` raw target, `aux` = op_k, `fl.w32` = is_blr,
     /// `fl.signed` = is_ret). `b` holds live `flags`.
     term_indirect,
+
+    // ---- Wave 1: V-register state, V-memory, SVC, and Scalar FP -----------
+    /// Read V0..V31 (`aux = 0..31`) -> `v128`.
+    get_v,
+    /// Write `a: v128` to V0..V31 (`aux = 0..31`).
+    set_v,
+    /// Read S0..S31 (`aux = 0..31`) -> `f32`.
+    get_f32,
+    /// Write `a: f32` to S0..S31 (`aux = 0..31`, zero-extending upper 96 bits).
+    set_f32,
+    /// Read D0..D31 (`aux = 0..31`) -> `f64`.
+    get_f64,
+    /// Write `a: f64` to D0..D31 (`aux = 0..31`, zero-extending upper 64 bits).
+    set_f64,
+    /// Vector/FP load (`aux` = op_k, `a` = va, `b` = live flags,
+    /// `aux16` = `sz_log2 (0..4: 1B..16B) | pair_lo | pair_hi`) -> `v128`.
+    mem_load_v,
+    /// Vector/FP store (`aux` = op_k, `a` = va, `b` = `v128`, `c` = live flags,
+    /// `aux16` = `sz_log2 (0..4: 1B..16B) | pair_lo | pair_hi`) -> `void`.
+    mem_store_v,
+    /// Syscall terminator (`SVC`): pack live `b` flags, store `block_end_pc`,
+    /// return `(jl << 8) | code_syscall (67)`.
+    term_svc,
+    /// Bitcast int -> float (`fl.w32`: i32->f32 else i64->f64).
+    bitcast_i_f,
+    /// Bitcast float -> int (`fl.w32`: f32->i32 else f64->i64).
+    bitcast_f_i,
+    /// Scalar FP binary ops (`fl.w32`: f32 else f64).
+    fadd,
+    fsub,
+    fmul,
+    fdiv,
+    /// Scalar FP unary ops (`fl.w32`: f32 else f64).
+    fsqrt,
+    fabs,
+    fneg,
+    /// Scalar fused multiply-add: `a * b + c` (`fl.w32`: f32 else f64).
+    fma,
+    /// Scalar FP select: `c ? a : b` (`fl.w32`: f32 else f64, `c: i32`).
+    fsel,
+    /// Scalar FP width convert (`fl.w32`: true = f64->f32, false = f32->f64).
+    fcvt,
+    /// Int -> FP (`fl.w32`: dst f32, `fl.signed`: signed, `aux`: src 32-bit if 1).
+    fcvt_from_int,
+    /// FP -> Int truncating/saturating (`fl.w32`: src f32, `fl.signed`: signed, `aux`: dst 32-bit if 1).
+    fcvt_to_int,
+    /// Scalar FP compare -> lazy `flags` (`fl.w32`: f32 else f64).
+    flags_fcmp,
+
+    // ---- Wave 2: AdvSIMD `v128` ops ---------------------------------------
+    /// `v128` 64-bit immediate splat (`imm64[aux16]`; `aux`: 1 = both halves, 0 = lo only).
+    vconst_splat64,
+    /// Duplicate GPR `a: i64` into `v128` lanes (`aux = sz_log2 (0..3) | (q << 4)`).
+    vdup_x,
+    /// Extract 64-bit lane `aux` (0 or 1) from `a: v128` -> `i64`.
+    vextract64,
+    /// Replace 64-bit lane `aux` (0 or 1) of `a: v128` with `b: i64` -> `v128`.
+    vins64,
+    /// Bitwise vector binary (`aux`: 0=AND, 1=BIC, 2=ORR, 3=ORN, 4=EOR).
+    vbit_bin,
+    /// Bitwise select: `(a & b) | (~a & c)` (`BSL`).
+    vbsl,
+    /// Bitwise NOT (`v128`).
+    vnot,
+    /// Integer vector binary (`aux = elem_log2 (0..3) | (subop << 2)`, `fl.w32 = !q`).
+    vint_bin,
+    /// FP vector binary (`aux = (is_f64 << 4) | subop`, `fl.w32 = !q`).
+    vfp_bin,
+    /// Vector immediate shift (`aux = elem_log2 | (kind << 2)`, `aux16 = shift`, `fl.w32 = !q`).
+    vshift_imm,
+    /// Zero upper 64 bits of `a: v128`.
+    vzero_hi,
+
+    // ---- Wave 3: LSE Atomics ----------------------------------------------
+    /// Aligned atomic load (`LDAR`/`LDAPUR`, `aux` = op_k, `a` = va, `b` = live flags, `aux16` = sz|ext).
+    atomic_load,
+    /// Aligned atomic store (`STLR`/`STLUR`, `aux` = op_k, `a` = va, `b` = val, `c` = live flags, `aux16` = sz).
+    atomic_store,
+    /// Aligned LSE RMW (`LDADD`/`LDCLR`/`LDEOR`/`LDSET`/`LDSMAX`/`LDSMIN`/`LDUMAX`/`LDUMIN`/`SWP`).
+    /// `aux` = op_k, `a` = va, `b` = operand, `c` = live flags, `aux16 = sz_log2 | (lse_op << 2)`.
+    atomic_rmw,
+    /// Aligned LSE CAS (`aux` = op_k, `a` = va, `b` = expected, `c` = new_val, `aux16 = sz_log2`).
+    atomic_cas,
+
+    // ---- Wave 2B: Expanded AdvSIMD `v128` ops (KWIR) ----------------------
+    /// 128-bit vector constant: `lo = imm64[aux16]`, `hi = imm64[aux16 + 1]`.
+    vconst128,
+    /// 16-byte shuffle of `(a: v128, b: v128)` by 16-byte mask in `imm64[aux16..aux16+2]`.
+    /// `fl.w32 = !q` (zero upper 64 bits).
+    vshuffle,
+    /// Byte table lookup `i8x16.swizzle(a: v128, b: v128)` (index >= 16 -> 0).
+    /// `fl.w32 = !q` (zero upper 64 bits).
+    vswizzle,
+    /// Extract lane `aux >> 2` of element `aux & 3` (0=B,1=H,2=S,3=D) from `a: v128` -> `i64`.
+    /// `fl.signed`: sign-extend lane; `fl.w32`: zero-extend low 32 bits after sign-ext (`SMOV Wd`).
+    vextract_lane,
+    /// Insert low `8 << (aux & 3)` bits of `b: i64` into lane `aux >> 2` of `a: v128` -> `v128`.
+    vins_lane,
+    /// Integer vector unary (`aux = elem_log2 (0..3) | (subop << 2)`, `fl.w32 = !q`).
+    /// subop: 0=abs, 1=neg, 2=cnt(popcnt B), 3=rbit(B), 4=clz(B/H/S), 5=cls(B/H/S).
+    vint_un,
+    /// Widen half of `a: v128` (`aux = narrow_elem (0..2) | (high << 2) | (unsigned << 3)`).
+    vwiden,
+    /// Widening multiply of half of `(a, b)` (`aux = narrow_elem (0..2) | (high << 2) | (unsigned << 3)`).
+    vextmul,
+    /// Pairwise widening add (`aux = narrow_elem (0..1) | (unsigned << 2)`, `fl.w32 = !q`).
+    vextadd_p,
+    /// Across-lane integer reduction (`aux = elem (0..2) | (kind << 2)`, `fl.w32 = !q`).
+    /// kind: 0=addv, 1=smaxv, 2=sminv, 3=umaxv, 4=uminv, 5=saddlv, 6=uaddlv.
+    vacross,
+    /// Dot product accumulate: `a + dot4(b, c)` per 32-bit lane (`aux`: 0=SDOT, 1=UDOT; `fl.w32 = !q`).
+    vdot,
+    /// Register variable shift `[SU][R]SHL` (`aux = elem (0..3) | (signed << 2) | (round << 3)`, `fl.w32 = !q`).
+    vshl_reg,
+    /// Saturating binary/ternary (`fl.side_fx = true` for `FPSR.QC`; `aux = elem | (subop << 2)`).
+    /// subop: 0=sqadd, 1=uqadd, 2=sqsub, 3=uqsub, 4=sqdmulh, 5=sqrdmulh, 6=sqdmull, 7=sqdmlal, 8=sqdmlsl.
+    /// `fl.w32 = !q`, `fl.sub = is_scalar`, `fl.signed = is_high_half` (subops 6..8). `c = Vd` for 7..8 else `no_val`.
+    vq_bin,
+    /// Saturating unary/shift (`fl.side_fx = true` for `FPSR.QC`; `aux = elem | (subop << 2)`, `aux16 = sh`).
+    /// subop: 0=sqabs, 1=sqneg, 2=sqshl, 3=uqshl, 4=sqshlu. `fl.w32 = !q`, `fl.sub = is_scalar`.
+    vq_un,
+    /// Saturating narrow (`fl.side_fx = true` for `FPSR.QC`; `aux = narrow_elem (0..2) | (x << 2)`, `aux16 = sh`).
+    /// `x` bits: bit0=src_signed, bit1=dst_signed, bit2=round, bit3=scalar.
+    /// `fl.w32 = !q`; when `!fl.w32` (`q == true`), `b = Vd` preserves low 64 bits; else `b = no_val`.
+    vq_narrow,
+    /// Vector FP fused multiply-add `c ± a*b` (`aux = (is_f64 << 4) | subop(0=fma,1=fnma)`).
+    /// `fl.w32 = !q`, `fl.sub = is_scalar`, `fl.side_fx = exact`, `aux16 = op_k`.
+    vfp_fma,
+    /// Vector FP unary/rint/cvt/across (`aux = (is_f64 << 5) | subop(0..25)`).
+    /// `fl.w32 = !q`, `fl.sub = is_scalar`, `fl.signed = high_half` (fcvtl2/fcvtn2),
+    /// `fl.side_fx = exact`, `aux16 = op_k`. `b = Vd` only for fcvtn2 (`subop==21 && fl.signed`), else `no_val`.
+    vfp_un,
 };
 
 /// 12-byte compact flat IR instruction.
@@ -326,6 +458,25 @@ pub const IrBuf = struct {
         const idx = self.n_imm;
         self.imm64[idx] = v;
         self.n_imm += 1;
+        return idx;
+    }
+
+    /// Append or deduplicate a consecutive `(lo, hi)` 128-bit pair in `imm64[]`,
+    /// returning the base index `idx` such that `imm64[idx] == lo` and `imm64[idx + 1] == hi`.
+    pub fn addImmPair(self: *IrBuf, lo: u64, hi: u64) u16 {
+        if (self.n_imm >= 2) {
+            for (0..self.n_imm - 1) |i| {
+                if (self.imm64[i] == lo and self.imm64[i + 1] == hi) return @intCast(i);
+            }
+        }
+        if (self.n_imm + 2 > max_imm) {
+            self.overflow = true;
+            return 0;
+        }
+        const idx = self.n_imm;
+        self.imm64[idx] = lo;
+        self.imm64[idx + 1] = hi;
+        self.n_imm += 2;
         return idx;
     }
 
@@ -438,17 +589,24 @@ pub const IrBuf = struct {
             const op: Op = @enumFromInt(f.value);
             var m: u8 = 0;
             const ha = switch (op) {
-                .nop, .k32, .k64, .pc_rel, .get_x, .get_nzcv, .legacy_op, .term_goto => false,
+                .nop, .k32, .k64, .pc_rel, .get_x, .get_nzcv, .legacy_op, .term_goto,
+                .get_v, .get_f32, .get_f64, .term_svc, .vconst_splat64, .vconst128 => false,
                 else => true,
             };
             const hb = switch (op) {
                 .add32, .sub32, .mul32, .and32, .or32, .xor32, .shl32, .shr_u32, .shr_s32, .rotr32, .udiv32, .sdiv32, .cmp32, .sel32,
                 .add64, .sub64, .mul64, .mulhu64, .mulhs64, .and64, .or64, .xor64, .shl64, .shr_u64, .shr_s64, .rotr64, .udiv64, .sdiv64, .cmp64, .sel64,
-                .flags_sub, .flags_add, .flags_ccmp, .mem_load, .mem_store, .legacy_op, .side_exit, .term_goto, .term_cond, .term_indirect => true,
+                .flags_sub, .flags_add, .flags_ccmp, .mem_load, .mem_store, .legacy_op, .side_exit, .term_goto, .term_cond, .term_indirect,
+                .mem_load_v, .mem_store_v, .term_svc, .fadd, .fsub, .fmul, .fdiv, .fma, .fsel, .flags_fcmp,
+                .vins64, .vbit_bin, .vbsl, .vint_bin, .vfp_bin,
+                .atomic_load, .atomic_store, .atomic_rmw, .atomic_cas,
+                .vshuffle, .vswizzle, .vins_lane, .vextmul, .vdot, .vshl_reg, .vq_bin, .vq_narrow, .vfp_fma, .vfp_un => true,
                 else => false,
             };
             const hc = switch (op) {
-                .sel32, .sel64, .mem_store => true,
+                .sel32, .sel64, .mem_store, .mem_store_v, .fma, .fsel, .vbsl,
+                .atomic_store, .atomic_rmw, .atomic_cas,
+                .vdot, .vq_bin, .vfp_fma => true,
                 else => false,
             };
             const cm = switch (op) {
