@@ -48,6 +48,7 @@ const atomic = @import("atomic.zig");
 const crc = @import("crc.zig");
 const locals_mod = @import("locals.zig");
 const ir_mod = @import("ir.zig");
+const ir_wire = @import("ir_wire.zig");
 const lower = @import("lower.zig");
 const intrinsic = @import("intrinsic.zig");
 const Cpu = kwemu.Cpu;
@@ -111,63 +112,65 @@ pub const At = struct {
 };
 
 /// The module's A64 emission state (`Emit.x`): one part per family.
+/// Under `comptime jc.ir_only`, all Wasm-only planner/local/family fields are
+/// zero-sized (`void`), leaving only `ir: ir_mod.IrBuf`.
 pub const EmitExt = struct {
     /// Position of the padded local count of the i64 group (`locals`; with
     /// SIMD the v128, i32 and second i64 groups' counts follow at + 6, + 12
     /// and + 18),
     /// patched once the code is emitted.
-    locals_at: usize = 0,
+    locals_at: if (jc.ir_only) void else usize = if (jc.ir_only) {} else 0,
     /// A `generic` call ran last: regs in memory are current and the
     /// register locals are not; the next op of a family (and every exit,
     /// through `sync`) loads them first, so a run of generic ops spills and
     /// reloads once.
-    stale: bool = false,
-    member: []const Op = &.{},
-    scalar_end: usize = 0,
+    stale: if (jc.ir_only) void else bool = if (jc.ir_only) {} else false,
+    member: if (jc.ir_only) void else []const Op = if (jc.ir_only) {} else &.{},
+    scalar_end: if (jc.ir_only) void else usize = if (jc.ir_only) {} else 0,
     /// FP level of the module (`fpBegin`): 0 each op guarded, 1 FPCR
     /// default and FPSR.IXC set, 2 also IOC, DZC, OFC, UFC set, 3 opt-in
     /// `cap_fast_fp` (FPCR default, relaxed FPSR/NaN: bare native Wasm FP).
-    fp_level: u8 = 0,
+    fp_level: if (jc.ir_only) void else u8 = if (jc.ir_only) {} else 0,
     /// True if any member has a checkable vector FP op (`vec.fpCheckable`):
     /// controls whether `l_fpk`, `l_seg` and `l_segx` are allocated.
-    fp_has_vec: bool = false,
+    fp_has_vec: if (jc.ir_only) void else bool = if (jc.ir_only) {} else false,
     /// The current member starts with the check of `fp_level` (`fpEntry`):
     /// its FP ops may assume it.
-    fp_checked: bool = false,
+    fp_checked: if (jc.ir_only) void else bool = if (jc.ir_only) {} else false,
     /// ... and an FP op whose result fails its check calls the interpreter
     /// (jitcore.zig `fpHandBack` marked the block) instead of handing back.
-    fp_calls: bool = false,
+    fp_calls: if (jc.ir_only) void else bool = if (jc.ir_only) {} else false,
     /// True if compiling a single-block self-loop module (`beginModule`).
-    is_self_loop: bool = false,
+    is_self_loop: if (jc.ir_only) void else bool = if (jc.ir_only) {} else false,
     /// Block currently being compiled (single-block module; set by `beginModule`).
-    cur_block: ?*const Block = null,
+    cur_block: if (jc.ir_only) void else ?*const Block = if (jc.ir_only) {} else null,
     /// Single-block IR pre-plan cached in `e.x.ir` by `locals()` for `emitBody()`.
-    ir_cached: bool = false,
-    ir_cached_first_write: u16 = ir_mod.no_val,
-    ir_cached_ops_len: u16 = 0,
+    ir_cached: if (jc.ir_only) void else bool = if (jc.ir_only) {} else false,
+    ir_cached_first_write: if (jc.ir_only) void else u16 = if (jc.ir_only) {} else ir_mod.no_val,
+    ir_cached_ops_len: if (jc.ir_only) void else u16 = if (jc.ir_only) {} else 0,
     /// Current v2 cluster index being declared by `locals()` (incremented per cluster).
-    v2_cluster: u8 = 0,
+    v2_cluster: if (jc.ir_only) void else u8 = if (jc.ir_only) {} else 0,
     /// Bitmask of V0..V31 stored as unboxed native `f64` locals instead of `v128`
     /// (`computeScalarRegs`: only touched by scalar double ops / LDR D / STR D).
-    d_only: u32 = 0,
+    d_only: if (jc.ir_only) void else u32 = if (jc.ir_only) {} else 0,
     /// Bitmask of V0..V31 stored as unboxed native `f32` locals instead of `v128`
     /// (`computeScalarRegs`: strictly disjoint from `d_only`).
-    s_only: u32 = 0,
+    s_only: if (jc.ir_only) void else u32 = if (jc.ir_only) {} else 0,
     /// Bitmask of `d_only | s_only` registers already written in the current member prefix
     /// (merged into `cm.l_dw` at exits/member-transfers/back-edges/spills via `syncDw`).
-    dw_written: u32 = 0,
+    dw_written: if (jc.ir_only) void else u32 = if (jc.ir_only) {} else 0,
     /// Write-only registers omitted from the prologue of an acyclic single-member
     /// function; restored strictly inside cold `handBack` branches when unwritten.
-    wo_cold: EntryKills = .{},
-    lm: locals_mod.LocalMap = .{},
+    wo_cold: if (jc.ir_only) void else EntryKills = if (jc.ir_only) {} else .{},
+    lm: if (jc.ir_only) void else locals_mod.LocalMap = if (jc.ir_only) {} else .{},
     ir: ir_mod.IrBuf = .{},
-    ro: alu.RoPlan = .{},
-    alu: alu.Ext = .{},
-    alu_rg: alu.RgExt = .{},
-    bits: bits.Ext = .{},
-    mem: mem.Ext = .{},
-    branch: branch.Ext = .{},
-    vec: vec.Ext = .{},
+    ro: if (jc.ir_only) void else alu.RoPlan = if (jc.ir_only) {} else .{},
+    alu: if (jc.ir_only) void else alu.Ext = if (jc.ir_only) {} else .{},
+    alu_rg: if (jc.ir_only) void else alu.RgExt = if (jc.ir_only) {} else .{},
+    bits: if (jc.ir_only) void else bits.Ext = if (jc.ir_only) {} else .{},
+    mem: if (jc.ir_only) void else mem.Ext = if (jc.ir_only) {} else .{},
+    branch: if (jc.ir_only) void else branch.Ext = if (jc.ir_only) {} else .{},
+    vec: if (jc.ir_only) void else vec.Ext = if (jc.ir_only) {} else .{},
 };
 
 pub const Family = enum { alu, bits, mem, branch, none };
@@ -200,11 +203,30 @@ pub fn supported(o: Op) bool {
         .bits => bits.supported(o),
         .mem => mem.supported(o),
         .branch => branch.supported(o),
-        .none => jc.table_ok or gen.decode(o.aux()) != null or atomic.decode(o.aux()) != null or xzrLoad(o) != null or vec.decode(o.aux()) != null or crc.decode(o.aux()) != null,
+        .none => jc.table_ok or gen.decode(o.aux()) != null or atomic.decode(o.aux()) != null or (!jc.ir_only and xzrLoad(o) != null) or vec.decode(o.aux()) != null or crc.decode(o.aux()) != null,
+    };
+}
+
+/// Whether `o` accesses guest memory (scalar/vector load/store or atomic
+/// RMW/CAS). Used by `tier.handleJitHandBack` to avoid false `hwMmuHandBack`
+/// downgrades on exact-FP or non-memory partial hand-backs.
+pub fn touchesMem(o: Op) bool {
+    return switch (family(o.h)) {
+        .mem => true,
+        .none => if (atomic.decode(o.aux())) |a|
+            atomic.touchesMem(a)
+        else if (xzrLoad(o) != null)
+            true
+        else if (vec.decode(o.aux())) |v|
+            vec.isMem(v)
+        else
+            false,
+        else => false,
     };
 }
 
 pub fn usage(o: Op) Use {
+    if (comptime jc.ir_only) unreachable;
     return switch (family(o.h)) {
         .alu => alu.usage(o),
         .bits => bits.usage(o),
@@ -361,6 +383,7 @@ const family_emit_table: [@typeInfo(Family).@"enum".fields.len]FamilyEmitFn = bl
 };
 
 pub fn emitOp(e: *Emit, o: Op, k: usize, pc: u64, b: *const Block, self_loop: bool) void {
+    if (comptime jc.ir_only) unreachable;
     const at: At = .{ .k = k, .pc = pc, .b = b, .self_loop = self_loop };
     const fam = family(o.h);
     if (fam != .none) {
@@ -407,6 +430,7 @@ fn xzrLoad(o: Op) ?Op {
 /// generic.zig translates; UDF and unallocated space) are handed back
 /// without the call.
 fn generic(e: *Emit, o: Op, at: At) void {
+    if (comptime jc.ir_only) unreachable;
     std.debug.assert(!e.x.vec.seg.on); // (`vec.segClass`: a segment runs no op that cannot be run again)
     if (alwaysTraps(o.aux())) return e.handBack(at.k, at.pc);
     const u = e.use.?.*;
@@ -485,6 +509,7 @@ noinline fn emitLlscBody(
     full: bool,
     first_m: atomic.LlscMatch,
 ) void {
+    if (comptime jc.ir_only) unreachable;
     alu.emitRoGuards(e, b);
     var patched: [64]Op = undefined;
     const eff_ops = alu.applyRoFolds(&e.x.ro, body_ops, &patched, false);
@@ -525,7 +550,259 @@ noinline fn emitLlscBody(
     }
 }
 
+/// Find the earliest guest op index in `ir` that cannot be encoded in `KWIR` v1
+/// (`legacy_op`, or `mem_load`/`mem_store` when `!allow_mem`).
+fn firstUnsupportedIrOp(ir: *const ir_mod.IrBuf, allow_mem: bool) ?usize {
+    var best: ?usize = null;
+    for (ir.insts[0..ir.len]) |inst| {
+        if (inst.fl.dead or inst.op == .nop) continue;
+        const is_mem_op = inst.op == .mem_load or inst.op == .mem_store or
+            inst.op == .mem_load_v or inst.op == .mem_store_v or
+            inst.op == .atomic_load or inst.op == .atomic_store or
+            inst.op == .atomic_rmw or inst.op == .atomic_cas;
+        const bad = inst.op == .legacy_op or (!allow_mem and is_mem_op);
+        if (bad) {
+            const k: usize = inst.aux;
+            if (best == null or k < best.?) best = k;
+        }
+    }
+    return best;
+}
+
+/// Compute X0..X30/SP read & write bitmasks directly from an optimized `IrBuf`,
+/// avoiding `blockUse` / per-family `usage` dispatch in `KWIR` wire mode.
+fn irRegMasks(ir: *const ir_mod.IrBuf) struct { read: u32, write: u32 } {
+    var read_mask: u32 = 0;
+    var write_mask: u32 = 0;
+    for (ir.insts[0..ir.len]) |inst| {
+        if (inst.fl.dead or inst.op == .nop) continue;
+        if (inst.op == .get_x and inst.aux < 32) {
+            read_mask |= @as(u32, 1) << @intCast(inst.aux);
+        } else if (inst.op == .set_x and inst.aux < 32) {
+            write_mask |= @as(u32, 1) << @intCast(inst.aux);
+        }
+    }
+    return .{ .read = read_mask, .write = write_mask };
+}
+
+/// Phase 2 direct `KWIR` v1 emission hook for single-block members (ALU, bits,
+/// flags, branches, `self_loop`, partial hand-back, and `hw_mmu` scalar memory).
+/// Returns encoded wire length when the block can be compiled directly via
+/// Cranelift without touching Wasm; returns `error.Overflow` when `IrBuf` or
+/// `e.buf` overflows so `install()` retries with a shorter prefix instead of
+/// permanently blacklisting the block, or `error.Unsupported` if op 0 itself
+/// cannot be encoded.
+pub noinline fn tryEmitIrWire(
+    e: *Emit,
+    cpu: *Cpu,
+    b: *const Block,
+    body_ops: []const Op,
+    full: bool,
+    self_loop: bool,
+) jc.Error!usize {
+    if (body_ops.len == 0) return error.Unsupported;
+    if (self_loop and tier.multi_cpu and !e.up) return error.Unsupported;
+
+    const all = ops(cpu, b);
+    var cur_ops = body_ops;
+    var cur_full = full;
+    var cur_self_loop = self_loop;
+    const hw_perm_off: u32 = @intCast(@offsetOf(Cpu, "priv") + @offsetOf(@FieldType(Cpu, "priv"), "hw_perm_base"));
+    const allow_mem = true;
+
+    // Try lifting full block first; if a mid-block `legacy_op` (e.g. SVC/FP/SIMD)
+    // is encountered at op `k > 0`, truncate to prefix `body_ops[0..k]` with
+    // `flag_partial_handback` so ops `0..k-1` still run natively with ZERO Wasm!
+    var attempt: u8 = 0;
+    while (attempt < 2) : (attempt += 1) {
+        if (!lower.buildIrForWire(e, b, cur_ops, cur_self_loop, cur_full)) {
+            return if (e.x.ir.overflow) error.Overflow else error.Unsupported;
+        }
+
+        const end_pc_off_u64 = b.endPc() -% e.pc_base;
+        const start_pc_off_u64 = b.pc -% e.pc_base;
+        if (end_pc_off_u64 > std.math.maxInt(u16) or start_pc_off_u64 > std.math.maxInt(u16)) return error.Unsupported;
+        if (!cur_full and (cur_ops.len >= 64 or cur_ops.len >= all.len)) return error.Unsupported;
+
+        var flags: u16 = 0;
+        if (cur_self_loop) flags |= ir_wire.flag_self_loop;
+        if (e.hw_mmu) flags |= ir_wire.flag_hw_mmu;
+        if (e.no_budget) flags |= ir_wire.flag_no_budget;
+        if (!cur_full) flags |= ir_wire.flag_partial_handback;
+        if (e.ro_sealed) flags |= ir_wire.flag_ro_sealed;
+        if (e.up) flags |= ir_wire.flag_up;
+        if (e.mem32) flags |= ir_wire.flag_mem32;
+        if (e.pic_pc) flags |= ir_wire.flag_pic_pc;
+
+        const masks = irRegMasks(&e.x.ir);
+        if (ir_wire.encode(&e.x.ir, .{
+            .flags = flags,
+            .n_insn = @intCast(b.ninsn),
+            .end_pc_offset = @intCast(end_pc_off_u64),
+            .start_pc_offset = @intCast(start_pc_off_u64),
+            .handback_op = if (!cur_full) (@as(u16, @intCast(cur_ops.len)) | (@as(u16, @intFromEnum(all[cur_ops.len].h)) << 8)) else 0,
+            .hw_perm_off = hw_perm_off,
+            .pc_base = e.pc_base,
+            .read_mask = masks.read,
+            .write_mask = masks.write,
+        }, e.buf)) |n| {
+            return n;
+        } else |err| switch (err) {
+            error.UnsupportedOp => {
+                if (attempt == 0) {
+                    if (firstUnsupportedIrOp(&e.x.ir, allow_mem)) |k| {
+                        if (k > 0 and k < cur_ops.len) {
+                            cur_ops = cur_ops[0..k];
+                            cur_full = false;
+                            cur_self_loop = false;
+                            continue;
+                        }
+                    }
+                }
+                return error.Unsupported;
+            },
+            error.Overflow, error.BufferTooSmall => return error.Overflow,
+        }
+    }
+    return error.Unsupported;
+}
+
+/// Phase 2 `KWIR` v2 multi-block Region CFG encoder (`1..=32` members).
+/// Streams compacted per-member IR directly into `e.buf` with zero heap
+/// allocations. Supports both RO-sealed regions (`flag_ro_sealed` set) and
+/// writable / guest-JIT regions (`flag_ro_sealed` clear; host validates each
+/// cross-member transition once per `enter()` via `checked_mask` + `Block.op` +
+/// `Block.tgen`/`tlb_x`).
+pub noinline fn tryEmitIrWireRegion(
+    e: *Emit,
+    cpu: *Cpu,
+    rg: *const jc.Region,
+) ?usize {
+    if (rg.n == 0 or rg.n > ir_wire.v2_max_members) return null;
+    if (!e.ro_sealed and tier.multi_cpu and !e.up) return null;
+
+    const prefix_len = ir_wire.v2_header_size + rg.n * ir_wire.v2_member_size;
+    if (e.buf.len < prefix_len) return null;
+
+    const hw_perm_off: u32 = @intCast(@offsetOf(Cpu, "priv") + @offsetOf(@FieldType(Cpu, "priv"), "hw_perm_base"));
+    const cur_entry_off: u32 = @intCast(jc.jit_off + @offsetOf(jc.State, "cur_entry"));
+    const cur_off: u32 = @intCast(jc.jit_off + @offsetOf(jc.State, "cur"));
+    const allow_mem = true;
+
+    var cur_pos: usize = prefix_len;
+    var total_inst: usize = 0;
+    var region_has_mem = false;
+    var region_has_fp_exact = false;
+
+    for (0..rg.n) |m| {
+        const blk = rg.block(m);
+        // Uphold `KWIR` v2 unique member `start_pc` invariant across `0..rg.n`.
+        for (0..m) |prev| {
+            if (rg.block(prev).pc == blk.pc) return null;
+        }
+        const all = ops(cpu, blk);
+        var u: usize = 0;
+        while (u < all.len and supported(all[u])) u += 1;
+        if (u == 0 or blk.ninsn == 0) return null;
+
+        const end_pc_delta: i64 = @bitCast(blk.endPc() -% blk.pc);
+        if (end_pc_delta < std.math.minInt(i16) or end_pc_delta > std.math.maxInt(i16)) return null;
+        const end_pc_off_u16: u16 = @bitCast(@as(i16, @intCast(end_pc_delta)));
+
+        var cur_ops = all[0..u];
+        var cur_full = (u == all.len);
+        var encoded: ?ir_wire.EncodedMember = null;
+
+        var attempt: u8 = 0;
+        while (attempt < 2) : (attempt += 1) {
+            // In multi-block KWIR v2 regions, pass `self_loop = false` so
+            // `lower.buildIrForWire` emits explicit target PCs on `TermGoto`/
+            // `TermCond`; the Rust v2 builder resolves both `t == m` and
+            // `t != m` uniformly via `pc == member[t].start_pc`.
+            if (!lower.buildIrForWire(e, blk, cur_ops, false, cur_full)) return null;
+
+            if (ir_wire.encodeMemberPayload(&e.x.ir, allow_mem, e.buf[cur_pos..])) |em| {
+                encoded = em;
+                break;
+            } else |err| switch (err) {
+                error.UnsupportedOp => {
+                    if (attempt == 0) {
+                        if (firstUnsupportedIrOp(&e.x.ir, allow_mem)) |k| {
+                            if (k > 0 and k < cur_ops.len) {
+                                cur_ops = cur_ops[0..k];
+                                cur_full = false;
+                                continue;
+                            }
+                        }
+                    }
+                    return null;
+                },
+                else => return null,
+            }
+        }
+
+        const em = encoded orelse return null;
+        total_inst += em.n_inst;
+        if (total_inst > ir_wire.v2_max_total_inst) return null;
+        if (em.has_mem) region_has_mem = true;
+        if (em.has_fp_exact) region_has_fp_exact = true;
+
+        var m_flags: u16 = 0;
+        if (em.has_mem) m_flags |= ir_wire.flag_has_mem;
+        if (em.has_fp_exact) m_flags |= ir_wire.flag_fp_exact;
+        if (!cur_full) m_flags |= ir_wire.flag_partial_handback;
+
+        if (!cur_full and (cur_ops.len >= 64 or cur_ops.len >= all.len)) return null;
+
+        ir_wire.writeMemberDesc(m, .{
+            .flags = m_flags,
+            .n_insn = @intCast(blk.ninsn),
+            .end_pc_offset = end_pc_off_u16,
+            .handback_op = if (!cur_full) (@as(u16, @intCast(cur_ops.len)) | (@as(u16, @intFromEnum(all[cur_ops.len].h)) << 8)) else 0,
+            .expected_op = if (e.ro_sealed) 0 else blk.op,
+            .start_pc = blk.pc,
+            .block_off = if (e.ro_sealed) 0 else jc.blockOffsetOfIdx(rg.idx[m]),
+        }, em.n_inst, em.n_imm, @intCast(cur_pos), e.buf);
+
+        cur_pos += em.written;
+    }
+
+    var r_flags: u16 = 0;
+    if (e.ro_sealed) r_flags |= ir_wire.flag_ro_sealed;
+    if (region_has_mem) r_flags |= ir_wire.flag_has_mem;
+    if (region_has_fp_exact) r_flags |= ir_wire.flag_fp_exact;
+    if (e.hw_mmu) r_flags |= ir_wire.flag_hw_mmu;
+    if (e.no_budget) r_flags |= ir_wire.flag_no_budget;
+    if (e.up) r_flags |= ir_wire.flag_up;
+    if (e.mem32) r_flags |= ir_wire.flag_mem32;
+    if (e.pic_pc) r_flags |= ir_wire.flag_pic_pc;
+
+    ir_wire.writeRegionHeader(.{
+        .flags = r_flags,
+        .n_members = @intCast(rg.n),
+        .hw_perm_off = hw_perm_off,
+        .pc_base = e.pc_base,
+        .cur_entry_off = cur_entry_off,
+        .cur_off = cur_off,
+    }, e.buf);
+
+    return cur_pos;
+}
+
+/// Patch post-tenure `Block.op` indices into `KWIR` v2 `MemberDesc.expected_op`
+/// fields after `jitcore.install()` finishes tenuring every member of `rg`.
+pub fn patchIrWireRegionOps(cpu: *const Cpu, buf: []u8, rg: *const jc.Region) bool {
+    if (!ir_wire.isV2Region(buf, rg.n)) return false;
+    const r_flags = std.mem.readInt(u16, buf[6..8], .little);
+    if ((r_flags & ir_wire.flag_ro_sealed) != 0) return true;
+    for (0..rg.n) |m| {
+        ir_wire.patchMemberExpectedOp(buf, m, cpu.blocks()[rg.idx[m]].op);
+    }
+    return true;
+}
+
 pub noinline fn emitBody(e: *Emit, b: *const Block, body_ops: []const Op, self_loop: bool, full: bool) void {
+    if (comptime jc.ir_only) unreachable;
     // 1) Fuse classic ARMv8.0 LL/SC retry loops (both self-loop terminators AND
     //    interior superblock `.cbz_x`/`.bcond_x` loops!) into 1 Wasm
     //    `atomic.rmw`/`cmpxchg` (SMP) or plain non-atomic load+op+store (UP).
@@ -607,12 +884,14 @@ pub const nextPc = O.nextPc;
 pub const handBackStart = vec.segHandBack;
 
 pub fn blockUse(o: []const Op) Use {
+    if (comptime jc.ir_only) unreachable;
     var u: Use = .{};
     for (o) |x| u.add(usage(x));
     return u;
 }
 
 pub fn beginModule(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*const jc.Region) void {
+    if (comptime jc.ir_only) unreachable;
     const all = ops(cpu, b);
     e.x.cur_block = b;
     e.x.ir_cached = false;
@@ -877,6 +1156,7 @@ fn beginRegionAluPhase(raw: *anyopaque) void {
 }
 
 pub fn beginRegion(e: *Emit, cpu: *Cpu, rg: *const jc.Region, use: Use) void {
+    if (comptime jc.ir_only) unreachable;
     var ctx: BeginRegionCtx = .{ .e = e, .cpu = cpu, .rg = rg, .use = use };
     const phases = [_]PhaseFn{ &beginRegionMemPhase, &beginRegionAluPhase };
     runPhases(&phases, &ctx);
@@ -1067,6 +1347,7 @@ pub fn fpStateLevel(cpu: *Cpu) u8 {
 /// writes FPCR or FPSR. A module below the level that its FP ops could use is
 /// raised later (jitcore.zig `fpSample`).
 pub fn fpBegin(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*jc.Region) void {
+    if (comptime jc.ir_only) unreachable;
     e.x.fp_level = 0;
     e.x.fp_has_vec = false;
     if (!e.simd) return;
@@ -1104,6 +1385,7 @@ pub fn fpBegin(e: *Emit, cpu: *Cpu, b: *const Block, rg: ?*jc.Region) void {
 /// if it has FP ops that can rely on it, check the module's level once; on a
 /// failure flag it for `jc.fpHandBack` and hand op 0 back (nothing ran).
 pub fn fpEntry(e: *Emit, b: *const Block, o: []const Op) void {
+    if (comptime jc.ir_only) unreachable;
     e.x.fp_checked = false;
     if (e.x.fp_level == 0) return;
     if (e.x.fp_level == 3) {
@@ -1149,6 +1431,7 @@ pub fn fpEntry(e: *Emit, b: *const Block, o: []const Op) void {
 /// which keeps each op's own guard with its inline cold path; one whose
 /// results do, with calls of the interpreter for them (`fp_calls`).
 pub fn fpFail(e: *Emit, what: i32) void {
+    if (comptime jc.ir_only) unreachable;
     e.ptrCpu();
     e.k32(what);
     e.mem(W.i32_store, 2, jc.jit_off + @offsetOf(jc.State, "fp_flag"));
@@ -1163,6 +1446,7 @@ pub fn emitFpFailTramp(e: *Emit) void {
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
+    if (comptime jc.ir_only) unreachable;
     e.x.member = o;
     e.x.ir_cached = false;
     e.x.scalar_end = 0;
@@ -1188,6 +1472,7 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
 }
 
 pub fn sync(e: *Emit) void {
+    if (comptime jc.ir_only) unreachable;
     syncDw(e);
     vec.sync(e); // a pending AESE/AESD (never with stale locals)
     if (e.x.stale) reload(e); // on this path only
@@ -1201,6 +1486,7 @@ pub fn sync(e: *Emit) void {
 /// emitted (a self-loop's back edge; jitcore.zig): alu.zig skips NZCV when
 /// the block writes it before anything reads it or can leave.
 pub fn syncHead(e: *Emit) void {
+    if (comptime jc.ir_only) unreachable;
     syncDw(e);
     vec.sync(e);
     if (e.x.stale) reload(e);
@@ -1478,12 +1764,14 @@ fn localsEmitDeclPhase(raw: *anyopaque) void {
 /// Build dense typed Wasm local declarations for the current function body
 /// (`locals.zig`), declaring only live X/V registers and exact demanded scratch/IR locals.
 pub fn locals(e: *Emit, region: bool) void {
+    if (comptime jc.ir_only) unreachable;
     var ctx: LocalsCtx = .{ .e = e, .region = region };
     const phases = [_]PhaseFn{ &localsV2SetupPhase, &localsScanDemandPhase, &localsBuildEmitPhase, &localsEmitDeclPhase };
     runPhases(&phases, &ctx);
 }
 
 pub fn emitHelpers(e: *Emit) void {
+    if (comptime jc.ir_only) unreachable;
     optimizeFnBody(e);
 }
 
@@ -3474,12 +3762,14 @@ fn loadRegs(e: *Emit, use: Use, kill: EntryKills) void {
 }
 
 pub fn prologue(e: *Emit, use: Use) void {
+    if (comptime jc.ir_only) unreachable;
     // Exact `entryKills` / `wo_cold` trimming is performed by `jitcore.zig`
     // before calling `prologue` for single-block, v1 region, and v2 clusters.
     loadRegs(e, use, .{});
 }
 
 pub fn epilogue(e: *Emit, use: Use) void {
+    if (comptime jc.ir_only) unreachable;
     for (0..32) |s| {
         if (use.write & (@as(u32, 1) << @intCast(s)) != 0) store(e, W.i64_store, 3, @intCast(s), cm.local(@intCast(s)));
     }
@@ -3508,6 +3798,7 @@ const a64_off = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "a64");
 /// pointer in a64.epoch_ptr, differs from a64.seen_epoch). Called at every
 /// self-loop back edge and checked member entry, which `run` cannot see.
 pub fn poll(e: *Emit) void {
+    if (comptime jc.ir_only) unreachable;
     e.irqWord();
     if (!tier.multi_cpu or e.up) return;
     if (builtin.is_test or e.relocatable) {

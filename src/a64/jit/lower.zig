@@ -19,6 +19,7 @@
 //! fails due to IR capacity limits.
 
 const std = @import("std");
+const c = @import("../common.zig");
 const O = @import("../ops.zig");
 const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
@@ -107,7 +108,7 @@ pub fn matchDiamond(ops: []const Op, k: usize, pc_k: u64) ?Diamond {
         } else {
             return null;
         }
-        const u = jit.usage(op_i);
+        const u = if (fam == .alu) jit.alu.usage(op_i) else jit.bits.usage(op_i);
         if (u.flags_write or u.tpidr_write or u.vwrite != 0) return null;
         mod_mask |= u.write;
     }
@@ -115,7 +116,19 @@ pub fn matchDiamond(ops: []const Op, k: usize, pc_k: u64) ?Diamond {
     return .{ .join_k = join_k, .mod_mask = mod_mask };
 }
 
+/// Build and optimize `e.x.ir` for direct `KWIR` v1 wire emission (Phase 2).
+/// Returns `true` on success; `false` on overflow (caller falls back to Wasm).
+pub noinline fn buildIrForWire(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool) bool {
+    var fw: u16 = ir_mod.no_val;
+    return buildIrImpl(e, b, ops, self_loop, full, false, true, &fw);
+}
+
 noinline fn buildIr(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool, plan_known: bool, first_write_ir: *u16) bool {
+    if (comptime jc.ir_only) unreachable;
+    return buildIrImpl(e, b, ops, self_loop, full, plan_known, false, first_write_ir);
+}
+
+noinline fn buildIrImpl(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool, plan_known: bool, for_wire: bool, first_write_ir: *u16) bool {
     const ir = &e.x.ir;
     ir.reset();
 
@@ -126,12 +139,14 @@ noinline fn buildIr(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool,
         cur_pc = O.nextPc(o, cur_pc);
     }
 
-    var st = LiftState.init(ir, e, b, ops, self_loop, plan_known);
+    var st = LiftState.init(ir, e, b, ops, self_loop, plan_known, for_wire);
     var fw: u16 = ir_mod.no_val;
     var k: usize = 0;
     while (k < ops.len) {
-        if (e.x.alu.loop_lazy and k == e.x.alu.loop_lazy_first) {
-            fw = ir.len;
+        if (comptime !jc.ir_only) {
+            if (e.x.alu.loop_lazy and k == e.x.alu.loop_lazy_first) {
+                fw = ir.len;
+            }
         }
         if (k < pcs.len) {
             if (st.tryLiftDiamond(k, &pcs, &fw)) |join_k| {
@@ -155,13 +170,18 @@ noinline fn buildIr(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool,
     const OptCtx = struct {
         ir: *IrBuf,
         wide_mul: bool,
+        for_wire: bool,
     };
-    var opt_ctx: OptCtx = .{ .ir = ir, .wide_mul = e.wide_mul };
+    var opt_ctx: OptCtx = .{ .ir = ir, .wide_mul = e.wide_mul, .for_wire = for_wire };
     const opt_phases = [_]jit.PhaseFn{
         struct {
             fn run(raw: *anyopaque) void {
                 const ctx: *OptCtx = @ptrCast(@alignCast(raw));
-                opt_mod.runWith(ctx.ir, .{ .wide_mul = ctx.wide_mul });
+                if (comptime jc.ir_only) {
+                    opt_mod.runWire(ctx.ir);
+                } else {
+                    opt_mod.runWith(ctx.ir, .{ .wide_mul = ctx.wide_mul, .for_wire = ctx.for_wire });
+                }
             }
         }.run,
     };
@@ -454,6 +474,7 @@ fn memberHasFpEntry(e: *Emit, o: []const Op) bool {
 /// Used by `jitcore.zig` to trim dead `cpu.v[]` (and v2 entry `cpu.x[]`/NZCV)
 /// prologue loads while preserving exact architectural state on every exit.
 pub fn entryKills(e: *Emit, o: []const Op) EntryKills {
+    if (comptime jc.ir_only) unreachable;
     if (memberHasFpEntry(e, o)) return .{};
     var read_x: u32 = 0;
     var kill_x: u32 = 0;
@@ -561,6 +582,7 @@ fn tryEnableSimdLoopLazy(e: *Emit, ops: []const Op, self_loop: bool, full: bool)
 /// Pre-plan exact IR temp demand for a single-block module and cache `e.x.ir`
 /// so `emitBody` lowers it directly without re-lifting or re-optimizing.
 pub fn planSingle(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, full: bool) IrDemand {
+    if (comptime jc.ir_only) unreachable;
     const cap64: u8 = cm.n_ir64;
     const cap32: u8 = cm.n_ir32;
     var fw: u16 = ir_mod.no_val;
@@ -592,6 +614,7 @@ pub fn planSingle(e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, f
 /// Pre-plan maximum IR temp demand across all members of region `rg`
 /// (or only cluster `cluster_filter` when emitting v2 per-cluster functions).
 pub fn planRegion(e: *Emit, rg: *const jc.Region, cluster_filter: ?u8) IrDemand {
+    if (comptime jc.ir_only) unreachable;
     const cap64: u8 = cm.n_ir64;
     const cap32: u8 = cm.n_ir32;
     var out: IrDemand = .{};
@@ -740,6 +763,7 @@ const LiftState = struct {
     ops: []const Op,
     self_loop: bool,
     plan_known: bool,
+    for_wire: bool,
     has_fp_seg: bool,
     /// Current SSA value of each architectural X/SP/TPIDR slot (`no_val` = in Wasm local).
     reg_val: [n_xslots]Val = undefined,
@@ -756,13 +780,15 @@ const LiftState = struct {
     /// True if `cur_flags` has NOT yet been synced into architectural `l_nzcv`.
     flags_dirty: bool = false,
 
-    fn init(ir: *IrBuf, e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, plan_known: bool) LiftState {
+    fn init(ir: *IrBuf, e: *Emit, b: *const Block, ops: []const Op, self_loop: bool, plan_known: bool, for_wire: bool) LiftState {
         var has_fp_seg = false;
-        if (e.x.fp_level == 1 or e.x.fp_level == 2) {
-            for (ops) |o| {
-                if (jit.family(o.h) == .none) {
-                    has_fp_seg = true;
-                    break;
+        if (comptime !jc.ir_only) {
+            if (!for_wire and (e.x.fp_level == 1 or e.x.fp_level == 2)) {
+                for (ops) |o| {
+                    if (jit.family(o.h) == .none) {
+                        has_fp_seg = true;
+                        break;
+                    }
                 }
             }
         }
@@ -773,6 +799,7 @@ const LiftState = struct {
             .ops = ops,
             .self_loop = self_loop,
             .plan_known = plan_known,
+            .for_wire = for_wire,
             .has_fp_seg = has_fp_seg,
         };
         for (0..n_xslots) |i| {
@@ -1035,6 +1062,7 @@ const LiftState = struct {
     }
 
     fn isMemNoFault(self: *const LiftState, k: usize) bool {
+        if (comptime jc.ir_only) return false;
         return self.plan_known and k < self.e.x.mem.plan.len and switch (self.e.x.mem.plan[k].mode) {
             .use, .hoist_use, .rg_hoist_use, .iv_use => true,
             else => false,
@@ -1046,6 +1074,7 @@ const LiftState = struct {
     /// head whose `head_lo != o.imm`), skipping `va` avoids dead `add64` ops,
     /// dead temp locals, and spurious liveness extensions on `o.b`.
     fn planNeedsVa(self: *const LiftState, o: Op, k: usize, is_reg: bool, wb: bool) bool {
+        if (comptime jc.ir_only) return true;
         if (!self.plan_known) return true;
         const e = self.e;
         const p = if (k < e.x.mem.plan.len) e.x.mem.plan[k] else std.mem.zeroes(@TypeOf(e.x.mem.plan[0]));
@@ -1078,8 +1107,10 @@ const LiftState = struct {
         const o = self.ops[k];
         const mod_mask = d.mod_mask;
 
-        if (self.e.x.alu.loop_lazy and fw.* == ir_mod.no_val and k <= self.e.x.alu.loop_lazy_first and self.e.x.alu.loop_lazy_first < join_k) {
-            fw.* = self.ir.len;
+        if (comptime !jc.ir_only) {
+            if (self.e.x.alu.loop_lazy and fw.* == ir_mod.no_val and k <= self.e.x.alu.loop_lazy_first and self.e.x.alu.loop_lazy_first < join_k) {
+                fw.* = self.ir.len;
+            }
         }
 
         const cnd = self.branchCond(o);
@@ -2002,18 +2033,18 @@ const LiftState = struct {
                 // ALU/BITS/BL ops before the next legacy_op/branch/side_exit on the
                 // hot fall-through path only needs its store inside the cold side-exit arm!
                 var overwritten: u64 = 0;
-                if (self.dirty_x != 0) {
+                if (!self.for_wire and self.dirty_x != 0) {
                     for (self.ops[k + 1 ..], k + 1..) |nxt, nk| {
                         const fam = jit.family(nxt.h);
                         if (fam == .alu) {
                             if (nxt.h == .adc and nxt.g & 2 != 0) break;
-                            overwritten |= jit.usage(nxt).write;
+                            overwritten |= jit.alu.usage(nxt).write;
                         } else if (fam == .bits) {
-                            overwritten |= jit.usage(nxt).write;
+                            overwritten |= jit.bits.usage(nxt).write;
                         } else if (fam == .mem and !self.has_fp_seg and self.isMemNoFault(nk) and isLiftedScalarMem(nxt)) {
-                            overwritten |= jit.usage(nxt).write;
+                            overwritten |= jit.mem.usage(nxt).write;
                         } else if (fam == .branch and (nxt.h == .b_f or nxt.h == .bl_f)) {
-                            overwritten |= jit.usage(nxt).write;
+                            overwritten |= jit.branch.usage(nxt).write;
                         } else {
                             if (fam == .branch and nxt.h == .bl) overwritten |= @as(u64, 1) << 30;
                             break;
@@ -2147,7 +2178,2594 @@ const LiftState = struct {
         return false;
     }
 
+    inline fn vRegOf(slot: u8) u8 {
+        return @intCast((slot - O.v0_slot) >> 1);
+    }
+
+    fn emitGetV(self: *LiftState, vreg: u8) Val {
+        return self.ir.append(.{ .op = .get_v, .ty = .v128, .aux = vreg });
+    }
+
+    fn emitSetV(self: *LiftState, vreg: u8, v: Val) void {
+        _ = self.ir.append(.{ .op = .set_v, .ty = .void, .fl = .{ .side_fx = true }, .aux = vreg, .a = v });
+    }
+
+    fn emitGetF(self: *LiftState, vreg: u8, is_f32: bool) Val {
+        return self.ir.append(.{
+            .op = if (is_f32) .get_f32 else .get_f64,
+            .ty = if (is_f32) .f32 else .f64,
+            .aux = vreg,
+        });
+    }
+
+    fn emitSetF(self: *LiftState, vreg: u8, v: Val, is_f32: bool) void {
+        _ = self.ir.append(.{
+            .op = if (is_f32) .set_f32 else .set_f64,
+            .ty = .void,
+            .fl = .{ .side_fx = true },
+            .aux = vreg,
+            .a = v,
+        });
+    }
+
+    fn emitVConst64(self: *LiftState, k: u64, both: bool) Val {
+        return self.ir.append(.{
+            .op = .vconst_splat64,
+            .ty = .v128,
+            .aux = @intFromBool(both),
+            .aux16 = self.ir.addImm(k),
+        });
+    }
+
+    fn emitVConst128(self: *LiftState, lo: u64, hi: u64) Val {
+        return self.ir.append(.{
+            .op = .vconst128,
+            .ty = .v128,
+            .aux16 = self.ir.addImmPair(lo, hi),
+        });
+    }
+
+    fn emitVShuffle(self: *LiftState, a: Val, b: Val, idx: [16]u8, zero_hi: bool) Val {
+        const lo = std.mem.readInt(u64, idx[0..8], .little);
+        const hi = std.mem.readInt(u64, idx[8..16], .little);
+        return self.ir.append(.{
+            .op = .vshuffle,
+            .ty = .v128,
+            .fl = .{ .w32 = zero_hi },
+            .a = a,
+            .b = b,
+            .aux16 = self.ir.addImmPair(lo, hi),
+        });
+    }
+
+    fn emitGetVM(self: *LiftState, v: vec.V) Val {
+        const vm = self.emitGetV(v.m);
+        if (!v.bc) return vm;
+        return self.emitVShuffle(vm, vm, v.bidx, false);
+    }
+
+    fn emitRoundShr(self: *LiftState, src: Val, z: u2, signed: bool, sh: u8) Val {
+        const s = self.ir.append(.{
+            .op = .vshift_imm,
+            .ty = .v128,
+            .aux = @as(u8, z) | (@as(u8, if (signed) 2 else 1) << 2),
+            .a = src,
+            .aux16 = sh,
+        });
+        const rbit_src = if (sh > 1) self.ir.append(.{
+            .op = .vshift_imm,
+            .ty = .v128,
+            .aux = @as(u8, z) | (1 << 2),
+            .a = src,
+            .aux16 = sh - 1,
+        }) else src;
+        const one = self.emitVConst64(c.replicate(1, @as(u7, 8) << z), true);
+        const rbit = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 0, .a = rbit_src, .b = one });
+        return self.ir.append(.{ .op = .vint_bin, .ty = .v128, .aux = @as(u8, z), .a = s, .b = rbit });
+    }
+
+    fn emitPairOperands(self: *LiftState, v: vec.V) struct { ev: Val, od: Val } {
+        const esz: u8 = @as(u8, 1) << v.size;
+        const lanes: u8 = (if (v.q) @as(u8, 16) else 8) / esz;
+        var idx_ev: [16]u8 = undefined;
+        var idx_od: [16]u8 = undefined;
+        for (0..16) |i| {
+            const lane: u8 = @intCast((i / esz) % lanes);
+            const byte: u8 = @intCast(i % esz);
+            const base_ev: u8 = if (lane < lanes / 2)
+                (2 * lane) * esz
+            else
+                16 + (2 * (lane - lanes / 2)) * esz;
+            const base_od: u8 = if (lane < lanes / 2)
+                (2 * lane + 1) * esz
+            else
+                16 + (2 * (lane - lanes / 2) + 1) * esz;
+            idx_ev[i] = base_ev + byte;
+            idx_od[i] = base_od + byte;
+        }
+        const vn = self.emitGetV(v.n);
+        const vm = self.emitGetV(v.m);
+        return .{
+            .ev = self.emitVShuffle(vn, vm, idx_ev, false),
+            .od = self.emitVShuffle(vn, vm, idx_od, false),
+        };
+    }
+
+    fn isExtUnsigned(code: u16) bool {
+        return switch (code) {
+            0x89, 0x8a, 0xa9, 0xaa, 0xc9, 0xca, // op_ext unsigned
+            0x9e, 0x9f, 0xbe, 0xbf, 0xde, 0xdf, // op_extmul unsigned
+            => true,
+            else => false,
+        };
+    }
+
+    fn isSubCode(code: u16) bool {
+        return switch (code) {
+            0x71, 0x91, 0xb1, 0xd1 => true,
+            else => false,
+        };
+    }
+
+    fn isShrUCode(code: u16) bool {
+        return switch (code) {
+            0x6d, 0x8d, 0xad, 0xcd => true,
+            else => false,
+        };
+    }
+
+    /// Wave 1 + 2 + 3 direct IR lifter for `KWIR` (`self.for_wire == true`).
+    /// Returns `true` when `o` was lifted into first-class IR ops (eliminating
+    /// `legacy_op` and hand-backs for V-mem, SVC, Scalar FP, AdvSIMD, and LSE).
+    fn tryLiftWireOp(self: *LiftState, o: Op, k: usize) bool {
+        // ---- Wave 1A: V-register loads & stores (`mem` family) ----
+        switch (o.h) {
+            .ldr_v => {
+                if (o.d > 3 or o.e > 2) return false;
+                const is_reg = o.e == 2;
+                const wb = o.e == 1;
+                const old_b = if (wb) self.getX(o.b) else no_val;
+                const va = if (is_reg)
+                    self.ir.bin(.add64, .i64, self.getX(o.b), self.op2_64(o.c, o.f, o.g, o.imm))
+                else if (wb)
+                    (if (o.f != 0 and o.imm != 0) self.ir.bin(.add64, .i64, old_b, self.ir.k64(o.imm)) else old_b)
+                else if (o.b == O.zr)
+                    (if (self.e.pic_pc) self.ir.pcRel(o.imm -% self.e.pc_base) else self.ir.k64(o.imm))
+                else if (o.imm == 0)
+                    self.getX(o.b)
+                else
+                    self.ir.bin(.add64, .i64, self.getX(o.b), self.ir.k64(o.imm));
+                self.flushRegs();
+                const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                const v_ld = self.ir.append(.{
+                    .op = .mem_load_v,
+                    .ty = .v128,
+                    .fl = .{ .side_fx = true },
+                    .aux = @intCast(k),
+                    .a = va,
+                    .b = lazy_f,
+                    .aux16 = o.d,
+                });
+                if (wb and o.imm != 0) {
+                    const new_b = if (o.f != 0) va else self.ir.bin(.add64, .i64, old_b, self.ir.k64(o.imm));
+                    self.setX(o.b, new_b);
+                }
+                self.emitSetV(vRegOf(o.a), v_ld);
+                return true;
+            },
+            .ldr_q_i, .ldr_q_w, .ldr_q_r => {
+                const is_reg = o.h == .ldr_q_r;
+                const wb = o.h == .ldr_q_w;
+                const old_b = if (wb) self.getX(o.b) else no_val;
+                const va = if (is_reg)
+                    self.ir.bin(.add64, .i64, self.getX(o.b), self.op2_64(o.c, o.e, o.f, o.imm))
+                else if (wb)
+                    (if (o.f != 0 and o.imm != 0) self.ir.bin(.add64, .i64, old_b, self.ir.k64(o.imm)) else old_b)
+                else if (o.b == O.zr)
+                    (if (self.e.pic_pc) self.ir.pcRel(o.imm -% self.e.pc_base) else self.ir.k64(o.imm))
+                else if (o.imm == 0)
+                    self.getX(o.b)
+                else
+                    self.ir.bin(.add64, .i64, self.getX(o.b), self.ir.k64(o.imm));
+                self.flushRegs();
+                const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                const v_ld = self.ir.append(.{
+                    .op = .mem_load_v,
+                    .ty = .v128,
+                    .fl = .{ .side_fx = true },
+                    .aux = @intCast(k),
+                    .a = va,
+                    .b = lazy_f,
+                    .aux16 = 4, // 16B
+                });
+                if (wb and o.imm != 0) {
+                    const new_b = if (o.f != 0) va else self.ir.bin(.add64, .i64, old_b, self.ir.k64(o.imm));
+                    self.setX(o.b, new_b);
+                }
+                self.emitSetV(vRegOf(o.a), v_ld);
+                return true;
+            },
+            .str_q_i, .str_q_w, .str_q_r, .str8_i, .str16_i, .str32_i, .str64_i, .str8_r, .str16_r, .str32_r, .str64_r, .str8_w, .str16_w, .str32_w, .str64_w => {
+                if (!cm.isV(o.a)) return false;
+                const sz_log2: u16 = switch (o.h) {
+                    .str8_i, .str8_r, .str8_w => 0,
+                    .str16_i, .str16_r, .str16_w => 1,
+                    .str32_i, .str32_r, .str32_w => 2,
+                    .str64_i, .str64_r, .str64_w => 3,
+                    else => 4,
+                };
+                const is_reg = o.h == .str_q_r or o.h == .str8_r or o.h == .str16_r or o.h == .str32_r or o.h == .str64_r;
+                const wb = o.h == .str_q_w or o.h == .str8_w or o.h == .str16_w or o.h == .str32_w or o.h == .str64_w;
+                const store_v = self.emitGetV(vRegOf(o.a));
+                const old_b = if (wb) self.getX(o.b) else no_val;
+                const va = if (is_reg)
+                    self.ir.bin(.add64, .i64, self.getX(o.b), self.op2_64(o.c, o.e, o.f, o.imm))
+                else if (wb)
+                    (if (o.f != 0 and o.imm != 0) self.ir.bin(.add64, .i64, old_b, self.ir.k64(o.imm)) else old_b)
+                else if (o.b == O.zr)
+                    (if (self.e.pic_pc) self.ir.pcRel(o.imm -% self.e.pc_base) else self.ir.k64(o.imm))
+                else if (o.imm == 0)
+                    self.getX(o.b)
+                else
+                    self.ir.bin(.add64, .i64, self.getX(o.b), self.ir.k64(o.imm));
+                self.flushRegs();
+                const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                _ = self.ir.append(.{
+                    .op = .mem_store_v,
+                    .ty = .void,
+                    .fl = .{ .side_fx = true },
+                    .aux = @intCast(k),
+                    .a = va,
+                    .b = store_v,
+                    .c = lazy_f,
+                    .aux16 = sz_log2,
+                });
+                if (wb and o.imm != 0) {
+                    const new_b = if (o.f != 0) va else self.ir.bin(.add64, .i64, old_b, self.ir.k64(o.imm));
+                    self.setX(o.b, new_b);
+                }
+                return true;
+            },
+            .ldp_q, .ldp_q_w => {
+                const wb = o.h == .ldp_q_w;
+                const pre = wb and o.e != 0;
+                const old_b = if (wb) self.getX(o.b) else no_val;
+                const va = if (wb)
+                    (if (pre and o.imm != 0) self.ir.bin(.add64, .i64, old_b, self.ir.k64(o.imm)) else old_b)
+                else if (o.imm == 0)
+                    self.getX(o.b)
+                else
+                    self.ir.bin(.add64, .i64, self.getX(o.b), self.ir.k64(o.imm));
+                self.flushRegs();
+                const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                const v_lo = self.ir.append(.{
+                    .op = .mem_load_v,
+                    .ty = .v128,
+                    .fl = .{ .side_fx = true },
+                    .aux = @intCast(k),
+                    .a = va,
+                    .b = lazy_f,
+                    .aux16 = 4 | ir_mod.mem_pair_lo,
+                });
+                const v_hi = self.ir.append(.{
+                    .op = .mem_load_v,
+                    .ty = .v128,
+                    .fl = .{ .side_fx = true, .sub = true },
+                    .aux = @intCast(k),
+                    .a = no_val,
+                    .b = no_val,
+                    .aux16 = 4 | ir_mod.mem_pair_hi,
+                });
+                if (wb and o.imm != 0) {
+                    const new_b = if (pre) va else self.ir.bin(.add64, .i64, old_b, self.ir.k64(o.imm));
+                    self.setX(o.b, new_b);
+                }
+                self.emitSetV(vRegOf(o.a), v_lo);
+                self.emitSetV(vRegOf(o.c), v_hi);
+                return true;
+            },
+            .stp_q, .stp_q_w, .stp32, .stp64, .stp32_w, .stp64_w => {
+                if (!cm.isV(o.a) or !cm.isV(o.c)) return false;
+                const sz_log2: u16 = switch (o.h) {
+                    .stp32, .stp32_w => 2,
+                    .stp64, .stp64_w => 3,
+                    else => 4,
+                };
+                const wb = o.h == .stp_q_w or o.h == .stp32_w or o.h == .stp64_w;
+                const pre = wb and o.e != 0;
+                const v_lo = self.emitGetV(vRegOf(o.a));
+                const v_hi = self.emitGetV(vRegOf(o.c));
+                const old_b = if (wb) self.getX(o.b) else no_val;
+                const va = if (wb)
+                    (if (pre and o.imm != 0) self.ir.bin(.add64, .i64, old_b, self.ir.k64(o.imm)) else old_b)
+                else if (o.imm == 0)
+                    self.getX(o.b)
+                else
+                    self.ir.bin(.add64, .i64, self.getX(o.b), self.ir.k64(o.imm));
+                self.flushRegs();
+                const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                _ = self.ir.append(.{
+                    .op = .mem_store_v,
+                    .ty = .void,
+                    .fl = .{ .side_fx = true },
+                    .aux = @intCast(k),
+                    .a = va,
+                    .b = v_lo,
+                    .c = lazy_f,
+                    .aux16 = sz_log2 | ir_mod.mem_pair_lo,
+                });
+                _ = self.ir.append(.{
+                    .op = .mem_store_v,
+                    .ty = .void,
+                    .fl = .{ .side_fx = true, .sub = true },
+                    .aux = @intCast(k),
+                    .a = no_val,
+                    .b = v_hi,
+                    .c = no_val,
+                    .aux16 = sz_log2 | ir_mod.mem_pair_hi,
+                });
+                if (wb and o.imm != 0) {
+                    const new_b = if (pre) va else self.ir.bin(.add64, .i64, old_b, self.ir.k64(o.imm));
+                    self.setX(o.b, new_b);
+                }
+                return true;
+            },
+            else => {},
+        }
+
+        if (jit.family(o.h) != .none) return false;
+        const raw = o.aux();
+
+        // ---- Wave 1B: `gen.Fast` (SVC, FMOV, MOVI, DUP, Logic, Scalar FP) ----
+        if (gen.decode(raw)) |f| {
+            switch (f.kind) {
+                .svc => {
+                    self.flushRegs();
+                    const live_f = if (self.flags_dirty) self.cur_flags else no_val;
+                    _ = self.ir.append(.{
+                        .op = .term_svc,
+                        .ty = .void,
+                        .fl = .{ .side_fx = true },
+                        .aux = @intCast(k),
+                        .b = live_f,
+                    });
+                    self.flags_dirty = false;
+                    return true;
+                },
+                .mrs_k => {
+                    if (f.d != 31) self.setX(f.d, self.ir.k64(f.k));
+                    return true;
+                },
+                .mrs_nzcv => {
+                    if (f.d != 31) {
+                        const nz = if (self.flags_dirty)
+                            self.ir.un(.pack_nzcv, .i64, self.cur_flags)
+                        else
+                            self.ir.getNzcv();
+                        self.setX(f.d, nz);
+                    }
+                    return true;
+                },
+                .to_x => {
+                    if (f.d != 31) {
+                        const vv = self.emitGetV(f.n);
+                        var x = self.ir.append(.{ .op = .vextract64, .ty = .i64, .aux = f.h, .a = vv });
+                        if (f.shift != 0) x = self.ir.bin(.shr_u64, .i64, x, self.ir.k64(f.shift));
+                        if (f.mask != u64_all) x = self.ir.bin(.and64, .i64, x, self.ir.k64(f.mask));
+                        self.setX(f.d, x);
+                    }
+                    return true;
+                },
+                .from_x => {
+                    var x = if (f.n == 31) self.ir.k64(0) else self.getX(f.n);
+                    if (f.mask != u64_all) x = self.ir.bin(.and64, .i64, x, self.ir.k64(f.mask));
+                    const z = self.ir.append(.{ .op = .vconst_splat64, .ty = .v128, .aux = 1, .aux16 = self.ir.addImm(0) });
+                    const r = self.ir.append(.{ .op = .vins64, .ty = .v128, .aux = 0, .a = z, .b = x });
+                    self.emitSetV(f.d, r);
+                    return true;
+                },
+                .ins64 => {
+                    const dst = self.emitGetV(f.d);
+                    const x = if (f.n == 31) self.ir.k64(0) else self.getX(f.n);
+                    const r = self.ir.append(.{ .op = .vins64, .ty = .v128, .aux = f.h, .a = dst, .b = x });
+                    self.emitSetV(f.d, r);
+                    return true;
+                },
+                .movi => {
+                    const idx = self.ir.addImm(f.k);
+                    const r = self.ir.append(.{
+                        .op = .vconst_splat64,
+                        .ty = .v128,
+                        .aux = @intFromBool(f.q),
+                        .aux16 = idx,
+                    });
+                    self.emitSetV(f.d, r);
+                    return true;
+                },
+                .logic => {
+                    const a = self.emitGetV(f.n);
+                    const b = self.emitGetV(f.m);
+                    var r = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = f.op, .a = a, .b = b });
+                    if (!f.q) r = self.ir.un(.vzero_hi, .v128, r);
+                    self.emitSetV(f.d, r);
+                    return true;
+                },
+                .dup => {
+                    const sz: u8 = if (f.mask == 0xff) 0 else if (f.mask == 0xffff) 1 else if (f.mask == 0xffff_ffff) 2 else 3;
+                    const x = if (f.n == 31) self.ir.k64(0) else self.getX(f.n);
+                    const r = self.ir.append(.{
+                        .op = .vdup_x,
+                        .ty = .v128,
+                        .aux = sz | (if (f.q) @as(u8, 16) else 0),
+                        .a = x,
+                    });
+                    self.emitSetV(f.d, r);
+                    return true;
+                },
+                .fmov1 => {
+                    const is_f32 = f.h == 0;
+                    const src = self.emitGetF(f.n, is_f32);
+                    const res = switch (f.op) {
+                        0 => src, // FMOV
+                        1 => self.ir.append(.{ .op = .fabs, .ty = if (is_f32) .f32 else .f64, .fl = .{ .w32 = is_f32 }, .a = src }),
+                        2 => self.ir.append(.{ .op = .fneg, .ty = if (is_f32) .f32 else .f64, .fl = .{ .w32 = is_f32 }, .a = src }),
+                        else => return false,
+                    };
+                    self.emitSetF(f.d, res, is_f32);
+                    return true;
+                },
+                .fimm => {
+                    const is_f32 = f.h == 0;
+                    const bits_v = if (is_f32) self.ir.k32(@bitCast(@as(u32, @truncate(f.k)))) else self.ir.k64(f.k);
+                    const fv = self.ir.append(.{
+                        .op = .bitcast_i_f,
+                        .ty = if (is_f32) .f32 else .f64,
+                        .fl = .{ .w32 = is_f32 },
+                        .a = bits_v,
+                    });
+                    self.emitSetF(f.d, fv, is_f32);
+                    return true;
+                },
+                .fcsel => {
+                    const is_f32 = f.h == 0;
+                    const cond = self.ir.append(.{
+                        .op = .test_cond,
+                        .ty = .i32,
+                        .a = self.getFlags(),
+                        .aux16 = @intCast(f.k),
+                    });
+                    const a = self.emitGetF(f.n, is_f32);
+                    const b = self.emitGetF(f.m, is_f32);
+                    const r = self.ir.append(.{
+                        .op = .fsel,
+                        .ty = if (is_f32) .f32 else .f64,
+                        .fl = .{ .w32 = is_f32 },
+                        .a = a,
+                        .b = b,
+                        .c = cond,
+                    });
+                    self.emitSetF(f.d, r, is_f32);
+                    return true;
+                },
+                // Scalar FP arithmetic, conversions, and compares: bare native FP under
+                // `--fast-fp`; in default exact mode (`!self.e.fast_fp`), set `fl.side_fx`,
+                // record guest `op_k` in `aux16`, and flush prior X/NZCV state so
+                // `kwemu-clif` can emit ARMv8 bit-exact FPCR/FPSR guards and hand back at `op_k`.
+                .farith => {
+                    const is_f32 = f.h == 0;
+                    const ty: ir_mod.Ty = if (is_f32) .f32 else .f64;
+                    const op: ir_mod.Op = switch (f.op) {
+                        0 => .fmul,
+                        1 => .fdiv,
+                        2 => .fadd,
+                        3 => .fsub,
+                        else => return false,
+                    };
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const a = self.emitGetF(f.n, is_f32);
+                    const b = self.emitGetF(f.m, is_f32);
+                    var r = self.ir.append(.{
+                        .op = op,
+                        .ty = ty,
+                        .fl = .{ .side_fx = exact, .w32 = is_f32 },
+                        .a = a,
+                        .b = b,
+                        .aux16 = @intCast(k),
+                    });
+                    if (f.neg) r = self.ir.append(.{ .op = .fneg, .ty = ty, .fl = .{ .w32 = is_f32 }, .a = r });
+                    self.emitSetF(f.d, r, is_f32);
+                    return true;
+                },
+                .fsqrt => {
+                    const is_f32 = f.h == 0;
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const a = self.emitGetF(f.n, is_f32);
+                    const r = self.ir.append(.{
+                        .op = .fsqrt,
+                        .ty = if (is_f32) .f32 else .f64,
+                        .fl = .{ .side_fx = exact, .w32 = is_f32 },
+                        .a = a,
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetF(f.d, r, is_f32);
+                    return true;
+                },
+                .fmadd => {
+                    const is_f32 = f.h == 0;
+                    const ty: ir_mod.Ty = if (is_f32) .f32 else .f64;
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    var n_v = self.emitGetF(f.n, is_f32);
+                    const m_v = self.emitGetF(f.m, is_f32);
+                    var a_v = self.emitGetF(f.a, is_f32);
+                    // op: 0 FMADD (a + n*m), 1 FMSUB (a - n*m), 2 FNMADD (-a - n*m), 3 FNMSUB (-a + n*m)
+                    if (f.op == 1 or f.op == 2) n_v = self.ir.append(.{ .op = .fneg, .ty = ty, .fl = .{ .w32 = is_f32 }, .a = n_v });
+                    if (f.op == 2 or f.op == 3) a_v = self.ir.append(.{ .op = .fneg, .ty = ty, .fl = .{ .w32 = is_f32 }, .a = a_v });
+                    const r = self.ir.append(.{
+                        .op = .fma,
+                        .ty = ty,
+                        .fl = .{ .side_fx = exact, .w32 = is_f32 },
+                        .a = n_v,
+                        .b = m_v,
+                        .c = a_v,
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetF(f.d, r, is_f32);
+                    return true;
+                },
+                .fcvt => {
+                    const to_f32 = f.h == 1;
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const src = self.emitGetF(f.n, !to_f32);
+                    const r = self.ir.append(.{
+                        .op = .fcvt,
+                        .ty = if (to_f32) .f32 else .f64,
+                        .fl = .{ .side_fx = exact, .w32 = to_f32 },
+                        .a = src,
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetF(f.d, r, to_f32);
+                    return true;
+                },
+                .cvtf => if (!f.vr and f.fbits == 0) {
+                    const is_f32 = f.h == 0;
+                    // SCVTF/UCVTF Dd, Wn (32-bit int -> f64) is unconditionally exact
+                    // under every FPCR/FPSR and never raises flags or hands back.
+                    const exact = !self.e.fast_fp and (is_f32 or f.q);
+                    const src = if (f.n == 31) self.ir.k64(0) else self.getX(f.n);
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const r = self.ir.append(.{
+                        .op = .fcvt_from_int,
+                        .ty = if (is_f32) .f32 else .f64,
+                        .fl = .{ .side_fx = exact, .w32 = is_f32, .signed = f.op == 0 },
+                        .aux = @intFromBool(!f.q),
+                        .a = src,
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetF(f.d, r, is_f32);
+                    return true;
+                },
+                .cvtz => if (!f.vr and f.fbits == 0) {
+                    const is_f32 = f.h == 0;
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const src = self.emitGetF(f.n, is_f32);
+                    const r = self.ir.append(.{
+                        .op = .fcvt_to_int,
+                        .ty = .i64,
+                        .fl = .{ .side_fx = exact, .w32 = is_f32, .signed = f.op == 0 },
+                        .aux = @intFromBool(!f.q),
+                        .a = src,
+                        .aux16 = @intCast(k),
+                    });
+                    if (f.d != 31) self.setX(f.d, r);
+                    return true;
+                },
+                .fcmp => {
+                    const is_f32 = f.h == 0;
+                    const exact = !self.e.fast_fp;
+                    if (exact) self.flushRegs();
+                    const a = self.emitGetF(f.n, is_f32);
+                    const b = if (f.zero) blk: {
+                        const z = if (is_f32) self.ir.k32(0) else self.ir.k64(0);
+                        break :blk self.ir.append(.{ .op = .bitcast_i_f, .ty = if (is_f32) .f32 else .f64, .fl = .{ .w32 = is_f32 }, .a = z });
+                    } else self.emitGetF(f.m, is_f32);
+                    const fl = self.ir.append(.{
+                        .op = .flags_fcmp,
+                        .ty = .flags,
+                        .fl = .{ .side_fx = exact, .w32 = is_f32, .signed = f.op == 1, .sub = f.zero },
+                        .aux = f.op,
+                        .a = a,
+                        .b = b,
+                        .aux16 = @intCast(k),
+                    });
+                    self.setFlags(fl);
+                    return true;
+                },
+                else => {},
+            }
+            return false;
+        }
+
+        // ---- Wave 2: AdvSIMD `v128` (`vec.V`) ----
+        if (vec.decode(raw)) |v| {
+            if (!vec.enabled(self.e, v)) return false;
+            switch (v.k) {
+                // ---- Group 1: Common Integer Vector / Move / Permute / Compare / Shift / Reduction / Dot ----
+                .bsl => {
+                    const vd = self.emitGetV(v.d);
+                    const vn = self.emitGetV(v.n);
+                    const vm = self.emitGetV(v.m);
+                    var r = switch (v.x) {
+                        0 => self.ir.tri(.vbsl, .v128, vd, vn, vm), // BSL: (Vd & Vn) | (~Vd & Vm)
+                        1 => self.ir.tri(.vbsl, .v128, vm, vn, vd), // BIT: (Vm & Vn) | (~Vm & Vd)
+                        2 => self.ir.tri(.vbsl, .v128, vm, vd, vn), // BIF: (~Vm & Vn) | (Vm & Vd)
+                        else => return false,
+                    };
+                    if (!v.q) r = self.ir.un(.vzero_hi, .v128, r);
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .immlog => {
+                    const vd = self.emitGetV(v.d);
+                    const kv = self.emitVConst64(v.imm, true);
+                    var r = self.ir.append(.{
+                        .op = .vbit_bin,
+                        .ty = .v128,
+                        .aux = if (v.x == 1) 1 else 2, // 1=BIC, 2=ORR
+                        .a = vd,
+                        .b = kv,
+                    });
+                    if (!v.q) r = self.ir.un(.vzero_hi, .v128, r);
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .smov => {
+                    if (v.d == 31) return true; // XZR/WZR
+                    const elem: u8 = switch (v.code) {
+                        0x15 => 0, // i8x16_extract_s
+                        0x18 => 1, // i16x8_extract_s
+                        0x1b => 2, // i32x4_extract
+                        else => return false,
+                    };
+                    const vn = self.emitGetV(v.n);
+                    const r = self.ir.append(.{
+                        .op = .vextract_lane,
+                        .ty = .i64,
+                        .fl = .{ .signed = true, .w32 = (v.x == 0) },
+                        .aux = elem | (v.sh << 2),
+                        .a = vn,
+                    });
+                    self.setX(v.d, r);
+                    return true;
+                },
+                .insx => {
+                    const elem: u8 = switch (v.code) {
+                        0x17 => 0, // i8x16_replace
+                        0x1a => 1, // i16x8_replace
+                        0x1c => 2, // i32x4_replace
+                        else => return false,
+                    };
+                    const vd = self.emitGetV(v.d);
+                    const x = if (v.n == 31) self.ir.k64(0) else self.getX(v.n);
+                    const r = self.ir.append(.{
+                        .op = .vins_lane,
+                        .ty = .v128,
+                        .aux = elem | (v.sh << 2),
+                        .a = vd,
+                        .b = x,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .un => {
+                    const vn = self.emitGetV(v.n);
+                    switch (v.code) {
+                        0 => { // NOT / MVN
+                            var r = self.ir.un(.vnot, .v128, vn);
+                            if (!v.q) r = self.ir.un(.vzero_hi, .v128, r);
+                            self.emitSetV(v.d, r);
+                            return true;
+                        },
+                        0x60, 0x80, 0xa0, 0xc0 => { // ABS
+                            const r = self.ir.append(.{
+                                .op = .vint_un,
+                                .ty = .v128,
+                                .fl = .{ .w32 = !v.q },
+                                .aux = @as(u8, v.size) | (0 << 2),
+                                .a = vn,
+                            });
+                            self.emitSetV(v.d, r);
+                            return true;
+                        },
+                        0x61, 0x81, 0xa1, 0xc1 => { // NEG
+                            const r = self.ir.append(.{
+                                .op = .vint_un,
+                                .ty = .v128,
+                                .fl = .{ .w32 = !v.q },
+                                .aux = @as(u8, v.size) | (1 << 2),
+                                .a = vn,
+                            });
+                            self.emitSetV(v.d, r);
+                            return true;
+                        },
+                        0x62 => { // CNT (i8x16.popcnt)
+                            const r = self.ir.append(.{
+                                .op = .vint_un,
+                                .ty = .v128,
+                                .fl = .{ .w32 = !v.q },
+                                .aux = 0 | (2 << 2),
+                                .a = vn,
+                            });
+                            self.emitSetV(v.d, r);
+                            return true;
+                        },
+                        cm.S.f32x4_abs, cm.S.f64x2_abs => { // FABS (pure bitwise, always exact)
+                            const mask: u64 = if (v.code == cm.S.f64x2_abs) 0x7fff_ffff_ffff_ffff else 0x7fff_ffff_7fff_ffff;
+                            var r = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 0, .a = vn, .b = self.emitVConst64(mask, true) });
+                            if (!v.q) r = self.ir.un(.vzero_hi, .v128, r);
+                            self.emitSetV(v.d, r);
+                            return true;
+                        },
+                        cm.S.f32x4_neg, cm.S.f64x2_neg => { // FNEG (pure bitwise, always exact)
+                            const mask: u64 = if (v.code == cm.S.f64x2_neg) 0x8000_0000_0000_0000 else 0x8000_0000_8000_0000;
+                            var r = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 4, .a = vn, .b = self.emitVConst64(mask, true) });
+                            if (!v.q) r = self.ir.un(.vzero_hi, .v128, r);
+                            self.emitSetV(v.d, r);
+                            return true;
+                        },
+                        else => return false,
+                    }
+                },
+                .clz => {
+                    const vn = self.emitGetV(v.n);
+                    const subop: u8 = if (v.x == 1) 5 else 4; // 4=clz, 5=cls
+                    const r = self.ir.append(.{
+                        .op = .vint_un,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = @as(u8, v.size) | (subop << 2),
+                        .a = vn,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .rbit => {
+                    const vn = self.emitGetV(v.n);
+                    const r = self.ir.append(.{
+                        .op = .vint_un,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = 0 | (3 << 2),
+                        .a = vn,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .pmul => {
+                    const vn = self.emitGetV(v.n);
+                    const vm = self.emitGetV(v.m);
+                    const r = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = 0 | (17 << 2), // pmul8
+                        .a = vn,
+                        .b = vm,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .bin => {
+                    const subop: u8 = switch (v.code) {
+                        0x6e, 0x8e, 0xae, 0xce => 0, // add
+                        0x71, 0x91, 0xb1, 0xd1 => 1, // sub
+                        0x95, 0xb5 => 2, // mul (16/32)
+                        0x76, 0x96, 0xb6 => 3, // smin
+                        0x78, 0x98, 0xb8 => 4, // smax
+                        0x77, 0x97, 0xb7 => 5, // umin
+                        0x79, 0x99, 0xb9 => 6, // umax
+                        0x23, 0x2d, 0x37, 0xd6 => 7, // cmpeq
+                        0x27, 0x31, 0x3b, 0xd9 => 8, // cmpgt_s
+                        0x28, 0x32, 0x3c => 9, // cmpgt_u
+                        0x2b, 0x35, 0x3f, 0xdb => 10, // cmpge_s
+                        0x2c, 0x36, 0x40 => 11, // cmpge_u
+                        0x7b, 0x9b => 16, // avgr_u (URHADD B, H)
+                        else => return false,
+                    };
+                    const a = self.emitGetV(v.n);
+                    const b = self.emitGetVM(v);
+                    const r = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = @as(u8, v.size) | (subop << 2),
+                        .a = a,
+                        .b = b,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .mla => {
+                    const vd = self.emitGetV(v.d);
+                    const vn = self.emitGetV(v.n);
+                    const vm = self.emitGetVM(v);
+                    const prod = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .aux = @as(u8, v.size) | (2 << 2), // mul
+                        .a = vn,
+                        .b = vm,
+                    });
+                    const acc_subop: u8 = if (isSubCode(v.code2)) 1 else 0;
+                    const r = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = @as(u8, v.size) | (acc_subop << 2),
+                        .a = vd,
+                        .b = prod,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .mul8 => {
+                    const vn = self.emitGetV(v.n);
+                    const vm = self.emitGetV(v.m);
+                    const p_lo = self.ir.append(.{
+                        .op = .vextmul,
+                        .ty = .v128,
+                        .aux = 0 | (0 << 2) | (1 << 3), // narrow=B, lo, unsigned
+                        .a = vn,
+                        .b = vm,
+                    });
+                    const p_hi = self.ir.append(.{
+                        .op = .vextmul,
+                        .ty = .v128,
+                        .aux = 0 | (1 << 2) | (1 << 3), // narrow=B, hi, unsigned
+                        .a = vn,
+                        .b = vm,
+                    });
+                    const prod = self.emitVShuffle(
+                        p_lo,
+                        p_hi,
+                        .{ 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30 },
+                        v.x == 0 and !v.q,
+                    );
+                    const r = if (v.x == 0) prod else blk: {
+                        const vd = self.emitGetV(v.d);
+                        break :blk self.ir.append(.{
+                            .op = .vint_bin,
+                            .ty = .v128,
+                            .fl = .{ .w32 = !v.q },
+                            .aux = 0 | (@as(u8, if (v.x == 2) 1 else 0) << 2),
+                            .a = vd,
+                            .b = prod,
+                        });
+                    };
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .cmz => {
+                    const subop: u8 = switch (v.code) {
+                        0x23, 0x2d, 0x37, 0xd6 => 7, // cmpeq #0
+                        0x27, 0x31, 0x3b, 0xd9 => 8, // cmpgt_s #0
+                        0x2b, 0x35, 0x3f, 0xdb => 10, // cmpge_s #0
+                        0x25, 0x2f, 0x39, 0xd8 => 13, // cmplt_s #0
+                        0x29, 0x33, 0x3d, 0xda => 14, // cmple_s #0
+                        else => return false,
+                    };
+                    const vn = self.emitGetV(v.n);
+                    const z = self.emitVConst64(0, true);
+                    const r = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = @as(u8, v.size) | (subop << 2),
+                        .a = vn,
+                        .b = z,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .cmtst => {
+                    const vn = self.emitGetV(v.n);
+                    const vm = self.emitGetV(v.m);
+                    const masked = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 0, .a = vn, .b = vm });
+                    const z = self.emitVConst64(0, true);
+                    const r = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = @as(u8, v.size) | (12 << 2), // cmpne
+                        .a = masked,
+                        .b = z,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .cmhu64 => {
+                    const sign = self.emitVConst64(@as(u64, 1) << 63, true);
+                    const a = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 4, .a = self.emitGetV(v.n), .b = sign });
+                    const b = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 4, .a = self.emitGetV(v.m), .b = sign });
+                    const r = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = 3 | (@as(u8, if (v.x == 1) 10 else 8) << 2), // ge_s / gt_s on sign-flipped i64x2
+                        .a = a,
+                        .b = b,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .shuf => {
+                    const a, const b = switch (v.x) {
+                        0 => .{ self.emitGetV(v.n), self.emitGetV(v.m) },
+                        1 => blk: {
+                            const vn = self.emitGetV(v.n);
+                            break :blk .{ vn, vn };
+                        },
+                        2 => .{ self.emitGetV(v.d), self.emitGetV(v.n) },
+                        else => .{ self.emitGetV(v.n), self.emitVConst64(0, true) },
+                    };
+                    const r = self.emitVShuffle(a, b, v.idx, !v.q);
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .tbl => {
+                    const vm = self.emitGetV(v.m);
+                    var acc: Val = no_val;
+                    for (0..v.sh) |j| {
+                        const tbl_reg = self.emitGetV(@intCast((v.n + j) & 31));
+                        const idx_v = if (j == 0) vm else blk: {
+                            const off_k = self.emitVConst64(c.replicate(16 * @as(u64, @intCast(j)), 8), true);
+                            break :blk self.ir.append(.{ .op = .vint_bin, .ty = .v128, .aux = 0 | (1 << 2), .a = vm, .b = off_k });
+                        };
+                        const part = self.ir.append(.{
+                            .op = .vswizzle,
+                            .ty = .v128,
+                            .fl = .{ .w32 = (v.sh == 1 and v.x == 0 and !v.q) },
+                            .a = tbl_reg,
+                            .b = idx_v,
+                        });
+                        acc = if (j == 0) part else self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 2, .a = acc, .b = part });
+                    }
+                    if (v.x == 1) { // TBX: preserve Vd lanes where index >= 16 * v.sh
+                        const vd = self.emitGetV(v.d);
+                        const lim_k = self.emitVConst64(c.replicate(16 * @as(u64, v.sh), 8), true);
+                        const in_range = self.ir.append(.{
+                            .op = .vint_bin,
+                            .ty = .v128,
+                            .aux = 0 | (15 << 2), // cmplt_u on I8X16
+                            .a = vm,
+                            .b = lim_k,
+                        });
+                        acc = self.ir.tri(.vbsl, .v128, in_range, acc, vd);
+                    }
+                    if (!v.q and !(v.sh == 1 and v.x == 0)) acc = self.ir.un(.vzero_hi, .v128, acc);
+                    self.emitSetV(v.d, acc);
+                    return true;
+                },
+                .shift => {
+                    if (v.x == 1) {
+                        self.emitSetV(v.d, self.emitVConst64(0, true));
+                        return true;
+                    }
+                    const kind: u8 = switch (v.code) {
+                        0x6b, 0x8b, 0xab, 0xcb => 0, // shl
+                        0x6d, 0x8d, 0xad, 0xcd => 1, // ushr
+                        0x6c, 0x8c, 0xac, 0xcc => 2, // sshr
+                        else => return false,
+                    };
+                    const a = self.emitGetV(v.n);
+                    const r = self.ir.append(.{
+                        .op = .vshift_imm,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = @as(u8, v.size) | (kind << 2),
+                        .a = a,
+                        .aux16 = v.sh,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .sra => {
+                    const vd = self.emitGetV(v.d);
+                    if (v.x == 1) {
+                        self.emitSetV(v.d, if (v.q) vd else self.ir.un(.vzero_hi, .v128, vd));
+                        return true;
+                    }
+                    const kind: u8 = if (isShrUCode(v.code)) 1 else 2;
+                    const sh = self.ir.append(.{
+                        .op = .vshift_imm,
+                        .ty = .v128,
+                        .aux = @as(u8, v.size) | (kind << 2),
+                        .a = self.emitGetV(v.n),
+                        .aux16 = v.sh,
+                    });
+                    const r = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = @as(u8, v.size) | (0 << 2),
+                        .a = vd,
+                        .b = sh,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .ins_shift => {
+                    const vd = self.emitGetV(v.d);
+                    if (v.x == 1) {
+                        self.emitSetV(v.d, if (v.q) vd else self.ir.un(.vzero_hi, .v128, vd));
+                        return true;
+                    }
+                    const kind: u8 = if (isShrUCode(v.code)) 1 else 0; // SRI=ushr, SLI=shl
+                    const vn = self.emitGetV(v.n);
+                    const shifted = if (v.sh == 0) vn else self.ir.append(.{
+                        .op = .vshift_imm,
+                        .ty = .v128,
+                        .aux = @as(u8, v.size) | (kind << 2),
+                        .a = vn,
+                        .aux16 = v.sh,
+                    });
+                    const mask = self.emitVConst64(v.imm, true);
+                    var r = self.ir.tri(.vbsl, .v128, mask, shifted, vd);
+                    if (!v.q) r = self.ir.un(.vzero_hi, .v128, r);
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .rshr, .rsra => {
+                    const vn = self.emitGetV(v.n);
+                    const shifted = self.emitRoundShr(vn, v.size, !isShrUCode(v.code), v.sh);
+                    var r = if (v.k == .rsra)
+                        self.ir.append(.{
+                            .op = .vint_bin,
+                            .ty = .v128,
+                            .fl = .{ .w32 = !v.q },
+                            .aux = @as(u8, v.size) | (0 << 2),
+                            .a = self.emitGetV(v.d),
+                            .b = shifted,
+                        })
+                    else if (!v.q)
+                        self.ir.un(.vzero_hi, .v128, shifted)
+                    else
+                        shifted;
+                    _ = &r;
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .shll => {
+                    const vn = self.emitGetV(v.n);
+                    const uns: u8 = @intFromBool(isExtUnsigned(v.code));
+                    var r = self.ir.append(.{
+                        .op = .vwiden,
+                        .ty = .v128,
+                        .aux = @as(u8, v.size) | (@as(u8, @intFromBool(v.q)) << 2) | (uns << 3),
+                        .a = vn,
+                    });
+                    if (v.sh != 0) {
+                        r = self.ir.append(.{
+                            .op = .vshift_imm,
+                            .ty = .v128,
+                            .aux = @as(u8, v.size + 1) | (0 << 2), // shl wide
+                            .a = r,
+                            .aux16 = v.sh,
+                        });
+                    }
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .narrow, .rshrn => {
+                    const vn = self.emitGetV(v.n);
+                    const wide = if (v.k == .rshrn)
+                        self.emitRoundShr(vn, v.size + 1, false, v.sh)
+                    else if (v.sh != 0)
+                        self.ir.append(.{
+                            .op = .vshift_imm,
+                            .ty = .v128,
+                            .aux = @as(u8, v.size + 1) | (1 << 2), // ushr wide
+                            .a = vn,
+                            .aux16 = v.sh,
+                        })
+                    else
+                        vn;
+                    const r = if (v.q)
+                        self.emitVShuffle(self.emitGetV(v.d), wide, v.idx, false)
+                    else
+                        self.emitVShuffle(wide, wide, v.idx, true);
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .hnarrow => {
+                    const subop: u8 = if (isSubCode(v.code)) 1 else 0;
+                    var wide = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .aux = @as(u8, v.size + 1) | (subop << 2),
+                        .a = self.emitGetV(v.n),
+                        .b = self.emitGetV(v.m),
+                    });
+                    if (v.x == 1) {
+                        const rk = self.emitVConst64(v.imm, true);
+                        wide = self.ir.append(.{
+                            .op = .vint_bin,
+                            .ty = .v128,
+                            .aux = @as(u8, v.size + 1) | (0 << 2),
+                            .a = wide,
+                            .b = rk,
+                        });
+                    }
+                    const r = if (v.q)
+                        self.emitVShuffle(self.emitGetV(v.d), wide, v.idx, false)
+                    else
+                        self.emitVShuffle(wide, wide, v.idx, true);
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .shlreg, .shlreg_bh, .rshlreg => {
+                    const signed: u8 = v.x & 1;
+                    const round: u8 = if (v.k == .rshlreg) 1 else if (v.k == .shlreg_bh) ((v.x >> 1) & 1) else 0;
+                    const r = self.ir.append(.{
+                        .op = .vshl_reg,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = @as(u8, v.size) | (signed << 2) | (round << 3),
+                        .a = self.emitGetV(v.n),
+                        .b = self.emitGetV(v.m),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .across => {
+                    const kind: u8 = switch (v.code) {
+                        0x6e, 0x8e, 0xae => 0, // addv
+                        0x78, 0x98, 0xb8 => 1, // smaxv
+                        0x76, 0x96, 0xb6 => 2, // sminv
+                        0x79, 0x99, 0xb9 => 3, // umaxv
+                        0x77, 0x97, 0xb7 => 4, // uminv
+                        else => return false,
+                    };
+                    const r = self.ir.append(.{
+                        .op = .vacross,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = @as(u8, v.size) | (kind << 2),
+                        .a = self.emitGetV(v.n),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .addlv => {
+                    const kind: u8 = if (v.x != 0) 5 else 6; // 5=saddlv, 6=uaddlv
+                    const r = self.ir.append(.{
+                        .op = .vacross,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = @as(u8, v.size) | (kind << 2),
+                        .a = self.emitGetV(v.n),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .addlp => {
+                    const signed = (v.x & 1) != 0;
+                    const acc = (v.x & 2) != 0;
+                    const vn = self.emitGetV(v.n);
+                    const p = if (v.size < 2)
+                        self.ir.append(.{
+                            .op = .vextadd_p,
+                            .ty = .v128,
+                            .fl = .{ .w32 = !v.q and !acc },
+                            .aux = @as(u8, v.size) | (@as(u8, @intFromBool(!signed)) << 2),
+                            .a = vn,
+                        })
+                    else blk: {
+                        const lo = if (signed) blk2: {
+                            const s1 = self.ir.append(.{ .op = .vshift_imm, .ty = .v128, .aux = 3 | (0 << 2), .a = vn, .aux16 = 32 });
+                            break :blk2 self.ir.append(.{ .op = .vshift_imm, .ty = .v128, .aux = 3 | (2 << 2), .a = s1, .aux16 = 32 });
+                        } else self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 0, .a = vn, .b = self.emitVConst64(0xffff_ffff, true) });
+                        const hi = self.ir.append(.{
+                            .op = .vshift_imm,
+                            .ty = .v128,
+                            .aux = 3 | (@as(u8, if (signed) 2 else 1) << 2),
+                            .a = vn,
+                            .aux16 = 32,
+                        });
+                        break :blk self.ir.append(.{
+                            .op = .vint_bin,
+                            .ty = .v128,
+                            .fl = .{ .w32 = !v.q and !acc },
+                            .aux = 3 | (0 << 2),
+                            .a = lo,
+                            .b = hi,
+                        });
+                    };
+                    const r = if (acc) self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = @as(u8, v.size + 1) | (0 << 2),
+                        .a = self.emitGetV(v.d),
+                        .b = p,
+                    }) else p;
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .pair => {
+                    const subop: u8 = switch (v.code) {
+                        0x6e, 0x8e, 0xae, 0xce => 0, // addp
+                        0x76, 0x96, 0xb6 => 3, // sminp
+                        0x78, 0x98, 0xb8 => 4, // smaxp
+                        0x77, 0x97, 0xb7 => 5, // uminp
+                        0x79, 0x99, 0xb9 => 6, // umaxp
+                        else => return false,
+                    };
+                    const po = self.emitPairOperands(v);
+                    const r = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = @as(u8, v.size) | (subop << 2),
+                        .a = po.ev,
+                        .b = po.od,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .paird => {
+                    const vn = self.emitGetV(v.n);
+                    const swapped = self.emitVShuffle(vn, vn, .{ 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7 }, false);
+                    const r = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .fl = .{ .w32 = true }, // scalar D: zero upper 64 bits
+                        .aux = 3 | (0 << 2),
+                        .a = vn,
+                        .b = swapped,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .long => {
+                    const uns: u8 = @intFromBool(isExtUnsigned(v.code));
+                    const w_aux: u8 = @as(u8, v.size) | (@as(u8, @intFromBool(v.q)) << 2) | (uns << 3);
+                    const acc_subop: u8 = if (isSubCode(v.code2)) 1 else 0;
+                    const r = switch (v.x) {
+                        0, 1, 2 => blk: {
+                            const vn = self.emitGetV(v.n);
+                            const vm = self.emitGetVM(v);
+                            const p = self.ir.append(.{ .op = .vextmul, .ty = .v128, .aux = w_aux, .a = vn, .b = vm });
+                            if (v.x == 0) break :blk p;
+                            break :blk self.ir.append(.{
+                                .op = .vint_bin,
+                                .ty = .v128,
+                                .aux = @as(u8, v.size + 1) | (acc_subop << 2),
+                                .a = self.emitGetV(v.d),
+                                .b = p,
+                            });
+                        },
+                        3 => blk: {
+                            const wa = self.ir.append(.{ .op = .vwiden, .ty = .v128, .aux = w_aux, .a = self.emitGetV(v.n) });
+                            const wb = self.ir.append(.{ .op = .vwiden, .ty = .v128, .aux = w_aux, .a = self.emitGetV(v.m) });
+                            break :blk self.ir.append(.{
+                                .op = .vint_bin,
+                                .ty = .v128,
+                                .aux = @as(u8, v.size + 1) | (acc_subop << 2),
+                                .a = wa,
+                                .b = wb,
+                            });
+                        },
+                        else => blk: {
+                            const vn = self.emitGetV(v.n);
+                            const wb = self.ir.append(.{ .op = .vwiden, .ty = .v128, .aux = w_aux, .a = self.emitGetV(v.m) });
+                            break :blk self.ir.append(.{
+                                .op = .vint_bin,
+                                .ty = .v128,
+                                .aux = @as(u8, v.size + 1) | (acc_subop << 2),
+                                .a = vn,
+                                .b = wb,
+                            });
+                        },
+                    };
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .abd, .abdl => {
+                    const signed = (v.x & 1) != 0;
+                    const acc = (v.x & 2) != 0;
+                    const vn = self.emitGetV(v.n);
+                    const vm = self.emitGetV(v.m);
+                    const mx = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .aux = @as(u8, v.size) | (@as(u8, if (signed) 4 else 6) << 2),
+                        .a = vn,
+                        .b = vm,
+                    });
+                    const mn = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .aux = @as(u8, v.size) | (@as(u8, if (signed) 3 else 5) << 2),
+                        .a = vn,
+                        .b = vm,
+                    });
+                    const diff = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .fl = .{ .w32 = (v.k == .abd and !acc and !v.q) },
+                        .aux = @as(u8, v.size) | (1 << 2),
+                        .a = mx,
+                        .b = mn,
+                    });
+                    const r = if (v.k == .abdl) blk: {
+                        const ext = self.ir.append(.{
+                            .op = .vwiden,
+                            .ty = .v128,
+                            .aux = @as(u8, v.size) | (@as(u8, @intFromBool(v.q)) << 2) | (1 << 3), // unsigned
+                            .a = diff,
+                        });
+                        break :blk if (acc) self.ir.append(.{
+                            .op = .vint_bin,
+                            .ty = .v128,
+                            .aux = @as(u8, v.size + 1) | (0 << 2),
+                            .a = self.emitGetV(v.d),
+                            .b = ext,
+                        }) else ext;
+                    } else if (acc) self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = @as(u8, v.size) | (0 << 2),
+                        .a = self.emitGetV(v.d),
+                        .b = diff,
+                    }) else diff;
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .halve => {
+                    const vn = self.emitGetV(v.n);
+                    const vm = self.emitGetV(v.m);
+                    const shr_kind: u8 = if (isShrUCode(v.code)) 1 else 2;
+                    const xr = self.ir.append(.{
+                        .op = .vshift_imm,
+                        .ty = .v128,
+                        .aux = @as(u8, v.size) | (shr_kind << 2),
+                        .a = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 4, .a = vn, .b = vm }),
+                        .aux16 = 1,
+                    });
+                    const r = switch (v.x) {
+                        0 => self.ir.append(.{
+                            .op = .vint_bin,
+                            .ty = .v128,
+                            .fl = .{ .w32 = !v.q },
+                            .aux = @as(u8, v.size) | (0 << 2),
+                            .a = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 0, .a = vn, .b = vm }),
+                            .b = xr,
+                        }),
+                        1 => self.ir.append(.{
+                            .op = .vint_bin,
+                            .ty = .v128,
+                            .fl = .{ .w32 = !v.q },
+                            .aux = @as(u8, v.size) | (1 << 2),
+                            .a = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 2, .a = vn, .b = vm }),
+                            .b = xr,
+                        }),
+                        else => self.ir.append(.{
+                            .op = .vint_bin,
+                            .ty = .v128,
+                            .fl = .{ .w32 = !v.q },
+                            .aux = @as(u8, v.size) | (1 << 2),
+                            .a = xr,
+                            .b = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 1, .a = vm, .b = vn }),
+                        }),
+                    };
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .urhadd32 => {
+                    const vn = self.emitGetV(v.n);
+                    const vm = self.emitGetV(v.m);
+                    const or_v = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 2, .a = vn, .b = vm });
+                    const xr = self.ir.append(.{
+                        .op = .vshift_imm,
+                        .ty = .v128,
+                        .aux = 2 | (1 << 2), // ushr 32
+                        .a = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 4, .a = vn, .b = vm }),
+                        .aux16 = 1,
+                    });
+                    const r = self.ir.append(.{
+                        .op = .vint_bin,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = 2 | (1 << 2),
+                        .a = or_v,
+                        .b = xr,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .dot => {
+                    const vd = self.emitGetV(v.d);
+                    const vn = self.emitGetV(v.n);
+                    const vm = self.emitGetVM(v);
+                    const r = self.ir.append(.{
+                        .op = .vdot,
+                        .ty = .v128,
+                        .fl = .{ .w32 = !v.q },
+                        .aux = v.x, // 0=SDOT, 1=UDOT
+                        .a = vd,
+                        .b = vn,
+                        .c = vm,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+
+                // ---- Group 2: Multi-Structure Vector Memory (100% fault-safe) ----
+                .ld1 => {
+                    const per: u64 = if (v.q) 16 else 8;
+                    const sz_log2: u16 = if (v.q) 4 else 3;
+                    const base = self.getX(v.n);
+                    const post_add: Val = if (v.x == 1) self.ir.k64(v.imm) else if (v.x == 2) self.getX(v.m) else no_val;
+                    self.flushRegs();
+                    const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                    var loads: [4]Val = undefined;
+                    if (v.sh == 2) {
+                        loads[0] = self.ir.append(.{
+                            .op = .mem_load_v,
+                            .ty = .v128,
+                            .fl = .{ .side_fx = true },
+                            .aux = @intCast(k),
+                            .a = base,
+                            .b = lazy_f,
+                            .aux16 = sz_log2 | ir_mod.mem_pair_lo,
+                        });
+                        loads[1] = self.ir.append(.{
+                            .op = .mem_load_v,
+                            .ty = .v128,
+                            .fl = .{ .side_fx = true, .sub = true },
+                            .aux = @intCast(k),
+                            .a = no_val,
+                            .b = no_val,
+                            .aux16 = sz_log2 | ir_mod.mem_pair_hi,
+                        });
+                    } else {
+                        for (0..v.sh) |j| {
+                            const va = if (j == 0) base else self.ir.bin(.add64, .i64, base, self.ir.k64(per * @as(u64, @intCast(j))));
+                            loads[j] = self.ir.append(.{
+                                .op = .mem_load_v,
+                                .ty = .v128,
+                                .fl = .{ .side_fx = true },
+                                .aux = @intCast(k),
+                                .a = va,
+                                .b = lazy_f,
+                                .aux16 = sz_log2,
+                            });
+                        }
+                    }
+                    // Commit architectural state ONLY after ALL loads succeed.
+                    for (0..v.sh) |j| {
+                        self.emitSetV(@intCast((v.d + j) & 31), loads[j]);
+                    }
+                    if (v.x != 0) {
+                        self.setX(v.n, self.ir.bin(.add64, .i64, base, post_add));
+                    }
+                    return true;
+                },
+                .st1 => {
+                    // Only 1-reg (atomic single store) and 2-reg (atomic pair check before store)
+                    // are 100% immune to partial-store hazards on page-boundary faults.
+                    if (v.sh > 2) return false;
+                    const sz_log2: u16 = if (v.q) 4 else 3;
+                    const v0 = self.emitGetV(v.d);
+                    const v1 = if (v.sh == 2) self.emitGetV(@intCast((v.d + 1) & 31)) else no_val;
+                    const base = self.getX(v.n);
+                    const post_add: Val = if (v.x == 1) self.ir.k64(v.imm) else if (v.x == 2) self.getX(v.m) else no_val;
+                    self.flushRegs();
+                    const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                    if (v.sh == 1) {
+                        _ = self.ir.append(.{
+                            .op = .mem_store_v,
+                            .ty = .void,
+                            .fl = .{ .side_fx = true },
+                            .aux = @intCast(k),
+                            .a = base,
+                            .b = v0,
+                            .c = lazy_f,
+                            .aux16 = sz_log2,
+                        });
+                    } else {
+                        _ = self.ir.append(.{
+                            .op = .mem_store_v,
+                            .ty = .void,
+                            .fl = .{ .side_fx = true },
+                            .aux = @intCast(k),
+                            .a = base,
+                            .b = v0,
+                            .c = lazy_f,
+                            .aux16 = sz_log2 | ir_mod.mem_pair_lo,
+                        });
+                        _ = self.ir.append(.{
+                            .op = .mem_store_v,
+                            .ty = .void,
+                            .fl = .{ .side_fx = true, .sub = true },
+                            .aux = @intCast(k),
+                            .a = no_val,
+                            .b = v1,
+                            .c = no_val,
+                            .aux16 = sz_log2 | ir_mod.mem_pair_hi,
+                        });
+                    }
+                    if (v.x != 0) {
+                        self.setX(v.n, self.ir.bin(.add64, .i64, base, post_add));
+                    }
+                    return true;
+                },
+                .ldn => {
+                    const selem: usize = v.sh; // 2..4
+                    const per: usize = if (v.q) 16 else 8;
+                    const total: usize = per * selem; // 16, 24, 32, 48, 64
+                    const chunks: usize = (total + 15) / 16; // 1..4
+                    const esz: usize = @as(usize, 1) << v.size;
+                    const base = self.getX(v.n);
+                    const post_add: Val = if (v.x == 1) self.ir.k64(v.imm) else if (v.x == 2) self.getX(v.m) else no_val;
+                    self.flushRegs();
+                    const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                    var cv: [4]Val = undefined;
+                    if (chunks == 2 and total == 32) {
+                        cv[0] = self.ir.append(.{
+                            .op = .mem_load_v,
+                            .ty = .v128,
+                            .fl = .{ .side_fx = true },
+                            .aux = @intCast(k),
+                            .a = base,
+                            .b = lazy_f,
+                            .aux16 = 4 | ir_mod.mem_pair_lo,
+                        });
+                        cv[1] = self.ir.append(.{
+                            .op = .mem_load_v,
+                            .ty = .v128,
+                            .fl = .{ .side_fx = true, .sub = true },
+                            .aux = @intCast(k),
+                            .a = no_val,
+                            .b = no_val,
+                            .aux16 = 4 | ir_mod.mem_pair_hi,
+                        });
+                    } else {
+                        for (0..chunks) |ci| {
+                            const va = if (ci == 0) base else self.ir.bin(.add64, .i64, base, self.ir.k64(16 * @as(u64, @intCast(ci))));
+                            const csz: u16 = if (16 * ci + 16 <= total) 4 else 3;
+                            cv[ci] = self.ir.append(.{
+                                .op = .mem_load_v,
+                                .ty = .v128,
+                                .fl = .{ .side_fx = true },
+                                .aux = @intCast(k),
+                                .a = va,
+                                .b = lazy_f,
+                                .aux16 = csz,
+                            });
+                        }
+                    }
+                    // All loads completed safely; de-interleave and commit destination V regs + writeback.
+                    for (0..selem) |r_idx| {
+                        var src: [16]u8 = @splat(0);
+                        for (0..per) |b_idx| {
+                            const elem = b_idx / esz;
+                            src[b_idx] = @intCast((elem * selem + r_idx) * esz + (b_idx % esz));
+                        }
+                        const res_v = if (chunks == 1)
+                            self.emitVShuffle(cv[0], cv[0], src, !v.q)
+                        else if (chunks == 2)
+                            self.emitVShuffle(cv[0], cv[1], src, !v.q)
+                        else if (chunks == 3) blk: {
+                            var idx1: [16]u8 = @splat(0);
+                            var idx2: [16]u8 = @splat(0);
+                            for (0..per) |b_idx| {
+                                if (src[b_idx] < 32) {
+                                    idx1[b_idx] = src[b_idx];
+                                    idx2[b_idx] = @intCast(b_idx);
+                                } else {
+                                    idx2[b_idx] = 16 + (src[b_idx] - 32);
+                                }
+                            }
+                            const t = self.emitVShuffle(cv[0], cv[1], idx1, false);
+                            break :blk self.emitVShuffle(t, cv[2], idx2, !v.q);
+                        } else blk: {
+                            var idx1: [16]u8 = @splat(0);
+                            var idx2: [16]u8 = @splat(0);
+                            var idx3: [16]u8 = @splat(0);
+                            for (0..per) |b_idx| {
+                                if (src[b_idx] < 32) {
+                                    idx1[b_idx] = src[b_idx];
+                                    idx3[b_idx] = @intCast(b_idx);
+                                } else {
+                                    idx2[b_idx] = src[b_idx] - 32;
+                                    idx3[b_idx] = @intCast(16 + b_idx);
+                                }
+                            }
+                            const t1 = self.emitVShuffle(cv[0], cv[1], idx1, false);
+                            const t2 = self.emitVShuffle(cv[2], cv[3], idx2, false);
+                            break :blk self.emitVShuffle(t1, t2, idx3, !v.q);
+                        };
+                        self.emitSetV(@intCast((v.d + r_idx) & 31), res_v);
+                    }
+                    if (v.x != 0) {
+                        self.setX(v.n, self.ir.bin(.add64, .i64, base, post_add));
+                    }
+                    return true;
+                },
+                .stn => {
+                    const selem: usize = v.sh;
+                    const per: usize = if (v.q) 16 else 8;
+                    const total: usize = per * selem;
+                    // Only 16B (ST2.64) and 32B (ST2.128 / ST4.64) can be stored with a single atomic guard.
+                    if (total != 16 and total != 32) return false;
+                    const chunks: usize = total / 16; // 1 or 2
+                    const esz: usize = @as(usize, 1) << v.size;
+                    var srcs: [4]Val = undefined;
+                    for (0..selem) |r_idx| srcs[r_idx] = self.emitGetV(@intCast((v.d + r_idx) & 31));
+                    var out_c: [2]Val = undefined;
+                    for (0..chunks) |ci| {
+                        const base_b = 16 * ci;
+                        if (selem == 2) {
+                            var idx: [16]u8 = @splat(0);
+                            for (0..16) |j| {
+                                const mb = base_b + j;
+                                const ge = mb / esz;
+                                const r = ge % 2;
+                                const rb = (ge / 2) * esz + (mb % esz);
+                                idx[j] = @intCast(r * 16 + rb);
+                            }
+                            out_c[ci] = self.emitVShuffle(srcs[0], srcs[1], idx, false);
+                        } else { // selem == 4 (total == 32)
+                            var idx1: [16]u8 = @splat(0);
+                            var idx2: [16]u8 = @splat(0);
+                            var idx3: [16]u8 = @splat(0);
+                            for (0..16) |j| {
+                                const mb = base_b + j;
+                                const ge = mb / esz;
+                                const r = ge % 4;
+                                const rb = (ge / 4) * esz + (mb % esz);
+                                if (r < 2) {
+                                    idx1[j] = @intCast(r * 16 + rb);
+                                    idx3[j] = @intCast(j);
+                                } else {
+                                    idx2[j] = @intCast((r - 2) * 16 + rb);
+                                    idx3[j] = @intCast(16 + j);
+                                }
+                            }
+                            const t1 = self.emitVShuffle(srcs[0], srcs[1], idx1, false);
+                            const t2 = self.emitVShuffle(srcs[2], srcs[3], idx2, false);
+                            out_c[ci] = self.emitVShuffle(t1, t2, idx3, false);
+                        }
+                    }
+                    const base = self.getX(v.n);
+                    const post_add: Val = if (v.x == 1) self.ir.k64(v.imm) else if (v.x == 2) self.getX(v.m) else no_val;
+                    self.flushRegs();
+                    const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                    if (chunks == 1) {
+                        _ = self.ir.append(.{
+                            .op = .mem_store_v,
+                            .ty = .void,
+                            .fl = .{ .side_fx = true },
+                            .aux = @intCast(k),
+                            .a = base,
+                            .b = out_c[0],
+                            .c = lazy_f,
+                            .aux16 = 4,
+                        });
+                    } else {
+                        _ = self.ir.append(.{
+                            .op = .mem_store_v,
+                            .ty = .void,
+                            .fl = .{ .side_fx = true },
+                            .aux = @intCast(k),
+                            .a = base,
+                            .b = out_c[0],
+                            .c = lazy_f,
+                            .aux16 = 4 | ir_mod.mem_pair_lo,
+                        });
+                        _ = self.ir.append(.{
+                            .op = .mem_store_v,
+                            .ty = .void,
+                            .fl = .{ .side_fx = true, .sub = true },
+                            .aux = @intCast(k),
+                            .a = no_val,
+                            .b = out_c[1],
+                            .c = no_val,
+                            .aux16 = 4 | ir_mod.mem_pair_hi,
+                        });
+                    }
+                    if (v.x != 0) {
+                        self.setX(v.n, self.ir.bin(.add64, .i64, base, post_add));
+                    }
+                    return true;
+                },
+                .ldlane => {
+                    const esz: u64 = @as(u64, 1) << v.size;
+                    const lane: u8 = v.idx[0];
+                    const base = self.getX(v.n);
+                    const post_add: Val = if (v.x == 1) self.ir.k64(v.imm) else if (v.x == 2) self.getX(v.m) else no_val;
+                    var old_v: [4]Val = undefined;
+                    for (0..v.sh) |j| old_v[j] = self.emitGetV(@intCast((v.d + j) & 31));
+                    self.flushRegs();
+                    const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                    var vals: [4]Val = undefined;
+                    if (v.sh == 2) {
+                        vals[0] = self.ir.append(.{
+                            .op = .mem_load,
+                            .ty = .i64,
+                            .fl = .{ .side_fx = true },
+                            .aux = @intCast(k),
+                            .a = base,
+                            .b = lazy_f,
+                            .aux16 = @as(u16, v.size) | ir_mod.mem_pair_lo,
+                        });
+                        vals[1] = self.ir.append(.{
+                            .op = .mem_load,
+                            .ty = .i64,
+                            .fl = .{ .side_fx = true, .sub = true },
+                            .aux = @intCast(k),
+                            .a = no_val,
+                            .b = no_val,
+                            .aux16 = @as(u16, v.size) | ir_mod.mem_pair_hi,
+                        });
+                    } else {
+                        for (0..v.sh) |j| {
+                            const va = if (j == 0) base else self.ir.bin(.add64, .i64, base, self.ir.k64(esz * @as(u64, @intCast(j))));
+                            vals[j] = self.ir.append(.{
+                                .op = .mem_load,
+                                .ty = .i64,
+                                .fl = .{ .side_fx = true },
+                                .aux = @intCast(k),
+                                .a = va,
+                                .b = lazy_f,
+                                .aux16 = @as(u16, v.size),
+                            });
+                        }
+                    }
+                    for (0..v.sh) |j| {
+                        const nv = self.ir.append(.{
+                            .op = .vins_lane,
+                            .ty = .v128,
+                            .aux = @as(u8, v.size) | (lane << 2),
+                            .a = old_v[j],
+                            .b = vals[j],
+                        });
+                        self.emitSetV(@intCast((v.d + j) & 31), nv);
+                    }
+                    if (v.x != 0) {
+                        self.setX(v.n, self.ir.bin(.add64, .i64, base, post_add));
+                    }
+                    return true;
+                },
+                .stlane => {
+                    if (v.sh > 2) return false;
+                    const lane: u8 = v.idx[0];
+                    var vals: [2]Val = undefined;
+                    for (0..v.sh) |j| {
+                        vals[j] = self.ir.append(.{
+                            .op = .vextract_lane,
+                            .ty = .i64,
+                            .aux = @as(u8, v.size) | (lane << 2),
+                            .a = self.emitGetV(@intCast((v.d + j) & 31)),
+                        });
+                    }
+                    const base = self.getX(v.n);
+                    const post_add: Val = if (v.x == 1) self.ir.k64(v.imm) else if (v.x == 2) self.getX(v.m) else no_val;
+                    self.flushRegs();
+                    const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                    if (v.sh == 1) {
+                        _ = self.ir.append(.{
+                            .op = .mem_store,
+                            .ty = .void,
+                            .fl = .{ .side_fx = true },
+                            .aux = @intCast(k),
+                            .a = base,
+                            .b = vals[0],
+                            .c = lazy_f,
+                            .aux16 = @as(u16, v.size),
+                        });
+                    } else {
+                        _ = self.ir.append(.{
+                            .op = .mem_store,
+                            .ty = .void,
+                            .fl = .{ .side_fx = true },
+                            .aux = @intCast(k),
+                            .a = base,
+                            .b = vals[0],
+                            .c = lazy_f,
+                            .aux16 = @as(u16, v.size) | ir_mod.mem_pair_lo,
+                        });
+                        _ = self.ir.append(.{
+                            .op = .mem_store,
+                            .ty = .void,
+                            .fl = .{ .side_fx = true, .sub = true },
+                            .aux = @intCast(k),
+                            .a = no_val,
+                            .b = vals[1],
+                            .c = no_val,
+                            .aux16 = @as(u16, v.size) | ir_mod.mem_pair_hi,
+                        });
+                    }
+                    if (v.x != 0) {
+                        self.setX(v.n, self.ir.bin(.add64, .i64, base, post_add));
+                    }
+                    return true;
+                },
+                .ldrep => {
+                    const esz: u64 = @as(u64, 1) << v.size;
+                    const base = self.getX(v.n);
+                    const post_add: Val = if (v.x == 1) self.ir.k64(v.imm) else if (v.x == 2) self.getX(v.m) else no_val;
+                    self.flushRegs();
+                    const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                    var vals: [4]Val = undefined;
+                    if (v.sh == 2) {
+                        vals[0] = self.ir.append(.{
+                            .op = .mem_load,
+                            .ty = .i64,
+                            .fl = .{ .side_fx = true },
+                            .aux = @intCast(k),
+                            .a = base,
+                            .b = lazy_f,
+                            .aux16 = @as(u16, v.size) | ir_mod.mem_pair_lo,
+                        });
+                        vals[1] = self.ir.append(.{
+                            .op = .mem_load,
+                            .ty = .i64,
+                            .fl = .{ .side_fx = true, .sub = true },
+                            .aux = @intCast(k),
+                            .a = no_val,
+                            .b = no_val,
+                            .aux16 = @as(u16, v.size) | ir_mod.mem_pair_hi,
+                        });
+                    } else {
+                        for (0..v.sh) |j| {
+                            const va = if (j == 0) base else self.ir.bin(.add64, .i64, base, self.ir.k64(esz * @as(u64, @intCast(j))));
+                            vals[j] = self.ir.append(.{
+                                .op = .mem_load,
+                                .ty = .i64,
+                                .fl = .{ .side_fx = true },
+                                .aux = @intCast(k),
+                                .a = va,
+                                .b = lazy_f,
+                                .aux16 = @as(u16, v.size),
+                            });
+                        }
+                    }
+                    const dup_aux: u8 = @as(u8, v.size) | (if (v.q) @as(u8, 16) else 0);
+                    for (0..v.sh) |j| {
+                        const sv = self.ir.append(.{
+                            .op = .vdup_x,
+                            .ty = .v128,
+                            .aux = dup_aux,
+                            .a = vals[j],
+                        });
+                        self.emitSetV(@intCast((v.d + j) & 31), sv);
+                    }
+                    if (v.x != 0) {
+                        self.setX(v.n, self.ir.bin(.add64, .i64, base, post_add));
+                    }
+                    return true;
+                },
+                .ldpv, .stpv => {
+                    const sz_log2: u16 = v.size; // 2=S(4B), 3=D(8B), 4=Q(16B)
+                    const wb = v.x == 1 or v.x == 3;
+                    const pre = v.x == 3;
+                    const old_b = self.getX(v.n);
+                    const va = if (wb)
+                        (if (pre and v.imm != 0) self.ir.bin(.add64, .i64, old_b, self.ir.k64(v.imm)) else old_b)
+                    else if (v.imm == 0)
+                        old_b
+                    else
+                        self.ir.bin(.add64, .i64, old_b, self.ir.k64(v.imm));
+                    if (v.k == .ldpv) {
+                        self.flushRegs();
+                        const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                        const v_lo = self.ir.append(.{
+                            .op = .mem_load_v,
+                            .ty = .v128,
+                            .fl = .{ .side_fx = true },
+                            .aux = @intCast(k),
+                            .a = va,
+                            .b = lazy_f,
+                            .aux16 = sz_log2 | ir_mod.mem_pair_lo,
+                        });
+                        const v_hi = self.ir.append(.{
+                            .op = .mem_load_v,
+                            .ty = .v128,
+                            .fl = .{ .side_fx = true, .sub = true },
+                            .aux = @intCast(k),
+                            .a = no_val,
+                            .b = no_val,
+                            .aux16 = sz_log2 | ir_mod.mem_pair_hi,
+                        });
+                        if (wb and v.imm != 0) {
+                            const new_b = if (pre) va else self.ir.bin(.add64, .i64, old_b, self.ir.k64(v.imm));
+                            self.setX(v.n, new_b);
+                        }
+                        self.emitSetV(v.d, v_lo);
+                        self.emitSetV(v.m, v_hi);
+                    } else {
+                        const v_lo = self.emitGetV(v.d);
+                        const v_hi = self.emitGetV(v.m);
+                        self.flushRegs();
+                        const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                        _ = self.ir.append(.{
+                            .op = .mem_store_v,
+                            .ty = .void,
+                            .fl = .{ .side_fx = true },
+                            .aux = @intCast(k),
+                            .a = va,
+                            .b = v_lo,
+                            .c = lazy_f,
+                            .aux16 = sz_log2 | ir_mod.mem_pair_lo,
+                        });
+                        _ = self.ir.append(.{
+                            .op = .mem_store_v,
+                            .ty = .void,
+                            .fl = .{ .side_fx = true, .sub = true },
+                            .aux = @intCast(k),
+                            .a = no_val,
+                            .b = v_hi,
+                            .c = no_val,
+                            .aux16 = sz_log2 | ir_mod.mem_pair_hi,
+                        });
+                        if (wb and v.imm != 0) {
+                            const new_b = if (pre) va else self.ir.bin(.add64, .i64, old_b, self.ir.k64(v.imm));
+                            self.setX(v.n, new_b);
+                        }
+                    }
+                    return true;
+                },
+
+                // ---- Group 3: Vector & Scalar Saturating Arithmetic (exact FPSR.QC) ----
+                .qaddsub => {
+                    const is_sc = !v.q and (v.imm != u64_all or v.size == 3);
+                    const r = self.ir.append(.{
+                        .op = .vq_bin,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = true, .w32 = !v.q, .sub = is_sc },
+                        .aux = @as(u8, v.size) | (v.x << 2), // 0=sqadd, 1=uqadd, 2=sqsub, 3=uqsub
+                        .a = self.emitGetV(v.n),
+                        .b = self.emitGetV(v.m),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .qdmulh => {
+                    const is_sc = !v.q and (v.imm != u64_all or v.size == 3);
+                    const subop: u8 = if (v.x == 1) 5 else 4; // 4=sqdmulh, 5=sqrdmulh
+                    const r = self.ir.append(.{
+                        .op = .vq_bin,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = true, .w32 = !v.q, .sub = is_sc },
+                        .aux = @as(u8, v.size) | (subop << 2),
+                        .a = self.emitGetV(v.n),
+                        .b = self.emitGetVM(v),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .qdmull => {
+                    const subop: u8 = 6 + v.x; // 6=sqdmull, 7=sqdmlal, 8=sqdmlsl
+                    const acc_v: Val = if (v.x != 0) self.emitGetV(v.d) else no_val;
+                    const r = self.ir.append(.{
+                        .op = .vq_bin,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = true, .w32 = !v.q, .sub = !v.q, .signed = (v.code != 0) },
+                        .aux = @as(u8, v.size) | (subop << 2),
+                        .a = self.emitGetV(v.n),
+                        .b = self.emitGetVM(v),
+                        .c = acc_v,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .qabsneg => {
+                    const is_sc = !v.q and (v.imm != u64_all or v.size == 3);
+                    const r = self.ir.append(.{
+                        .op = .vq_un,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = true, .w32 = !v.q, .sub = is_sc },
+                        .aux = @as(u8, v.size) | (v.x << 2), // 0=sqabs, 1=sqneg
+                        .a = self.emitGetV(v.n),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .qshli => {
+                    const is_sc = !v.q and (v.imm != u64_all or v.size == 3);
+                    const subop: u8 = 2 + v.x; // 2=sqshl, 3=uqshl, 4=sqshlu
+                    const r = self.ir.append(.{
+                        .op = .vq_un,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = true, .w32 = !v.q, .sub = is_sc },
+                        .aux = @as(u8, v.size) | (subop << 2),
+                        .a = self.emitGetV(v.n),
+                        .aux16 = v.sh,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .qnarrow => {
+                    const dst_lo: Val = if (v.q) self.emitGetV(v.d) else no_val;
+                    const r = self.ir.append(.{
+                        .op = .vq_narrow,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = true, .w32 = !v.q },
+                        .aux = @as(u8, v.size) | (v.x << 2),
+                        .a = self.emitGetV(v.n),
+                        .b = dst_lo,
+                        .aux16 = v.sh,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+
+                // ---- Group 4: Vector FP & Complex (`FEAT_FCMA`) ----
+                .fp_bin => {
+                    const is_f64: u8 = @intFromBool(v.size == 3);
+                    const is_sc = v.sh == 1;
+                    const exact = !self.e.fast_fp;
+                    if (v.x >= 5) {
+                        // FRECPS (x=5: 2.0 - a*b) / FRSQRTS (x=6: (3.0 - a*b)*0.5): fast-FP only.
+                        if (exact) return false;
+                        const vn = self.emitGetV(v.n);
+                        const vm = self.emitGetVM(v);
+                        const c_bits: u64 = if (v.x == 6)
+                            (if (is_f64 != 0) 0x4008_0000_0000_0000 else 0x4040_0000_4040_0000)
+                        else
+                            (if (is_f64 != 0) 0x4000_0000_0000_0000 else 0x4000_0000_4000_0000);
+                        var r = self.ir.append(.{
+                            .op = .vfp_fma,
+                            .ty = .v128,
+                            .fl = .{ .w32 = (!v.q and v.x == 5), .sub = (is_sc and v.x == 5) },
+                            .aux = (is_f64 << 4) | 1, // fnma: c - a*b
+                            .a = vn,
+                            .b = vm,
+                            .c = self.emitVConst64(c_bits, true),
+                            .aux16 = @intCast(k),
+                        });
+                        if (v.x == 6) {
+                            const half_bits: u64 = if (is_f64 != 0) 0x3fe0_0000_0000_0000 else 0x3f00_0000_3f00_0000;
+                            r = self.ir.append(.{
+                                .op = .vfp_bin,
+                                .ty = .v128,
+                                .fl = .{ .w32 = !v.q, .sub = is_sc },
+                                .aux = (is_f64 << 4) | 2, // fmul
+                                .a = r,
+                                .b = self.emitVConst64(half_bits, true),
+                                .aux16 = @intCast(k),
+                            });
+                        }
+                        self.emitSetV(v.d, r);
+                        return true;
+                    }
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const vn = self.emitGetV(v.n);
+                    const vm = self.emitGetVM(v);
+                    const r = self.ir.append(.{
+                        .op = .vfp_bin,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .w32 = !v.q, .sub = is_sc },
+                        .aux = (is_f64 << 4) | v.x, // 0=fadd, 1=fsub, 2=fmul, 3=fdiv, 4=fabd
+                        .a = vn,
+                        .b = vm,
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fp_addp => {
+                    const is_f64: u8 = @intFromBool(v.size == 3);
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const po = self.emitPairOperands(v);
+                    const r = self.ir.append(.{
+                        .op = .vfp_bin,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .w32 = !v.q },
+                        .aux = (is_f64 << 4) | 0, // fadd
+                        .a = po.ev,
+                        .b = po.od,
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fp_minmax => {
+                    const is_f64: u8 = @intFromBool(v.size == 3);
+                    const is_sc = v.sh == 1;
+                    const exact = !self.e.fast_fp;
+                    const is_nm = ((v.imm >> 12) & 1) == 0;
+                    const is_min = v.code == cm.S.f32x4_min or v.code == cm.S.f64x2_min;
+                    const subop: u8 = if (is_nm) (if (is_min) 8 else 7) else (if (is_min) 6 else 5);
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const a, const b = if (v.x == 1) blk: {
+                        const po = self.emitPairOperands(v);
+                        break :blk .{ po.ev, po.od };
+                    } else .{ self.emitGetV(v.n), self.emitGetVM(v) };
+                    const r = self.ir.append(.{
+                        .op = .vfp_bin,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .w32 = !v.q, .sub = is_sc },
+                        .aux = (is_f64 << 4) | subop,
+                        .a = a,
+                        .b = b,
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fp_mla => {
+                    const is_f64: u8 = @intFromBool(v.size == 3);
+                    const is_sc = v.sh == 1;
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const vn = self.emitGetV(v.n);
+                    const vm = self.emitGetVM(v);
+                    const vd = self.emitGetV(v.d);
+                    const r = self.ir.append(.{
+                        .op = .vfp_fma,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .w32 = !v.q, .sub = is_sc },
+                        .aux = (is_f64 << 4) | v.x, // 0=fma (d+n*m), 1=fnma (d-n*m)
+                        .a = vn,
+                        .b = vm,
+                        .c = vd,
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fp_cmp => {
+                    const is_f64: u8 = @intFromBool(v.size == 3);
+                    const is_sc = v.sh == 1;
+                    const exact = !self.e.fast_fp;
+                    const subop: u8 = if (v.x == 1) blk: { // FACGE / FACGT
+                        break :blk if (v.code == cm.S.f32x4_gt or v.code == cm.S.f64x2_gt) 15 else 14;
+                    } else switch (v.code) {
+                        cm.S.f32x4_eq, cm.S.f64x2_eq => 9,
+                        cm.S.f32x4_ge, cm.S.f64x2_ge => 10,
+                        cm.S.f32x4_gt, cm.S.f64x2_gt => 11,
+                        else => return false,
+                    };
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const vn = self.emitGetV(v.n);
+                    const vm = self.emitGetV(v.m);
+                    const r = self.ir.append(.{
+                        .op = .vfp_bin,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .w32 = !v.q, .sub = is_sc },
+                        .aux = (is_f64 << 4) | subop,
+                        .a = vn,
+                        .b = vm,
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fp_cmp0 => {
+                    const is_f64: u8 = @intFromBool(v.size == 3);
+                    const is_sc = v.sh == 1;
+                    const exact = !self.e.fast_fp;
+                    const subop: u8 = switch (v.code) {
+                        cm.S.f32x4_eq, cm.S.f64x2_eq => 9,
+                        cm.S.f32x4_ge, cm.S.f64x2_ge => 10,
+                        cm.S.f32x4_gt, cm.S.f64x2_gt => 11,
+                        cm.S.f32x4_lt, cm.S.f64x2_lt => 12,
+                        cm.S.f32x4_le, cm.S.f64x2_le => 13,
+                        else => return false,
+                    };
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const vn = self.emitGetV(v.n);
+                    const z = self.emitVConst64(0, true);
+                    const r = self.ir.append(.{
+                        .op = .vfp_bin,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .w32 = !v.q, .sub = is_sc },
+                        .aux = (is_f64 << 4) | subop,
+                        .a = vn,
+                        .b = z,
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fp_sqrt => {
+                    const is_f64: u8 = @intFromBool(v.size == 3);
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const r = self.ir.append(.{
+                        .op = .vfp_un,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .w32 = !v.q },
+                        .aux = (is_f64 << 5) | 0,
+                        .a = self.emitGetV(v.n),
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fp_rint => {
+                    const is_f64: u8 = @intFromBool(v.size == 3);
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const r = self.ir.append(.{
+                        .op = .vfp_un,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .w32 = !v.q },
+                        .aux = (is_f64 << 5) | (1 + v.x), // 1..7: N,M,P,Z,A,X,I
+                        .a = self.emitGetV(v.n),
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fp_cvtf, .fp_cvtf2 => {
+                    const is_f64: u8 = @intFromBool(v.k == .fp_cvtf2);
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const r = self.ir.append(.{
+                        .op = .vfp_un,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .w32 = !v.q },
+                        .aux = (is_f64 << 5) | (8 + v.x), // 8=scvtf, 9=ucvtf
+                        .a = self.emitGetV(v.n),
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fp_cvtz => {
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const r = self.ir.append(.{
+                        .op = .vfp_un,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .w32 = !v.q },
+                        .aux = (0 << 5) | (10 + v.x), // 10=fcvtzs, 11=fcvtzu
+                        .a = self.emitGetV(v.n),
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fp_cvti => {
+                    const is_f64: u8 = @intFromBool(v.size == 3);
+                    const uns: u8 = @intCast(v.code2 & 1);
+                    const base_subop: u8 = switch (v.x) {
+                        3 => 10, // rnd_z: fcvtz{s,u}
+                        0 => 12, // rnd_n: fcvtn{s,u}
+                        1 => 14, // rnd_m: fcvtm{s,u}
+                        2 => 16, // rnd_p: fcvtp{s,u}
+                        4 => 18, // rnd_a: fcvta{s,u}
+                        else => return false,
+                    };
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const r = self.ir.append(.{
+                        .op = .vfp_un,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .w32 = !v.q },
+                        .aux = (is_f64 << 5) | (base_subop + uns),
+                        .a = self.emitGetV(v.n),
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fp_cvtl => {
+                    if (v.size != 3) return false; // H->S stays legacy_op; S->D lifted
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const r = self.ir.append(.{
+                        .op = .vfp_un,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .signed = v.q },
+                        .aux = (1 << 5) | 20, // fcvtl S->D
+                        .a = self.emitGetV(v.n),
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fp_cvtn => {
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const dst_lo: Val = if (v.q) self.emitGetV(v.d) else no_val;
+                    const r = self.ir.append(.{
+                        .op = .vfp_un,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .w32 = !v.q, .signed = v.q },
+                        .aux = (0 << 5) | 21, // fcvtn D->S
+                        .a = self.emitGetV(v.n),
+                        .b = dst_lo,
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fp_across => {
+                    const is_nm = ((v.imm >> 12) & 1) == 0;
+                    const is_min = v.code == cm.S.f32x4_min;
+                    const subop: u8 = if (is_nm) (if (is_min) 25 else 24) else (if (is_min) 23 else 22);
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const r = self.ir.append(.{
+                        .op = .vfp_un,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .sub = true }, // scalar f32 in lane 0, upper 96 bits zeroed
+                        .aux = (0 << 5) | subop,
+                        .a = self.emitGetV(v.n),
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fcadd => {
+                    const dbl = v.size == 3;
+                    const is_f64: u8 = @intFromBool(dbl);
+                    const rot270 = v.x != 0;
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const vn = self.emitGetV(v.n);
+                    const vm = self.emitGetV(v.m);
+                    const swap_idx: [16]u8 = if (dbl)
+                        .{ 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7 }
+                    else
+                        .{ 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11 };
+                    const swapped = self.emitVShuffle(vm, vm, swap_idx, false);
+                    const sign_mask = if (dbl)
+                        (if (!rot270) self.emitVConst128(0x8000_0000_0000_0000, 0) else self.emitVConst128(0, 0x8000_0000_0000_0000))
+                    else
+                        self.emitVConst64(if (!rot270) 0x0000_0000_8000_0000 else 0x8000_0000_0000_0000, true);
+                    const flipped = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 4, .a = swapped, .b = sign_mask });
+                    const r = self.ir.append(.{
+                        .op = .vfp_bin,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .w32 = !v.q },
+                        .aux = (is_f64 << 4) | 0, // fadd
+                        .a = vn,
+                        .b = flipped,
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                .fcmla => {
+                    const dbl = v.size == 3;
+                    const is_f64: u8 = @intFromBool(dbl);
+                    const rot = v.x;
+                    const exact = !self.e.fast_fp;
+                    if (exact) {
+                        self.flushRegs();
+                        if (self.flags_dirty) self.flushFlagsExact();
+                    }
+                    const vn = self.emitGetV(v.n);
+                    const dup_idx: [16]u8 = if (dbl)
+                        (if ((rot & 1) == 0)
+                            .{ 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7 }
+                        else
+                            .{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 })
+                    else if ((rot & 1) == 0)
+                        .{ 0, 1, 2, 3, 0, 1, 2, 3, 8, 9, 10, 11, 8, 9, 10, 11 }
+                    else
+                        .{ 4, 5, 6, 7, 4, 5, 6, 7, 12, 13, 14, 15, 12, 13, 14, 15 };
+                    const n_dup = self.emitVShuffle(vn, vn, dup_idx, false);
+                    var m_rot = if (v.bc)
+                        self.emitGetVM(v)
+                    else if ((rot & 1) != 0) blk: {
+                        const vm = self.emitGetV(v.m);
+                        const swap_idx: [16]u8 = if (dbl)
+                            .{ 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7 }
+                        else
+                            .{ 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11 };
+                        break :blk self.emitVShuffle(vm, vm, swap_idx, false);
+                    } else self.emitGetV(v.m);
+                    if (rot != 0) {
+                        const sign_mask = switch (rot) {
+                            1 => if (dbl) self.emitVConst128(0x8000_0000_0000_0000, 0) else self.emitVConst64(0x0000_0000_8000_0000, true),
+                            2 => self.emitVConst64(if (dbl) 0x8000_0000_0000_0000 else 0x8000_0000_8000_0000, true),
+                            else => if (dbl) self.emitVConst128(0, 0x8000_0000_0000_0000) else self.emitVConst64(0x8000_0000_0000_0000, true),
+                        };
+                        m_rot = self.ir.append(.{ .op = .vbit_bin, .ty = .v128, .aux = 4, .a = m_rot, .b = sign_mask });
+                    }
+                    const vd = self.emitGetV(v.d);
+                    const r = self.ir.append(.{
+                        .op = .vfp_fma,
+                        .ty = .v128,
+                        .fl = .{ .side_fx = exact, .w32 = !v.q },
+                        .aux = (is_f64 << 4) | 0, // fma: d + n_dup * m_rot
+                        .a = n_dup,
+                        .b = m_rot,
+                        .c = vd,
+                        .aux16 = @intCast(k),
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
+                else => {},
+            }
+            return false;
+        }
+
+        // ---- Wave 3: LSE Atomics & Barriers (`atomic.A`) ----
+        if (atomic.decode(raw)) |a| {
+            if (!atomic.enabled(self.e, a)) return false;
+            switch (a.kind) {
+                .barrier, .isb => {
+                    if (!self.e.shared) return true; // UP mode: NOP
+                    return false;
+                },
+                .ldar => {
+                    var va = self.getX(a.n);
+                    if (a.off != 0) va = self.ir.bin(.add64, .i64, va, self.ir.k64(@bitCast(@as(i64, a.off))));
+                    self.flushRegs();
+                    const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                    const ext_bits: u16 = switch (a.ext) {
+                        .zext => 0,
+                        .sext64 => ir_mod.mem_signed,
+                        .sext32 => ir_mod.mem_signed | ir_mod.mem_w32_mask,
+                    };
+                    const r = self.ir.append(.{
+                        .op = .atomic_load,
+                        .ty = .i64,
+                        .fl = .{ .side_fx = true },
+                        .aux = @intCast(k),
+                        .a = va,
+                        .b = lazy_f,
+                        .aux16 = @as(u16, a.size) | ext_bits,
+                    });
+                    if (a.t != 31) self.setX(a.t, r);
+                    return true;
+                },
+                .stlr => {
+                    var va = self.getX(a.n);
+                    if (a.off != 0) va = self.ir.bin(.add64, .i64, va, self.ir.k64(@bitCast(@as(i64, a.off))));
+                    const sv = if (a.t == 31) self.ir.k64(0) else self.getX(a.t);
+                    self.flushRegs();
+                    const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                    _ = self.ir.append(.{
+                        .op = .atomic_store,
+                        .ty = .void,
+                        .fl = .{ .side_fx = true },
+                        .aux = @intCast(k),
+                        .a = va,
+                        .b = sv,
+                        .c = lazy_f,
+                        .aux16 = @as(u16, a.size),
+                    });
+                    return true;
+                },
+                .ldop => {
+                    const va = self.getX(a.n);
+                    const opv = if (a.s == 31) self.ir.k64(0) else self.getX(a.s);
+                    self.flushRegs();
+                    const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                    const r = self.ir.append(.{
+                        .op = .atomic_rmw,
+                        .ty = .i64,
+                        .fl = .{ .side_fx = true },
+                        .aux = @intCast(k),
+                        .a = va,
+                        .b = opv,
+                        .c = lazy_f,
+                        .aux16 = @as(u16, a.size) | (@as(u16, @intFromEnum(a.op)) << 2),
+                    });
+                    if (a.t != 31) self.setX(a.t, r);
+                    return true;
+                },
+                .cas => {
+                    const va = self.getX(a.n);
+                    const exp = if (a.s == 31) self.ir.k64(0) else self.getX(a.s);
+                    const newv = if (a.t == 31) self.ir.k64(0) else self.getX(a.t);
+                    self.flushRegs();
+                    if (self.flags_dirty) self.flushFlagsExact();
+                    const r = self.ir.append(.{
+                        .op = .atomic_cas,
+                        .ty = .i64,
+                        .fl = .{ .side_fx = true },
+                        .aux = @intCast(k),
+                        .a = va,
+                        .b = exp,
+                        .c = newv,
+                        .aux16 = @as(u16, a.size),
+                    });
+                    if (a.s != 31) self.setX(a.s, r);
+                    return true;
+                },
+                else => {},
+            }
+            return false;
+        }
+        return false;
+    }
+
     fn liftLegacy(self: *LiftState, o: Op, k: usize) void {
+        if (comptime jc.ir_only) {
+            if (self.tryLiftWireOp(o, k)) return;
+            self.flushRegs();
+            if (self.flags_dirty) self.flushFlagsExact();
+            _ = self.ir.append(.{
+                .op = .legacy_op,
+                .ty = .void,
+                .fl = .{ .side_fx = true, .clobber_all = true },
+                .aux = @intCast(k),
+            });
+            self.invalidateAll();
+            return;
+        }
+        if (self.for_wire and self.tryLiftWireOp(o, k)) return;
         const is_call = mem.isGenericCall(self.e, o);
         const u = jit.usage(o);
         const fam = jit.family(o.h);

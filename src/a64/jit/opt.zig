@@ -98,6 +98,7 @@ fn evalFlags(buf: *const IrBuf, fv: Val) ?u64 {
 
 pub const OptConfig = struct {
     wide_mul: bool = false,
+    for_wire: bool = false,
 };
 
 pub fn run(buf: *IrBuf) void {
@@ -106,11 +107,23 @@ pub fn run(buf: *IrBuf) void {
 
 pub fn runWith(buf: *IrBuf, cfg: OptConfig) void {
     if (buf.overflow or buf.len == 0) return;
-    if (verify_on) verify(buf, false);
+    if (verify_on) verifyImpl(buf, false, false);
     forward(buf);
     gvnPass(buf);
-    backward(buf, cfg);
-    if (verify_on and !buf.overflow) verify(buf, true);
+    backwardImpl(buf, false, cfg);
+    if (verify_on and !buf.overflow) verifyImpl(buf, true, !cfg.for_wire);
+}
+
+/// Comptime-specialized optimizer entry point for `KWIR` wire builds
+/// (`-Dkwemu-jit-ir-only=true`): dead-strips Wasm stack treeification,
+/// Wasm local coalescing, and tombstone liveness passes at compile time.
+pub fn runWire(buf: *IrBuf) void {
+    if (buf.overflow or buf.len == 0) return;
+    if (verify_on) verifyImpl(buf, false, false);
+    forward(buf);
+    gvnPass(buf);
+    backwardImpl(buf, true, .{ .for_wire = true });
+    if (verify_on and !buf.overflow) verifyImpl(buf, true, false);
 }
 
 inline fn isCommutative(op: Op) bool {
@@ -2299,29 +2312,6 @@ noinline fn fwdAddMulBit64(st: *FwdState, i: usize, ka: ?u64, kb: ?u64) void {
                 st.zero64 = @intCast(i);
                 return;
             }
-            {
-                const sa0 = buf.insts[inst.a];
-                const sb0 = buf.insts[inst.b];
-                if (sa0.op == .pc_rel) {
-                    if (kb != null) {
-                        const idx = buf.addImm(buf.immOf(sa0) -% kb.?);
-                        if (!buf.overflow) {
-                            inst.op = .pc_rel;
-                            inst.a = 0;
-                            inst.b = 0;
-                            inst.aux16 = idx;
-                            buf.zmask[i] = u64_all;
-                            return;
-                        }
-                    } else if (sb0.op == .pc_rel) {
-                        const r = buf.immOf(sa0) -% buf.immOf(sb0);
-                        setK64(buf, i, r);
-                        st.any_k64 = @intCast(i);
-                        if (r == 0) st.zero64 = @intCast(i);
-                        return;
-                    }
-                }
-            }
             if (kb != null) {
                 const src = buf.insts[inst.a];
                 if (src.op == .xor64) {
@@ -4444,6 +4434,18 @@ fn forward(buf: *IrBuf) void {
                 };
                 continue;
             },
+            .vextract_lane => {
+                const elem = inst.aux & 3;
+                buf.zmask[i] = if (inst.fl.signed)
+                    (if (inst.fl.w32) u32_mask else u64_all)
+                else switch (elem) {
+                    0 => 0xff,
+                    1 => 0xffff,
+                    2 => u32_mask,
+                    else => u64_all,
+                };
+                continue;
+            },
             .mem_store => {
                 if (!inst.fl.w32 and (inst.aux16 & ir_mod.mem_sz_mask) <= 2) {
                     const sb = buf.insts[inst.b];
@@ -4916,21 +4918,27 @@ fn gvnPass(buf: *IrBuf) void {
 ///    inline at their sole consumer cannot cross an ordering hazard (e.g. a
 ///    `get_x` read cannot cross a `set_x` / `legacy_op` / exit that writes that
 ///    slot; a `get_nzcv` cannot cross `set_nzcv` / `legacy_op`).
-fn backward(buf: *IrBuf, cfg: OptConfig) void {
+fn backwardImpl(buf: *IrBuf, comptime wire_only: bool, cfg: OptConfig) void {
+    const for_wire = wire_only or cfg.for_wire;
     const n: usize = buf.len;
     for (0..n) |i| {
         buf.uses[i] = 0;
-        buf.loc[i] = ir_mod.loc_none;
-        buf.tomb[i] = .{};
+        if (comptime !wire_only) buf.loc[i] = ir_mod.loc_none;
+        if (!for_wire) buf.tomb[i] = .{};
         buf.insts[i].fl.tree = false;
     }
 
-    // Track single consumer and whether any consumer forbids non-get_x treeification.
-    var forbid_expr_tree: [max_inst]bool = undefined;
-    var eff_end: [max_inst]Val = undefined;
-    for (0..n) |i| {
-        forbid_expr_tree[i] = false;
-        eff_end[i] = @intCast(i);
+    // Track single consumer and whether any consumer forbids non-get_x treeification
+    // (Wasm operand-stack passes only; skipped in `for_wire` mode).
+    var forbid_expr_tree: if (wire_only) void else [max_inst]bool = undefined;
+    var eff_end: if (wire_only) void else [max_inst]Val = undefined;
+    if (comptime !wire_only) {
+        if (!for_wire) {
+            for (0..n) |i| {
+                forbid_expr_tree[i] = false;
+                eff_end[i] = @intCast(i);
+            }
+        }
     }
 
     // Exact backward architectural liveness for dead `set_x` / `set_nzcv` store
@@ -4988,18 +4996,30 @@ fn backward(buf: *IrBuf, cfg: OptConfig) void {
             .get_nzcv => {
                 nzcv_live = true;
             },
-            .side_exit, .term_goto, .term_cond, .term_indirect => {
+            .side_exit, .term_goto, .term_cond, .term_indirect, .term_svc => {
                 slot_live = u64_all;
                 nzcv_live = true;
             },
-            .mem_load, .mem_store => {
+            .mem_load, .mem_store, .mem_load_v, .mem_store_v, .atomic_load, .atomic_store, .atomic_rmw, .atomic_cas => {
                 if (!inst.fl.sub) {
                     slot_live = u64_all;
                     nzcv_live = true;
                 }
             },
+            .fadd, .fsub, .fmul, .fdiv, .fsqrt, .fma, .fcvt, .fcvt_from_int, .fcvt_to_int,
+            .vfp_bin, .vfp_fma, .vfp_un => {
+                if (inst.fl.side_fx) {
+                    slot_live = u64_all;
+                    nzcv_live = true;
+                }
+            },
+            .flags_fcmp => {
+                if (inst.fl.side_fx) {
+                    slot_live = u64_all;
+                }
+            },
             .legacy_op => {
-                if (!inst.fl.w32 or inst.fl.clobber_all) {
+                if (wire_only or !inst.fl.w32 or inst.fl.clobber_all) {
                     slot_live = u64_all;
                     nzcv_live = true;
                 } else {
@@ -5014,54 +5034,64 @@ fn backward(buf: *IrBuf, cfg: OptConfig) void {
         var forbid_a = false;
         var forbid_b = false;
         var forbid_c = false;
-        if (inst.ty == .flags or inst.op == .rev1) {
-            forbid_a = true;
-            forbid_b = true;
-            forbid_c = true;
-        } else switch (inst.op) {
-            .udiv32, .udiv64 => {
-                // When unsafe, `lower.zig` holds divisor `b` in `l_e32`/`l_t` while
-                // evaluating dividend `a`, so forbid treeifying both unless known non-zero const.
-                const kb = buf.constVal(inst.b);
-                const safe_b = if (kb) |k| (if (inst.op == .udiv32) @as(u32, @truncate(k)) != 0 else k != 0) else false;
-                if (!safe_b) {
+        if (comptime !wire_only) {
+            if (!for_wire) {
+                if (inst.ty == .flags or inst.op == .rev1) {
                     forbid_a = true;
                     forbid_b = true;
+                    forbid_c = true;
+                } else switch (inst.op) {
+                    .udiv32, .udiv64 => {
+                        // When unsafe, `lower.zig` holds divisor `b` in `l_e32`/`l_t` while
+                        // evaluating dividend `a`, so forbid treeifying both unless known non-zero const.
+                        const kb = buf.constVal(inst.b);
+                        const safe_b = if (kb) |k| (if (inst.op == .udiv32) @as(u32, @truncate(k)) != 0 else k != 0) else false;
+                        if (!safe_b) {
+                            forbid_a = true;
+                            forbid_b = true;
+                        }
+                    },
+                    .sdiv32, .sdiv64 => {
+                        const kb = buf.constVal(inst.b);
+                        const safe_b = if (kb) |k|
+                            (if (inst.op == .sdiv32)
+                                (@as(u32, @truncate(k)) != 0 and @as(u32, @truncate(k)) != 0xffff_ffff)
+                            else
+                                (k != 0 and k != u64_all))
+                        else
+                            false;
+                        if (!safe_b) {
+                            forbid_a = true;
+                            forbid_b = true;
+                        }
+                    },
+                    .mulhu64, .mulhs64 => {
+                        if (!cfg.wide_mul) {
+                            forbid_a = true;
+                            forbid_b = true;
+                        }
+                    },
+                    else => {},
                 }
-            },
-            .sdiv32, .sdiv64 => {
-                const kb = buf.constVal(inst.b);
-                const safe_b = if (kb) |k|
-                    (if (inst.op == .sdiv32)
-                        (@as(u32, @truncate(k)) != 0 and @as(u32, @truncate(k)) != 0xffff_ffff)
-                    else
-                        (k != 0 and k != u64_all))
-                else
-                    false;
-                if (!safe_b) {
-                    forbid_a = true;
-                    forbid_b = true;
-                }
-            },
-            .mulhu64, .mulhs64 => {
-                if (!cfg.wide_mul) {
-                    forbid_a = true;
-                    forbid_b = true;
-                }
-            },
-            else => {},
+            }
         }
         if (IrBuf.hasA(inst.op) and inst.a != no_val) {
             buf.uses[inst.a] +|= 1;
-            if (forbid_a) forbid_expr_tree[inst.a] = true;
+            if (comptime !wire_only) {
+                if (forbid_a) forbid_expr_tree[inst.a] = true;
+            }
         }
         if (IrBuf.hasB(inst.op) and inst.b != no_val) {
             buf.uses[inst.b] +|= 1;
-            if (forbid_b) forbid_expr_tree[inst.b] = true;
+            if (comptime !wire_only) {
+                if (forbid_b) forbid_expr_tree[inst.b] = true;
+            }
         }
         if (IrBuf.hasC(inst.op) and inst.c != no_val) {
             buf.uses[inst.c] +|= 1;
-            if (forbid_c) forbid_expr_tree[inst.c] = true;
+            if (comptime !wire_only) {
+                if (forbid_c) forbid_expr_tree[inst.c] = true;
+            }
         }
     }
 
@@ -5090,7 +5120,9 @@ fn backward(buf: *IrBuf, cfg: OptConfig) void {
                 if (IrBuf.hasC(ui.op) and ui.c == k) ui.c = ld_v;
             }
             buf.uses[ld_v] = buf.uses[k];
-            forbid_expr_tree[ld_v] = forbid_expr_tree[ld_v] or forbid_expr_tree[k];
+            if (comptime !wire_only) {
+                if (!for_wire) forbid_expr_tree[ld_v] = forbid_expr_tree[ld_v] or forbid_expr_tree[k];
+            }
             buf.uses[k] = 0;
             wi.op = .nop;
             wi.fl.dead = true;
@@ -5107,6 +5139,11 @@ fn backward(buf: *IrBuf, cfg: OptConfig) void {
             }
         }
     }
+
+    // Wire serialization (`KWIR` v1) targets register-based backends (Cranelift):
+    // skip Wasm-only stack treeification, local coalescing, and tombstone passes.
+    if (comptime wire_only) return;
+    if (cfg.for_wire) return;
 
     // Reverse-order treeification with exact transitive `eff_end` propagation
     // and O(1) clobber-frontier tracking (replaces O(N^2) `safeToSink` scans):
@@ -5577,6 +5614,10 @@ fn safeToSink(buf: *const IrBuf, def: usize, use: usize) bool {
 /// Runs automatically in Debug, ReleaseSafe, and `zig build test` (all 1,785
 /// JIT unit tests + 300-program JIT fuzzer) with zero overhead in ReleaseFast.
 pub fn verify(buf: *const IrBuf, after_opt: bool) void {
+    verifyImpl(buf, after_opt, true);
+}
+
+fn verifyImpl(buf: *const IrBuf, after_opt: bool, check_tomb: bool) void {
     const n: usize = buf.len;
     std.debug.assert(n <= max_inst);
     std.debug.assert(buf.n_imm <= ir_mod.max_imm);
@@ -5722,6 +5763,132 @@ pub fn verify(buf: *const IrBuf, after_opt: bool) void {
                 std.debug.assert(buf.insts[inst.a].ty == .i64);
                 if (inst.b != no_val) std.debug.assert(buf.insts[inst.b].ty == .flags);
             },
+            // ---- Wave 1: V-register state, V-memory, SVC, and Scalar FP ----
+            .get_v => std.debug.assert(inst.ty == .v128 and inst.aux < 32),
+            .set_v => {
+                std.debug.assert(inst.ty == .void and inst.fl.side_fx and inst.aux < 32);
+                std.debug.assert(buf.insts[inst.a].ty == .v128);
+            },
+            .get_f32 => std.debug.assert(inst.ty == .f32 and inst.aux < 32),
+            .set_f32 => {
+                std.debug.assert(inst.ty == .void and inst.fl.side_fx and inst.aux < 32);
+                std.debug.assert(buf.insts[inst.a].ty == .f32);
+            },
+            .get_f64 => std.debug.assert(inst.ty == .f64 and inst.aux < 32),
+            .set_f64 => {
+                std.debug.assert(inst.ty == .void and inst.fl.side_fx and inst.aux < 32);
+                std.debug.assert(buf.insts[inst.a].ty == .f64);
+            },
+            .mem_load_v => {
+                std.debug.assert(inst.ty == .v128 and inst.fl.side_fx);
+                if (inst.a != no_val) std.debug.assert(buf.insts[inst.a].ty == .i64);
+                if (inst.b != no_val) std.debug.assert(buf.insts[inst.b].ty == .flags);
+            },
+            .mem_store_v => {
+                std.debug.assert(inst.ty == .void and inst.fl.side_fx);
+                if (inst.a != no_val) std.debug.assert(buf.insts[inst.a].ty == .i64);
+                std.debug.assert(buf.insts[inst.b].ty == .v128);
+                if (inst.c != no_val) std.debug.assert(buf.insts[inst.c].ty == .flags);
+            },
+            .term_svc => {
+                std.debug.assert(inst.ty == .void and inst.fl.side_fx);
+                if (inst.b != no_val) std.debug.assert(buf.insts[inst.b].ty == .flags);
+            },
+            .bitcast_i_f => {
+                std.debug.assert(inst.ty == (if (inst.fl.w32) Ty.f32 else Ty.f64));
+                std.debug.assert(buf.insts[inst.a].ty == (if (inst.fl.w32) Ty.i32 else Ty.i64));
+            },
+            .bitcast_f_i => {
+                std.debug.assert(inst.ty == (if (inst.fl.w32) Ty.i32 else Ty.i64));
+                std.debug.assert(buf.insts[inst.a].ty == (if (inst.fl.w32) Ty.f32 else Ty.f64));
+            },
+            .fadd, .fsub, .fmul, .fdiv => {
+                const want: Ty = if (inst.fl.w32) .f32 else .f64;
+                std.debug.assert(inst.ty == want and buf.insts[inst.a].ty == want and buf.insts[inst.b].ty == want);
+            },
+            .fsqrt, .fabs, .fneg => {
+                const want: Ty = if (inst.fl.w32) .f32 else .f64;
+                std.debug.assert(inst.ty == want and buf.insts[inst.a].ty == want);
+            },
+            .fma => {
+                const want: Ty = if (inst.fl.w32) .f32 else .f64;
+                std.debug.assert(inst.ty == want and buf.insts[inst.a].ty == want and buf.insts[inst.b].ty == want and buf.insts[inst.c].ty == want);
+            },
+            .fsel => {
+                const want: Ty = if (inst.fl.w32) .f32 else .f64;
+                std.debug.assert(inst.ty == want and buf.insts[inst.a].ty == want and buf.insts[inst.b].ty == want and buf.insts[inst.c].ty == .i32);
+            },
+            .fcvt => {
+                std.debug.assert(inst.ty == (if (inst.fl.w32) Ty.f32 else Ty.f64));
+                std.debug.assert(buf.insts[inst.a].ty == (if (inst.fl.w32) Ty.f64 else Ty.f32));
+            },
+            .fcvt_from_int => {
+                std.debug.assert(inst.ty == (if (inst.fl.w32) Ty.f32 else Ty.f64));
+                std.debug.assert(buf.insts[inst.a].ty == .i64);
+            },
+            .fcvt_to_int => {
+                std.debug.assert(inst.ty == .i64);
+                std.debug.assert(buf.insts[inst.a].ty == (if (inst.fl.w32) Ty.f32 else Ty.f64));
+            },
+            .flags_fcmp => {
+                const want: Ty = if (inst.fl.w32) .f32 else .f64;
+                std.debug.assert(inst.ty == .flags and buf.insts[inst.a].ty == want and buf.insts[inst.b].ty == want);
+            },
+            // ---- Wave 2 & 2B: AdvSIMD `v128` ----
+            .vconst_splat64 => {
+                std.debug.assert(inst.ty == .v128 and inst.aux16 < buf.n_imm);
+            },
+            .vconst128 => {
+                std.debug.assert(inst.ty == .v128 and @as(usize, inst.aux16) + 1 < buf.n_imm);
+            },
+            .vdup_x => std.debug.assert(inst.ty == .v128 and buf.insts[inst.a].ty == .i64),
+            .vextract64, .vextract_lane => std.debug.assert(inst.ty == .i64 and buf.insts[inst.a].ty == .v128),
+            .vins64, .vins_lane => std.debug.assert(inst.ty == .v128 and buf.insts[inst.a].ty == .v128 and buf.insts[inst.b].ty == .i64),
+            .vbit_bin, .vint_bin, .vfp_bin, .vswizzle, .vextmul, .vshl_reg => {
+                std.debug.assert(inst.ty == .v128 and buf.insts[inst.a].ty == .v128 and buf.insts[inst.b].ty == .v128);
+            },
+            .vshuffle => {
+                std.debug.assert(inst.ty == .v128 and buf.insts[inst.a].ty == .v128 and buf.insts[inst.b].ty == .v128);
+                std.debug.assert(@as(usize, inst.aux16) + 1 < buf.n_imm);
+            },
+            .vbsl, .vdot, .vfp_fma => {
+                std.debug.assert(inst.ty == .v128 and buf.insts[inst.a].ty == .v128 and buf.insts[inst.b].ty == .v128 and buf.insts[inst.c].ty == .v128);
+            },
+            .vnot, .vzero_hi, .vshift_imm, .vint_un, .vwiden, .vextadd_p, .vacross => {
+                std.debug.assert(inst.ty == .v128 and buf.insts[inst.a].ty == .v128);
+            },
+            .vq_bin => {
+                std.debug.assert(inst.ty == .v128 and inst.fl.side_fx);
+                std.debug.assert(buf.insts[inst.a].ty == .v128 and buf.insts[inst.b].ty == .v128);
+                if (inst.c != no_val) std.debug.assert(buf.insts[inst.c].ty == .v128);
+            },
+            .vq_un => {
+                std.debug.assert(inst.ty == .v128 and inst.fl.side_fx and buf.insts[inst.a].ty == .v128);
+            },
+            .vq_narrow => {
+                std.debug.assert(inst.ty == .v128 and inst.fl.side_fx and buf.insts[inst.a].ty == .v128);
+                if (inst.b != no_val) std.debug.assert(buf.insts[inst.b].ty == .v128);
+            },
+            .vfp_un => {
+                std.debug.assert(inst.ty == .v128 and buf.insts[inst.a].ty == .v128);
+                if (inst.b != no_val) std.debug.assert(buf.insts[inst.b].ty == .v128);
+            },
+            // ---- Wave 3: LSE Atomics ----
+            .atomic_load => {
+                std.debug.assert(inst.ty == .i64 and inst.fl.side_fx and buf.insts[inst.a].ty == .i64);
+                if (inst.b != no_val) std.debug.assert(buf.insts[inst.b].ty == .flags);
+            },
+            .atomic_store => {
+                std.debug.assert(inst.ty == .void and inst.fl.side_fx and buf.insts[inst.a].ty == .i64 and buf.insts[inst.b].ty == .i64);
+                if (inst.c != no_val) std.debug.assert(buf.insts[inst.c].ty == .flags);
+            },
+            .atomic_rmw => {
+                std.debug.assert(inst.ty == .i64 and inst.fl.side_fx and buf.insts[inst.a].ty == .i64 and buf.insts[inst.b].ty == .i64);
+                if (inst.c != no_val) std.debug.assert(buf.insts[inst.c].ty == .flags);
+            },
+            .atomic_cas => {
+                std.debug.assert(inst.ty == .i64 and inst.fl.side_fx and buf.insts[inst.a].ty == .i64 and buf.insts[inst.b].ty == .i64 and buf.insts[inst.c].ty == .i64);
+            },
         }
 
         if (after_opt and buf.loc[i] != ir_mod.loc_none) {
@@ -5736,7 +5903,7 @@ pub fn verify(buf: *const IrBuf, after_opt: bool) void {
                 std.debug.assert(actual_uses[i] == buf.uses[i]);
             }
         }
-        verifyTombBits(buf);
+        if (check_tomb) verifyTombBits(buf);
     }
 }
 

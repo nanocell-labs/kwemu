@@ -1899,7 +1899,7 @@ pub fn enabled(e: *Emit, v: V) bool {
     if (!e.simd) return false;
     // Exact IEEE-754 FCMLA requires fused relaxed_madd (`jc.fma_ok`); under
     // opt-in `cap_fast_fp` (fp_level == 3) unfused mul+add is allowed.
-    if (v.k == .fcmla and !jc.fma_ok and e.x.fp_level != 3) return false;
+    if (v.k == .fcmla and !jc.fma_ok and (if (comptime jc.ir_only) !e.fast_fp else e.x.fp_level != 3)) return false;
     const f = v.feat orelse return true;
     return c.implemented & c.featureBit(f) != 0 and e.cpu().priv.a64.isa & c.featureBit(f) != 0;
 }
