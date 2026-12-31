@@ -183,7 +183,8 @@ impl EngineTuning {
             bb_padding_log2_minus_one: 0,
             full_hw_perm: true,
             va_limit_is_4gib: true,
-            v1_tail_links: false,
+            v1_tail_links: true,
+            hw_mmu_guard_page: false,
         }
     }
 }

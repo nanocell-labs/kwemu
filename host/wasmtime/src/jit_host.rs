@@ -14,8 +14,8 @@ use crate::bg_aot::{
 use crate::engine::atomic_write;
 use crate::hw_mmu::{HwMmuController, MMU_OP_DISCARD, discard_anonymous_range};
 use kwemu_clif::{
-    KWIR_MAGIC, NATIVE_XFER_LEN, NativeBlockFn, NativeCtx, NativeJitCompiler, TailLink,
-    native_xfer_idx,
+    KWIR_MAGIC, NATIVE_XFER_LEN, NATIVE_XFER_WAYS, NativeBlockFn, NativeCtx, NativeJitCompiler,
+    TailLink, native_xfer_set_idx,
 };
 use crate::super_aot::{InputModule, SuperModuleRuntime};
 use serde::Serialize;
@@ -127,6 +127,7 @@ pub struct NativeSlotMeta {
     pub func: usize,
     pub n_insn: u16,
     pub is_region: bool,
+    pub has_side_exit: bool,
     pub no_budget: bool,
     pub has_mem: bool,
     pub is_hw_mmu: bool,
@@ -2044,17 +2045,24 @@ fn handle_kwir_compile(
         }
     };
     let native_fn = compiled_blk.func;
-    let tail_entry = caller
-        .data()
-        .native_jit
-        .as_ref()
-        .expect("native_jit initialized")
-        .entry_trampoline();
+    let (tail_entry, cold_sw_probe_fn, cold_sw_straddle_fn) = {
+        let nj = caller
+            .data()
+            .native_jit
+            .as_ref()
+            .expect("native_jit initialized");
+        (
+            nj.entry_trampoline(),
+            nj.cold_sw_probe_fn(),
+            nj.cold_sw_straddle_fn(),
+        )
+    };
     let code_len = compiled_blk.code_len;
     let has_mem = compiled_blk.has_mem;
     let is_hw_mmu = compiled_blk.is_hw_mmu;
     let is_self_loop = compiled_blk.is_self_loop;
     let is_region = compiled_blk.is_region;
+    let blk_has_side_exit = compiled_blk.has_side_exit;
     let blk_n_insn = compiled_blk.n_insn;
     let blk_no_budget = compiled_blk.no_budget;
     let blk_ro_sealed = compiled_blk.ro_sealed;
@@ -2082,6 +2090,7 @@ fn handle_kwir_compile(
             func: native_fn as usize,
             n_insn: blk_n_insn,
             is_region,
+            has_side_exit: blk_has_side_exit,
             no_budget: blk_no_budget,
             has_mem,
             is_hw_mmu,
@@ -2274,6 +2283,9 @@ fn handle_kwir_compile(
                 None
             };
 
+            if chain.reg4 && non_ro_setup.is_none() {
+                return (jl << 8) | 66;
+            }
             if is_region && !blk_ro_sealed {
                 let ok = non_ro_setup.is_some_and(|(_, _, _, _, _, sb)| {
                     (blk_max_block_off as usize)
@@ -2388,6 +2400,7 @@ fn handle_kwir_compile(
                 ctx.syscall_fast_fn = kwir_fast_syscall as *const () as usize;
                 ctx.syscall_host_data =
                     (&raw mut host_syscall_ctx) as *mut std::ffi::c_void;
+                ctx.set_cold_helpers(cold_sw_probe_fn, cold_sw_straddle_fn);
                 return unsafe {
                     tail_entry(native_fn, &mut ctx as *mut NativeCtx, jl, init_cur_entry)
                 };
@@ -2423,6 +2436,7 @@ fn handle_kwir_compile(
             ctx.syscall_fast_fn = kwir_fast_syscall as *const () as usize;
             ctx.syscall_host_data = (&raw mut host_syscall_ctx) as *mut std::ffi::c_void;
             ctx.native_xfer_ptr = native_xfer_ptr as *const TailLink;
+            ctx.set_cold_helpers(cold_sw_probe_fn, cold_sw_straddle_fn);
 
             let mut cur_fn = native_fn;
             let mut cur_is_region = is_region;
@@ -2459,7 +2473,7 @@ fn handle_kwir_compile(
                 };
                 let pending_link = ctx.pending_link;
                 let mut code = (ret & 0xff) as u32;
-                let mut jl_left = ret >> 8;
+                let mut jl_left = ((ret as u64) >> 8) as i64;
 
                 if !cur_is_region && code >= 128 {
                     let k = (code - 128) as u16;
@@ -2542,6 +2556,17 @@ fn handle_kwir_compile(
                     target_ninsn as u32
                 };
 
+                let next_tail_ok = if next_meta.is_region {
+                    // `!ro_sealed` `v2` regions run `emit_non_ro_is_stale` on EVERY
+                    // entry (including via `TailLink` / `native_xfer` / `SharedPicExit`),
+                    // refunding `mem.n_insn` and bailing with `CODE_DONE_STOP (66)` if
+                    // `Block.op` or `tlb_x.gen` is stale; `next_non_ro_ok` above already
+                    // verified `non_ro_setup.is_some()` and `max_block_off` bounds.
+                    next_meta.ro_sealed || non_ro_setup.is_some()
+                } else {
+                    entry_m == 0 && next_meta.ro_sealed && !next_meta.has_side_exit
+                };
+
                 // Open-region exit-growth accounting (mirrors `jitcore.chainOut`).
                 let own_slot =
                     u16::from_le(unsafe { std::ptr::read_unaligned(cur_slot_ptr as *const u16) });
@@ -2567,14 +2592,15 @@ fn handle_kwir_compile(
                 } else if own_slot >= 0x8000
                     && !pending_link.is_null()
                     && n_new_links < new_links.len()
-                    && next_meta.is_region
-                    && next_meta.ro_sealed
+                    && next_tail_ok
                 {
                     // Source region/block is CLOSED (`own_slot >= 0x8000`) and target is
-                    // `ro_sealed` (writes its own `-(m+1)` or `-1` to `*cur_ptr` on host
-                    // return): patch `TailLink` in place ONCE per empty slot
-                    // (`target_fn == 0`), stopping megamorphic `BR xReg` 2-way PIC slot-1
-                    // thrashing and steady-state lock storms.
+                    // either a `v2` region (`ro_sealed`, or `!ro_sealed` with entry stale
+                    // check and `non_ro_setup`) or a `ro_sealed` `!has_side_exit` `v1`
+                    // block that writes `-1` to `*cur_ptr` and never returns `CODE_SIDE`:
+                    // patch `TailLink` in place ONCE per empty slot (`target_fn == 0`),
+                    // stopping megamorphic `BR xReg` 2-way PIC slot-1 thrashing and
+                    // steady-state lock storms.
                     let lk = unsafe { &mut *pending_link };
                     if lk.target_fn == 0 {
                         lk.target_pc = npc;
@@ -2589,48 +2615,61 @@ fn handle_kwir_compile(
                     && pending_link.is_null()
                     && code == 64
                     && n_new_links < new_links.len()
-                    && next_meta.is_region
-                    && next_meta.ro_sealed
+                    && next_tail_ok
                 {
                     // Megamorphic PIC miss or `native_xfer` miss (exclude budget/IRQ
-                    // returns from `dispatch_blk`): populate `native_xfer[idx]` ONLY
-                    // when empty (`cur_tfn == 0`, preventing hash collision thrash)
-                    // with Release ordering and register `entry_ptr` in `slot_incoming_links`.
+                    // returns from `dispatch_blk`): populate 4-way set-associative
+                    // `native_xfer[set * 4 + way]` cleanly (skip if already present;
+                    // pick first empty way `0..NATIVE_XFER_WAYS`; keep fill-once on full
+                    // set) with Release ordering and register `entry_ptr` in `slot_incoming_links`.
                     let irq_nz = u32::from_le(unsafe {
                         std::ptr::read_unaligned(irqp_ptr as *const u32)
                     }) != 0;
                     let budget_ok = next_meta.no_budget || jl_left >= target_ninsn;
                     if !irq_nz && budget_ok {
-                        let idx = native_xfer_idx(npc);
-                        let entry_ptr = unsafe { native_xfer_ptr.add(idx) };
-                        let cur_fn_atomic = unsafe {
-                            &*(&raw const (*entry_ptr).target_fn as *const AtomicUsize)
-                        };
-                        let cur_tfn = cur_fn_atomic.load(Ordering::Acquire);
-                        if cur_tfn == 0 {
-                            unsafe {
-                                (*entry_ptr).target_pc = npc;
-                                (*entry_ptr).entry_and_ninsn =
-                                    (entry_m as u64) | ((eff_ninsn as u64) << 32);
-                                (*entry_ptr).slot_word = slot_word as u64;
+                        let base_idx = native_xfer_set_idx(npc) * NATIVE_XFER_WAYS;
+                        let mut already_present = false;
+                        let mut target_slot: Option<(*mut TailLink, &AtomicUsize)> = None;
+                        for way in 0..NATIVE_XFER_WAYS {
+                            let w = unsafe { native_xfer_ptr.add(base_idx + way) };
+                            let fn_atomic =
+                                unsafe { &*(&raw const (*w).target_fn as *const AtomicUsize) };
+                            let tfn = fn_atomic.load(Ordering::Acquire);
+                            if tfn != 0 {
+                                if unsafe { (*w).target_pc } == npc {
+                                    already_present = true;
+                                    break;
+                                }
+                            } else if target_slot.is_none() {
+                                target_slot = Some((w, fn_atomic));
                             }
-                            cur_fn_atomic.store(next_meta.func, Ordering::Release);
-                            new_links[n_new_links] = (tidx, entry_ptr as usize);
-                            n_new_links += 1;
-                            patched_link = true;
+                        }
+                        if !already_present {
+                            if let Some((entry_ptr, cur_fn_atomic)) = target_slot {
+                                unsafe {
+                                    (*entry_ptr).target_pc = npc;
+                                    (*entry_ptr).entry_and_ninsn =
+                                        (entry_m as u64) | ((eff_ninsn as u64) << 32);
+                                    (*entry_ptr).slot_word = slot_word as u64;
+                                }
+                                cur_fn_atomic.store(next_meta.func, Ordering::Release);
+                                new_links[n_new_links] = (tidx, entry_ptr as usize);
+                                n_new_links += 1;
+                                patched_link = true;
+                            }
                         }
                     }
                 }
 
-                // CRITICAL SMC safety: ONLY record `ro_sealed == true` regions/blocks into
-                // `known_targets` (non-RO regions chain via `xfer` + `checked_mask`),
-                // and only while warming up (`own_slot < 0x8000`) or when a fresh
-                // `TailLink` was patched so steady-state closed-region megamorphic
-                // exits take zero post-loop HashMap/Mutex work.
+                // CRITICAL SMC safety: record `v2` regions (`ro_sealed`, or `!ro_sealed`
+                // with `non_ro_setup` + entry stale check) and `ro_sealed`
+                // `!has_side_exit` `v1` blocks into `known_targets`, and only while
+                // warming up (`own_slot < 0x8000`) or when a fresh `TailLink` was patched
+                // so steady-state closed-region megamorphic exits take zero post-loop
+                // HashMap/Mutex work.
                 if was_l1_miss
                     && (own_slot < 0x8000 || patched_link)
-                    && next_meta.is_region
-                    && next_meta.ro_sealed
+                    && next_tail_ok
                     && n_new_known < new_known.len()
                 {
                     new_known[n_new_known] =
@@ -2680,7 +2719,15 @@ fn handle_kwir_compile(
                     if host
                         .native_slots
                         .get(tidx as usize)
-                        .is_some_and(|m| m.func == tfn && tfn != 0 && m.ro_sealed)
+                        .is_some_and(|m| {
+                            m.func == tfn
+                                && tfn != 0
+                                && if m.is_region {
+                                    m.ro_sealed || chain.reg4
+                                } else {
+                                    em == 0 && m.ro_sealed && !m.has_side_exit
+                                }
+                        })
                     {
                         host.known_targets.insert(pc, (tidx, tfn, em, en, sw));
                         let pcs = host.slot_known_pcs.entry(tidx).or_default();
@@ -3999,9 +4046,9 @@ mod tests {
         };
         let mut st = HostState::new(cfg, None, None, true);
         let pc_a = 0x4000_1000u64;
-        let pc_b = pc_a ^ (1u64 << 24);
-        let idx = native_xfer_idx(pc_a);
-        assert_eq!(idx, native_xfer_idx(pc_b));
+        let pc_b = pc_a ^ (1u64 << 30);
+        let idx = kwemu_clif::native_xfer_idx(pc_a);
+        assert_eq!(idx, kwemu_clif::native_xfer_idx(pc_b));
 
         let fn_a = 0x1111_0000usize;
         let fn_b = 0x2222_0000usize;
@@ -4096,7 +4143,7 @@ mod tests {
 
         // Seed native_xfer and known_targets to verify epoch bump clears both.
         let pc = 0x4000_1000u64;
-        let idx = native_xfer_idx(pc);
+        let idx = kwemu_clif::native_xfer_idx(pc);
         let fn1 = store.data().native_slots[1].func;
         {
             let st = store.data_mut();
@@ -4133,5 +4180,371 @@ mod tests {
         assert!(store.data().known_targets.is_empty());
         assert!(store.data().slot_incoming_links.is_empty());
         assert!(store.data().slot_known_pcs.is_empty());
+    }
+
+    #[test]
+    fn native_xfer_two_way_set_invalidation_preserves_other_way() {
+        let mut st = HostState::new(default_jit_cfg(None), None, None, true);
+        let pc_a = 0x4000_3000u64;
+        let pc_b = pc_a ^ (1u64 << 30);
+        let set = native_xfer_set_idx(pc_a);
+        assert_eq!(set, native_xfer_set_idx(pc_b));
+        let w0 = set * NATIVE_XFER_WAYS;
+        let w1 = w0 + 1;
+
+        let fn_a = 0x1111_0000usize;
+        let fn_b = 0x2222_0000usize;
+        st.native_slots.resize(4, NativeSlotMeta::default());
+        st.native_slots[1] = NativeSlotMeta {
+            func: fn_a,
+            is_region: false,
+            has_side_exit: false,
+            ro_sealed: true,
+            ..Default::default()
+        };
+        st.native_slots[2] = NativeSlotMeta {
+            func: fn_b,
+            is_region: false,
+            has_side_exit: false,
+            ro_sealed: true,
+            ..Default::default()
+        };
+
+        let ptr0 = (&raw mut st.native_xfer[w0]) as usize;
+        let ptr1 = (&raw mut st.native_xfer[w1]) as usize;
+        st.native_xfer[w0] = TailLink {
+            target_fn: fn_a,
+            target_pc: pc_a,
+            entry_and_ninsn: 2u64 << 32,
+            slot_word: 0x8001,
+        };
+        st.native_xfer[w1] = TailLink {
+            target_fn: fn_b,
+            target_pc: pc_b,
+            entry_and_ninsn: 3u64 << 32,
+            slot_word: 0x8002,
+        };
+        st.slot_incoming_links.entry(1).or_default().push(ptr0);
+        st.slot_incoming_links.entry(2).or_default().push(ptr1);
+
+        // Invalidating slot 1 clears way 0 while preserving way 1 in the same set!
+        invalidate_native_slot(&mut st, 1);
+        assert_eq!(st.native_xfer[w0].target_fn, 0);
+        assert_eq!(st.native_xfer[w1].target_fn, fn_b);
+        assert_eq!(st.native_xfer[w1].target_pc, pc_b);
+
+        // Invalidating slot 2 clears way 1 as well.
+        invalidate_native_slot(&mut st, 2);
+        assert_eq!(st.native_xfer[w1].target_fn, 0);
+    }
+
+    #[test]
+    fn kwir_ro_sealed_v2_to_non_ro_sealed_v2_tail_link_and_stale_op_stop66() {
+        let engine = build_engine(CompilerKind::Cranelift, test_tuning()).unwrap();
+        let harness_mod = Module::new(&engine, &build_kwir_chain_harness_wasm()).unwrap();
+        let mut store = Store::new(
+            &engine,
+            HostState::new(default_jit_cfg(None), None, None, true),
+        );
+        let mut linker = Linker::new(&engine);
+        register_host_imports(&mut linker, true).unwrap();
+        let inst = linker.instantiate(&mut store, &harness_mod).unwrap();
+        let mem = inst.get_memory(&mut store, "memory").unwrap();
+        let tbl = inst.get_table(&mut store, "__indirect_function_table");
+        store.data_mut().memory = Some(mem);
+        store.data_mut().table = tbl;
+
+        let do_compile = inst
+            .get_typed_func::<(i64, i64, i32, i32), i32>(&mut store, "do_compile")
+            .unwrap();
+        let do_mmu = inst
+            .get_typed_func::<(i32, i64, i64, i64), i32>(&mut store, "do_mmu")
+            .unwrap();
+        let call_slot_args = inst
+            .get_typed_func::<(i32, i64, i64, i64, i64), i64>(&mut store, "call_slot_args")
+            .unwrap();
+
+        let x_off: usize = 0x1000;
+        let cpu_off: usize = 0x2000;
+        let xfer_off: usize = 0;
+        let cur_slot_off: usize = 0x10000;
+        let cur_entry_off: usize = 0x10008;
+        let cur_off: usize = 0x10010;
+        let slot_ref_off: usize = 0x10020;
+        let grow_thresh_off: usize = 0x10040;
+        let irqp_off: usize = cpu_off + 0x10050;
+
+        // Non-RO layout inside `cpu`:
+        // - Block at +0x10100 (sizeof_block=0x40, op at +4, tgen at +8)
+        // - tlb_x at +0x10200 (16 sets x 2 ways x 24B = 768B, gen at +8)
+        let block_off: u32 = 0x10100;
+        let block_op_off: usize = 4;
+        let block_tgen_off: usize = 8;
+        let sizeof_block: usize = 0x40;
+        let tlb_x_off: usize = 0x10200;
+        let xtlb_sets: usize = 16;
+        let sizeof_xtlb: usize = 24;
+        let xtlb_gen_off: usize = 8;
+
+        let a12 = (xfer_off as u64) | ((cur_slot_off as u64) << 32);
+        let b12 = (cur_entry_off as u64) | ((cur_off as u64) << 32);
+        let c12 = (slot_ref_off as u64) | ((grow_thresh_off as u64) << 32);
+        assert_eq!(
+            do_mmu
+                .call(&mut store, (12, a12 as i64, b12 as i64, c12 as i64))
+                .unwrap(),
+            0
+        );
+        assert_eq!(do_mmu.call(&mut store, (13, 0, 16, 0)).unwrap(), 0);
+        let a15 = (block_op_off as u64) | ((block_tgen_off as u64) << 32);
+        let b15 = (tlb_x_off as u64) | ((xtlb_sets as u64) << 32);
+        let c15 = (sizeof_block as u64)
+            | ((sizeof_xtlb as u64) << 16)
+            | ((xtlb_gen_off as u64) << 32);
+        assert_eq!(
+            do_mmu
+                .call(&mut store, (15, a15 as i64, b15 as i64, c15 as i64))
+                .unwrap(),
+            0
+        );
+
+        let build_v2_single = |flags: u16,
+                               start_pc: u64,
+                               add_imm: u64,
+                               target_pc: u64,
+                               n_insn: u16,
+                               expected_op: u32,
+                               boff: u32|
+         -> Vec<u8> {
+            let imms = [add_imm, target_pc];
+            let insts = [
+                kwemu_clif::WireInst {
+                    op: kwemu_clif::IrOp::GetX,
+                    ty: kwemu_clif::IrTy::I64,
+                    fl: 0,
+                    aux: 0,
+                    a: kwemu_clif::NO_VAL,
+                    b: kwemu_clif::NO_VAL,
+                    c: kwemu_clif::NO_VAL,
+                    aux16: 0,
+                },
+                kwemu_clif::WireInst {
+                    op: kwemu_clif::IrOp::K64,
+                    ty: kwemu_clif::IrTy::I64,
+                    fl: 0,
+                    aux: 0,
+                    a: kwemu_clif::NO_VAL,
+                    b: kwemu_clif::NO_VAL,
+                    c: kwemu_clif::NO_VAL,
+                    aux16: 0,
+                },
+                kwemu_clif::WireInst {
+                    op: kwemu_clif::IrOp::Add64,
+                    ty: kwemu_clif::IrTy::I64,
+                    fl: 0,
+                    aux: 0,
+                    a: 0,
+                    b: 1,
+                    c: kwemu_clif::NO_VAL,
+                    aux16: 0,
+                },
+                kwemu_clif::WireInst {
+                    op: kwemu_clif::IrOp::SetX,
+                    ty: kwemu_clif::IrTy::Void,
+                    fl: 0,
+                    aux: 0,
+                    a: 2,
+                    b: kwemu_clif::NO_VAL,
+                    c: kwemu_clif::NO_VAL,
+                    aux16: 0,
+                },
+                kwemu_clif::WireInst {
+                    op: kwemu_clif::IrOp::TermGoto,
+                    ty: kwemu_clif::IrTy::Void,
+                    fl: 0,
+                    aux: 0,
+                    a: kwemu_clif::NO_VAL,
+                    b: kwemu_clif::NO_VAL,
+                    c: kwemu_clif::NO_VAL,
+                    aux16: 1,
+                },
+            ];
+            let mut w = Vec::new();
+            w.extend_from_slice(&kwemu_clif::KWIR_MAGIC.to_le_bytes());
+            w.extend_from_slice(&kwemu_clif::KWIR_VERSION_V2.to_le_bytes());
+            w.extend_from_slice(&flags.to_le_bytes());
+            w.extend_from_slice(&1u16.to_le_bytes());
+            w.extend_from_slice(&0u16.to_le_bytes());
+            w.extend_from_slice(&0u32.to_le_bytes());
+            w.extend_from_slice(&start_pc.to_le_bytes());
+            w.extend_from_slice(&(cur_entry_off as u32).to_le_bytes());
+            w.extend_from_slice(&(cur_off as u32).to_le_bytes());
+            let payload_off =
+                (kwemu_clif::KWIR_V2_HEADER_SIZE + kwemu_clif::KWIR_V2_MEMBER_SIZE) as u32;
+            w.extend_from_slice(&0u16.to_le_bytes());
+            w.extend_from_slice(&(insts.len() as u16).to_le_bytes());
+            w.extend_from_slice(&(imms.len() as u16).to_le_bytes());
+            w.extend_from_slice(&n_insn.to_le_bytes());
+            w.extend_from_slice(&0x10u16.to_le_bytes());
+            w.extend_from_slice(&0u16.to_le_bytes());
+            w.extend_from_slice(&expected_op.to_le_bytes());
+            w.extend_from_slice(&start_pc.to_le_bytes());
+            w.extend_from_slice(&boff.to_le_bytes());
+            w.extend_from_slice(&payload_off.to_le_bytes());
+            for &imm in &imms {
+                w.extend_from_slice(&imm.to_le_bytes());
+            }
+            for wi in &insts {
+                w.push(wi.op as u8);
+                w.push(wi.ty as u8);
+                w.push(wi.fl);
+                w.push(wi.aux);
+                w.extend_from_slice(&wi.a.to_le_bytes());
+                w.extend_from_slice(&wi.b.to_le_bytes());
+                w.extend_from_slice(&wi.c.to_le_bytes());
+                w.extend_from_slice(&wi.aux16.to_le_bytes());
+            }
+            w
+        };
+
+        // Slot 1: `ro_sealed` v2 caller A (0x1000): X0 += 5; goto 0x2000
+        let kwir_a = build_v2_single(kwemu_clif::FLAG_RO_SEALED, 0x1000, 5, 0x2000, 2, 0, 0);
+        // Slot 2: `!ro_sealed` v2 target B (0x2000): X0 += 100; goto 0x9000 (n_insn = 3)
+        let kwir_b = build_v2_single(0, 0x2000, 100, 0x9000, 3, 777, block_off);
+
+        mem.data_mut(&mut store)[0..kwir_a.len()].copy_from_slice(&kwir_a);
+        assert_eq!(
+            do_compile
+                .call(&mut store, (0, kwir_a.len() as i64, 1, 1))
+                .unwrap(),
+            0
+        );
+        mem.data_mut(&mut store)[0..kwir_b.len()].copy_from_slice(&kwir_b);
+        assert_eq!(
+            do_compile
+                .call(&mut store, (0, kwir_b.len() as i64, 2, 1))
+                .unwrap(),
+            0
+        );
+        assert!(store.data().native_slots[1].ro_sealed);
+        assert!(!store.data().native_slots[2].ro_sealed);
+
+        // Seed `xfer` for pc=0x2000 -> slot 2 (`n_insn = 3`), plus valid Block & tlb_x for B.
+        let xs_b = (((0x2000u64 >> 2) ^ (0x2000u64 >> 13)) as usize) & 2047;
+        let xfer_b_off = cpu_off + xfer_off + xs_b * 32;
+        {
+            let data = mem.data_mut(&mut store);
+            let slot_word_b: u64 = (2u64 << 16) | 0x8000 | 2;
+            let info_b = ((block_off as u64) >> 3) | (3u64 << 25) | (slot_word_b << 32);
+            data[xfer_b_off..xfer_b_off + 8].copy_from_slice(&0x2000u64.to_le_bytes());
+            data[xfer_b_off + 8..xfer_b_off + 16].copy_from_slice(&info_b.to_le_bytes());
+            // Mark caller A closed (`0x8001`).
+            let slot_word_a: u32 = (1 << 16) | 0x8000 | 1;
+            data[cpu_off + cur_slot_off..cpu_off + cur_slot_off + 4]
+                .copy_from_slice(&slot_word_a.to_le_bytes());
+            // Populate valid Block.op = 777, Block.tgen = 42, and tlb_x[xset][0].gen = 42.
+            let b_addr = cpu_off + block_off as usize;
+            data[b_addr + block_op_off..b_addr + block_op_off + 4]
+                .copy_from_slice(&777u32.to_le_bytes());
+            data[b_addr + block_tgen_off..b_addr + block_tgen_off + 8]
+                .copy_from_slice(&42u64.to_le_bytes());
+            let xset = ((0x2000u64 >> 12) as usize) & (xtlb_sets - 1);
+            let xtlb_addr = cpu_off + tlb_x_off + (2 * xset) * sizeof_xtlb + xtlb_gen_off;
+            data[xtlb_addr..xtlb_addr + 8].copy_from_slice(&42u64.to_le_bytes());
+        }
+
+        // 1. First call warms & patches `ro_sealed A -> !ro_sealed B` TailLink!
+        mem.data_mut(&mut store)[x_off..x_off + 8].copy_from_slice(&1u64.to_le_bytes());
+        let r1 = call_slot_args
+            .call(
+                &mut store,
+                (1, x_off as i64, cpu_off as i64, irqp_off as i64, 50),
+            )
+            .unwrap();
+        assert_eq!(r1, ((50 - 3) << 8) | 64);
+        assert_eq!(
+            u64::from_le_bytes(mem.data(&store)[x_off..x_off + 8].try_into().unwrap()),
+            106
+        );
+        assert!(
+            store
+                .data()
+                .slot_incoming_links
+                .get(&2)
+                .is_some_and(|v| !v.is_empty()),
+            "!ro_sealed v2 target B must be patched into A's TailLink and tracked for SMC"
+        );
+        assert!(store.data().known_targets.contains_key(&0x2000));
+
+        // 2. Wipe `xfer` entry for 0x2000 so the ONLY way A reaches B is via the patched
+        //    direct native `TailLink`! Reset `cur_slot` to A and verify direct execution.
+        {
+            let data = mem.data_mut(&mut store);
+            data[xfer_b_off..xfer_b_off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            let slot_word_a: u32 = (1 << 16) | 0x8000 | 1;
+            data[cpu_off + cur_slot_off..cpu_off + cur_slot_off + 4]
+                .copy_from_slice(&slot_word_a.to_le_bytes());
+            data[x_off..x_off + 8].copy_from_slice(&2u64.to_le_bytes());
+        }
+        let r2 = call_slot_args
+            .call(
+                &mut store,
+                (1, x_off as i64, cpu_off as i64, irqp_off as i64, 50),
+            )
+            .unwrap();
+        assert_eq!(r2, ((50 - 3) << 8) | 64);
+        assert_eq!(
+            u64::from_le_bytes(mem.data(&store)[x_off..x_off + 8].try_into().unwrap()),
+            107
+        );
+        assert_eq!(
+            u64::from_le_bytes(
+                mem.data(&store)[x_off + 256..x_off + 264]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x9000
+        );
+
+        // 3. Mutate `Block.op` for B to stale (`9999`): direct native `TailLink` A -> B
+        //    MUST bail cleanly on B's entry check with `CODE_DONE_STOP (66)`, refunding
+        //    `n_insn = 3` back to `50`, preserving A's `X0 += 5`, setting `PC = 0x2000`,
+        //    `*cur_slot = B's slot_word`, and `*cur = -1`!
+        {
+            let data = mem.data_mut(&mut store);
+            let b_addr = cpu_off + block_off as usize;
+            data[b_addr + block_op_off..b_addr + block_op_off + 4]
+                .copy_from_slice(&9999u32.to_le_bytes());
+            let slot_word_a: u32 = (1 << 16) | 0x8000 | 1;
+            data[cpu_off + cur_slot_off..cpu_off + cur_slot_off + 4]
+                .copy_from_slice(&slot_word_a.to_le_bytes());
+            data[x_off..x_off + 8].copy_from_slice(&10u64.to_le_bytes());
+        }
+        let r3 = call_slot_args
+            .call(
+                &mut store,
+                (1, x_off as i64, cpu_off as i64, irqp_off as i64, 50),
+            )
+            .unwrap();
+        assert_eq!(r3, (50 << 8) | 66);
+        {
+            let data = mem.data(&store);
+            let x0 = u64::from_le_bytes(data[x_off..x_off + 8].try_into().unwrap());
+            let pc = u64::from_le_bytes(data[x_off + 256..x_off + 264].try_into().unwrap());
+            let cur_slot = u32::from_le_bytes(
+                data[cpu_off + cur_slot_off..cpu_off + cur_slot_off + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            let cur = i64::from_le_bytes(
+                data[cpu_off + cur_off..cpu_off + cur_off + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(x0, 15, "A's X0 update must be preserved on B stale stop66");
+            assert_eq!(pc, 0x2000);
+            assert_eq!(cur_slot, (2 << 16) | 0x8000 | 2);
+            assert_eq!(cur, -1);
+        }
     }
 }
