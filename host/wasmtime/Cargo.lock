@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "kwemu-clif"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "cranelift-codegen",
  "libc",

@@ -33,9 +33,9 @@ use crate::wire::WireError;
 /// Guard Page + `SIGBUS`/`SIGSEGV` Trap Table backend.
 #[inline]
 pub const fn is_supported() -> bool {
-    cfg!(all(
-        target_arch = "aarch64",
-        any(target_os = "macos", target_os = "linux")
+    cfg!(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
     ))
 }
 
@@ -254,8 +254,11 @@ pub type TrapEnterStub = unsafe extern "C" fn(
     *mut ActiveTrapFrame,
 ) -> i64;
 
-#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
-mod unix_a64 {
+#[cfg(any(
+    all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+    all(target_arch = "x86_64", target_os = "linux")
+))]
+mod unix_trap {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
@@ -337,30 +340,35 @@ mod unix_a64 {
         unsafe { &*ptr }
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[inline]
     fn enc_stp_x(t1: u32, t2: u32, rn: u32, off_bytes: u32) -> u32 {
         debug_assert!(off_bytes % 8 == 0 && (off_bytes / 8) < 64);
         0xA900_0000 | (((off_bytes / 8) & 0x7F) << 15) | ((t2 & 31) << 10) | ((rn & 31) << 5) | (t1 & 31)
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[inline]
     fn enc_ldp_x(t1: u32, t2: u32, rn: u32, off_bytes: u32) -> u32 {
         debug_assert!(off_bytes % 8 == 0 && (off_bytes / 8) < 64);
         0xA940_0000 | (((off_bytes / 8) & 0x7F) << 15) | ((t2 & 31) << 10) | ((rn & 31) << 5) | (t1 & 31)
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[inline]
     fn enc_stp_d(t1: u32, t2: u32, rn: u32, off_bytes: u32) -> u32 {
         debug_assert!(off_bytes % 8 == 0 && (off_bytes / 8) < 64);
         0x6D00_0000 | (((off_bytes / 8) & 0x7F) << 15) | ((t2 & 31) << 10) | ((rn & 31) << 5) | (t1 & 31)
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[inline]
     fn enc_ldp_d(t1: u32, t2: u32, rn: u32, off_bytes: u32) -> u32 {
         debug_assert!(off_bytes % 8 == 0 && (off_bytes / 8) < 64);
         0x6D40_0000 | (((off_bytes / 8) & 0x7F) << 15) | ((t2 & 31) << 10) | ((rn & 31) << 5) | (t1 & 31)
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[inline]
     fn enc_mov_x(rd: u32, rm: u32) -> u32 {
         0xAA00_03E0 | ((rm & 31) << 16) | (rd & 31)
@@ -368,6 +376,7 @@ mod unix_a64 {
 
     /// Emit static process-wide AArch64 `enter_with_trap_frame` + `trap_recover`
     /// machine code once into a leaked `NativeCodeArena` page.
+    #[cfg(target_arch = "aarch64")]
     pub(super) fn get_or_init_stubs() -> TrapEnterStub {
         *TRAP_ENTER_STUB.get_or_init(|| {
             let enter_insns: [u32; 18] = [
@@ -421,6 +430,58 @@ mod unix_a64 {
             let recover_ptr = arena
                 .emit_raw_aligned(&recover_bytes, 4)
                 .expect("emit trap_recover stub");
+            std::mem::forget(arena);
+            TRAP_RECOVER_PC.store(recover_ptr as usize, Ordering::Release);
+            TRAP_ENTER_FAST.store(enter_ptr as usize, Ordering::Release);
+            unsafe { std::mem::transmute::<*const u8, TrapEnterStub>(enter_ptr) }
+        })
+    }
+
+    /// Emit static process-wide SysV x86_64 `enter_with_trap_frame` + `trap_recover`
+    /// machine code once into a leaked `NativeCodeArena` page (89 bytes total).
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn get_or_init_stubs() -> TrapEnterStub {
+        *TRAP_ENTER_STUB.get_or_init(|| {
+            // SysV AMD64 entry args: rdi=tramp, rsi=func, rdx=ctx, rcx=jl, r8d=entry_m, r9=frame.
+            // Saves callee-saved GPRs (rbx, rbp, r12..r15), return address ([rsp] -> [r9+88]),
+            // and rsp ([r9+96]), shifts args, and tail-jumps to `tramp` preserving rsp % 16 == 8.
+            const ENTER_BYTES: [u8; 52] = [
+                0x49, 0x89, 0x19,             // mov [r9 + 0x00], rbx
+                0x49, 0x89, 0x69, 0x08,       // mov [r9 + 0x08], rbp
+                0x4D, 0x89, 0x61, 0x10,       // mov [r9 + 0x10], r12
+                0x4D, 0x89, 0x69, 0x18,       // mov [r9 + 0x18], r13
+                0x4D, 0x89, 0x71, 0x20,       // mov [r9 + 0x20], r14
+                0x4D, 0x89, 0x79, 0x28,       // mov [r9 + 0x28], r15
+                0x48, 0x8B, 0x04, 0x24,       // mov rax, [rsp]
+                0x49, 0x89, 0x41, 0x58,       // mov [r9 + 0x58], rax (lr/rip)
+                0x49, 0x89, 0x61, 0x60,       // mov [r9 + 0x60], rsp (sp)
+                0x48, 0x89, 0xF8,             // mov rax, rdi (tramp)
+                0x48, 0x89, 0xF7,             // mov rdi, rsi (func)
+                0x48, 0x89, 0xD6,             // mov rsi, rdx (ctx)
+                0x48, 0x89, 0xCA,             // mov rdx, rcx (jl)
+                0x44, 0x89, 0xC1,             // mov ecx, r8d (entry_m)
+                0xFF, 0xE0,                   // jmp rax
+            ];
+            // Signal handler resumes here with rax = ret_word, rdx = frame_ptr.
+            const RECOVER_BYTES: [u8; 37] = [
+                0x48, 0x8B, 0x1A,             // mov rbx, [rdx + 0x00]
+                0x48, 0x8B, 0x6A, 0x08,       // mov rbp, [rdx + 0x08]
+                0x4C, 0x8B, 0x62, 0x10,       // mov r12, [rdx + 0x10]
+                0x4C, 0x8B, 0x6A, 0x18,       // mov r13, [rdx + 0x18]
+                0x4C, 0x8B, 0x72, 0x20,       // mov r14, [rdx + 0x20]
+                0x4C, 0x8B, 0x7A, 0x28,       // mov r15, [rdx + 0x28]
+                0x48, 0x8B, 0x62, 0x60,       // mov rsp, [rdx + 0x60]
+                0x48, 0x8B, 0x4A, 0x58,       // mov rcx, [rdx + 0x58]
+                0x48, 0x83, 0xC4, 0x08,       // add rsp, 8
+                0xFF, 0xE1,                   // jmp rcx
+            ];
+            let mut arena = NativeCodeArena::new();
+            let enter_ptr = arena
+                .emit_raw_aligned(&ENTER_BYTES, 16)
+                .expect("emit x86_64 enter_with_trap_frame stub");
+            let recover_ptr = arena
+                .emit_raw_aligned(&RECOVER_BYTES, 16)
+                .expect("emit x86_64 trap_recover stub");
             std::mem::forget(arena);
             TRAP_RECOVER_PC.store(recover_ptr as usize, Ordering::Release);
             TRAP_ENTER_FAST.store(enter_ptr as usize, Ordering::Release);
@@ -528,14 +589,14 @@ mod unix_a64 {
         mc.ss.pc = pc as u64;
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     #[inline]
     unsafe fn get_pc_fp(ctx: *mut libc::c_void) -> (usize, usize) {
         let uc = unsafe { &*(ctx as *const libc::ucontext_t) };
         (uc.uc_mcontext.pc as usize, uc.uc_mcontext.regs[29] as usize)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     #[inline]
     unsafe fn read_int_reg(ctx: *mut libc::c_void, reg: u8) -> u64 {
         let uc = unsafe { &*(ctx as *const libc::ucontext_t) };
@@ -546,7 +607,7 @@ mod unix_a64 {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     #[repr(C, align(16))]
     struct LinuxArm64Mcontext {
         fault_address: u64,
@@ -558,14 +619,14 @@ mod unix_a64 {
         reserved: [u8; 4096],
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     const _: () = {
         assert!(
             std::mem::size_of::<LinuxArm64Mcontext>() == std::mem::size_of::<libc::mcontext_t>()
         );
     };
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     #[inline]
     unsafe fn read_vec_reg(ctx: *mut libc::c_void, reg: u8) -> u128 {
         // Linux AArch64 FPSIMD context lives in `mcontext_t.__reserved` (private in
@@ -595,13 +656,76 @@ mod unix_a64 {
         0
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     #[inline]
     unsafe fn set_resume(ctx: *mut libc::c_void, pc: usize, x0: u64, x1: u64) {
         let uc = unsafe { &mut *(ctx as *mut libc::ucontext_t) };
         uc.uc_mcontext.regs[0] = x0;
         uc.uc_mcontext.regs[1] = x1;
         uc.uc_mcontext.pc = pc as u64;
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[inline]
+    unsafe fn get_pc_fp(ctx: *mut libc::c_void) -> (usize, usize) {
+        let uc = unsafe { &*(ctx as *const libc::ucontext_t) };
+        (
+            uc.uc_mcontext.gregs[libc::REG_RIP as usize] as usize,
+            uc.uc_mcontext.gregs[libc::REG_RBP as usize] as usize,
+        )
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[inline]
+    unsafe fn read_int_reg(ctx: *mut libc::c_void, reg: u8) -> u64 {
+        let uc = unsafe { &*(ctx as *const libc::ucontext_t) };
+        // Cranelift x64 `hw_enc()` uses Intel hardware encoding:
+        // 0=rax, 1=rcx, 2=rdx, 3=rbx, 4=rsp, 5=rbp, 6=rsi, 7=rdi, 8..15=r8..r15.
+        let idx = match reg {
+            0 => libc::REG_RAX,
+            1 => libc::REG_RCX,
+            2 => libc::REG_RDX,
+            3 => libc::REG_RBX,
+            4 => libc::REG_RSP,
+            5 => libc::REG_RBP,
+            6 => libc::REG_RSI,
+            7 => libc::REG_RDI,
+            8 => libc::REG_R8,
+            9 => libc::REG_R9,
+            10 => libc::REG_R10,
+            11 => libc::REG_R11,
+            12 => libc::REG_R12,
+            13 => libc::REG_R13,
+            14 => libc::REG_R14,
+            15 => libc::REG_R15,
+            _ => return 0,
+        };
+        uc.uc_mcontext.gregs[idx as usize] as u64
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[inline]
+    unsafe fn read_vec_reg(ctx: *mut libc::c_void, reg: u8) -> u128 {
+        let uc = unsafe { &*(ctx as *const libc::ucontext_t) };
+        let fp = uc.uc_mcontext.fpregs;
+        if !fp.is_null() && reg < 16 {
+            let elem = unsafe { (*fp)._xmm[reg as usize].element };
+            u128::from(elem[0])
+                | (u128::from(elem[1]) << 32)
+                | (u128::from(elem[2]) << 64)
+                | (u128::from(elem[3]) << 96)
+        } else {
+            0
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[inline]
+    unsafe fn set_resume(ctx: *mut libc::c_void, pc: usize, ret: u64, frame_ptr: u64) {
+        let uc = unsafe { &mut *(ctx as *mut libc::ucontext_t) };
+        uc.uc_mcontext.gregs[libc::REG_RAX as usize] = ret as libc::greg_t;
+        uc.uc_mcontext.gregs[libc::REG_RDX as usize] = frame_ptr as libc::greg_t;
+        uc.uc_mcontext.gregs[libc::REG_RIP as usize] = pc as libc::greg_t;
     }
 
     #[inline]
@@ -876,8 +1000,11 @@ mod unix_a64 {
 /// Ensure the process-wide `SIGBUS`/`SIGSEGV` guard-page trap handler and
 /// recovery stubs are installed (idempotent, thread-safe, zero cost after first call).
 pub fn ensure_trap_handler_installed() {
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
-    unix_a64::install_handler();
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    unix_trap::install_handler();
 }
 
 /// Invoke `tramp(func, ctx, jl, entry_m)` guarded by an `ActiveTrapFrame`.
@@ -893,11 +1020,17 @@ pub unsafe fn call_with_trap_frame(
     jl: i64,
     entry_m: u32,
 ) -> (i64, bool) {
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
     {
-        unsafe { unix_a64::call_trapped(tramp, func, ctx, jl, entry_m) }
+        unsafe { unix_trap::call_trapped(tramp, func, ctx, jl, entry_m) }
     }
-    #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+    #[cfg(not(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    )))]
     {
         (unsafe { tramp(func, ctx, jl, entry_m) }, false)
     }
