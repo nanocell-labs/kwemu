@@ -357,7 +357,7 @@ fn p0_3_malformed_operand_types_return_err_not_panic() {
 }
 
 #[test]
-fn p1_1_v1_tail_links_works_on_non_ro_sealed_straight_line_and_skips_self_loop() {
+fn p1_1_v1_tail_links_works_on_non_ro_sealed_and_self_loop_cold_exits() {
     // 1. `!FLAG_RO_SEALED` straight-line v1 block B (0x4000_1000, n_insn = 5):
     //    if X0 == 0: SideExit(k=1 -> refund 3, target = 0x4000_2000 (v2 C))
     //    else: X1 += 42; BL 0x4000_3000 (FL_W32 set, but !ro_sealed -> NO RAS ret_link!)
@@ -399,7 +399,8 @@ fn p1_1_v1_tail_links_works_on_non_ro_sealed_straight_line_and_skips_self_loop()
         &[(&c_imms, &c_insts, 0x4000_2000, 0x08, 2)],
     );
 
-    // 3. `v1 self_loop` S (even with `FLAG_RO_SEALED`) -> MUST have 0 links!
+    // 3. `v1 self_loop` S (`TermCond(FL_SUB)`) -> allocates 1 link ONLY for its
+    //    cold fallthrough exit (0 for the hot back-edge)!
     let s_imms = [1u64, 0u64, 0x4000_4000u64];
     let mut s_term = wi(IrOp::TermCond, IrTy::Void, 0, 5, NO_VAL, NO_VAL, 2);
     s_term.fl = FL_SUB;
@@ -423,6 +424,28 @@ fn p1_1_v1_tail_links_works_on_non_ro_sealed_straight_line_and_skips_self_loop()
         FLAG_RO_SEALED | FLAG_SELF_LOOP,
     );
 
+    // 4. Pure back-edge `v1 self_loop` G (`TermGoto(FL_SUB)`, no SideExit) -> 0 links!
+    let g_imms = [1u64, 0x4000_5000u64];
+    let mut g_term = wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 1);
+    g_term.fl = FL_SUB;
+    let g_insts = [
+        wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+        wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+        wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+        wi(IrOp::SetX, IrTy::Void, 0, 2, NO_VAL, NO_VAL, 0),
+        g_term,
+    ];
+    let g_wire = encode_test_wire_full(
+        &g_insts,
+        &g_imms,
+        0x4000_5000,
+        0,
+        0x10,
+        0,
+        2,
+        FLAG_RO_SEALED | FLAG_SELF_LOOP,
+    );
+
     let tuning = NativeJitTuning {
         v1_tail_links: true,
         ..NativeJitTuning::default()
@@ -431,14 +454,17 @@ fn p1_1_v1_tail_links_works_on_non_ro_sealed_straight_line_and_skips_self_loop()
     let blk_b = compiler.compile_kwir(&b_wire).expect("compile !ro_sealed v1 B");
     let blk_c = compiler.compile_kwir(&c_wire).expect("compile v2 C");
     let blk_s = compiler.compile_kwir(&s_wire).expect("compile v1 self_loop S");
+    let blk_g = compiler.compile_kwir(&g_wire).expect("compile pure-goto v1 self_loop G");
 
     assert!(!blk_b.ro_sealed);
     // B has 1 SideExit link + 1 TermGoto link = 2 (NO RAS ret_link since !ro_sealed!).
     assert_eq!(blk_b.link_end - blk_b.link_start, 2);
-    // S is a self_loop -> MUST have 0 links even with v1_tail_links: true!
-    assert_eq!(blk_s.link_end - blk_s.link_start, 0);
+    // S is a `TermCond(FL_SUB)` self_loop -> 1 link ONLY for its cold fallthrough exit!
+    assert_eq!(blk_s.link_end - blk_s.link_start, 1);
+    // G is a pure back-edge `TermGoto(FL_SUB)` self_loop -> 0 links!
+    assert_eq!(blk_g.link_end - blk_g.link_start, 0);
 
-    // Tier-1 SpeedRecompiler MUST match Tier-0 for both B (2 links) and S (0 links)!
+    // Tier-1 SpeedRecompiler MUST match Tier-0 for B (2 links), S (1 link), and G (0 links)!
     let mut recomp = SpeedRecompiler::new(tuning).expect("init SpeedRecompiler");
     let (b_base, b_len) = compiler
         .link_range_base_ptr(blk_b.link_start, blk_b.link_end)
@@ -451,10 +477,19 @@ fn p1_1_v1_tail_links_works_on_non_ro_sealed_straight_line_and_skips_self_loop()
         .install_precompiled_code(&b_t1_code, blk_b)
         .expect("install Tier-1 B");
 
+    let (s_base, s_len) = compiler
+        .link_range_base_ptr(blk_s.link_start, blk_s.link_end)
+        .expect("S links");
+    assert_eq!(s_len, 1);
     let s_t1_code = recomp
-        .recompile_with_existing_links(&s_wire, std::ptr::null_mut(), 0)
-        .expect("Tier-1 recompile v1 self_loop S with 0 links");
+        .recompile_with_existing_links(&s_wire, s_base, s_len)
+        .expect("Tier-1 recompile v1 self_loop S with 1 cold-exit link");
     assert!(!s_t1_code.is_empty());
+
+    let g_t1_code = recomp
+        .recompile_with_existing_links(&g_wire, std::ptr::null_mut(), 0)
+        .expect("Tier-1 recompile pure-goto v1 self_loop G with 0 links");
+    assert!(!g_t1_code.is_empty());
 
     // Prelink B's SideExit (0x4000_2000) -> C, execute Tier-1 B with X0 = 0!
     assert_eq!(
@@ -899,8 +934,8 @@ fn part_b_relocatable_kwbin_round_trip_live_tail_ras_pic_xfer_and_speed_recompil
     assert_eq!(art_b.relocs.len(), 1);
     assert_eq!(art_c.link_count(), 1);
     assert_eq!(art_c.relocs.len(), 1);
-    assert_eq!(art_d.link_count(), 0);
-    assert!(art_d.relocs.is_empty());
+    assert_eq!(art_d.link_count(), 1); // 1 cold fallthrough link (0 for back-edge!)
+    assert_eq!(art_d.relocs.len(), 1);
 
     // Verify binary round-trip + corruption rejection.
     let bin_a = art_a.to_bytes();
@@ -1314,10 +1349,10 @@ fn aslr_pc_relocatable_v1_v2_canonical_hash_and_rebase_execution() {
         ..Default::default()
     };
 
-    // SideExit arm (X0 = 1)
+    // SideExit arm (X0 = 1, n_insn = 4, k = 1 -> self-refunds 4 - 2 = 2 -> jl = 52)
     regs[0] = 1;
     let r = unsafe { comp_v1_fresh.call_block(blk_v1_main.func, &mut ctx, 50) };
-    assert_eq!(r, (50 << 8) | (CODE_SIDE + 1));
+    assert_eq!(r, ((50 + 2) << 8) | CODE_DONE_SIDE);
     assert_eq!(regs[1], BASE_B + 0x1234, "v1 PcRel must rebase");
     assert_eq!(regs[2], DATA_CONST, "v1 K64 data constant must NOT rebase");
     assert_eq!(regs[32], BASE_B + 0x400, "v1 SideExit SLOT_PC_OFF must rebase");
@@ -1440,8 +1475,8 @@ fn aslr_pc_relocatable_v1_v2_canonical_hash_and_rebase_execution() {
         ];
 
         // M3: base + 0x140, end_pc = base + 0x160 (end_off = 0x20), n_insn = 2
-        let mut blr_ind = wi(IrOp::TermIndirect, IrTy::Void, 1, 4, NO_VAL, NO_VAL, 0);
-        blr_ind.fl = FL_W32; // BLR (non-RET indirect -> shared_indirect_blk + 2-way PIC + RAS push for M4)
+        // BR (switch-table indirect -> shared_indirect_blk bsearch + 2-way PIC miss)
+        let br_ind = wi(IrOp::TermIndirect, IrTy::Void, 1, 4, NO_VAL, NO_VAL, 0);
         let m3_imms = [1u64];
         let m3_insts = [
             wi(IrOp::GetX, IrTy::I64, 5, NO_VAL, NO_VAL, NO_VAL, 0),
@@ -1449,7 +1484,7 @@ fn aslr_pc_relocatable_v1_v2_canonical_hash_and_rebase_execution() {
             wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
             wi(IrOp::SetX, IrTy::Void, 5, 2, NO_VAL, NO_VAL, 0),
             wi(IrOp::GetX, IrTy::I64, 6, NO_VAL, NO_VAL, NO_VAL, 0), // X6 indirect target
-            blr_ind,
+            br_ind,
         ];
 
         // M4: base + 0x160, end_pc = base + 0x180 (end_off = 0x20), n_insn = 2
@@ -1574,26 +1609,32 @@ fn aslr_pc_relocatable_v1_v2_canonical_hash_and_rebase_execution() {
     assert_eq!(art_nr.pc_base(), BASE_A);
     assert!(art_nr.pc_relocs.is_empty());
 
-    // Serialize KWRA v2 bytes, verify header version == 2, round-trip, and error checks.
+    // Serialize KWRA v4 bytes, verify header version == 4, round-trip, and error checks.
     let bin_ra = art_ra.to_bytes();
     let bin_rb = art_rb.to_bytes();
     let bin_rz = art_rz.to_bytes();
     assert_eq!(&bin_ra[0..4], &KWRA_MAGIC);
     assert_eq!(u32::from_le_bytes(bin_ra[4..8].try_into().unwrap()), KWRA_VERSION);
-    assert_eq!(KWRA_VERSION, 2);
+    assert_eq!(KWRA_VERSION, 4);
     assert_eq!(RelocatableKwirArtifact::from_bytes(&bin_ra).unwrap(), art_ra);
     assert_eq!(RelocatableKwirArtifact::from_bytes(&bin_rb).unwrap(), art_rb);
     assert_eq!(RelocatableKwirArtifact::from_bytes(&bin_rz).unwrap(), art_rz);
 
-    // Reject v1 KWRA version & corrupted link target kind / non-zero Dynamic payload.
+    // Reject v1/v2 KWRA versions & corrupted link target kind / non-zero Dynamic payload.
     let mut bad_ver = bin_ra.clone();
     bad_ver[4..8].copy_from_slice(&1u32.to_le_bytes());
     assert!(matches!(
         RelocatableKwirArtifact::from_bytes(&bad_ver),
         Err(WireError::BadVersion(1))
     ));
+    let mut bad_ver2 = bin_ra.clone();
+    bad_ver2[4..8].copy_from_slice(&2u32.to_le_bytes());
+    assert!(matches!(
+        RelocatableKwirArtifact::from_bytes(&bad_ver2),
+        Err(WireError::BadVersion(2))
+    ));
     let mut bad_kind = bin_ra.clone();
-    bad_kind[56] = 2u8; // invalid RelocLinkTarget kind
+    bad_kind[60] = 2u8; // invalid RelocLinkTarget kind (after 60-byte KWRA v4 header)
     assert!(RelocatableKwirArtifact::from_bytes(&bad_kind).is_err());
 
     // Drop original compiler before loading into brand-new compiler at BASE_B!
@@ -1680,12 +1721,16 @@ fn aslr_pc_relocatable_v1_v2_canonical_hash_and_rebase_execution() {
     assert_eq!(regs[32], BASE_B + 0x9990, "Region Z exit PC must rebase by +Delta");
     assert_eq!(cur_slot, 0x8003);
 
-    // Case 2: Cold SideExit from M0 (`X0 = 1`) -> `regs.pc == BASE_B + 0x3000`.
+    // Case 2: External `SideExit` from M0 (`X0 = 1`) -> routes through rebased
+    // `SharedTailExit`, returning `CODE_DONE` with `pending_link != null` and
+    // `regs.pc == BASE_B + 0x3000`.
     regs = [0u64; 40];
     regs[0] = 1;
     ctx.cur_entry = 0;
+    ctx.pending_link = std::ptr::null_mut();
     let ret = unsafe { comp_fresh.call_block(blk_ra.func, &mut ctx, 50) };
-    assert_eq!(ret, ((50 + 2) << 8) | CODE_DONE_SIDE);
+    assert_eq!(ret, ((50 + 2) << 8) | CODE_DONE);
+    assert!(!ctx.pending_link.is_null());
     assert_eq!(regs[1], BASE_B + 0x2040);
     assert_eq!(regs[2], DATA_CONST);
     assert_eq!(regs[32], BASE_B + 0x3000);
@@ -1959,4 +2004,283 @@ fn aslr_speed_recompiler_relocatable_hot_swap_at_shifted_pc_base() {
     assert_eq!(regs[0], 10 + 100 + 1000);
     assert_eq!(regs[32], BASE_B + 0x9000);
     assert_eq!(cur_slot, 0x8003);
+}
+
+#[test]
+fn zero_alloc_feed_canonical_kwir_bytes_matches_decoded_reference_v1_and_v2() {
+    // Reference decoder-based canonical serializer (exact pre-optimization behavior)
+    fn ref_feed_inst_stream(
+        imms: &[u64],
+        insts: &[WireInst],
+        pc_base: u64,
+        pc_relocatable: bool,
+        out: &mut Vec<u8>,
+    ) {
+        let live_count = insts
+            .iter()
+            .filter(|wi| !wi.fl_dead() && wi.op != IrOp::Nop)
+            .count() as u16;
+        out.extend_from_slice(&live_count.to_le_bytes());
+        for wi in insts {
+            if wi.fl_dead() || wi.op == IrOp::Nop {
+                continue;
+            }
+            out.push(wi.op as u8);
+            out.push(wi.ty as u8);
+            out.push(wi.fl);
+            out.push(wi.aux);
+            out.extend_from_slice(&wi.a.to_le_bytes());
+            out.extend_from_slice(&wi.b.to_le_bytes());
+            out.extend_from_slice(&wi.c.to_le_bytes());
+            match wi.op {
+                IrOp::K64 | IrOp::VconstSplat64 | IrOp::PcRel => {
+                    out.extend_from_slice(&imms[wi.aux16 as usize].to_le_bytes());
+                }
+                IrOp::Vconst128 | IrOp::Vshuffle => {
+                    out.extend_from_slice(&imms[wi.aux16 as usize].to_le_bytes());
+                    out.extend_from_slice(&imms[wi.aux16 as usize + 1].to_le_bytes());
+                }
+                IrOp::SideExit | IrOp::TermGoto | IrOp::TermCond => {
+                    let raw = imms[wi.aux16 as usize];
+                    let val = if pc_relocatable {
+                        raw.wrapping_sub(pc_base)
+                    } else {
+                        raw
+                    };
+                    out.extend_from_slice(&val.to_le_bytes());
+                }
+                _ => out.extend_from_slice(&wi.aux16.to_le_bytes()),
+            }
+        }
+    }
+
+    fn ref_canonical(bytes: &[u8]) -> Result<(Vec<u8>, CanonicalKwirMeta), WireError> {
+        if bytes.len() < 6 {
+            return Err(WireError::Truncated);
+        }
+        let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        if magic != KWIR_MAGIC {
+            return Err(WireError::BadMagic(magic));
+        }
+        let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
+        let mut out = Vec::new();
+        match version {
+            KWIR_VERSION => {
+                let wire = decode_and_verify(bytes)?;
+                let h = wire.header;
+                let pc_relocatable = h.pic_pc();
+                let pc_key = if pc_relocatable {
+                    h.pc_base & 0xfff
+                } else {
+                    h.pc_base
+                };
+                out.extend_from_slice(b"kwir-canon-v1");
+                out.extend_from_slice(&KWIR_VERSION.to_le_bytes());
+                out.extend_from_slice(&h.flags.to_le_bytes());
+                out.extend_from_slice(&h.n_insn.to_le_bytes());
+                out.extend_from_slice(&h.end_pc_offset.to_le_bytes());
+                out.extend_from_slice(&h.start_pc_offset.to_le_bytes());
+                out.extend_from_slice(&h.handback_op.to_le_bytes());
+                out.extend_from_slice(&h.hw_perm_off.to_le_bytes());
+                out.extend_from_slice(&pc_key.to_le_bytes());
+                out.extend_from_slice(&h.read_mask.to_le_bytes());
+                out.extend_from_slice(&h.write_mask.to_le_bytes());
+                ref_feed_inst_stream(&wire.imms, &wire.insts, h.pc_base, pc_relocatable, &mut out);
+                Ok((
+                    out,
+                    CanonicalKwirMeta {
+                        pc_relocatable,
+                        pc_base: h.pc_base,
+                        is_region: false,
+                        ro_sealed: h.ro_sealed(),
+                    },
+                ))
+            }
+            KWIR_VERSION_V2 => {
+                let region = decode_and_verify_v2(bytes)?;
+                let h = region.header;
+                let ro_sealed = h.ro_sealed();
+                let pc_relocatable = h.pic_pc() && ro_sealed;
+                let pc_key = if pc_relocatable {
+                    h.pc_base & 0xfff
+                } else {
+                    h.pc_base
+                };
+                out.extend_from_slice(b"kwir-canon-v1");
+                out.extend_from_slice(&KWIR_VERSION_V2.to_le_bytes());
+                out.extend_from_slice(&h.flags.to_le_bytes());
+                out.extend_from_slice(&h.n_members.to_le_bytes());
+                out.extend_from_slice(&h.hw_perm_off.to_le_bytes());
+                out.extend_from_slice(&pc_key.to_le_bytes());
+                out.extend_from_slice(&h.cur_entry_off.to_le_bytes());
+                out.extend_from_slice(&h.cur_off.to_le_bytes());
+                for m in &region.members {
+                    let expected_op = if ro_sealed { 0 } else { m.expected_op };
+                    let block_off = if ro_sealed { 0 } else { m.block_off };
+                    let start_pc_key = if pc_relocatable {
+                        m.start_pc.wrapping_sub(h.pc_base)
+                    } else {
+                        m.start_pc
+                    };
+                    out.extend_from_slice(&m.flags.to_le_bytes());
+                    out.extend_from_slice(&m.n_insn.to_le_bytes());
+                    out.extend_from_slice(&m.end_pc_offset.to_le_bytes());
+                    out.extend_from_slice(&m.handback_op.to_le_bytes());
+                    out.extend_from_slice(&expected_op.to_le_bytes());
+                    out.extend_from_slice(&start_pc_key.to_le_bytes());
+                    out.extend_from_slice(&block_off.to_le_bytes());
+                    ref_feed_inst_stream(&m.imms, &m.insts, h.pc_base, pc_relocatable, &mut out);
+                }
+                Ok((
+                    out,
+                    CanonicalKwirMeta {
+                        pc_relocatable,
+                        pc_base: h.pc_base,
+                        is_region: true,
+                        ro_sealed,
+                    },
+                ))
+            }
+            other => Err(WireError::BadVersion(other)),
+        }
+    }
+
+    // 1. v1 wire covering K64, PcRel, VconstSplat64, Vconst128, Vshuffle, SideExit,
+    //    TermCond, dead insts, Nop, and >2048 bytes to exercise multi-chunk StackSink flushing.
+    const V1_BASE: u64 = 0x0000_5555_1234_0120;
+    let v1_imms = [
+        0x1122_3344_5566_7788u64, // 0: K64
+        0x0000_0000_0000_0300u64, // 1: PcRel delta
+        0xdead_beef_cafe_babeu64, // 2: VconstSplat64
+        0x0706_0504_0302_0100u64, // 3: Vconst128 / Vshuffle lo
+        0x0f0e_0d0c_0b0a_0908u64, // 4: Vconst128 / Vshuffle hi
+        V1_BASE + 0x400,          // 5: SideExit target
+        V1_BASE + 0x800,          // 6: TermCond target
+    ];
+    let mut dead_inst = wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 999);
+    dead_inst.fl = FL_DEAD;
+    let mut v1_insts = vec![
+        wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+        wi(IrOp::PcRel, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 1),
+        wi(IrOp::VconstSplat64, IrTy::V128, 1, NO_VAL, NO_VAL, NO_VAL, 2),
+        wi(IrOp::Vconst128, IrTy::V128, 0, NO_VAL, NO_VAL, NO_VAL, 3),
+        wi(IrOp::Vshuffle, IrTy::V128, 0, 2, 3, NO_VAL, 3),
+        dead_inst,
+        wi(IrOp::Nop, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+        wi(IrOp::Cmp64, IrTy::I32, IrCmp::Eq as u8, 0, 1, NO_VAL, 0),
+        wi(IrOp::SideExit, IrTy::Void, 1, 7, NO_VAL, NO_VAL, 5),
+    ];
+    // Pad with ~220 live Add64 ops so canonical stream exceeds 2048 bytes (multi-chunk flush!).
+    for _ in 0..220 {
+        let prev = (v1_insts.len() - 1) as u16;
+        let a = if prev == 8 { 0 } else { prev };
+        v1_insts.push(wi(IrOp::Add64, IrTy::I64, 0, a, 1, NO_VAL, 0));
+    }
+    let last_add = (v1_insts.len() - 1) as u16;
+    v1_insts.push(wi(IrOp::SetX, IrTy::Void, 0, last_add, NO_VAL, NO_VAL, 0));
+    v1_insts.push(wi(IrOp::TermCond, IrTy::Void, 0, 7, NO_VAL, NO_VAL, 6));
+
+    for flags in [0u16, FLAG_PIC_PC, FLAG_PIC_PC | FLAG_RO_SEALED] {
+        let wire = encode_test_wire_full(&v1_insts, &v1_imms, V1_BASE, 0, 0x40, 0, 10, flags);
+        let (ref_bytes, ref_meta) = ref_canonical(&wire).expect("ref v1");
+        let (got_bytes, got_meta) = canonical_bytes_of(&wire).expect("streaming v1");
+        assert!(got_bytes.len() > 2048, "v1 test must span multiple 2048B StackSink chunks");
+        assert_eq!(got_bytes, ref_bytes, "v1 streaming canonical bytes mismatch (flags={flags:#x})");
+        assert_eq!(got_meta, ref_meta, "v1 streaming meta mismatch (flags={flags:#x})");
+    }
+
+    // 2. Large 32-member v2 region covering both `ro_sealed` PIE and `!ro_sealed` modes (>2048B).
+    const V2_BASE: u64 = 0x0000_7f20_0000_0300;
+    let mut all_imms: Vec<Vec<u64>> = Vec::new();
+    let mut all_insts: Vec<Vec<WireInst>> = Vec::new();
+    for m in 0..32usize {
+        let next_pc = V2_BASE + ((m + 1) as u64) * 0x20;
+        let imms = vec![
+            0xaaaa_0000 + m as u64,
+            0x0706_0504_0302_0100u64,
+            0x0f0e_0d0c_0b0a_0908u64,
+            next_pc,
+        ];
+        let mut dead = wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 123);
+        dead.fl = FL_DEAD;
+        let insts = vec![
+            wi(IrOp::GetX, IrTy::I64, (m % 8) as u8, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::Add64, IrTy::I64, 0, 0, 1, NO_VAL, 0),
+            wi(IrOp::SetX, IrTy::Void, (m % 8) as u8, 2, NO_VAL, NO_VAL, 0),
+            wi(IrOp::Vconst128, IrTy::V128, 0, NO_VAL, NO_VAL, NO_VAL, 1),
+            wi(IrOp::SetV, IrTy::Void, (m % 4) as u8, 4, NO_VAL, NO_VAL, 0),
+            dead,
+            wi(IrOp::Nop, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 3),
+        ];
+        all_imms.push(imms);
+        all_insts.push(insts);
+    }
+    let members: Vec<(&[u64], &[WireInst], u64, u16, u16, u32, u32)> = (0..32usize)
+        .map(|m| {
+            (
+                all_imms[m].as_slice(),
+                all_insts[m].as_slice(),
+                V2_BASE + (m as u64) * 0x20,
+                0x20u16,
+                4u16,
+                0xdead_0000 + m as u32,
+                (m as u32) * 64,
+            )
+        })
+        .collect();
+
+    for flags in [
+        0u16,
+        FLAG_RO_SEALED,
+        FLAG_PIC_PC,
+        FLAG_PIC_PC | FLAG_RO_SEALED,
+    ] {
+        let wire = encode_test_region_v2_full(flags, V2_BASE, &members);
+        let (ref_bytes, ref_meta) = ref_canonical(&wire).expect("ref v2");
+        let (got_bytes, got_meta) = canonical_bytes_of(&wire).expect("streaming v2");
+        assert!(got_bytes.len() > 2048, "v2 test must span multiple 2048B StackSink chunks");
+        assert_eq!(got_bytes, ref_bytes, "v2 streaming canonical bytes mismatch (flags={flags:#x})");
+        assert_eq!(got_meta, ref_meta, "v2 streaming meta mismatch (flags={flags:#x})");
+    }
+
+    // 3. Invalid v1 & v2 wires must return Err and never invoke `sink`!
+    let valid_v1 = encode_test_wire_full(&v1_insts[..4], &v1_imms, V1_BASE, 0, 0x10, 0, 2, 0);
+    let valid_v2 = encode_test_region_v2_full(FLAG_RO_SEALED, V2_BASE, &members[..2]);
+    let mut bad_magic = valid_v1.clone();
+    bad_magic[0] ^= 0xff;
+    let mut bad_ver = valid_v1.clone();
+    bad_ver[4..6].copy_from_slice(&99u16.to_le_bytes());
+    let mut bad_op = valid_v1.clone();
+    let first_inst_off = KWIR_HEADER_SIZE + v1_imms.len() * 8;
+    bad_op[first_inst_off] = 250; // invalid IrOp
+    let mut bad_imm = valid_v1.clone();
+    bad_imm[first_inst_off + 10..first_inst_off + 12].copy_from_slice(&99u16.to_le_bytes());
+    let mut dup_pc_v2 = valid_v2.clone();
+    let m0_spc: [u8; 8] = dup_pc_v2[KWIR_V2_HEADER_SIZE + 16..KWIR_V2_HEADER_SIZE + 24]
+        .try_into()
+        .unwrap();
+    dup_pc_v2[KWIR_V2_HEADER_SIZE + KWIR_V2_MEMBER_SIZE + 16
+        ..KWIR_V2_HEADER_SIZE + KWIR_V2_MEMBER_SIZE + 24]
+        .copy_from_slice(&m0_spc);
+
+    for bad in [
+        &valid_v1[..4],
+        &valid_v1[..valid_v1.len() - 1],
+        &bad_magic,
+        &bad_ver,
+        &bad_op,
+        &bad_imm,
+        &valid_v2[..KWIR_V2_HEADER_SIZE],
+        &valid_v2[..valid_v2.len() - 1],
+        &dup_pc_v2,
+    ] {
+        let mut sink_called = false;
+        let res = feed_canonical_kwir_bytes(bad, |_| {
+            sink_called = true;
+        });
+        assert!(res.is_err(), "expected Err for malformed wire");
+        assert!(!sink_called, "sink must not be invoked on invalid wire");
+    }
 }

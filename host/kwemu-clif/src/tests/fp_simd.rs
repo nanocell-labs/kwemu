@@ -442,3 +442,299 @@ fn wave2b_advsimd_ops_qc_exact_fp_and_validation() {
     assert_eq!(ret, (50 << 8) | 7);
 }
 
+#[test]
+fn vsha256_validation_all_four_ops_and_fips180_4_compression() {
+    let set_v = |regs: &mut [u64; 100], reg: usize, lo: u64, hi: u64| {
+        let off = (SLOT_V0_OFF as usize) / 8 + reg * 2;
+        regs[off] = lo;
+        regs[off + 1] = hi;
+    };
+    let get_v = |regs: &[u64; 100], reg: usize| -> (u64, u64) {
+        let off = (SLOT_V0_OFF as usize) / 8 + reg * 2;
+        (regs[off], regs[off + 1])
+    };
+    fn lanes_to_u64x2(l: [u32; 4]) -> (u64, u64) {
+        (
+            (l[0] as u64) | ((l[1] as u64) << 32),
+            (l[2] as u64) | ((l[3] as u64) << 32),
+        )
+    }
+    fn u64x2_to_lanes((lo, hi): (u64, u64)) -> [u32; 4] {
+        [
+            lo as u32,
+            (lo >> 32) as u32,
+            hi as u32,
+            (hi >> 32) as u32,
+        ]
+    }
+    fn ref_sha256_hash(mut x: [u32; 4], mut y: [u32; 4], w: [u32; 4], part1: bool) -> [u32; 4] {
+        for &wi in &w {
+            let [a, b, c, d] = x;
+            let [e, f, g, h] = y;
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            let ne = d.wrapping_add(t1);
+            let na = t1.wrapping_add(t2);
+            x = [na, a, b, c];
+            y = [ne, e, f, g];
+        }
+        if part1 { x } else { y }
+    }
+    fn ref_sha256_su0(d: [u32; 4], n: [u32; 4]) -> [u32; 4] {
+        let t = [d[1], d[2], d[3], n[0]];
+        let mut out = [0u32; 4];
+        for i in 0..4 {
+            let s0 = t[i].rotate_right(7) ^ t[i].rotate_right(18) ^ (t[i] >> 3);
+            out[i] = d[i].wrapping_add(s0);
+        }
+        out
+    }
+    fn ref_sha256_su1(d: [u32; 4], n: [u32; 4], m: [u32; 4]) -> [u32; 4] {
+        let sig1 = |x: u32| x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10);
+        let r0 = sig1(m[2]).wrapping_add(d[0]).wrapping_add(n[1]);
+        let r1 = sig1(m[3]).wrapping_add(d[1]).wrapping_add(n[2]);
+        let r2 = sig1(r0).wrapping_add(d[2]).wrapping_add(n[3]);
+        let r3 = sig1(r1).wrapping_add(d[3]).wrapping_add(m[0]);
+        [r0, r1, r2, r3]
+    }
+
+    // 1. Wire validation checks for `IrOp::Vsha256`.
+    {
+        // Bad ty (I64 instead of V128)
+        let bad_ty = [
+            wi(IrOp::GetV, IrTy::V128, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::GetV, IrTy::V128, 1, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::Vsha256, IrTy::I64, 2, 0, 1, NO_VAL, 0),
+        ];
+        assert!(matches!(
+            decode_and_verify(&encode_test_wire(&bad_ty, &[], 0x1000, 4, 1, 0)),
+            Err(WireError::TypeMismatch { inst: 2, .. })
+        ));
+
+        // Bad aux (> 3)
+        let bad_aux = [
+            wi(IrOp::GetV, IrTy::V128, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::GetV, IrTy::V128, 1, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::GetV, IrTy::V128, 2, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::Vsha256, IrTy::V128, 4, 0, 1, 2, 0),
+        ];
+        assert!(matches!(
+            decode_and_verify(&encode_test_wire(&bad_aux, &[], 0x1000, 4, 1, 0)),
+            Err(WireError::UnsupportedInSlice(122))
+        ));
+
+        // aux == 2 (SHA256SU0) with c != NO_VAL
+        let bad_su0_c = [
+            wi(IrOp::GetV, IrTy::V128, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::GetV, IrTy::V128, 1, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::GetV, IrTy::V128, 2, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::Vsha256, IrTy::V128, 2, 0, 1, 2, 0),
+        ];
+        assert!(matches!(
+            decode_and_verify(&encode_test_wire(&bad_su0_c, &[], 0x1000, 4, 1, 0)),
+            Err(WireError::InvalidRegionHeader(_))
+        ));
+
+        // aux in {0, 1, 3} with c == NO_VAL
+        for aux in [0u8, 1, 3] {
+            let missing_c = [
+                wi(IrOp::GetV, IrTy::V128, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+                wi(IrOp::GetV, IrTy::V128, 1, NO_VAL, NO_VAL, NO_VAL, 0),
+                wi(IrOp::Vsha256, IrTy::V128, aux, 0, 1, NO_VAL, 0),
+            ];
+            assert!(matches!(
+                decode_and_verify(&encode_test_wire(&missing_c, &[], 0x1000, 4, 1, 0)),
+                Err(WireError::MissingOperand { inst: 2, .. })
+            ));
+        }
+
+        // Non-V128 operand
+        let bad_op_ty = [
+            wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::GetV, IrTy::V128, 1, NO_VAL, NO_VAL, NO_VAL, 0),
+            wi(IrOp::Vsha256, IrTy::V128, 2, 0, 1, NO_VAL, 0),
+        ];
+        assert!(matches!(
+            decode_and_verify(&encode_test_wire(&bad_op_ty, &[], 0x1000, 4, 1, 0)),
+            Err(WireError::TypeMismatch { inst: 2, .. })
+        ));
+    }
+
+    let mut compiler = NativeJitCompiler::new("speed").expect("init compiler");
+
+    // 2. Unit-test all 4 `Vsha256` aux variants individually.
+    let unit_insts = [
+        wi(IrOp::GetV, IrTy::V128, 0, NO_VAL, NO_VAL, NO_VAL, 0), // 0: v0
+        wi(IrOp::GetV, IrTy::V128, 1, NO_VAL, NO_VAL, NO_VAL, 0), // 1: v1
+        wi(IrOp::GetV, IrTy::V128, 2, NO_VAL, NO_VAL, NO_VAL, 0), // 2: v2
+        wi(IrOp::Vsha256, IrTy::V128, 0, 0, 1, 2, 0),             // 3: sha256h(v0, v1, v2)
+        wi(IrOp::Vsha256, IrTy::V128, 1, 1, 0, 2, 0),             // 4: sha256h2(v1, v0, v2)
+        wi(IrOp::Vsha256, IrTy::V128, 2, 0, 1, NO_VAL, 0),        // 5: sha256su0(v0, v1)
+        wi(IrOp::Vsha256, IrTy::V128, 3, 0, 1, 2, 0),             // 6: sha256su1(v0, v1, v2)
+        wi(IrOp::SetV, IrTy::Void, 3, 3, NO_VAL, NO_VAL, 0),
+        wi(IrOp::SetV, IrTy::Void, 4, 4, NO_VAL, NO_VAL, 0),
+        wi(IrOp::SetV, IrTy::Void, 5, 5, NO_VAL, NO_VAL, 0),
+        wi(IrOp::SetV, IrTy::Void, 6, 6, NO_VAL, NO_VAL, 0),
+    ];
+    let unit_wire = encode_test_wire(&unit_insts, &[], 0x4000_0000, 16, 4, FLAG_RO_SEALED | FLAG_PIC_PC);
+    let mut canon_bytes = Vec::new();
+    let canon_meta =
+        feed_canonical_kwir_bytes(&unit_wire, |chunk| canon_bytes.extend_from_slice(chunk))
+            .expect("canonicalize vsha256 wire");
+    assert!(canon_meta.pc_relocatable && canon_meta.ro_sealed && !canon_bytes.is_empty());
+
+    let unit_blk = compiler.compile_kwir(&unit_wire).expect("compile vsha256 unit");
+    let v0_in = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a];
+    let v1_in = [0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let v2_in = [0x80000000, 0x12345678, 0xdeadbeef, 0xcafebabe];
+
+    let mut regs = [0u64; 100];
+    let (l0, h0) = lanes_to_u64x2(v0_in);
+    let (l1, h1) = lanes_to_u64x2(v1_in);
+    let (l2, h2) = lanes_to_u64x2(v2_in);
+    set_v(&mut regs, 0, l0, h0);
+    set_v(&mut regs, 1, l1, h1);
+    set_v(&mut regs, 2, l2, h2);
+    let mut ctx = NativeCtx {
+        x_ptr: regs.as_mut_ptr() as *mut u8,
+        ..Default::default()
+    };
+    let ret = unsafe { compiler.call_block(unit_blk.func, &mut ctx, 50) };
+    assert_eq!(ret, (50 << 8) | CODE_DONE);
+    assert_eq!(u64x2_to_lanes(get_v(&regs, 3)), ref_sha256_hash(v0_in, v1_in, v2_in, true));
+    assert_eq!(u64x2_to_lanes(get_v(&regs, 4)), ref_sha256_hash(v0_in, v1_in, v2_in, false));
+    assert_eq!(u64x2_to_lanes(get_v(&regs, 5)), ref_sha256_su0(v0_in, v1_in));
+    assert_eq!(u64x2_to_lanes(get_v(&regs, 6)), ref_sha256_su1(v0_in, v1_in, v2_in));
+
+    // 3. Full 64-round SHA-256 compression block JIT-compiled via `Vsha256` (aux 0..=3)
+    //    and verified bit-exact against NIST FIPS 180-4 for `""` and `"abc"`.
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut imms = Vec::with_capacity(32);
+    let mut insts = Vec::with_capacity(100);
+    // Load initial state: V0=(a,b,c,d), V1=(e,f,g,h), V2..V5=W[0..3]
+    for r in 0..6u8 {
+        insts.push(wi(IrOp::GetV, IrTy::V128, r, NO_VAL, NO_VAL, NO_VAL, 0));
+    }
+    let abcd0: u16 = 0;
+    let efgh0: u16 = 1;
+    let mut abcd: u16 = 0;
+    let mut efgh: u16 = 1;
+    let mut w: [u16; 4] = [2, 3, 4, 5];
+
+    for q in 0..16usize {
+        let imm_idx = imms.len() as u16;
+        let (klo, khi) = lanes_to_u64x2([K[4 * q], K[4 * q + 1], K[4 * q + 2], K[4 * q + 3]]);
+        imms.push(klo);
+        imms.push(khi);
+
+        let k_val = insts.len() as u16;
+        insts.push(wi(IrOp::Vconst128, IrTy::V128, 0, NO_VAL, NO_VAL, NO_VAL, imm_idx));
+
+        // wk = w[q % 4] + K_q (elem=2 [32-bit], subop=0 [add])
+        let wk_val = insts.len() as u16;
+        insts.push(wi(IrOp::VintBin, IrTy::V128, 2 | (0 << 2), w[q % 4], k_val, NO_VAL, 0));
+
+        let next_abcd = insts.len() as u16;
+        insts.push(wi(IrOp::Vsha256, IrTy::V128, 0, abcd, efgh, wk_val, 0));
+
+        let next_efgh = insts.len() as u16;
+        insts.push(wi(IrOp::Vsha256, IrTy::V128, 1, efgh, abcd, wk_val, 0));
+
+        abcd = next_abcd;
+        efgh = next_efgh;
+
+        if q < 12 {
+            let su0 = insts.len() as u16;
+            insts.push(wi(IrOp::Vsha256, IrTy::V128, 2, w[q % 4], w[(q + 1) % 4], NO_VAL, 0));
+            let su1 = insts.len() as u16;
+            insts.push(wi(
+                IrOp::Vsha256,
+                IrTy::V128,
+                3,
+                su0,
+                w[(q + 2) % 4],
+                w[(q + 3) % 4],
+                0,
+            ));
+            w[q % 4] = su1;
+        }
+    }
+
+    let final_abcd = insts.len() as u16;
+    insts.push(wi(IrOp::VintBin, IrTy::V128, 2 | (0 << 2), abcd, abcd0, NO_VAL, 0));
+    let final_efgh = insts.len() as u16;
+    insts.push(wi(IrOp::VintBin, IrTy::V128, 2 | (0 << 2), efgh, efgh0, NO_VAL, 0));
+    insts.push(wi(IrOp::SetV, IrTy::Void, 0, final_abcd, NO_VAL, NO_VAL, 0));
+    insts.push(wi(IrOp::SetV, IrTy::Void, 1, final_efgh, NO_VAL, NO_VAL, 0));
+
+    let comp_wire = encode_test_wire(&insts, &imms, 0x4000_1000, 256, 64, FLAG_RO_SEALED);
+    let comp_blk = compiler
+        .compile_kwir(&comp_wire)
+        .expect("compile 64-round sha256 block");
+
+    let run_sha256_one_block = |msg: &[u8]| -> [u32; 8] {
+        let mut block = [0u8; 64];
+        block[..msg.len()].copy_from_slice(msg);
+        block[msg.len()] = 0x80;
+        let bit_len = (msg.len() as u64) * 8;
+        block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+
+        let mut regs = [0u64; 100];
+        let iv0 = [0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a];
+        let iv1 = [0x510e527fu32, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+        let (l0, h0) = lanes_to_u64x2(iv0);
+        let (l1, h1) = lanes_to_u64x2(iv1);
+        set_v(&mut regs, 0, l0, h0);
+        set_v(&mut regs, 1, l1, h1);
+        for i in 0..4usize {
+            let mut wl = [0u32; 4];
+            for j in 0..4usize {
+                let off = 16 * i + 4 * j;
+                wl[j] = u32::from_be_bytes(block[off..off + 4].try_into().unwrap());
+            }
+            let (wl_lo, wl_hi) = lanes_to_u64x2(wl);
+            set_v(&mut regs, 2 + i, wl_lo, wl_hi);
+        }
+
+        let mut ctx = NativeCtx {
+            x_ptr: regs.as_mut_ptr() as *mut u8,
+            ..Default::default()
+        };
+        let ret = unsafe { compiler.call_block(comp_blk.func, &mut ctx, 100) };
+        assert_eq!(ret, (100 << 8) | CODE_DONE);
+        let out0 = u64x2_to_lanes(get_v(&regs, 0));
+        let out1 = u64x2_to_lanes(get_v(&regs, 1));
+        [out0[0], out0[1], out0[2], out0[3], out1[0], out1[1], out1[2], out1[3]]
+    };
+
+    // NIST FIPS 180-4 SHA-256("")
+    assert_eq!(
+        run_sha256_one_block(b""),
+        [
+            0xe3b0c442, 0x98fc1c14, 0x9afbf4c8, 0x996fb924,
+            0x27ae41e4, 0x649b934c, 0xa495991b, 0x7852b855,
+        ]
+    );
+    // NIST FIPS 180-4 SHA-256("abc")
+    assert_eq!(
+        run_sha256_one_block(b"abc"),
+        [
+            0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223,
+            0xb00361a3, 0x96177a9c, 0xb410ff61, 0xf20015ad,
+        ]
+    );
+}
+

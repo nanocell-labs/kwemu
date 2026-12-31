@@ -869,6 +869,13 @@ pub(crate) struct CodeChunk {
     pub(crate) base: *mut u8,
     pub(crate) len: usize,
     pub(crate) used: usize,
+    /// True while this chunk is held writable during an active write batch
+    /// (`batch_depth > 0`) and awaiting `end_write_batch` sealing + icache flush.
+    pub(crate) is_rw: bool,
+    /// Dirty byte range `[dirty_min, dirty_max)` written during the active batch
+    /// for single-pass icache invalidation when `batch_depth` returns to 0.
+    pub(crate) dirty_min: usize,
+    pub(crate) dirty_max: usize,
 }
 
 // Safety: chunks are owned exclusively by `NativeCodeArena` on the host thread,
@@ -879,9 +886,10 @@ impl CodeChunk {
     /// Allocate a page-rounded chunk.
     /// - macOS uses `MAP_JIT` with per-thread hardware W^X (`pthread_jit_write_protect_np`).
     /// - Non-macOS Unix allocates `PROT_READ | PROT_WRITE` (never RWX!) and transitions
-    ///   written pages to `PROT_READ | PROT_EXEC` via `mprotect` in `write_code_wx`.
+    ///   written pages to `PROT_READ | PROT_EXEC` via `mprotect` in `write_code_wx` or
+    ///   at the end of a write batch.
     /// - Windows allocates `PAGE_READWRITE` (never RWX!) and transitions written pages
-    ///   to `PAGE_EXECUTE_READ` via `VirtualProtect` in `write_code_wx`.
+    ///   to `PAGE_EXECUTE_READ` via `VirtualProtect` in `write_code_wx` or at batch end.
     pub(crate) fn alloc_raw(min_size: usize) -> Result<Self, WireError> {
         let ps = host_page_size();
         let len = align_up(min_size.max(ps), ps);
@@ -931,7 +939,122 @@ impl CodeChunk {
             base: ptr as *mut u8,
             len,
             used: 0,
+            is_rw: false,
+            dirty_min: usize::MAX,
+            dirty_max: 0,
         })
+    }
+
+    #[inline]
+    pub(crate) fn mark_dirty(&mut self, start: usize, end: usize) {
+        self.is_rw = true;
+        if start < self.dirty_min {
+            self.dirty_min = start;
+        }
+        if end > self.dirty_max {
+            self.dirty_max = end;
+        }
+    }
+
+    /// Write `code` at byte offset `off` inside this chunk.
+    ///
+    /// - When `in_batch == false`, enforces immediate per-write strict W^X + icache flush.
+    /// - When `in_batch == true`, transitions the chunk to RW at most once per batch
+    ///   (skipping `mprotect(RW)` altogether on freshly mapped non-macOS chunks),
+    ///   copies `code`, and accumulates `[dirty_min, dirty_max)` for single-pass
+    ///   RX transition + icache flush in `seal_batch_chunk`.
+    pub(crate) unsafe fn write_code(
+        &mut self,
+        off: usize,
+        code: &[u8],
+        in_batch: bool,
+        is_fresh_rw: bool,
+    ) -> Result<(), WireError> {
+        debug_assert!(off.saturating_add(code.len()) <= self.len);
+        let dst = unsafe { self.base.add(off) };
+        if !in_batch {
+            return unsafe { write_code_wx(dst, code) };
+        }
+        let _ = is_fresh_rw;
+        #[cfg(target_os = "macos")]
+        unsafe {
+            // `begin_write_batch` already toggled `pthread_jit_write_protect_np(0)`.
+            std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+            self.mark_dirty(off, off + code.len());
+            Ok(())
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        unsafe {
+            if !self.is_rw && !is_fresh_rw {
+                if mprotect(self.base as *mut c_void, self.len, PROT_READ | PROT_WRITE) != 0 {
+                    return Err(WireError::ArenaAllocFailed);
+                }
+            }
+            std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+            self.mark_dirty(off, off + code.len());
+            Ok(())
+        }
+        #[cfg(windows)]
+        unsafe {
+            if !self.is_rw && !is_fresh_rw {
+                let mut old: u32 = 0;
+                if VirtualProtect(self.base as *mut c_void, self.len, PAGE_READWRITE, &mut old) == 0
+                {
+                    return Err(WireError::ArenaAllocFailed);
+                }
+            }
+            std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+            self.mark_dirty(off, off + code.len());
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (dst, code);
+            Err(WireError::ArenaAllocFailed)
+        }
+    }
+
+    /// Seal a batch-dirty chunk back to `RX` (on non-macOS Unix / Windows) and
+    /// invalidate icache once over `[dirty_min, dirty_max)`.
+    pub(crate) fn seal_batch(&mut self) {
+        if !self.is_rw {
+            return;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        unsafe {
+            let rc = mprotect(self.base as *mut c_void, self.len, PROT_READ | PROT_EXEC);
+            let _ = rc;
+            debug_assert_eq!(
+                rc, 0,
+                "mprotect(PROT_READ | PROT_EXEC) failed in end_write_batch"
+            );
+        }
+        #[cfg(windows)]
+        unsafe {
+            let mut old: u32 = 0;
+            let ok = VirtualProtect(
+                self.base as *mut c_void,
+                self.len,
+                PAGE_EXECUTE_READ,
+                &mut old,
+            );
+            let _ = ok;
+            debug_assert_ne!(
+                ok, 0,
+                "VirtualProtect(PAGE_EXECUTE_READ) failed in end_write_batch"
+            );
+        }
+        if self.dirty_min < self.dirty_max {
+            unsafe {
+                flush_icache(
+                    self.base.add(self.dirty_min) as *const u8,
+                    self.dirty_max - self.dirty_min,
+                );
+            }
+        }
+        self.is_rw = false;
+        self.dirty_min = usize::MAX;
+        self.dirty_max = 0;
     }
 }
 
@@ -952,17 +1075,19 @@ impl Drop for CodeChunk {
 
 /// W^X-enforcing executable JIT memory arena with size-bucketed free-list
 /// recycling (`64 B ..= 64 KiB`), dedicated OS-returned large allocations
-/// (`> 64 KiB`), and a separate permanently-RX entry trampoline allocation.
+/// (`> 64 KiB`), batched W^X + icache sealing, and a separate permanently-RX
+/// entry trampoline allocation.
 ///
 /// Safety invariant: owned exclusively by a single-threaded vCPU
 /// `NativeJitCompiler` (`&mut self`). All `emit_*` / `free_*` operations run
 /// from Rust while no compiled JIT block from this arena is on the call stack,
-/// so page-granular `RX -> RW -> RX` transitions on non-macOS hosts cannot
-/// race with executing code.
+/// so page/chunk `RX -> RW -> RX` transitions on non-macOS hosts cannot race
+/// with executing code.
 pub struct NativeCodeArena {
-    /// Dedicated permanently-RX chunk holding the host -> `CallConv::Tail`
-    /// entry trampoline (sealed once at init; never freed or toggled RW again).
-    pub(crate) trampoline_chunk: Option<CodeChunk>,
+    /// Dedicated permanently-RX chunks holding the entry trampoline and
+    /// precompiled `CallConv::PreserveAll` cold helpers (sealed once at init;
+    /// never freed or toggled RW again).
+    pub(crate) trampoline_chunks: Vec<CodeChunk>,
     /// 4 MiB slab chunks backing bucketed (`<= 64 KiB`) code slots.
     pub(crate) chunks: Vec<CodeChunk>,
     /// Per-size-class (`64 B ..= 64 KiB`) free lists of reusable code slots.
@@ -973,21 +1098,105 @@ pub struct NativeCodeArena {
     /// Dedicated page-rounded chunks for allocations `> 64 KiB`, returned
     /// directly to the OS (`munmap` / `VirtualFree`) on `free_raw`.
     pub(crate) large_allocs: HashMap<usize, CodeChunk>,
+    /// Nesting depth of active `begin_write_batch` / `with_write_batch` scopes.
+    pub(crate) batch_depth: usize,
 }
 
 // Safety: all raw pointers in `free_lists` point inside `self.chunks`, which
 // are exclusively owned by `self`.
 unsafe impl Send for NativeCodeArena {}
 
+impl Drop for NativeCodeArena {
+    fn drop(&mut self) {
+        if self.batch_depth > 0 {
+            self.batch_depth = 1;
+            self.end_write_batch();
+        }
+    }
+}
+
 impl NativeCodeArena {
     pub fn new() -> Self {
         Self {
-            trampoline_chunk: None,
+            trampoline_chunks: Vec::new(),
             chunks: Vec::new(),
             free_lists: std::array::from_fn(|_| Vec::new()),
             live_buckets: HashMap::new(),
             large_allocs: HashMap::new(),
+            batch_depth: 0,
         }
+    }
+
+    /// Current nesting depth of active write-batch scopes (`0` = normal per-block W^X).
+    #[inline]
+    pub fn batch_depth(&self) -> usize {
+        self.batch_depth
+    }
+
+    /// Begin a batched W^X write scope (nestable).
+    ///
+    /// While `batch_depth > 0`:
+    /// - On Linux / non-macOS Unix: each chunk transitions `RX -> RW` at most once
+    ///   (0 `mprotect(RW)` on freshly allocated chunks) and stays RW until the
+    ///   outermost `end_write_batch` seals it back to `RX` and flushes icache once.
+    /// - On macOS: brackets `pthread_jit_write_protect_np(0)` once on `0 -> 1` and
+    ///   restores `(1)` + flushes dirty chunk spans once on `1 -> 0`.
+    ///
+    /// Prefer `with_write_batch` for automatic panic-safe sealing. Never execute
+    /// JIT code from this arena while a write batch is active.
+    pub fn begin_write_batch(&mut self) {
+        if self.batch_depth == 0 {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                pthread_jit_write_protect_np(0);
+            }
+        }
+        self.batch_depth = self
+            .batch_depth
+            .checked_add(1)
+            .expect("NativeCodeArena write batch depth overflow");
+    }
+
+    /// End a batched W^X write scope. When `batch_depth` returns to `0`, seals
+    /// every dirty chunk back to `PROT_READ | PROT_EXEC` (or restores macOS
+    /// `pthread_jit_write_protect_np(1)`) and flushes icache once per dirty span.
+    pub fn end_write_batch(&mut self) {
+        if self.batch_depth == 0 {
+            return;
+        }
+        self.batch_depth -= 1;
+        if self.batch_depth > 0 {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            pthread_jit_write_protect_np(1);
+        }
+        for tc in &mut self.trampoline_chunks {
+            tc.seal_batch();
+        }
+        for chunk in &mut self.chunks {
+            chunk.seal_batch();
+        }
+        for chunk in self.large_allocs.values_mut() {
+            chunk.seal_batch();
+        }
+    }
+
+    /// Execute `f` inside a panic-safe batched W^X write scope. Even if `f`
+    /// unwinds via panic, the RAII guard restores `RX` permissions and flushes
+    /// icache (and on macOS always restores `pthread_jit_write_protect_np(1)`).
+    pub fn with_write_batch<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        struct WriteBatchGuard<'a>(&'a mut NativeCodeArena);
+        impl Drop for WriteBatchGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.end_write_batch();
+            }
+        }
+        self.begin_write_batch();
+        let guard = WriteBatchGuard(self);
+        f(guard.0)
     }
 
     /// Allocate a dedicated page-aligned chunk for the entry trampoline, write
@@ -1000,16 +1209,17 @@ impl NativeCodeArena {
         }
         let mut chunk = CodeChunk::alloc_raw(code.len())?;
         let dst = chunk.base;
-        unsafe { write_code_wx(dst, code)? };
+        unsafe { chunk.write_code(0, code, self.batch_depth > 0, true)? };
         chunk.used = code.len();
-        self.trampoline_chunk = Some(chunk);
+        self.trampoline_chunks.push(chunk);
         Ok(dst as *const u8)
     }
 
     /// Copy `code` into an executable aligned slot (reusing a matching
     /// size-class free-list slot when available, or bumping a slab chunk /
     /// allocating a dedicated large chunk for `> 64 KiB`), enforce W^X, flush
-    /// icache, and return the raw executable entry pointer.
+    /// icache (or defer to `end_write_batch` when inside a write batch), and
+    /// return the raw executable entry pointer.
     pub fn emit_raw_aligned(&mut self, code: &[u8], align_log2: u8) -> Result<*const u8, WireError> {
         if code.is_empty() {
             return Err(WireError::CodegenError(
@@ -1018,13 +1228,14 @@ impl NativeCodeArena {
         }
         let align = (1usize << align_log2.clamp(4, 7)).max(16);
         let req = code.len().max(align);
+        let in_batch = self.batch_depth > 0;
 
         let Some((bucket, slot_size)) = arena_bucket_for(req) else {
             // Large allocation (> 64 KiB): dedicated page-rounded mapping
             // returned straight to the OS on `free_raw`.
             let mut chunk = CodeChunk::alloc_raw(req)?;
             let dst = chunk.base;
-            unsafe { write_code_wx(dst, code)? };
+            unsafe { chunk.write_code(0, code, in_batch, true)? };
             chunk.used = code.len();
             self.large_allocs.insert(dst as usize, chunk);
             return Ok(dst as *const u8);
@@ -1034,7 +1245,22 @@ impl NativeCodeArena {
         //    allocated aligned to `slot_size.min(128) >= align`).
         if let Some(dst) = self.free_lists[bucket].pop() {
             debug_assert_eq!((dst as usize) & (align - 1), 0);
-            if let Err(e) = unsafe { write_code_wx(dst, code) } {
+            let write_res = if in_batch {
+                let addr = dst as usize;
+                let chunk = self
+                    .chunks
+                    .iter_mut()
+                    .find(|c| {
+                        let base = c.base as usize;
+                        addr >= base && addr.saturating_sub(base) < c.len
+                    })
+                    .expect("free_lists slot must belong to a live arena chunk");
+                let off = addr - (chunk.base as usize);
+                unsafe { chunk.write_code(off, code, true, false) }
+            } else {
+                unsafe { write_code_wx(dst, code) }
+            };
+            if let Err(e) = write_res {
                 self.free_lists[bucket].push(dst);
                 return Err(e);
             }
@@ -1055,7 +1281,7 @@ impl NativeCodeArena {
         let start = align_up(chunk.used, slot_align);
         let dst = unsafe { chunk.base.add(start) };
 
-        unsafe { write_code_wx(dst, code)? };
+        unsafe { chunk.write_code(start, code, in_batch, need_new)? };
 
         chunk.used = start + slot_size;
         self.live_buckets.insert(dst as usize, bucket as u8);

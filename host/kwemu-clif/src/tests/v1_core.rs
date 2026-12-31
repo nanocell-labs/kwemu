@@ -62,14 +62,39 @@ fn executes_side_exit_with_deferred_cold_setx_and_refund_jl() {
         wi(IrOp::TermGoto, IrTy::Void, 0, NO_VAL, NO_VAL, NO_VAL, 3),
     ];
     let bytes = encode_test_wire(&insts, &imms, 0x4000, 0, 4, 0);
-    let mut compiler = NativeJitCompiler::new("speed").expect("init compiler");
-    let blk = compiler.compile_kwir(&bytes).expect("compile native");
+    // 1. With `v1_tail_links: false`: cold `SideExit` self-refunds `n_insn - (k + 1) = 4 - 2 = 2`
+    //    and returns `CODE_DONE_SIDE (65)` with `has_side_exit == false`.
+    let mut compiler_no_tl = NativeJitCompiler::with_tuning(NativeJitTuning {
+        opt_level: "speed",
+        v1_tail_links: false,
+        ..NativeJitTuning::default()
+    })
+    .expect("init compiler");
+    let blk_no_tl = compiler_no_tl
+        .compile_kwir(&bytes)
+        .expect("compile native");
+    assert!(!blk_no_tl.has_side_exit);
 
     let mut regs = [0u64; 40];
     regs[0] = 0;
     let mut ctx = make_ctx(&mut regs);
-    let ret_side = unsafe { compiler.call_block(blk.func, &mut ctx, 10) };
-    assert_eq!(ret_side, (10 << 8) | (CODE_SIDE + 1));
+    let ret_side = unsafe { compiler_no_tl.call_block(blk_no_tl.func, &mut ctx, 10) };
+    assert_eq!(ret_side, ((10 + 2) << 8) | CODE_DONE_SIDE);
+    assert_eq!(regs[1], 99);
+    assert_eq!(regs[32], 0x5000);
+
+    // 2. With default `v1_tail_links: true`: `SideExit` also self-refunds `2` and routes
+    //    through `SharedTailExit` (returning `CODE_DONE` + `pending_link` on unlinked miss).
+    let mut compiler = NativeJitCompiler::new("speed").expect("init compiler");
+    let blk = compiler.compile_kwir(&bytes).expect("compile native");
+    assert!(!blk.has_side_exit);
+
+    regs[0] = 0;
+    regs[1] = 0;
+    let mut ctx_tl = make_ctx(&mut regs);
+    let ret_side_tl = unsafe { compiler.call_block(blk.func, &mut ctx_tl, 10) };
+    assert_eq!(ret_side_tl, ((10 + 2) << 8) | CODE_DONE);
+    assert!(!ctx_tl.pending_link.is_null());
     assert_eq!(regs[1], 99);
     assert_eq!(regs[32], 0x5000);
 
@@ -205,10 +230,10 @@ fn self_loop_ssa_promotes_gprs_with_zero_loop_head_xptr_memops_and_flushes_on_ha
         FLAG_SELF_LOOP,
     );
 
-    // Verify CLIF structure: entry passes `(x0, x1, fp, sp)` directly from
-    // `CallConv::Tail` args (zero `x_ptr` loads!), loop_head has 5 params
-    // `(jl, X0, X1, X29/FP, X31/SP)`, and ZERO load/store instructions to x_ptr
-    // or irqp_ptr inside loop_head!
+    // Verify CLIF structure: entry passes promoted `(x0, x1)` directly from
+    // `CallConv::Tail` args (zero `x_ptr` loads!) and flushes unused `(fp, sp)`
+    // once before `loop_head`, so `loop_head` has only 3 params `(jl, X0, X1)`,
+    // and ZERO load/store instructions to x_ptr or irqp_ptr inside loop_head!
     let (func, _hdr) =
         build_clif_function(&alu_bytes, 0, CallConv::SystemV).expect("build clif");
     let blocks: Vec<_> = func.layout.blocks().collect();
@@ -216,8 +241,8 @@ fn self_loop_ssa_promotes_gprs_with_zero_loop_head_xptr_memops_and_flushes_on_ha
     let entry_blk = blocks[0];
     let loop_head_blk = blocks[1];
 
-    // loop_head should have 5 block params: (jl, X0, X1, X29/FP, X31/SP).
-    assert_eq!(func.dfg.block_params(loop_head_blk).len(), 5);
+    // loop_head should have 3 block params: (jl, X0, X1) — unused FP/SP are NOT promoted!
+    assert_eq!(func.dfg.block_params(loop_head_blk).len(), 3);
 
     // Find x_ptr (first instruction in entry loads x_ptr from ctx_ptr + 0).
     let first_inst = func.layout.first_inst(entry_blk).expect("entry inst");
@@ -505,5 +530,132 @@ fn native_code_arena_alloc_free_reuse_and_large_unmap() {
     }
     assert_eq!(compiler.arena().chunk_count(), 1);
     assert_eq!(compiler.arena().live_block_count(), 0);
+}
+
+#[test]
+fn ccmp_chains_and_const_bitset_fold_without_pack_nzcv() {
+    // 1. Unfolded 4-level CMP + CCMP + CCMP + CCMP whitespace check:
+    //    cmp x0, #' '; ccmp x0, #'\n', #4, ne; ccmp x0, #'\t', #4, ne; ccmp x0, #'\r', #4, ne;
+    //    cset x1, eq
+    let imms = [b' ' as u64, b'\n' as u64, b'\t' as u64, b'\r' as u64];
+    let insts_ccmp = [
+        wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),    // 0: x0
+        wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),     // 1: ' '
+        wi(IrOp::FlagsSub, IrTy::Flags, 0, 0, 1, NO_VAL, 0),        // 2: cmp x0, ' '
+        wi(IrOp::TestCond, IrTy::I32, 0, 2, NO_VAL, NO_VAL, 0x0f0f),// 3: ne
+        wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 1),     // 4: '\n'
+        wi(IrOp::FlagsSub, IrTy::Flags, 0, 0, 4, NO_VAL, 0),        // 5: sub x0, '\n'
+        wi(IrOp::FlagsCcmp, IrTy::Flags, 4, 3, 5, NO_VAL, 0),       // 6: ccmp #'\n', #4, ne
+        wi(IrOp::TestCond, IrTy::I32, 0, 6, NO_VAL, NO_VAL, 0x0f0f),// 7: ne
+        wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 2),     // 8: '\t'
+        wi(IrOp::FlagsSub, IrTy::Flags, 0, 0, 8, NO_VAL, 0),        // 9: sub x0, '\t'
+        wi(IrOp::FlagsCcmp, IrTy::Flags, 4, 7, 9, NO_VAL, 0),       // 10: ccmp #'\t', #4, ne
+        wi(IrOp::TestCond, IrTy::I32, 0, 10, NO_VAL, NO_VAL, 0x0f0f),// 11: ne
+        wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 3),     // 12: '\r'
+        wi(IrOp::FlagsSub, IrTy::Flags, 0, 0, 12, NO_VAL, 0),       // 13: sub x0, '\r'
+        wi(IrOp::FlagsCcmp, IrTy::Flags, 4, 11, 13, NO_VAL, 0),     // 14: ccmp #'\r', #4, ne
+        wi(IrOp::TestCond, IrTy::I32, 0, 14, NO_VAL, NO_VAL, 0xf0f0),// 15: eq
+        wi(IrOp::Zext32, IrTy::I64, 0, 15, NO_VAL, NO_VAL, 0),      // 16
+        wi(IrOp::SetX, IrTy::Void, 1, 16, NO_VAL, NO_VAL, 0),       // 17: x1 = is_ws
+    ];
+    let wire_ccmp = encode_test_wire(&insts_ccmp, &imms, 0x4000_0000, 20, 5, 0);
+    let (func_ccmp, _) = build_clif_function(&wire_ccmp, 0, CallConv::SystemV).expect("build ccmp");
+    let ir_ccmp = func_ccmp.display().to_string();
+    assert!(
+        !ir_ccmp.contains("ushr_imm") || !ir_ccmp.contains(", 28"),
+        "FlagsCcmp chain must NOT fall back to emit_pack_nzcv:\n{ir_ccmp}"
+    );
+    assert!(
+        ir_ccmp.contains("ushr "),
+        "4-level whitespace FlagsCcmp chain should lower to 64-bit bitmask shift:\n{ir_ccmp}"
+    );
+
+    let mut compiler = NativeJitCompiler::new("speed").expect("init compiler");
+    let blk_ccmp = compiler.compile_kwir(&wire_ccmp).expect("compile ccmp");
+    let mut regs = [0u64; 40];
+    for ch in (0u64..=255).chain([0x1_0000_0020, 0x1_0000_0009, u64::MAX]) {
+        regs[0] = ch;
+        regs[1] = 99;
+        let mut ctx = make_ctx(&mut regs);
+        let ret = unsafe { compiler.call_block(blk_ccmp.func, &mut ctx, 10) };
+        assert_eq!(ret, (10 << 8) | CODE_DONE);
+        let expected = u64::from(matches!(ch, 32 | 10 | 9 | 13));
+        assert_eq!(regs[1], expected, "ccmp mismatch for ch={ch:#x}");
+    }
+
+    // 2. Folded Or32 constant-set chain (`opt.zig` output) for shifted range {'a','e','i','o','u'}.
+    let imms_v = [b'a' as u64, b'e' as u64, b'i' as u64, b'o' as u64, b'u' as u64];
+    let insts_or = [
+        wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),            // 0: x0
+        wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),             // 1: 'a'
+        wi(IrOp::Cmp64, IrTy::I32, IrCmp::Eq as u8, 0, 1, NO_VAL, 0),       // 2
+        wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 1),             // 3: 'e'
+        wi(IrOp::Cmp64, IrTy::I32, IrCmp::Eq as u8, 0, 3, NO_VAL, 0),       // 4
+        wi(IrOp::Or32, IrTy::I32, 0, 2, 4, NO_VAL, 0),                      // 5
+        wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 2),             // 6: 'i'
+        wi(IrOp::Cmp64, IrTy::I32, IrCmp::Eq as u8, 0, 6, NO_VAL, 0),       // 7
+        wi(IrOp::Or32, IrTy::I32, 0, 5, 7, NO_VAL, 0),                      // 8
+        wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 3),             // 9: 'o'
+        wi(IrOp::Cmp64, IrTy::I32, IrCmp::Eq as u8, 0, 9, NO_VAL, 0),       // 10
+        wi(IrOp::Or32, IrTy::I32, 0, 8, 10, NO_VAL, 0),                     // 11
+        wi(IrOp::K64, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 4),             // 12: 'u'
+        wi(IrOp::Cmp64, IrTy::I32, IrCmp::Eq as u8, 0, 12, NO_VAL, 0),      // 13
+        wi(IrOp::Or32, IrTy::I32, 0, 11, 13, NO_VAL, 0),                    // 14
+        wi(IrOp::Zext32, IrTy::I64, 0, 14, NO_VAL, NO_VAL, 0),              // 15
+        wi(IrOp::SetX, IrTy::Void, 1, 15, NO_VAL, NO_VAL, 0),               // 16
+    ];
+    let wire_or = encode_test_wire(&insts_or, &imms_v, 0x4000_0100, 20, 5, 0);
+    let (func_or, _) = build_clif_function(&wire_or, 1, CallConv::SystemV).expect("build or32");
+    let ir_or = func_or.display().to_string();
+    assert!(
+        ir_or.contains("ushr ") && ir_or.matches("icmp_imm").count() <= 2,
+        "5-way Or32 const equality chain should collapse to 1 bitmask test:\n{ir_or}"
+    );
+    let blk_or = compiler.compile_kwir(&wire_or).expect("compile or32");
+    for ch in (0u64..=255).chain([u64::MAX, 0x1_0000_0061]) {
+        regs[0] = ch;
+        regs[1] = 99;
+        let mut ctx = make_ctx(&mut regs);
+        let ret = unsafe { compiler.call_block(blk_or.func, &mut ctx, 10) };
+        assert_eq!(ret, (10 << 8) | CODE_DONE);
+        let expected = u64::from(matches!(ch, 97 | 101 | 105 | 111 | 117));
+        assert_eq!(regs[1], expected, "or32 bitset mismatch for ch={ch:#x}");
+    }
+
+    // 3. General multi-register FlagsCcmp: (x0 == x1) && (x2 <u x3) via
+    //    cmp x0, x1; ccmp x2, x3, #2, eq (def=C=1 -> LO false); cset x4, lo
+    let insts_gen = [
+        wi(IrOp::GetX, IrTy::I64, 0, NO_VAL, NO_VAL, NO_VAL, 0),
+        wi(IrOp::GetX, IrTy::I64, 1, NO_VAL, NO_VAL, NO_VAL, 0),
+        wi(IrOp::GetX, IrTy::I64, 2, NO_VAL, NO_VAL, NO_VAL, 0),
+        wi(IrOp::GetX, IrTy::I64, 3, NO_VAL, NO_VAL, NO_VAL, 0),
+        wi(IrOp::FlagsSub, IrTy::Flags, 0, 0, 1, NO_VAL, 0),         // 4: cmp x0, x1
+        wi(IrOp::TestCond, IrTy::I32, 0, 4, NO_VAL, NO_VAL, 0xf0f0), // 5: eq
+        wi(IrOp::FlagsSub, IrTy::Flags, 0, 2, 3, NO_VAL, 0),         // 6: cmp x2, x3
+        wi(IrOp::FlagsCcmp, IrTy::Flags, 2, 5, 6, NO_VAL, 0),        // 7: ccmp x2, x3, #2, eq
+        wi(IrOp::TestCond, IrTy::I32, 0, 7, NO_VAL, NO_VAL, 0x3333), // 8: lo (C==0)
+        wi(IrOp::Zext32, IrTy::I64, 0, 8, NO_VAL, NO_VAL, 0),        // 9
+        wi(IrOp::SetX, IrTy::Void, 4, 9, NO_VAL, NO_VAL, 0),         // 10
+    ];
+    let wire_gen = encode_test_wire(&insts_gen, &[], 0x4000_0200, 16, 4, 0);
+    let (func_gen, _) = build_clif_function(&wire_gen, 2, CallConv::SystemV).expect("build gen ccmp");
+    let ir_gen = func_gen.display().to_string();
+    assert!(
+        !ir_gen.contains(", 28"),
+        "general FlagsCcmp must NOT call emit_pack_nzcv:\n{ir_gen}"
+    );
+    let blk_gen = compiler.compile_kwir(&wire_gen).expect("compile gen ccmp");
+    for &(a, b, c, d) in &[(5, 5, 1, 2), (5, 5, 2, 2), (5, 5, 3, 2), (5, 6, 1, 2), (5, 6, 3, 2)] {
+        regs[0] = a;
+        regs[1] = b;
+        regs[2] = c;
+        regs[3] = d;
+        regs[4] = 99;
+        let mut ctx = make_ctx(&mut regs);
+        let ret = unsafe { compiler.call_block(blk_gen.func, &mut ctx, 10) };
+        assert_eq!(ret, (10 << 8) | CODE_DONE);
+        let expected = u64::from(a == b && c < d);
+        assert_eq!(regs[4], expected, "gen ccmp mismatch for ({a},{b},{c},{d})");
+    }
 }
 
