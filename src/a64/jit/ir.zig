@@ -377,6 +377,9 @@ pub const Op = enum(u8) {
     /// `fl.w32 = !q`, `fl.sub = is_scalar`, `fl.signed = high_half` (fcvtl2/fcvtn2),
     /// `fl.side_fx = exact`, `aux16 = op_k`. `b = Vd` only for fcvtn2 (`subop==21 && fl.signed`), else `no_val`.
     vfp_un,
+    /// ARMv8 Crypto SHA-256 (`aux`: 0=SHA256H, 1=SHA256H2, 2=SHA256SU0, 3=SHA256SU1).
+    /// Pure (`fl.side_fx = false`), type `.v128`: `a = Vd`, `b = Vn`, `c = Vm` (`no_val` for `SHA256SU0`).
+    vsha256,
 };
 
 /// 12-byte compact flat IR instruction.
@@ -413,6 +416,7 @@ pub const TombBits = packed struct(u8) {
 comptime {
     std.debug.assert(@sizeOf(Inst) == 12);
     std.debug.assert(@sizeOf(TombBits) == 1);
+    std.debug.assert(@intFromEnum(Op.vsha256) == 122);
 }
 
 /// Fixed-capacity flat IR buffer for one member (lives in `Emit.x.ir`).
@@ -600,13 +604,13 @@ pub const IrBuf = struct {
                 .mem_load_v, .mem_store_v, .term_svc, .fadd, .fsub, .fmul, .fdiv, .fma, .fsel, .flags_fcmp,
                 .vins64, .vbit_bin, .vbsl, .vint_bin, .vfp_bin,
                 .atomic_load, .atomic_store, .atomic_rmw, .atomic_cas,
-                .vshuffle, .vswizzle, .vins_lane, .vextmul, .vdot, .vshl_reg, .vq_bin, .vq_narrow, .vfp_fma, .vfp_un => true,
+                .vshuffle, .vswizzle, .vins_lane, .vextmul, .vdot, .vshl_reg, .vq_bin, .vq_narrow, .vfp_fma, .vfp_un, .vsha256 => true,
                 else => false,
             };
             const hc = switch (op) {
                 .sel32, .sel64, .mem_store, .mem_store_v, .fma, .fsel, .vbsl,
                 .atomic_store, .atomic_rmw, .atomic_cas,
-                .vdot, .vq_bin, .vfp_fma => true,
+                .vdot, .vq_bin, .vfp_fma, .vsha256 => true,
                 else => false,
             };
             const cm = switch (op) {

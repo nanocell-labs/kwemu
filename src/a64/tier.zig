@@ -477,8 +477,9 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 arena = cpu.opArena(Op);
                 continue;
             }
-            if (go == .compiled) {
-                const no_budget = cpu.priv.jit.caps & jc.cap_no_budget != 0;
+            const no_budget = cpu.priv.jit.caps & jc.cap_no_budget != 0;
+            const min_jit_left: u64 = if (no_budget or (cpu.priv.jit.caps & jc.cap_eager != 0)) 0 else 128;
+            if (go == .compiled and left >= min_jit_left) {
                 var entered = blk;
                 var jl: u64 = undefined;
                 var ret: u64 = undefined;

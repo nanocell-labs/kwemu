@@ -5873,6 +5873,15 @@ fn verifyImpl(buf: *const IrBuf, after_opt: bool, check_tomb: bool) void {
                 std.debug.assert(inst.ty == .v128 and buf.insts[inst.a].ty == .v128);
                 if (inst.b != no_val) std.debug.assert(buf.insts[inst.b].ty == .v128);
             },
+            .vsha256 => {
+                std.debug.assert(inst.ty == .v128 and !inst.fl.side_fx and inst.aux <= 3);
+                std.debug.assert(buf.insts[inst.a].ty == .v128 and buf.insts[inst.b].ty == .v128);
+                if (inst.aux == 2) {
+                    std.debug.assert(inst.c == no_val);
+                } else {
+                    std.debug.assert(inst.c != no_val and buf.insts[inst.c].ty == .v128);
+                }
+            },
             // ---- Wave 3: LSE Atomics ----
             .atomic_load => {
                 std.debug.assert(inst.ty == .i64 and inst.fl.side_fx and buf.insts[inst.a].ty == .i64);

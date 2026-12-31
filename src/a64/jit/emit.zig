@@ -633,6 +633,9 @@ pub noinline fn tryEmitIrWire(
         if (e.up) flags |= ir_wire.flag_up;
         if (e.mem32) flags |= ir_wire.flag_mem32;
         if (e.pic_pc) flags |= ir_wire.flag_pic_pc;
+        if (e.hw_mmu and (cpu.priv.jit.caps & jc.cap_hw_mmu_guard_page != 0)) {
+            flags |= ir_wire.flag_hw_mmu_guard_page;
+        }
 
         const masks = irRegMasks(&e.x.ir);
         if (ir_wire.encode(&e.x.ir, .{
@@ -776,6 +779,12 @@ pub noinline fn tryEmitIrWireRegion(
     if (e.up) r_flags |= ir_wire.flag_up;
     if (e.mem32) r_flags |= ir_wire.flag_mem32;
     if (e.pic_pc) r_flags |= ir_wire.flag_pic_pc;
+    if (e.ro_sealed and !e.no_budget and (e.cpu().priv.jit.caps & jc.cap_eager == 0)) {
+        r_flags |= ir_wire.flag_coalesce_fwd_budget;
+    }
+    if (e.hw_mmu and (e.cpu().priv.jit.caps & jc.cap_hw_mmu_guard_page != 0)) {
+        r_flags |= ir_wire.flag_hw_mmu_guard_page;
+    }
 
     ir_wire.writeRegionHeader(.{
         .flags = r_flags,

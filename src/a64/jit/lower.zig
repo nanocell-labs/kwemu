@@ -4654,6 +4654,29 @@ const LiftState = struct {
                     self.emitSetV(v.d, r);
                     return true;
                 },
+                // ---- Group 5: ARMv8 Crypto SHA-256 (`FEAT_SHA2`) ----
+                .sha256h, .sha256h2, .sha256su0, .sha256su1 => {
+                    const aux: u8 = switch (v.k) {
+                        .sha256h => 0,
+                        .sha256h2 => 1,
+                        .sha256su0 => 2,
+                        .sha256su1 => 3,
+                        else => unreachable,
+                    };
+                    const vd = self.emitGetV(v.d);
+                    const vn = self.emitGetV(v.n);
+                    const vm: Val = if (v.k == .sha256su0) no_val else self.emitGetV(v.m);
+                    const r = self.ir.append(.{
+                        .op = .vsha256,
+                        .ty = .v128,
+                        .aux = aux,
+                        .a = vd,
+                        .b = vn,
+                        .c = vm,
+                    });
+                    self.emitSetV(v.d, r);
+                    return true;
+                },
                 else => {},
             }
             return false;
@@ -4666,6 +4689,31 @@ const LiftState = struct {
                 .barrier, .isb => {
                     if (!self.e.shared) return true; // UP mode: NOP
                     return false;
+                },
+                .dczva => {
+                    if (comptime @import("../branch.zig").zva_bytes != 64) return false;
+                    // `DC ZVA, Xt`: Xt = 31 is XZR (0), NOT SP; base = va & ~63 lies
+                    // strictly within one 4 KiB page, so if store 0 passes permissions/
+                    // TLB/SMC checks, stores 1..3 cannot fault.
+                    const va_raw = if (a.t == 31) self.ir.k64(0) else self.getX(a.t);
+                    const base = self.ir.bin(.and64, .i64, va_raw, self.ir.k64(~@as(u64, 63)));
+                    const zero = self.emitVConst64(0, true);
+                    self.flushRegs();
+                    const lazy_f: Val = if (self.flags_dirty) self.cur_flags else no_val;
+                    inline for ([4]u64{ 0, 16, 32, 48 }) |off| {
+                        const addr = if (off == 0) base else self.ir.bin(.add64, .i64, base, self.ir.k64(off));
+                        _ = self.ir.append(.{
+                            .op = .mem_store_v,
+                            .ty = .void,
+                            .fl = .{ .side_fx = true },
+                            .aux = @intCast(k),
+                            .a = addr,
+                            .b = zero,
+                            .c = lazy_f,
+                            .aux16 = 4,
+                        });
+                    }
+                    return true;
                 },
                 .ldar => {
                     var va = self.getX(a.n);
