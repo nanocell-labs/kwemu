@@ -3,7 +3,6 @@
 //! KWIR v1 / v2 wire format definitions, constants, and single-pass decoder/validator.
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use std::collections::HashMap;
 use std::fmt;
 
 use crate::abi::{SLOT_SP, SLOT_TPIDR};
@@ -31,6 +30,8 @@ pub const FLAG_UP: u16 = 1 << 6;
 pub const FLAG_MEM32: u16 = 1 << 7;
 pub const FLAG_FP_EXACT: u16 = 1 << 8;
 pub const FLAG_PIC_PC: u16 = 1 << 9;
+pub const FLAG_COALESCE_FWD_BUDGET: u16 = 1 << 10;
+pub const FLAG_HW_MMU_GUARD_PAGE: u16 = 1 << 11;
 
 pub(crate) const MEM_SZ_MASK: u16 = 3;
 pub(crate) const MEM_SIGNED: u16 = 1 << 2;
@@ -252,19 +253,20 @@ pub enum IrOp {
     VqNarrow = 119,
     VfpFma = 120,
     VfpUn = 121,
+    Vsha256 = 122,
 }
 
 impl IrOp {
     pub(crate) fn from_u8(v: u8) -> Result<Self, WireError> {
-        if v > Self::VfpUn as u8 {
+        if v > Self::Vsha256 as u8 {
             return Err(WireError::InvalidOpcode(v));
         }
-        // Safety: contiguous repr(u8) enum 0..=121 verified above.
+        // Safety: contiguous repr(u8) enum 0..=122 verified above.
         Ok(unsafe { std::mem::transmute::<u8, IrOp>(v) })
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WireHeader {
     pub flags: u16,
     pub n_inst: u16,
@@ -339,6 +341,14 @@ impl WireHeader {
     pub fn pic_pc(&self) -> bool {
         (self.flags & FLAG_PIC_PC) != 0
     }
+    #[inline]
+    pub fn coalesce_fwd_budget(&self) -> bool {
+        (self.flags & FLAG_COALESCE_FWD_BUDGET) != 0
+    }
+    #[inline]
+    pub fn hw_mmu_guard_page(&self) -> bool {
+        (self.flags & FLAG_HW_MMU_GUARD_PAGE) != 0
+    }
 }
 
 #[inline]
@@ -377,7 +387,7 @@ pub(crate) fn host_has_fma() -> bool {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireInst {
     pub op: IrOp,
     pub ty: IrTy,
@@ -472,6 +482,7 @@ pub(crate) fn rd_u64(bytes: &[u8], off: usize) -> u64 {
 
 /// Decoded single-pass snapshot of a `KWIR` v1 buffer.
 /// Copying out once guarantees no TOCTOU re-reads from shared Wasm memory.
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct DecodedWire {
     pub header: WireHeader,
     pub imms: Vec<u64>,
@@ -479,7 +490,7 @@ pub struct DecodedWire {
 }
 
 /// Decoded `KWIR` v2 region header (32 bytes).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RegionHeaderV2 {
     pub flags: u16,
     pub n_members: u16,
@@ -522,9 +533,18 @@ impl RegionHeaderV2 {
     pub fn pic_pc(&self) -> bool {
         (self.flags & FLAG_PIC_PC) != 0
     }
+    #[inline]
+    pub fn coalesce_fwd_budget(&self) -> bool {
+        (self.flags & FLAG_COALESCE_FWD_BUDGET) != 0
+    }
+    #[inline]
+    pub fn hw_mmu_guard_page(&self) -> bool {
+        (self.flags & FLAG_HW_MMU_GUARD_PAGE) != 0
+    }
 }
 
 /// Decoded `KWIR` v2 member descriptor + verified payload.
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct DecodedMemberV2 {
     pub flags: u16,
     pub n_insn: u16,
@@ -559,19 +579,33 @@ impl DecodedMemberV2 {
 }
 
 /// Decoded single-pass snapshot of a `KWIR` v2 multi-block region.
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct DecodedRegionV2 {
     pub header: RegionHeaderV2,
     pub members: Vec<DecodedMemberV2>,
 }
 
-pub(crate) fn decode_member_stream(
+/// Reusable scratch storage for zero-allocation `decode_and_verify_into` /
+/// `decode_and_verify_v2_into` calls across repeated compilations.
+#[derive(Default)]
+pub struct WireScratch {
+    pub(crate) produced_ty: Vec<IrTy>,
+    pub(crate) v1: DecodedWire,
+    pub(crate) v2: DecodedRegionV2,
+    pub(crate) spare_members: Vec<DecodedMemberV2>,
+}
+
+pub(crate) fn decode_member_stream_into(
     bytes: &[u8],
     imm_off: usize,
     n_imm: u16,
     n_inst: u16,
     region_n_insn: Option<u16>,
     allow_mem: bool,
-) -> Result<(Vec<u64>, Vec<WireInst>), WireError> {
+    imms: &mut Vec<u64>,
+    insts: &mut Vec<WireInst>,
+    produced_ty: &mut Vec<IrTy>,
+) -> Result<(), WireError> {
     if n_inst as usize > KWIR_MAX_INST {
         return Err(WireError::TooManyInsts(n_inst));
     }
@@ -588,13 +622,16 @@ pub(crate) fn decode_member_stream(
         return Err(WireError::Truncated);
     }
 
-    let mut imms = Vec::with_capacity(n_imm as usize);
+    imms.clear();
+    imms.reserve(n_imm as usize);
     for i in 0..n_imm as usize {
         imms.push(rd_u64(bytes, imm_off + i * 8));
     }
 
-    let mut insts = Vec::with_capacity(n_inst as usize);
-    let mut produced_ty: Vec<IrTy> = Vec::with_capacity(n_inst as usize);
+    insts.clear();
+    insts.reserve(n_inst as usize);
+    produced_ty.clear();
+    produced_ty.reserve(n_inst as usize);
     let mut total_refund: u32 = 0;
 
     for i in 0..n_inst as usize {
@@ -788,6 +825,7 @@ pub(crate) fn decode_member_stream(
                     | IrOp::VqNarrow
                     | IrOp::VfpFma
                     | IrOp::VfpUn
+                    | IrOp::Vsha256
             ) {
                 check_val(b)?;
             }
@@ -806,6 +844,7 @@ pub(crate) fn decode_member_stream(
                     | IrOp::Vdot
                     | IrOp::VqBin
                     | IrOp::VfpFma
+                    | IrOp::Vsha256
             ) {
                 check_val(c)?;
             }
@@ -914,6 +953,22 @@ pub(crate) fn decode_member_stream(
                             inst: i,
                             sz_log2: sz,
                         });
+                    }
+                }
+                IrOp::Vsha256 => {
+                    if ty != IrTy::V128 {
+                        return Err(WireError::TypeMismatch {
+                            inst: i,
+                            expected: "v128",
+                        });
+                    }
+                    if aux > 3 {
+                        return Err(WireError::UnsupportedInSlice(op as u8));
+                    }
+                    if aux == 2 && c != NO_VAL {
+                        return Err(WireError::InvalidRegionHeader(
+                            "vsha256 su0 requires c == NO_VAL",
+                        ));
                     }
                 }
                 IrOp::RefundJl => {
@@ -1242,6 +1297,14 @@ pub(crate) fn decode_member_stream(
                     opt_v128(b)?;
                     IrTy::V128
                 }
+                IrOp::Vsha256 => {
+                    need_ty(a, IrTy::V128, "v128")?;
+                    need_ty(b, IrTy::V128, "v128")?;
+                    if aux != 2 {
+                        need_ty(c, IrTy::V128, "v128")?;
+                    }
+                    IrTy::V128
+                }
                 IrOp::AtomicLoad => {
                     need_ty(a, IrTy::I64, "i64")?;
                     opt_flags(b)?;
@@ -1286,11 +1349,15 @@ pub(crate) fn decode_member_stream(
         });
     }
 
-    Ok((imms, insts))
+    Ok(())
 }
 
-/// Single-pass parse + safety verification of a `KWIR` v1 byte stream.
-pub fn decode_and_verify(bytes: &[u8]) -> Result<DecodedWire, WireError> {
+/// Zero-allocation single-pass parse + safety verification of a `KWIR` v1 byte
+/// stream into reusable `scratch`.
+pub fn decode_and_verify_into<'a>(
+    bytes: &[u8],
+    scratch: &'a mut WireScratch,
+) -> Result<&'a DecodedWire, WireError> {
     if bytes.len() < KWIR_HEADER_SIZE {
         return Err(WireError::Truncated);
     }
@@ -1312,7 +1379,8 @@ pub fn decode_and_verify(bytes: &[u8]) -> Result<DecodedWire, WireError> {
         | FLAG_UP
         | FLAG_MEM32
         | FLAG_FP_EXACT
-        | FLAG_PIC_PC;
+        | FLAG_PIC_PC
+        | FLAG_HW_MMU_GUARD_PAGE;
     if (flags & !allowed_flags) != 0 {
         return Err(WireError::InvalidRegionHeader("unknown v1 flags"));
     }
@@ -1341,24 +1409,36 @@ pub fn decode_and_verify(bytes: &[u8]) -> Result<DecodedWire, WireError> {
         return Err(WireError::InvalidRegionHeader("v1 handback_op >= 64"));
     }
 
-    let (imms, insts) = decode_member_stream(
+    decode_member_stream_into(
         bytes,
         KWIR_HEADER_SIZE,
         n_imm,
         n_inst,
         Some(n_insn),
         true,
+        &mut scratch.v1.imms,
+        &mut scratch.v1.insts,
+        &mut scratch.produced_ty,
     )?;
+    scratch.v1.header = header;
 
-    Ok(DecodedWire {
-        header,
-        imms,
-        insts,
-    })
+    Ok(&scratch.v1)
 }
 
-/// Single-pass parse + security verification of a `KWIR` v2 multi-block region.
-pub fn decode_and_verify_v2(bytes: &[u8]) -> Result<DecodedRegionV2, WireError> {
+/// Single-pass parse + safety verification of a `KWIR` v1 byte stream.
+pub fn decode_and_verify(bytes: &[u8]) -> Result<DecodedWire, WireError> {
+    let mut scratch = WireScratch::default();
+    decode_and_verify_into(bytes, &mut scratch)?;
+    Ok(scratch.v1)
+}
+
+/// Zero-allocation single-pass parse + security verification of a `KWIR` v2
+/// multi-block region into reusable `scratch` (recycling per-member `imms` and
+/// `insts` buffers across invocations).
+pub fn decode_and_verify_v2_into<'a>(
+    bytes: &[u8],
+    scratch: &'a mut WireScratch,
+) -> Result<&'a DecodedRegionV2, WireError> {
     if bytes.len() < KWIR_V2_HEADER_SIZE {
         return Err(WireError::Truncated);
     }
@@ -1378,7 +1458,9 @@ pub fn decode_and_verify_v2(bytes: &[u8]) -> Result<DecodedRegionV2, WireError> 
         | FLAG_UP
         | FLAG_MEM32
         | FLAG_FP_EXACT
-        | FLAG_PIC_PC;
+        | FLAG_PIC_PC
+        | FLAG_COALESCE_FWD_BUDGET
+        | FLAG_HW_MMU_GUARD_PAGE;
     if (flags & !allowed_flags) != 0 {
         return Err(WireError::InvalidRegionHeader("unknown region flags"));
     }
@@ -1414,8 +1496,10 @@ pub fn decode_and_verify_v2(bytes: &[u8]) -> Result<DecodedRegionV2, WireError> 
         return Err(WireError::Truncated);
     }
 
-    let mut members = Vec::with_capacity(n_members as usize);
-    let mut seen_pcs: HashMap<u64, usize> = HashMap::with_capacity(n_members as usize);
+    scratch.spare_members.extend(scratch.v2.members.drain(..));
+    scratch.v2.header = header;
+    scratch.v2.members.reserve(n_members as usize);
+    let mut seen_pcs = [0u64; KWIR_V2_MAX_MEMBERS];
     let mut cursor = desc_end;
     let mut total_inst: usize = 0;
 
@@ -1464,39 +1548,51 @@ pub fn decode_and_verify_v2(bytes: &[u8]) -> Result<DecodedRegionV2, WireError> 
                 reason: "non-contiguous stream_off",
             });
         }
-        if seen_pcs.insert(start_pc, m).is_some() {
+        if seen_pcs[..m].contains(&start_pc) {
             return Err(WireError::DuplicateMemberPc(start_pc));
         }
+        seen_pcs[m] = start_pc;
 
         total_inst = total_inst.saturating_add(n_inst as usize);
         if total_inst > KWIR_V2_MAX_TOTAL_INST {
             return Err(WireError::TooManyRegionInsts(total_inst));
         }
 
-        let (imms, insts) = decode_member_stream(
+        let mut mem = scratch.spare_members.pop().unwrap_or_default();
+        if let Err(e) = decode_member_stream_into(
             bytes,
             stream_off,
             n_imm,
             n_inst,
             Some(n_insn),
             header.has_mem(),
-        )?;
+            &mut mem.imms,
+            &mut mem.insts,
+            &mut scratch.produced_ty,
+        ) {
+            scratch.spare_members.push(mem);
+            return Err(e);
+        }
         cursor = stream_off + (n_imm as usize) * 8 + (n_inst as usize) * KWIR_INST_SIZE;
 
-        members.push(DecodedMemberV2 {
-            flags: m_flags,
-            n_insn,
-            end_pc_offset,
-            handback_op,
-            expected_op,
-            start_pc,
-            block_off,
-            imms,
-            insts,
-        });
+        mem.flags = m_flags;
+        mem.n_insn = n_insn;
+        mem.end_pc_offset = end_pc_offset;
+        mem.handback_op = handback_op;
+        mem.expected_op = expected_op;
+        mem.start_pc = start_pc;
+        mem.block_off = block_off;
+        scratch.v2.members.push(mem);
     }
 
-    Ok(DecodedRegionV2 { header, members })
+    Ok(&scratch.v2)
+}
+
+/// Single-pass parse + security verification of a `KWIR` v2 multi-block region.
+pub fn decode_and_verify_v2(bytes: &[u8]) -> Result<DecodedRegionV2, WireError> {
+    let mut scratch = WireScratch::default();
+    decode_and_verify_v2_into(bytes, &mut scratch)?;
+    Ok(scratch.v2)
 }
 
 /// Metadata extracted while streaming canonical ASLR-normalized `KWIR` bytes.
@@ -1508,61 +1604,159 @@ pub struct CanonicalKwirMeta {
     pub ro_sealed: bool,
 }
 
-fn feed_canonical_inst_stream(
-    imms: &[u64],
-    insts: &[WireInst],
-    pc_base: u64,
-    pc_relocatable: bool,
-    sink: &mut impl FnMut(&[u8]),
-) {
-    let live_count = insts
-        .iter()
-        .filter(|wi| !wi.fl_dead() && wi.op != IrOp::Nop)
-        .count() as u16;
-    sink(&live_count.to_le_bytes());
+struct StackSink<F: FnMut(&[u8])> {
+    buf: [u8; 2048],
+    len: usize,
+    sink: F,
+}
 
-    for wi in insts {
-        if wi.fl_dead() || wi.op == IrOp::Nop {
+impl<F: FnMut(&[u8])> StackSink<F> {
+    #[inline]
+    fn new(sink: F) -> Self {
+        Self {
+            buf: [0u8; 2048],
+            len: 0,
+            sink,
+        }
+    }
+
+    #[inline]
+    fn write(&mut self, data: &[u8]) {
+        if self.len + data.len() > self.buf.len() {
+            if self.len > 0 {
+                (self.sink)(&self.buf[..self.len]);
+                self.len = 0;
+            }
+            if data.len() >= self.buf.len() {
+                (self.sink)(data);
+                return;
+            }
+        }
+        self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+        self.len += data.len();
+    }
+
+    #[inline]
+    fn finish(mut self) {
+        if self.len > 0 {
+            (self.sink)(&self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+}
+
+fn validate_and_count_raw_inst_stream(
+    bytes: &[u8],
+    imm_off: usize,
+    n_imm: u16,
+    n_inst: u16,
+) -> Result<(usize, usize, u16), WireError> {
+    if n_inst as usize > KWIR_MAX_INST {
+        return Err(WireError::TooManyInsts(n_inst));
+    }
+    if n_imm as usize > KWIR_MAX_IMM {
+        return Err(WireError::TooManyImms(n_imm));
+    }
+    let inst_off = imm_off
+        .checked_add(n_imm as usize * 8)
+        .ok_or(WireError::Truncated)?;
+    let total = inst_off
+        .checked_add(n_inst as usize * KWIR_INST_SIZE)
+        .ok_or(WireError::Truncated)?;
+    if bytes.len() < total {
+        return Err(WireError::Truncated);
+    }
+
+    let mut live_count = 0u16;
+    for i in 0..n_inst as usize {
+        let base = inst_off + i * KWIR_INST_SIZE;
+        let op = IrOp::from_u8(bytes[base])?;
+        let _ = IrTy::from_u8(bytes[base + 1])?;
+        let fl = bytes[base + 2];
+        if (fl & FL_DEAD) != 0 || op == IrOp::Nop {
             continue;
         }
-        let mut head = [0u8; 10];
-        head[0] = wi.op as u8;
-        head[1] = wi.ty as u8;
-        head[2] = wi.fl;
-        head[3] = wi.aux;
-        head[4..6].copy_from_slice(&wi.a.to_le_bytes());
-        head[6..8].copy_from_slice(&wi.b.to_le_bytes());
-        head[8..10].copy_from_slice(&wi.c.to_le_bytes());
-        sink(&head);
-
-        match wi.op {
-            IrOp::K64 | IrOp::VconstSplat64 | IrOp::PcRel => {
-                sink(&imms[wi.aux16 as usize].to_le_bytes());
+        if op == IrOp::LegacyOp {
+            return Err(WireError::UnsupportedOp(op as u8));
+        }
+        let aux16 = rd_u16(bytes, base + 10);
+        match op {
+            IrOp::K64
+            | IrOp::PcRel
+            | IrOp::SideExit
+            | IrOp::TermGoto
+            | IrOp::TermCond
+            | IrOp::VconstSplat64 => {
+                if aux16 >= n_imm {
+                    return Err(WireError::ImmOutOfBounds { inst: i, idx: aux16 });
+                }
             }
             IrOp::Vconst128 | IrOp::Vshuffle => {
-                let mut buf = [0u8; 16];
-                buf[0..8].copy_from_slice(&imms[wi.aux16 as usize].to_le_bytes());
-                buf[8..16].copy_from_slice(&imms[wi.aux16 as usize + 1].to_le_bytes());
-                sink(&buf);
+                if (aux16 as usize) + 1 >= n_imm as usize {
+                    return Err(WireError::ImmOutOfBounds { inst: i, idx: aux16 });
+                }
+            }
+            _ => {}
+        }
+        live_count += 1;
+    }
+    Ok((inst_off, total, live_count))
+}
+
+fn stream_canonical_raw_inst_stream<F: FnMut(&[u8])>(
+    bytes: &[u8],
+    imm_off: usize,
+    inst_off: usize,
+    n_inst: u16,
+    live_count: u16,
+    pc_base: u64,
+    pc_relocatable: bool,
+    out: &mut StackSink<F>,
+) {
+    out.write(&live_count.to_le_bytes());
+    for i in 0..n_inst as usize {
+        let base = inst_off + i * KWIR_INST_SIZE;
+        let fl = bytes[base + 2];
+        let op_byte = bytes[base];
+        if (fl & FL_DEAD) != 0 || op_byte == IrOp::Nop as u8 {
+            continue;
+        }
+        // Safety: `validate_and_count_raw_inst_stream` already validated `op_byte <= Vsha256`.
+        let op = unsafe { std::mem::transmute::<u8, IrOp>(op_byte) };
+        // Bytes `[base..base + 10]` are already `[op, ty, fl, aux, a_le16, b_le16, c_le16]`.
+        out.write(&bytes[base..base + 10]);
+
+        match op {
+            IrOp::K64 | IrOp::VconstSplat64 | IrOp::PcRel => {
+                let aux16 = rd_u16(bytes, base + 10) as usize;
+                let ioff = imm_off + aux16 * 8;
+                out.write(&bytes[ioff..ioff + 8]);
+            }
+            IrOp::Vconst128 | IrOp::Vshuffle => {
+                let aux16 = rd_u16(bytes, base + 10) as usize;
+                let ioff = imm_off + aux16 * 8;
+                out.write(&bytes[ioff..ioff + 16]);
             }
             IrOp::SideExit | IrOp::TermGoto | IrOp::TermCond => {
-                let raw = imms[wi.aux16 as usize];
-                let val = if pc_relocatable {
-                    raw.wrapping_sub(pc_base)
+                let aux16 = rd_u16(bytes, base + 10) as usize;
+                let ioff = imm_off + aux16 * 8;
+                if pc_relocatable {
+                    let val = rd_u64(bytes, ioff).wrapping_sub(pc_base);
+                    out.write(&val.to_le_bytes());
                 } else {
-                    raw
-                };
-                sink(&val.to_le_bytes());
+                    out.write(&bytes[ioff..ioff + 8]);
+                }
             }
             _ => {
-                sink(&wi.aux16.to_le_bytes());
+                out.write(&bytes[base + 10..base + 12]);
             }
         }
     }
 }
 
 /// Stream a deterministic, ASLR-normalized canonical representation of a
-/// verified `KWIR` v1 or v2 wire buffer into `sink` (e.g. `Sha256::update`).
+/// verified `KWIR` v1 or v2 wire buffer into `sink` (e.g. `Sha256::update`)
+/// directly from `&[u8]` with ZERO heap allocations.
 ///
 /// Eligibility for `pc_base` normalization (`pc_relocatable`):
 /// - v1: `header.pic_pc()`
@@ -1571,7 +1765,7 @@ fn feed_canonical_inst_stream(
 ///   must NOT be normalized).
 pub fn feed_canonical_kwir_bytes(
     bytes: &[u8],
-    mut sink: impl FnMut(&[u8]),
+    sink: impl FnMut(&[u8]),
 ) -> Result<CanonicalKwirMeta, WireError> {
     if bytes.len() < 6 {
         return Err(WireError::Truncated);
@@ -1584,30 +1778,75 @@ pub fn feed_canonical_kwir_bytes(
 
     match version {
         KWIR_VERSION => {
-            let wire = decode_and_verify(bytes)?;
-            let h = wire.header;
-            let pc_relocatable = h.pic_pc();
-            let pc_base = h.pc_base;
-            let ro_sealed = h.ro_sealed();
+            if bytes.len() < KWIR_HEADER_SIZE {
+                return Err(WireError::Truncated);
+            }
+            let flags = rd_u16(bytes, 6);
+            let allowed_flags = FLAG_SELF_LOOP
+                | FLAG_HAS_MEM
+                | FLAG_HW_MMU
+                | FLAG_NO_BUDGET
+                | FLAG_PARTIAL_HANDBACK
+                | FLAG_RO_SEALED
+                | FLAG_UP
+                | FLAG_MEM32
+                | FLAG_FP_EXACT
+                | FLAG_PIC_PC;
+            if (flags & !allowed_flags) != 0 {
+                return Err(WireError::InvalidRegionHeader("unknown v1 flags"));
+            }
+            let n_inst = rd_u16(bytes, 8);
+            let n_imm = rd_u16(bytes, 10);
+            let n_insn = rd_u16(bytes, 12);
+            if n_insn == 0 {
+                return Err(WireError::InvalidRegionHeader("v1 n_insn == 0"));
+            }
+            let end_pc_offset = rd_u16(bytes, 14);
+            let pc_base = rd_u64(bytes, 16);
+            let start_pc_offset = rd_u16(bytes, 24);
+            let handback_op = rd_u16(bytes, 26);
+            let hw_perm_off = rd_u32(bytes, 28);
+            let read_mask = rd_u32(bytes, 32);
+            let write_mask = rd_u32(bytes, 36);
+            if (flags & FLAG_PARTIAL_HANDBACK) != 0 && (handback_op & 0xff) >= 64 {
+                return Err(WireError::InvalidRegionHeader("v1 handback_op >= 64"));
+            }
+
+            let (inst_off, _total, live_count) =
+                validate_and_count_raw_inst_stream(bytes, KWIR_HEADER_SIZE, n_imm, n_inst)?;
+
+            let pc_relocatable = (flags & FLAG_PIC_PC) != 0;
+            let ro_sealed = (flags & FLAG_RO_SEALED) != 0;
             let pc_key = if pc_relocatable {
                 pc_base & 0xfff
             } else {
                 pc_base
             };
 
-            sink(b"kwir-canon-v1");
-            sink(&KWIR_VERSION.to_le_bytes());
-            sink(&h.flags.to_le_bytes());
-            sink(&h.n_insn.to_le_bytes());
-            sink(&h.end_pc_offset.to_le_bytes());
-            sink(&h.start_pc_offset.to_le_bytes());
-            sink(&h.handback_op.to_le_bytes());
-            sink(&h.hw_perm_off.to_le_bytes());
-            sink(&pc_key.to_le_bytes());
-            sink(&h.read_mask.to_le_bytes());
-            sink(&h.write_mask.to_le_bytes());
+            let mut out = StackSink::new(sink);
+            out.write(b"kwir-canon-v1");
+            out.write(&KWIR_VERSION.to_le_bytes());
+            out.write(&flags.to_le_bytes());
+            out.write(&n_insn.to_le_bytes());
+            out.write(&end_pc_offset.to_le_bytes());
+            out.write(&start_pc_offset.to_le_bytes());
+            out.write(&handback_op.to_le_bytes());
+            out.write(&hw_perm_off.to_le_bytes());
+            out.write(&pc_key.to_le_bytes());
+            out.write(&read_mask.to_le_bytes());
+            out.write(&write_mask.to_le_bytes());
 
-            feed_canonical_inst_stream(&wire.imms, &wire.insts, pc_base, pc_relocatable, &mut sink);
+            stream_canonical_raw_inst_stream(
+                bytes,
+                KWIR_HEADER_SIZE,
+                inst_off,
+                n_inst,
+                live_count,
+                pc_base,
+                pc_relocatable,
+                &mut out,
+            );
+            out.finish();
 
             Ok(CanonicalKwirMeta {
                 pc_relocatable,
@@ -1617,45 +1856,169 @@ pub fn feed_canonical_kwir_bytes(
             })
         }
         KWIR_VERSION_V2 => {
-            let region = decode_and_verify_v2(bytes)?;
-            let h = region.header;
-            let ro_sealed = h.ro_sealed();
-            let pc_relocatable = h.pic_pc() && ro_sealed;
-            let pc_base = h.pc_base;
+            if bytes.len() < KWIR_V2_HEADER_SIZE {
+                return Err(WireError::Truncated);
+            }
+            let flags = rd_u16(bytes, 6);
+            let allowed_flags = FLAG_HAS_MEM
+                | FLAG_HW_MMU
+                | FLAG_NO_BUDGET
+                | FLAG_RO_SEALED
+                | FLAG_UP
+                | FLAG_MEM32
+                | FLAG_FP_EXACT
+                | FLAG_PIC_PC
+                | FLAG_COALESCE_FWD_BUDGET
+                | FLAG_HW_MMU_GUARD_PAGE;
+            if (flags & !allowed_flags) != 0 {
+                return Err(WireError::InvalidRegionHeader("unknown region flags"));
+            }
+            let n_members = rd_u16(bytes, 8);
+            let reserved = rd_u16(bytes, 10);
+            if reserved != 0 {
+                return Err(WireError::InvalidRegionHeader("non-zero reserved field"));
+            }
+            if n_members == 0 || n_members as usize > KWIR_V2_MAX_MEMBERS {
+                return Err(WireError::InvalidRegionHeader("n_members out of 1..=32"));
+            }
+            let hw_perm_off = rd_u32(bytes, 12);
+            let pc_base = rd_u64(bytes, 16);
+            let cur_entry_off = rd_u32(bytes, 24);
+            let cur_off = rd_u32(bytes, 28);
+            if (flags & FLAG_HAS_MEM) != 0 && (flags & FLAG_HW_MMU) != 0 && hw_perm_off == 0 {
+                return Err(WireError::InvalidRegionHeader(
+                    "hw_mmu with has_mem requires hw_perm_off",
+                ));
+            }
+            let desc_end = KWIR_V2_HEADER_SIZE + (n_members as usize) * KWIR_V2_MEMBER_SIZE;
+            if bytes.len() < desc_end {
+                return Err(WireError::Truncated);
+            }
+
+            let ro_sealed = (flags & FLAG_RO_SEALED) != 0;
+            let pc_relocatable = (flags & FLAG_PIC_PC) != 0 && ro_sealed;
             let pc_key = if pc_relocatable {
                 pc_base & 0xfff
             } else {
                 pc_base
             };
 
-            sink(b"kwir-canon-v1");
-            sink(&KWIR_VERSION_V2.to_le_bytes());
-            sink(&h.flags.to_le_bytes());
-            sink(&h.n_members.to_le_bytes());
-            sink(&h.hw_perm_off.to_le_bytes());
-            sink(&pc_key.to_le_bytes());
-            sink(&h.cur_entry_off.to_le_bytes());
-            sink(&h.cur_off.to_le_bytes());
+            // Pass 1: validate every member descriptor + stream bounds/opcodes on stack
+            // before emitting any bytes to `sink`.
+            let mut seen_pcs = [0u64; KWIR_V2_MAX_MEMBERS];
+            let mut member_inst_offs = [0usize; KWIR_V2_MAX_MEMBERS];
+            let mut member_live_counts = [0u16; KWIR_V2_MAX_MEMBERS];
+            let mut cursor = desc_end;
+            let mut total_inst = 0usize;
 
-            for m in &region.members {
-                let expected_op = if ro_sealed { 0 } else { m.expected_op };
-                let block_off = if ro_sealed { 0 } else { m.block_off };
+            for m in 0..n_members as usize {
+                let base = KWIR_V2_HEADER_SIZE + m * KWIR_V2_MEMBER_SIZE;
+                let m_flags = rd_u16(bytes, base);
+                let n_inst = rd_u16(bytes, base + 2);
+                let n_imm = rd_u16(bytes, base + 4);
+                let n_insn = rd_u16(bytes, base + 6);
+                let handback_op = rd_u16(bytes, base + 10);
+                let start_pc = rd_u64(bytes, base + 16);
+                let block_off = rd_u32(bytes, base + 24);
+                let stream_off = rd_u32(bytes, base + 28) as usize;
+
+                let allowed_member_flags =
+                    FLAG_HAS_MEM | FLAG_PARTIAL_HANDBACK | FLAG_RO_SEALED | FLAG_FP_EXACT;
+                if (m_flags & !allowed_member_flags) != 0 {
+                    return Err(WireError::InvalidMemberDesc {
+                        member: m,
+                        reason: "unknown member flags",
+                    });
+                }
+                if n_insn == 0 {
+                    return Err(WireError::InvalidMemberDesc {
+                        member: m,
+                        reason: "n_insn == 0",
+                    });
+                }
+                if !ro_sealed && (block_off & 7) != 0 {
+                    return Err(WireError::InvalidMemberDesc {
+                        member: m,
+                        reason: "unaligned block_off for !ro_sealed member",
+                    });
+                }
+                if (m_flags & FLAG_PARTIAL_HANDBACK) != 0 && (handback_op & 0xff) >= 64 {
+                    return Err(WireError::InvalidMemberDesc {
+                        member: m,
+                        reason: "handback_op >= 64",
+                    });
+                }
+                if stream_off != cursor {
+                    return Err(WireError::InvalidMemberDesc {
+                        member: m,
+                        reason: "non-contiguous stream_off",
+                    });
+                }
+                if seen_pcs[..m].contains(&start_pc) {
+                    return Err(WireError::DuplicateMemberPc(start_pc));
+                }
+                seen_pcs[m] = start_pc;
+
+                total_inst = total_inst.saturating_add(n_inst as usize);
+                if total_inst > KWIR_V2_MAX_TOTAL_INST {
+                    return Err(WireError::TooManyRegionInsts(total_inst));
+                }
+
+                let (inst_off, next_cursor, live_count) =
+                    validate_and_count_raw_inst_stream(bytes, stream_off, n_imm, n_inst)?;
+                member_inst_offs[m] = inst_off;
+                member_live_counts[m] = live_count;
+                cursor = next_cursor;
+            }
+
+            // Pass 2: stream canonical bytes through the 2048-byte stack buffer.
+            let mut out = StackSink::new(sink);
+            out.write(b"kwir-canon-v1");
+            out.write(&KWIR_VERSION_V2.to_le_bytes());
+            out.write(&flags.to_le_bytes());
+            out.write(&n_members.to_le_bytes());
+            out.write(&hw_perm_off.to_le_bytes());
+            out.write(&pc_key.to_le_bytes());
+            out.write(&cur_entry_off.to_le_bytes());
+            out.write(&cur_off.to_le_bytes());
+
+            for m in 0..n_members as usize {
+                let base = KWIR_V2_HEADER_SIZE + m * KWIR_V2_MEMBER_SIZE;
+                let m_flags = rd_u16(bytes, base);
+                let n_inst = rd_u16(bytes, base + 2);
+                let n_insn = rd_u16(bytes, base + 6);
+                let end_pc_offset = rd_u16(bytes, base + 8);
+                let handback_op = rd_u16(bytes, base + 10);
+                let expected_op = if ro_sealed { 0 } else { rd_u32(bytes, base + 12) };
+                let start_pc = rd_u64(bytes, base + 16);
+                let block_off = if ro_sealed { 0 } else { rd_u32(bytes, base + 24) };
+                let stream_off = rd_u32(bytes, base + 28) as usize;
                 let start_pc_key = if pc_relocatable {
-                    m.start_pc.wrapping_sub(pc_base)
+                    start_pc.wrapping_sub(pc_base)
                 } else {
-                    m.start_pc
+                    start_pc
                 };
 
-                sink(&m.flags.to_le_bytes());
-                sink(&m.n_insn.to_le_bytes());
-                sink(&m.end_pc_offset.to_le_bytes());
-                sink(&m.handback_op.to_le_bytes());
-                sink(&expected_op.to_le_bytes());
-                sink(&start_pc_key.to_le_bytes());
-                sink(&block_off.to_le_bytes());
+                out.write(&m_flags.to_le_bytes());
+                out.write(&n_insn.to_le_bytes());
+                out.write(&end_pc_offset.to_le_bytes());
+                out.write(&handback_op.to_le_bytes());
+                out.write(&expected_op.to_le_bytes());
+                out.write(&start_pc_key.to_le_bytes());
+                out.write(&block_off.to_le_bytes());
 
-                feed_canonical_inst_stream(&m.imms, &m.insts, pc_base, pc_relocatable, &mut sink);
+                stream_canonical_raw_inst_stream(
+                    bytes,
+                    stream_off,
+                    member_inst_offs[m],
+                    n_inst,
+                    member_live_counts[m],
+                    pc_base,
+                    pc_relocatable,
+                    &mut out,
+                );
             }
+            out.finish();
 
             Ok(CanonicalKwirMeta {
                 pc_relocatable,

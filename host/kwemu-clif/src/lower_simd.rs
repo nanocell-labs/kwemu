@@ -1557,3 +1557,183 @@ pub(crate) fn emit_vec_fp_un(
     }
 }
 
+/// ARMv8 FEAT_SHA256 (`SHA256H`, `SHA256H2`, `SHA256SU0`, `SHA256SU1`) lowered
+/// to pure cross-platform Cranelift SSA on `I32` / `I32X4` (zero host calls).
+///
+/// Operand convention matches AArch64 instruction syntax (`a = Vd`, `b = Vn`, `c = Vm`):
+/// - `aux = 0` (`SHA256H Qd, Qn, Vm.4S`): 4-round hash on `X = a`, `Y = b`, `W = c` -> new `X`
+/// - `aux = 1` (`SHA256H2 Qd, Qn, Vm.4S`): 4-round hash on `X = b`, `Y = a`, `W = c` -> new `Y`
+/// - `aux = 2` (`SHA256SU0 Vd.4S, Vn.4S`): `d + sigma0([d1, d2, d3, n0])`
+/// - `aux = 3` (`SHA256SU1 Vd.4S, Vn.4S, Vm.4S`): schedule update 1
+pub(crate) fn emit_vec_sha256(
+    pos: &mut FuncCursor<'_>,
+    a_raw: Value,
+    b_raw: Value,
+    c_opt: Option<Value>,
+    aux: u8,
+) -> Result<Value, WireError> {
+    let pack_i32x4 = |pos: &mut FuncCursor<'_>, lanes: [Value; 4]| -> Value {
+        let v0 = pos.ins().scalar_to_vector(types::I32X4, lanes[0]);
+        let v1 = pos.ins().insertlane(v0, lanes[1], 1);
+        let v2 = pos.ins().insertlane(v1, lanes[2], 2);
+        let v3 = pos.ins().insertlane(v2, lanes[3], 3);
+        bitcast_v(pos, types::I8X16, v3)
+    };
+
+    match aux {
+        0 | 1 => {
+            let part1 = aux == 0;
+            let c_raw = c_opt.ok_or(WireError::MissingOperand {
+                inst: 0,
+                slot: "vsha256 c",
+            })?;
+            let x_src = bitcast_v(pos, types::I32X4, if part1 { a_raw } else { b_raw });
+            let y_src = bitcast_v(pos, types::I32X4, if part1 { b_raw } else { a_raw });
+            let w_src = bitcast_v(pos, types::I32X4, c_raw);
+
+            let mut a = pos.ins().extractlane(x_src, 0);
+            let mut b = pos.ins().extractlane(x_src, 1);
+            let mut c = pos.ins().extractlane(x_src, 2);
+            let mut d = pos.ins().extractlane(x_src, 3);
+            let mut e = pos.ins().extractlane(y_src, 0);
+            let mut f = pos.ins().extractlane(y_src, 1);
+            let mut g = pos.ins().extractlane(y_src, 2);
+            let mut h = pos.ins().extractlane(y_src, 3);
+
+            for lane in 0..4u8 {
+                let w = pos.ins().extractlane(w_src, lane);
+                // Sigma1(e) = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+                let e6 = pos.ins().rotr_imm_u(e, 6);
+                let e11 = pos.ins().rotr_imm_u(e, 11);
+                let e25 = pos.ins().rotr_imm_u(e, 25);
+                let s1_0 = pos.ins().bxor(e6, e11);
+                let sig1 = pos.ins().bxor(s1_0, e25);
+
+                // Ch(e, f, g) = ((f ^ g) & e) ^ g
+                let fg = pos.ins().bxor(f, g);
+                let fge = pos.ins().band(fg, e);
+                let ch = pos.ins().bxor(fge, g);
+
+                // t1 = h + Sigma1(e) + Ch(e, f, g) + w
+                let t1_0 = pos.ins().iadd(h, sig1);
+                let t1_1 = pos.ins().iadd(t1_0, ch);
+                let t1 = pos.ins().iadd(t1_1, w);
+
+                // Sigma0(a) = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+                let a2 = pos.ins().rotr_imm_u(a, 2);
+                let a13 = pos.ins().rotr_imm_u(a, 13);
+                let a22 = pos.ins().rotr_imm_u(a, 22);
+                let s0_0 = pos.ins().bxor(a2, a13);
+                let sig0 = pos.ins().bxor(s0_0, a22);
+
+                // Maj(a, b, c) = (a & b) | ((a | b) & c)
+                let ab_and = pos.ins().band(a, b);
+                let ab_or = pos.ins().bor(a, b);
+                let abc = pos.ins().band(ab_or, c);
+                let maj = pos.ins().bor(ab_and, abc);
+
+                // t2 = Sigma0(a) + Maj(a, b, c)
+                let t2 = pos.ins().iadd(sig0, maj);
+                let ne = pos.ins().iadd(d, t1);
+                let na = pos.ins().iadd(t1, t2);
+
+                d = c;
+                c = b;
+                b = a;
+                a = na;
+                h = g;
+                g = f;
+                f = e;
+                e = ne;
+            }
+
+            let out = if part1 { [a, b, c, d] } else { [e, f, g, h] };
+            Ok(pack_i32x4(pos, out))
+        }
+        2 => {
+            // SHA256SU0: T = [d1, d2, d3, n0]; res = d + (rotr(T, 7) ^ rotr(T, 18) ^ (T >> 3))
+            let t_bytes = vshuffle_bytes(
+                pos,
+                a_raw,
+                b_raw,
+                [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+            );
+            let t = bitcast_v(pos, types::I32X4, t_bytes);
+            let d = bitcast_v(pos, types::I32X4, a_raw);
+
+            let c7 = pos.ins().iconst(types::I32, 7);
+            let c25 = pos.ins().iconst(types::I32, 25);
+            let c18 = pos.ins().iconst(types::I32, 18);
+            let c14 = pos.ins().iconst(types::I32, 14);
+            let c3 = pos.ins().iconst(types::I32, 3);
+
+            let r7_lo = pos.ins().ushr(t, c7);
+            let r7_hi = pos.ins().ishl(t, c25);
+            let r7 = pos.ins().bor(r7_lo, r7_hi);
+
+            let r18_lo = pos.ins().ushr(t, c18);
+            let r18_hi = pos.ins().ishl(t, c14);
+            let r18 = pos.ins().bor(r18_lo, r18_hi);
+
+            let s3 = pos.ins().ushr(t, c3);
+            let x0 = pos.ins().bxor(r7, r18);
+            let sig0 = pos.ins().bxor(x0, s3);
+            let res = pos.ins().iadd(d, sig0);
+            Ok(bitcast_v(pos, types::I8X16, res))
+        }
+        3 => {
+            // SHA256SU1:
+            //   sigma1(x) = rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10)
+            //   r0 = sigma1(m2) + d0 + n1
+            //   r1 = sigma1(m3) + d1 + n2
+            //   r2 = sigma1(r0) + d2 + n3
+            //   r3 = sigma1(r1) + d3 + m0
+            let c_raw = c_opt.ok_or(WireError::MissingOperand {
+                inst: 0,
+                slot: "vsha256 c",
+            })?;
+            let d_v = bitcast_v(pos, types::I32X4, a_raw);
+            let n_v = bitcast_v(pos, types::I32X4, b_raw);
+            let m_v = bitcast_v(pos, types::I32X4, c_raw);
+
+            let d0 = pos.ins().extractlane(d_v, 0);
+            let d1 = pos.ins().extractlane(d_v, 1);
+            let d2 = pos.ins().extractlane(d_v, 2);
+            let d3 = pos.ins().extractlane(d_v, 3);
+            let n1 = pos.ins().extractlane(n_v, 1);
+            let n2 = pos.ins().extractlane(n_v, 2);
+            let n3 = pos.ins().extractlane(n_v, 3);
+            let m0 = pos.ins().extractlane(m_v, 0);
+            let m2 = pos.ins().extractlane(m_v, 2);
+            let m3 = pos.ins().extractlane(m_v, 3);
+
+            let emit_sigma1 = |pos: &mut FuncCursor<'_>, x: Value| -> Value {
+                let r17 = pos.ins().rotr_imm_u(x, 17);
+                let r19 = pos.ins().rotr_imm_u(x, 19);
+                let s10 = pos.ins().ushr_imm_u(x, 10);
+                let t = pos.ins().bxor(r17, r19);
+                pos.ins().bxor(t, s10)
+            };
+
+            let s0 = emit_sigma1(pos, m2);
+            let r0_0 = pos.ins().iadd(s0, d0);
+            let r0 = pos.ins().iadd(r0_0, n1);
+
+            let s1 = emit_sigma1(pos, m3);
+            let r1_0 = pos.ins().iadd(s1, d1);
+            let r1 = pos.ins().iadd(r1_0, n2);
+
+            let s2 = emit_sigma1(pos, r0);
+            let r2_0 = pos.ins().iadd(s2, d2);
+            let r2 = pos.ins().iadd(r2_0, n3);
+
+            let s3 = emit_sigma1(pos, r1);
+            let r3_0 = pos.ins().iadd(s3, d3);
+            let r3 = pos.ins().iadd(r3_0, m0);
+
+            Ok(pack_i32x4(pos, [r0, r1, r2, r3]))
+        }
+        _ => Err(WireError::UnsupportedInSlice(IrOp::Vsha256 as u8)),
+    }
+}
+

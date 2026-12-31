@@ -12,42 +12,49 @@ use cranelift_codegen::ir::{
 use std::collections::HashMap;
 
 use crate::abi::{
-    CODE_DONE, CODE_SYSCALL, CTX_BLOCK_OP_TGEN_OFF, CTX_CPU_PTR_OFF, CTX_CUR_FN_OFF,
-    CTX_CUR_PTR_OFF, CTX_CUR_SLOT_PTR_OFF, CTX_NATIVE_XFER_PTR_OFF, CTX_PENDING_LINK_OFF,
-    CTX_RAS_DEPTH_OFF, CTX_RAS_OFF, CTX_RAS_TOP_OFF, CTX_SYSCALL_FAST_FN_OFF, CTX_TLB_X_PTR_OFF,
-    CTX_XTLB_SET_MASK_OFF, CTX_XTLB_STRIDE_GEN_OFF, NATIVE_XFER_MASK, SLOT_NZCV_OFF, SLOT_PC_OFF,
-    SLOT_V0_OFF, TL_ENTRY_NINSN_OFF, TL_SLOT_WORD_OFF, TL_TARGET_FN_OFF, TL_TARGET_PC_OFF,
+    CODE_DONE, CODE_DONE_STOP, CODE_SYSCALL, CTX_BLOCK_OP_TGEN_OFF, CTX_CPU_PTR_OFF,
+    CTX_CUR_FN_OFF, CTX_CUR_PTR_OFF, CTX_CUR_SLOT_PTR_OFF, CTX_NATIVE_XFER_PTR_OFF,
+    CTX_PENDING_LINK_OFF, CTX_RAS_DEPTH_OFF, CTX_RAS_OFF, CTX_RAS_TOP_OFF,
+    CTX_SYSCALL_FAST_FN_OFF, CTX_TLB_X_PTR_OFF, CTX_XTLB_SET_MASK_OFF, CTX_XTLB_STRIDE_GEN_OFF,
+    NATIVE_XFER_SET_MASK, SLOT_NZCV_OFF, SLOT_PC_OFF, SLOT_V0_OFF, TL_ENTRY_NINSN_OFF,
+    TL_SLOT_WORD_OFF, TL_TARGET_FN_OFF, TL_TARGET_PC_OFF,
 };
 use crate::arena::{PC_REL_RELOC_NS, TAIL_LINK_RELOC_NS, TailLinkBump, TailLinkRef};
 use crate::builder::emit_pack_nzcv;
 use crate::plan::{
-    LazyFlag, PageCacheState, PassthroughRegs, PromotedPlan, PromotedState, is_passthrough_x,
+    LazyFlag, MAX_SW_LOOP_SLOTS, PageCacheState, PassthroughRegs, PromotedPlan, PromotedState,
+    RegionPageParams, RegionSwLoopSlot, SmallBlockArgs, SmallSlotList, SwLoopSlotKey,
+    is_passthrough_x,
 };
 use crate::wire::{DecodedMemberV2, NO_VAL, WireError};
+
+/// Reusable scratch buffers for `PcRelEmitter::Relocatable` (retained in `BuilderScratch`).
+#[derive(Default)]
+pub(crate) struct PcRelScratch {
+    pub(crate) deltas: Vec<u64>,
+    pub(crate) dedup: HashMap<u64, GlobalValue>,
+}
 
 /// Emits guest PC values either directly as immediate `iconst` (`Direct`) or as
 /// deduplicated `PC_REL_RELOC_NS` symbolic relocations (`Relocatable`) so the
 /// compiled machine code can be rebased to any ASLR `new_pc_base` with matching
 /// page offset (`(new_pc_base & 0xfff) == (pc_base & 0xfff)`).
-pub(crate) enum PcRelEmitter {
+pub(crate) enum PcRelEmitter<'a> {
     Direct {
         pc_base: u64,
     },
     Relocatable {
         pc_base: u64,
-        deltas: Vec<u64>,
-        dedup: HashMap<u64, GlobalValue>,
+        scratch: &'a mut PcRelScratch,
     },
 }
 
-impl PcRelEmitter {
-    pub(crate) fn new(pc_base: u64, relocatable: bool) -> Self {
+impl<'a> PcRelEmitter<'a> {
+    pub(crate) fn new(pc_base: u64, relocatable: bool, scratch: &'a mut PcRelScratch) -> Self {
         if relocatable {
-            Self::Relocatable {
-                pc_base,
-                deltas: Vec::new(),
-                dedup: HashMap::new(),
-            }
+            scratch.deltas.clear();
+            scratch.dedup.clear();
+            Self::Relocatable { pc_base, scratch }
         } else {
             Self::Direct { pc_base }
         }
@@ -65,12 +72,12 @@ impl PcRelEmitter {
             Self::Direct { pc_base } => {
                 pos.ins().iconst(types::I64, pc_base.wrapping_add(delta) as i64)
             }
-            Self::Relocatable { deltas, dedup, .. } => {
-                let gv = if let Some(&gv) = dedup.get(&delta) {
+            Self::Relocatable { scratch, .. } => {
+                let gv = if let Some(&gv) = scratch.dedup.get(&delta) {
                     gv
                 } else {
-                    let idx = deltas.len() as u32;
-                    deltas.push(delta);
+                    let idx = scratch.deltas.len() as u32;
+                    scratch.deltas.push(delta);
                     let name_ref = pos
                         .func
                         .declare_imported_user_function(UserExternalName::new(PC_REL_RELOC_NS, idx));
@@ -80,7 +87,7 @@ impl PcRelEmitter {
                         colocated: false,
                         tls: false,
                     });
-                    dedup.insert(delta, gv);
+                    scratch.dedup.insert(delta, gv);
                     gv
                 };
                 pos.ins().symbol_value(types::I64, gv)
@@ -94,10 +101,10 @@ impl PcRelEmitter {
         self.emit_pc_delta(pos, delta)
     }
 
-    pub(crate) fn into_deltas(self) -> Vec<u64> {
-        match self {
-            Self::Direct { .. } => Vec::new(),
-            Self::Relocatable { deltas, .. } => deltas,
+    pub(crate) fn copy_deltas_into(&self, out: &mut Vec<u64>) {
+        out.clear();
+        if let Self::Relocatable { scratch, .. } = self {
+            out.extend_from_slice(&scratch.deltas);
         }
     }
 }
@@ -108,40 +115,56 @@ pub(crate) type TrampolineEntry = (
     Value,
     [Option<Value>; 36],
     [Option<Value>; 32],
-    [Option<Value>; 2],
+    RegionPageParams,
     Option<Value>,
 );
 
 
+#[derive(Default)]
 pub(crate) struct RegionTrampolines {
     pub(crate) checked: Vec<Option<TrampolineEntry>>,
     pub(crate) fwd: Vec<Option<TrampolineEntry>>,
     pub(crate) use_sp_cache: bool,
     pub(crate) use_fp_cache: bool,
+    pub(crate) sw_loop_keys: [Option<SwLoopSlotKey>; MAX_SW_LOOP_SLOTS],
+    pub(crate) n_sw_loop_slots: usize,
+    pub(crate) in_loop_mask: u32,
     pub(crate) track_checked_mask: bool,
 }
 
 impl RegionTrampolines {
-    pub(crate) fn new(
+    pub(crate) fn reset(
+        &mut self,
         n_members: usize,
         use_sp_cache: bool,
         use_fp_cache: bool,
+        sw_loop_keys: [Option<SwLoopSlotKey>; MAX_SW_LOOP_SLOTS],
+        in_loop_mask: u32,
         track_checked_mask: bool,
-    ) -> Self {
-        Self {
-            checked: vec![None; n_members],
-            fwd: vec![None; n_members],
-            use_sp_cache,
-            use_fp_cache,
-            track_checked_mask,
-        }
+    ) {
+        self.checked.clear();
+        self.checked.resize(n_members, None);
+        self.fwd.clear();
+        self.fwd.resize(n_members, None);
+        self.use_sp_cache = use_sp_cache;
+        self.use_fp_cache = use_fp_cache;
+        self.sw_loop_keys = sw_loop_keys;
+        self.n_sw_loop_slots = sw_loop_keys.iter().filter(|k| k.is_some()).count();
+        self.in_loop_mask = in_loop_mask;
+        self.track_checked_mask = track_checked_mask;
+    }
+
+    #[inline]
+    pub(crate) fn member_has_sw_loop(&self, idx: usize) -> bool {
+        self.n_sw_loop_slots > 0 && idx < 32 && (self.in_loop_mask & (1u32 << idx)) != 0
     }
 
     pub(crate) fn append_page_params(
         &self,
         func: &mut Function,
         blk: cranelift_codegen::ir::Block,
-    ) -> [Option<Value>; 2] {
+        include_sw_loop: bool,
+    ) -> RegionPageParams {
         let sp = if self.use_sp_cache {
             Some(func.dfg.append_block_param(blk, types::I64))
         } else {
@@ -152,7 +175,24 @@ impl RegionTrampolines {
         } else {
             None
         };
-        [sp, fp]
+        let mut sw_loop = [None; MAX_SW_LOOP_SLOTS];
+        if include_sw_loop {
+            for (idx, key_opt) in self.sw_loop_keys.into_iter().enumerate() {
+                if let Some(key) = key_opt {
+                    let page_va = func.dfg.append_block_param(blk, types::I64);
+                    let base_diff = func.dfg.append_block_param(blk, types::I64);
+                    sw_loop[idx] = Some(RegionSwLoopSlot {
+                        key,
+                        page_va,
+                        base_diff,
+                    });
+                }
+            }
+        }
+        RegionPageParams {
+            vpns: [sp, fp],
+            sw_loop,
+        }
     }
 
     pub(crate) fn append_mask_param(
@@ -167,12 +207,17 @@ impl RegionTrampolines {
         }
     }
 
-    fn make_trampoline_entry(&self, func: &mut Function, plan: &PromotedPlan) -> TrampolineEntry {
+    fn make_trampoline_entry(
+        &self,
+        func: &mut Function,
+        plan: &PromotedPlan,
+        idx: usize,
+    ) -> TrampolineEntry {
         let blk = func.dfg.make_block();
         let jl = func.dfg.append_block_param(blk, types::I64);
         let prev_cur = func.dfg.append_block_param(blk, types::I64);
         let (px, pv_reg) = plan.append_block_params(func, blk);
-        let pv = self.append_page_params(func, blk);
+        let pv = self.append_page_params(func, blk, self.member_has_sw_loop(idx));
         let mask = self.append_mask_param(func, blk);
         (blk, jl, prev_cur, px, pv_reg, pv, mask)
     }
@@ -186,7 +231,7 @@ impl RegionTrampolines {
         if let Some((blk, ..)) = self.checked[idx] {
             return blk;
         }
-        let entry = self.make_trampoline_entry(func, plan);
+        let entry = self.make_trampoline_entry(func, plan, idx);
         let blk = entry.0;
         self.checked[idx] = Some(entry);
         blk
@@ -201,7 +246,7 @@ impl RegionTrampolines {
         if let Some((blk, ..)) = self.fwd[idx] {
             return blk;
         }
-        let entry = self.make_trampoline_entry(func, plan);
+        let entry = self.make_trampoline_entry(func, plan, idx);
         let blk = entry.0;
         self.fwd[idx] = Some(entry);
         blk
@@ -212,7 +257,7 @@ impl RegionTrampolines {
 pub(crate) struct SharedIndirectRef {
     pub(crate) blk: cranelift_codegen::ir::Block,
     pub(crate) has_link_param: bool,
-    pub(crate) has_is_ret_param: bool,
+    pub(crate) has_sw_loop_params: bool,
 }
 
 pub(crate) struct RegionMemberFlow<'a> {
@@ -220,7 +265,10 @@ pub(crate) struct RegionMemberFlow<'a> {
     pub(crate) ro_sealed: bool,
     pub(crate) checked_mask: Option<Value>,
     pub(crate) member_bodies: &'a [cranelift_codegen::ir::Block],
+    pub(crate) member_start_pcs: &'a [u64],
     pub(crate) member_n_insns: &'a [u16],
+    pub(crate) in_region_ret_targets: &'a [usize],
+    pub(crate) fwd_unchecked_mask: u32,
     pub(crate) trampolines: &'a mut RegionTrampolines,
     pub(crate) pc_to_member: &'a HashMap<u64, usize>,
     pub(crate) shared_indirect: Option<SharedIndirectRef>,
@@ -330,7 +378,7 @@ pub(crate) fn emit_host_done_pc_val(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_host_done_pc(
     pos: &mut FuncCursor<'_>,
-    pc_rel: &mut PcRelEmitter,
+    pc_rel: &mut PcRelEmitter<'_>,
     ctx_ptr: Value,
     x_ptr: Value,
     cur_jl: Value,
@@ -385,6 +433,89 @@ impl<'a> MemberFlow<'a> {
     }
 }
 
+/// Compute the target `(block, args)` for an intra-region jump to `target_idx`:
+/// - Under `no_budget` on a forward edge (`target_idx > member_idx`):
+///   - `ro_sealed`: jump directly to `member_bodies[target_idx]`
+///   - `!ro_sealed`: jump to `fwd[target_idx]` (staleness check only, no `*irqp` poll)
+/// - Under `!no_budget` (both forward and back-edges) or `no_budget` back-edges:
+///   - jump to unified `checked[target_idx]` trampoline!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_region_member_jump(
+    pos: &mut FuncCursor<'_>,
+    rg: &mut RegionMemberFlow<'_>,
+    target_idx: usize,
+    jl: Value,
+    promoted: &PromotedState<'_>,
+    page_cache: &PageCacheState,
+    no_budget: bool,
+) -> (cranelift_codegen::ir::Block, SmallBlockArgs) {
+    let tgt_has_loop = rg.trampolines.member_has_sw_loop(target_idx);
+    let n_loop_slots = rg.trampolines.n_sw_loop_slots;
+    if target_idx > rg.member_idx && no_budget {
+        // Strictly forward edge in RPO order under `no_budget`: cannot close a
+        // cycle without a back-edge or indirect branch, so skip the `*irqp != 0` poll.
+        if rg.ro_sealed {
+            let mut args = SmallBlockArgs::new();
+            args.push(jl.into());
+            promoted.push_jump_args(&mut args);
+            page_cache.push_region_args_for_target(pos, tgt_has_loop, n_loop_slots, &mut args);
+            if let Some(m) = rg.checked_mask {
+                args.push(m.into());
+            }
+            return (rg.member_bodies[target_idx], args);
+        } else {
+            let fe = rg
+                .trampolines
+                .get_or_create_fwd(pos.func, promoted.plan, target_idx);
+            let prev_cur = pos.ins().iconst(types::I64, -(rg.member_idx as i64 + 1));
+            let mut args = SmallBlockArgs::new();
+            args.push(jl.into());
+            args.push(prev_cur.into());
+            promoted.push_jump_args(&mut args);
+            page_cache.push_region_args_for_target(pos, tgt_has_loop, n_loop_slots, &mut args);
+            if let Some(m) = rg.checked_mask {
+                args.push(m.into());
+            }
+            return (fe, args);
+        }
+    }
+    if target_idx > rg.member_idx && !no_budget && rg.ro_sealed
+        && target_idx < 32
+        && (rg.fwd_unchecked_mask & (1u32 << target_idx)) != 0
+    {
+        // Coalesced acyclic forward edge (`FLAG_COALESCE_FWD_BUDGET`): budget for
+        // the entire unchecked forward DAG was pre-verified at entry / loop back-edge
+        // (`req_jl = m.n_insn + dag_max[m] <= 128`), so skip `checked[target_idx]`
+        // (`cmp` + `b.lo` + `stop_stub`) and jump straight into `member_bodies[target_idx]`!
+        let next_jl = pos
+            .ins()
+            .iadd_imm_s(jl, -(rg.member_n_insns[target_idx] as i64));
+        let mut args = SmallBlockArgs::new();
+        args.push(next_jl.into());
+        promoted.push_jump_args(&mut args);
+        page_cache.push_region_args_for_target(pos, tgt_has_loop, n_loop_slots, &mut args);
+        if let Some(m) = rg.checked_mask {
+            args.push(m.into());
+        }
+        return (rg.member_bodies[target_idx], args);
+    }
+    // Unified `checked[target_idx]` trampoline for BOTH forward and back-edges when
+    // `!no_budget` (identical `jl <u n_insn` check!) and for `no_budget` back-edges.
+    let ce = rg
+        .trampolines
+        .get_or_create_checked(pos.func, promoted.plan, target_idx);
+    let prev_cur = pos.ins().iconst(types::I64, -(rg.member_idx as i64 + 1));
+    let mut args = SmallBlockArgs::new();
+    args.push(jl.into());
+    args.push(prev_cur.into());
+    promoted.push_jump_args(&mut args);
+    page_cache.push_region_args_for_target(pos, tgt_has_loop, n_loop_slots, &mut args);
+    if let Some(m) = rg.checked_mask {
+        args.push(m.into());
+    }
+    (ce, args)
+}
+
 pub(crate) fn emit_jump_to_region_member(
     pos: &mut FuncCursor<'_>,
     rg: &mut RegionMemberFlow<'_>,
@@ -394,58 +525,95 @@ pub(crate) fn emit_jump_to_region_member(
     page_cache: &PageCacheState,
     no_budget: bool,
 ) {
-    if target_idx > rg.member_idx {
-        // Strictly forward edge in RPO order: cannot close a cycle without a
-        // back-edge or indirect branch, so skip the `*irqp != 0` poll.
-        // Note: when `!rg.ro_sealed`, we MUST still go through `fwd` for the
-        // `checked_mask` + `Block.op`/`tgen` staleness check even if `no_budget`.
-        if no_budget && rg.ro_sealed {
-            let mut args: Vec<BlockArg> =
-                Vec::with_capacity(4 + promoted.plan.x_slots.len() + promoted.plan.v_slots.len());
-            args.push(jl.into());
-            promoted.push_jump_args(&mut args);
-            page_cache.push_region_args(&mut args);
-            if let Some(m) = rg.checked_mask {
-                args.push(m.into());
-            }
-            pos.ins().jump(rg.member_bodies[target_idx], &args);
-        } else {
-            let fe = rg
-                .trampolines
-                .get_or_create_fwd(pos.func, promoted.plan, target_idx);
-            let prev_cur = pos.ins().iconst(types::I64, -(rg.member_idx as i64 + 1));
-            let mut args: Vec<BlockArg> =
-                Vec::with_capacity(5 + promoted.plan.x_slots.len() + promoted.plan.v_slots.len());
-            args.push(jl.into());
-            args.push(prev_cur.into());
-            promoted.push_jump_args(&mut args);
-            page_cache.push_region_args(&mut args);
-            if let Some(m) = rg.checked_mask {
-                args.push(m.into());
-            }
-            pos.ins().jump(fe, &args);
-        }
-    } else {
-        // Back-edge (t <= m): full `*irqp != 0` + budget (+ `!ro_sealed` staleness) check.
-        let ce = rg
-            .trampolines
-            .get_or_create_checked(pos.func, promoted.plan, target_idx);
-        let prev_cur = pos.ins().iconst(types::I64, -(rg.member_idx as i64 + 1));
-        let mut args: Vec<BlockArg> =
-            Vec::with_capacity(5 + promoted.plan.x_slots.len() + promoted.plan.v_slots.len());
-        args.push(jl.into());
-        args.push(prev_cur.into());
-        promoted.push_jump_args(&mut args);
-        page_cache.push_region_args(&mut args);
-        if let Some(m) = rg.checked_mask {
-            args.push(m.into());
-        }
-        pos.ins().jump(ce, &args);
+    let (dst, args) =
+        prepare_region_member_jump(pos, rg, target_idx, jl, promoted, page_cache, no_budget);
+    pos.ins().jump(dst, &args);
+}
+
+fn emit_indirect_bsearch_rec(
+    pos: &mut FuncCursor<'_>,
+    pc_val: Value,
+    targets: &[(u64, usize)],
+    out_blk: cranelift_codegen::ir::Block,
+    trampolines: &mut RegionTrampolines,
+    plan: &PromotedPlan,
+    hit_args_no_loop: &[BlockArg],
+    hit_args_with_loop: &[BlockArg],
+) {
+    if targets.is_empty() {
+        pos.ins().jump(out_blk, &[]);
+        return;
     }
+    if targets.len() <= 3 {
+        for (k, &(tpc, midx)) in targets.iter().enumerate() {
+            let eq = pos.ins().icmp_imm_s(IntCC::Equal, pc_val, tpc as i64);
+            let ce = trampolines.get_or_create_checked(pos.func, plan, midx);
+            let hit_args = if trampolines.member_has_sw_loop(midx) {
+                hit_args_with_loop
+            } else {
+                hit_args_no_loop
+            };
+            if k + 1 < targets.len() {
+                let next_blk = pos.func.dfg.make_block();
+                pos.func.layout.append_block(next_blk);
+                pos.ins().brif(eq, ce, hit_args, next_blk, &[]);
+                pos.goto_bottom(next_blk);
+            } else {
+                pos.ins().brif(eq, ce, hit_args, out_blk, &[]);
+            }
+        }
+        return;
+    }
+    let mid = targets.len() / 2;
+    let (mid_pc, mid_idx) = targets[mid];
+    let eq = pos.ins().icmp_imm_s(IntCC::Equal, pc_val, mid_pc as i64);
+    let ce = trampolines.get_or_create_checked(pos.func, plan, mid_idx);
+    let hit_args = if trampolines.member_has_sw_loop(mid_idx) {
+        hit_args_with_loop
+    } else {
+        hit_args_no_loop
+    };
+    let neq_blk = pos.func.dfg.make_block();
+    pos.func.layout.append_block(neq_blk);
+    pos.ins().brif(eq, ce, hit_args, neq_blk, &[]);
+
+    pos.goto_bottom(neq_blk);
+    let lt = pos
+        .ins()
+        .icmp_imm_s(IntCC::UnsignedLessThan, pc_val, mid_pc as i64);
+    let lo_blk = pos.func.dfg.make_block();
+    let hi_blk = pos.func.dfg.make_block();
+    pos.func.layout.append_block(lo_blk);
+    pos.func.layout.append_block(hi_blk);
+    pos.ins().brif(lt, lo_blk, &[], hi_blk, &[]);
+
+    pos.goto_bottom(lo_blk);
+    emit_indirect_bsearch_rec(
+        pos,
+        pc_val,
+        &targets[..mid],
+        out_blk,
+        trampolines,
+        plan,
+        hit_args_no_loop,
+        hit_args_with_loop,
+    );
+    pos.goto_bottom(hi_blk);
+    emit_indirect_bsearch_rec(
+        pos,
+        pc_val,
+        &targets[mid + 1..],
+        out_blk,
+        trampolines,
+        plan,
+        hit_args_no_loop,
+        hit_args_with_loop,
+    );
 }
 
 /// Emit O(log N) balanced binary search over `sorted_targets` to dispatch
-/// in-region `RET` / `BR` indirect branches directly to `checked_entries[t]`.
+/// in-region `BR` (switch table) indirect branches directly to `checked[t]`
+/// with zero redundant `hit_blk` wrapper blocks.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_indirect_bsearch(
     pos: &mut FuncCursor<'_>,
@@ -459,120 +627,51 @@ pub(crate) fn emit_indirect_bsearch(
     page_cache: &PageCacheState,
     checked_mask: Option<Value>,
 ) {
-    let emit_hit =
-        |pos: &mut FuncCursor<'_>, trampolines: &mut RegionTrampolines, midx: usize| {
-            let ce = trampolines.get_or_create_checked(pos.func, promoted.plan, midx);
-            let mut args: Vec<BlockArg> =
-                Vec::with_capacity(5 + promoted.plan.x_slots.len() + promoted.plan.v_slots.len());
-            args.push(cur_jl.into());
-            args.push(prev_cur.into());
-            promoted.push_jump_args(&mut args);
-            page_cache.push_region_args(&mut args);
-            if let Some(m) = checked_mask {
-                args.push(m.into());
-            }
-            pos.ins().jump(ce, &args);
-        };
-    if targets.is_empty() {
-        pos.ins().jump(out_blk, &[]);
-        return;
+    let n_slots = trampolines.n_sw_loop_slots;
+    let mut hit_args_no_loop = SmallBlockArgs::new();
+    hit_args_no_loop.push(cur_jl.into());
+    hit_args_no_loop.push(prev_cur.into());
+    promoted.push_jump_args(&mut hit_args_no_loop);
+    page_cache.push_region_args_for_target(pos, false, n_slots, &mut hit_args_no_loop);
+    if let Some(m) = checked_mask {
+        hit_args_no_loop.push(m.into());
     }
-    if targets.len() <= 3 {
-        for &(tpc, midx) in targets {
-            let eq = pos.ins().icmp_imm_s(IntCC::Equal, pc_val, tpc as i64);
-            let hit_blk = pos.func.dfg.make_block();
-            let next_blk = pos.func.dfg.make_block();
-            pos.func.layout.append_block(hit_blk);
-            pos.func.layout.append_block(next_blk);
-            pos.ins().brif(eq, hit_blk, &[], next_blk, &[]);
-            pos.goto_bottom(hit_blk);
-            emit_hit(pos, trampolines, midx);
-            pos.goto_bottom(next_blk);
+
+    let hit_args_with_loop = if n_slots > 0 {
+        let mut args = SmallBlockArgs::new();
+        args.push(cur_jl.into());
+        args.push(prev_cur.into());
+        promoted.push_jump_args(&mut args);
+        page_cache.push_region_args_for_target(pos, true, n_slots, &mut args);
+        if let Some(m) = checked_mask {
+            args.push(m.into());
         }
-        pos.ins().jump(out_blk, &[]);
-        return;
-    }
-    let mid = targets.len() / 2;
-    let (mid_pc, mid_idx) = targets[mid];
-    let eq = pos.ins().icmp_imm_s(IntCC::Equal, pc_val, mid_pc as i64);
-    let hit_blk = pos.func.dfg.make_block();
-    let neq_blk = pos.func.dfg.make_block();
-    pos.func.layout.append_block(hit_blk);
-    pos.func.layout.append_block(neq_blk);
-    pos.ins().brif(eq, hit_blk, &[], neq_blk, &[]);
+        args
+    } else {
+        hit_args_no_loop
+    };
 
-    pos.goto_bottom(hit_blk);
-    emit_hit(pos, trampolines, mid_idx);
-
-    pos.goto_bottom(neq_blk);
-    let lt = pos
-        .ins()
-        .icmp_imm_s(IntCC::UnsignedLessThan, pc_val, mid_pc as i64);
-    let lo_blk = pos.func.dfg.make_block();
-    let hi_blk = pos.func.dfg.make_block();
-    pos.func.layout.append_block(lo_blk);
-    pos.func.layout.append_block(hi_blk);
-    pos.ins().brif(lt, lo_blk, &[], hi_blk, &[]);
-
-    pos.goto_bottom(lo_blk);
-    emit_indirect_bsearch(
+    emit_indirect_bsearch_rec(
         pos,
         pc_val,
-        &targets[..mid],
+        targets,
         out_blk,
         trampolines,
-        cur_jl,
-        prev_cur,
-        promoted,
-        page_cache,
-        checked_mask,
-    );
-    pos.goto_bottom(hi_blk);
-    emit_indirect_bsearch(
-        pos,
-        pc_val,
-        &targets[mid + 1..],
-        out_blk,
-        trampolines,
-        cur_jl,
-        prev_cur,
-        promoted,
-        page_cache,
-        checked_mask,
+        promoted.plan,
+        &hit_args_no_loop,
+        &hit_args_with_loop,
     );
 }
 
-/// Emit the `!ro_sealed` per-region-call `checked_mask` + `Block.op`/`Block.tgen`/`tlb_x`
-/// staleness check on cross-member transition into `member_idx`.
-///
-/// Fast path: single bit test `(cur_mask & (1 << member_idx)) != 0` skips the memory
-/// check once `member_idx` has been validated during this region invocation.
-/// Cold check path: loads `Block.op` and `Block.tgen` from `cpu_ptr + block_off` and
-/// both 2-way `tlb_x` generation slots; jumps to `stop_blk` (before budget decrement)
-/// if stale, otherwise sets bit `member_idx` in `checked_mask` and continues.
-pub(crate) fn emit_non_ro_stale_check(
+/// Compute the `!ro_sealed` `Block.op`/`Block.tgen`/`tlb_x` staleness predicate
+/// for `mem`: returns a non-zero boolean `Value` iff `Block.op != mem.expected_op`
+/// or `Block.tgen` matches neither way of the 2-way `tlb_x` set for `mem.start_pc >> 12`.
+pub(crate) fn emit_non_ro_is_stale(
     pos: &mut FuncCursor<'_>,
     ctx_ptr: Value,
     mem: &DecodedMemberV2,
-    member_idx: usize,
-    cur_mask: Value,
-    stop_blk: cranelift_codegen::ir::Block,
     trusted_mem: MemFlagsData,
 ) -> Value {
-    let bit = ((1u32 << (member_idx as u32)) as i32) as i64;
-    let masked = pos.ins().band_imm_s(cur_mask, bit);
-    let already_ok = pos.ins().icmp_imm_s(IntCC::NotEqual, masked, 0);
-    let valid_blk = pos.func.dfg.make_block();
-    let new_mask = pos.func.dfg.append_block_param(valid_blk, types::I32);
-    let stale_check_blk = pos.func.dfg.make_block();
-    pos.func.layout.append_block(valid_blk);
-    pos.func.layout.append_block(stale_check_blk);
-    pos.func.layout.set_cold(stale_check_blk);
-
-    pos.ins()
-        .brif(already_ok, valid_blk, &[cur_mask.into()], stale_check_blk, &[]);
-
-    pos.goto_bottom(stale_check_blk);
     let cpu_ptr = pos
         .ins()
         .load(types::I64, trusted_mem, ctx_ptr, CTX_CPU_PTR_OFF);
@@ -617,35 +716,50 @@ pub(crate) fn emit_non_ro_stale_check(
     let ne0 = pos.ins().icmp(IntCC::NotEqual, tgen, g0);
     let ne1 = pos.ins().icmp(IntCC::NotEqual, tgen, g1);
     let tgen_bad = pos.ins().band(ne0, ne1);
-    let is_stale = pos.ins().bor(op_bad, tgen_bad);
+    pos.ins().bor(op_bad, tgen_bad)
+}
+
+/// Emit the `!ro_sealed` per-region-call `checked_mask` + `Block.op`/`Block.tgen`/`tlb_x`
+/// staleness check on cross-member transition into `member_idx`.
+///
+/// Fast path: single bit test `(cur_mask & (1 << member_idx)) != 0` skips the memory
+/// check once `member_idx` has been validated during this region invocation.
+/// Cold check path: loads `Block.op` and `Block.tgen` from `cpu_ptr + block_off` and
+/// both 2-way `tlb_x` generation slots; jumps to `stop_blk` (before budget decrement)
+/// if stale, otherwise sets bit `member_idx` in `checked_mask` and continues.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_non_ro_stale_check(
+    pos: &mut FuncCursor<'_>,
+    ctx_ptr: Value,
+    mem: &DecodedMemberV2,
+    member_idx: usize,
+    cur_mask: Value,
+    stop_blk: cranelift_codegen::ir::Block,
+    stop_args: &[BlockArg],
+    trusted_mem: MemFlagsData,
+) -> Value {
+    let bit = ((1u32 << (member_idx as u32)) as i32) as i64;
+    let masked = pos.ins().band_imm_s(cur_mask, bit);
+    let already_ok = pos.ins().icmp_imm_s(IntCC::NotEqual, masked, 0);
+    let valid_blk = pos.func.dfg.make_block();
+    let new_mask = pos.func.dfg.append_block_param(valid_blk, types::I32);
+    let stale_check_blk = pos.func.dfg.make_block();
+    pos.func.layout.append_block(valid_blk);
+    pos.func.layout.append_block(stale_check_blk);
+    pos.func.layout.set_cold(stale_check_blk);
+
+    pos.ins()
+        .brif(already_ok, valid_blk, &[cur_mask.into()], stale_check_blk, &[]);
+
+    pos.goto_bottom(stale_check_blk);
+    let is_stale = emit_non_ro_is_stale(pos, ctx_ptr, mem, trusted_mem);
 
     let updated_mask = pos.ins().bor_imm_s(cur_mask, bit);
     pos.ins()
-        .brif(is_stale, stop_blk, &[], valid_blk, &[updated_mask.into()]);
+        .brif(is_stale, stop_blk, stop_args, valid_blk, &[updated_mask.into()]);
 
     pos.goto_bottom(valid_blk);
     new_mask
-}
-
-/// Probe a 32-byte `TailLink` slot at `slot_ptr` against `expected_pc`.
-/// Returns `(target_fn, hit_cond)` where `hit_cond = (target_fn != 0) && (target_pc == expected_pc)`.
-#[inline]
-fn emit_link_slot_match(
-    pos: &mut FuncCursor<'_>,
-    slot_ptr: Value,
-    expected_pc: Value,
-    trusted_mem: MemFlagsData,
-) -> (Value, Value) {
-    let tfn = pos
-        .ins()
-        .load(types::I64, trusted_mem, slot_ptr, TL_TARGET_FN_OFF);
-    let tpc = pos
-        .ins()
-        .load(types::I64, trusted_mem, slot_ptr, TL_TARGET_PC_OFF);
-    let fn_nz = pos.ins().icmp_imm_s(IntCC::NotEqual, tfn, 0);
-    let pc_ok = pos.ins().icmp(IntCC::Equal, tpc, expected_pc);
-    let hit = pos.ins().band(fn_nz, pc_ok);
-    (tfn, hit)
 }
 
 /// Shared hot direct native `CallConv::Tail` dispatch sequence:
@@ -731,29 +845,24 @@ fn emit_ras_write_and_advance(
         .store(trusted_mem, new_depth, ctx_ptr, CTX_RAS_DEPTH_OFF);
 }
 
-pub(crate) enum TailTarget {
-    Static(u64),
-    Dynamic(Value),
-}
-
 pub(crate) enum CurTag {
     Const(i64),
+    #[allow(dead_code)]
     Dyn(Value),
 }
 
 /// Shared per-function / per-region pure native tail-call epilogue
-/// (`(link_ptr: I64, cur_jl: I64, [cur_tag: I64], target_pc: I64)`).
+/// (`(link_ptr: I64, cur_jl: I64, [cur_tag: I64], sp, fp, x0, x1)`).
 ///
-/// Deduplicating all external exits into ONE shared 3-block epilogue eliminates
-/// ~40 blocks and ~500 CLIF instructions per 16-member region (zero compile-time
-/// or I-cache bloat) while keeping hot cross-region jumps at a direct native
-/// `return_call_indirect` (`br x_target` on ARM64).
+/// Static `TailLink` slots always hold their exact runtime `target_pc` at
+/// `TL_TARGET_PC_OFF`, so `target_pc` is loaded strictly inside the cold
+/// `miss_blk` (zero `pc_param`, zero PC materialization at every static exit
+/// site, and zero `target_pc` load on the hot direct tail-call path).
 pub(crate) struct SharedTailExit {
     pub(crate) blk: cranelift_codegen::ir::Block,
     pub(crate) link_param: Value,
     pub(crate) jl_param: Value,
     pub(crate) tag_param: Option<Value>,
-    pub(crate) pc_param: Value,
     pub(crate) pt_params: PassthroughRegs,
 }
 
@@ -772,14 +881,12 @@ impl SharedTailExit {
             } else {
                 None
             };
-            let pc_param = func.dfg.append_block_param(blk, types::I64);
             let pt_params = PassthroughRegs::append_block_params(func, blk);
             *slot = Some(Self {
                 blk,
                 link_param,
                 jl_param,
                 tag_param,
-                pc_param,
                 pt_params,
             });
         }
@@ -794,17 +901,40 @@ impl SharedTailExit {
         ctx_ptr: Value,
         x_ptr: Value,
         irqp_ptr: Option<Value>,
+        is_cold: bool,
         trusted_mem: MemFlagsData,
     ) {
         pos.func.layout.append_block(self.blk);
+        if is_cold {
+            pos.func.layout.set_cold(self.blk);
+        }
         pos.goto_bottom(self.blk);
 
         let link_v = self.link_param;
         let cur_jl = self.jl_param;
-        let pc_val = self.pc_param;
         let pt = self.pt_params;
 
-        let (target_fn, c1) = emit_link_slot_match(pos, link_v, pc_val, trusted_mem);
+        let check_jl_blk = pos.func.dfg.make_block();
+        let tail_blk = pos.func.dfg.make_block();
+        let miss_blk = pos.func.dfg.make_block();
+        pos.func.layout.append_block(check_jl_blk);
+        pos.func.layout.append_block(tail_blk);
+        pos.func.layout.append_block(miss_blk);
+        if is_cold {
+            pos.func.layout.set_cold(check_jl_blk);
+            pos.func.layout.set_cold(tail_blk);
+        }
+        pos.func.layout.set_cold(miss_blk);
+
+        // Short-circuit step 1: single `cbz target_fn, miss_blk`.
+        let target_fn = pos
+            .ins()
+            .load(types::I64, trusted_mem, link_v, TL_TARGET_FN_OFF);
+        pos.ins()
+            .brif(target_fn, check_jl_blk, &[], miss_blk, &[]);
+
+        // Short-circuit step 2: `cmp cur_jl, target_ninsn; b.lo miss_blk`.
+        pos.goto_bottom(check_jl_blk);
         let en = pos
             .ins()
             .load(types::I64, trusted_mem, link_v, TL_ENTRY_NINSN_OFF);
@@ -812,25 +942,23 @@ impl SharedTailExit {
         let jl_ok = pos
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, cur_jl, target_ninsn);
-        let can_tail = if let Some(ip) = irqp_ptr {
+        if let Some(ip) = irqp_ptr {
+            let check_irq_blk = pos.func.dfg.make_block();
+            pos.func.layout.append_block(check_irq_blk);
+            if is_cold {
+                pos.func.layout.set_cold(check_irq_blk);
+            }
+            pos.ins().brif(jl_ok, check_irq_blk, &[], miss_blk, &[]);
+            pos.goto_bottom(check_irq_blk);
             let irq_w = pos.ins().load(types::I32, trusted_mem, ip, 0);
-            let irq_ok = pos.ins().icmp_imm_s(IntCC::Equal, irq_w, 0);
-            let c2 = pos.ins().band(irq_ok, jl_ok);
-            pos.ins().band(c1, c2)
+            pos.ins().brif(irq_w, miss_blk, &[], tail_blk, &[]);
         } else {
-            pos.ins().band(c1, jl_ok)
-        };
+            pos.ins().brif(jl_ok, tail_blk, &[], miss_blk, &[]);
+        }
 
-        let tail_blk = pos.func.dfg.make_block();
-        let miss_blk = pos.func.dfg.make_block();
-        pos.func.layout.append_block(tail_blk);
-        pos.func.layout.append_block(miss_blk);
-        pos.func.layout.set_cold(miss_blk);
-        pos.ins().brif(can_tail, tail_blk, &[], miss_blk, &[]);
-
-        // Hot direct native tail-call path (v2 region target only: target always
-        // writes its own `-(m+1)` to `*cur_ptr`, `entry_m` is packed in bits 56..63
-        // of `next_jl_entry`, and `(sp, fp, x0, x1)` stay live in integer arg regs!).
+        // Hot direct native tail-call path (v2 region target or ro_sealed v1:
+        // `entry_m` is packed in bits 56..63 of `next_jl_entry`, and
+        // `(sp, fp, x0, x1)` stay live in integer arg regs!).
         pos.goto_bottom(tail_blk);
         emit_tail_call_dispatch(
             pos,
@@ -845,7 +973,8 @@ impl SharedTailExit {
             trusted_mem,
         );
 
-        // Cold miss path: flush passthrough regs, commit `*cur_ptr`, `regs.pc`, `ctx.pending_link`.
+        // Cold miss path: flush passthrough regs, commit `*cur_ptr`, load `target_pc`
+        // directly from `*(link_v + TL_TARGET_PC_OFF)`, store `regs.pc` and `ctx.pending_link`.
         pos.goto_bottom(miss_blk);
         pt.store_to_mem(pos, x_ptr, trusted_mem);
         if let Some(tag_v) = self.tag_param {
@@ -853,6 +982,9 @@ impl SharedTailExit {
         } else {
             emit_v1_store_cur_neg1_if_nonnull(pos, ctx_ptr, trusted_mem);
         }
+        let pc_val = pos
+            .ins()
+            .load(types::I64, trusted_mem, link_v, TL_TARGET_PC_OFF);
         pos.ins().store(trusted_mem, pc_val, x_ptr, SLOT_PC_OFF);
         pos.ins()
             .store(trusted_mem, link_v, ctx_ptr, CTX_PENDING_LINK_OFF);
@@ -938,6 +1070,7 @@ pub(crate) fn emit_shared_ras_and_pic_exits(
     x_ptr: Value,
     irqp_ptr: Option<Value>,
     is_region: bool,
+    is_cold: bool,
     trusted_mem: MemFlagsData,
 ) {
     let Some(pic) = pic_opt else {
@@ -965,6 +1098,9 @@ pub(crate) fn emit_shared_ras_and_pic_exits(
 
     if let Some(ras) = ras_opt {
         pos.func.layout.append_block(ras.blk);
+        if is_cold {
+            pos.func.layout.set_cold(ras.blk);
+        }
         pos.goto_bottom(ras.blk);
         let rpt = ras.pt_params;
         let pic_fallback_args: [BlockArg; 8] = [
@@ -986,6 +1122,9 @@ pub(crate) fn emit_shared_ras_and_pic_exits(
         let has_depth = pos.ins().icmp_imm_s(IntCC::NotEqual, depth, 0);
         let ras_check_blk = pos.func.dfg.make_block();
         pos.func.layout.append_block(ras_check_blk);
+        if is_cold {
+            pos.func.layout.set_cold(ras_check_blk);
+        }
         pos.ins()
             .brif(has_depth, ras_check_blk, &[], pic.blk, &pic_fallback_args);
 
@@ -1000,12 +1139,28 @@ pub(crate) fn emit_shared_ras_and_pic_exits(
         let ras_base = pos.ins().iadd(ctx_ptr, byte_off);
         let entry_ptr = pos.ins().iadd_imm_s(ras_base, CTX_RAS_OFF as i64);
 
-        let (tfn, ras_hit) = emit_link_slot_match(pos, entry_ptr, ras.npc_param, trusted_mem);
+        let tpc = pos
+            .ins()
+            .load(types::I64, trusted_mem, entry_ptr, TL_TARGET_PC_OFF);
+        let pc_ok = pos.ins().icmp(IntCC::Equal, tpc, ras.npc_param);
 
+        let ras_fn_blk = pos.func.dfg.make_block();
         let ras_hit_blk = pos.func.dfg.make_block();
+        pos.func.layout.append_block(ras_fn_blk);
         pos.func.layout.append_block(ras_hit_blk);
+        if is_cold {
+            pos.func.layout.set_cold(ras_fn_blk);
+            pos.func.layout.set_cold(ras_hit_blk);
+        }
         pos.ins()
-            .brif(ras_hit, ras_hit_blk, &[], pic.blk, &pic_fallback_args);
+            .brif(pc_ok, ras_fn_blk, &[], pic.blk, &pic_fallback_args);
+
+        pos.goto_bottom(ras_fn_blk);
+        let tfn = pos
+            .ins()
+            .load(types::I64, trusted_mem, entry_ptr, TL_TARGET_FN_OFF);
+        pos.ins()
+            .brif(tfn, ras_hit_blk, &[], pic.blk, &pic_fallback_args);
 
         pos.goto_bottom(ras_hit_blk);
         let new_depth = pos.ins().iadd_imm_s(depth, -1);
@@ -1031,6 +1186,9 @@ pub(crate) fn emit_shared_ras_and_pic_exits(
 
     // Emit 2-way inline PIC check (slot 0 -> slot 1 -> cold miss).
     pos.func.layout.append_block(pic.blk);
+    if is_cold {
+        pos.func.layout.set_cold(pic.blk);
+    }
     pos.goto_bottom(pic.blk);
 
     let link0 = pic.link0_param;
@@ -1039,12 +1197,29 @@ pub(crate) fn emit_shared_ras_and_pic_exits(
     let cur_tag = pic.tag_param;
     let ppt = pic.pt_params;
 
-    let (tfn0, hit0) = emit_link_slot_match(pos, link0, npc, trusted_mem);
+    // Short-circuit 2-way inline PIC check: compare `tpc == npc` first so
+    // non-matching slots skip loading `tfn` and avoid `cset+cset+and`.
+    let tpc0 = pos
+        .ins()
+        .load(types::I64, trusted_mem, link0, TL_TARGET_PC_OFF);
+    let pc0_ok = pos.ins().icmp(IntCC::Equal, tpc0, npc);
 
+    let check0_fn_blk = pos.func.dfg.make_block();
     let check1_blk = pos.func.dfg.make_block();
+    pos.func.layout.append_block(check0_fn_blk);
     pos.func.layout.append_block(check1_blk);
+    if is_cold {
+        pos.func.layout.set_cold(check0_fn_blk);
+        pos.func.layout.set_cold(check1_blk);
+    }
+    pos.ins().brif(pc0_ok, check0_fn_blk, &[], check1_blk, &[]);
+
+    pos.goto_bottom(check0_fn_blk);
+    let tfn0 = pos
+        .ins()
+        .load(types::I64, trusted_mem, link0, TL_TARGET_FN_OFF);
     pos.ins().brif(
-        hit0,
+        tfn0,
         dispatch_blk,
         &[
             tfn0.into(),
@@ -1063,13 +1238,28 @@ pub(crate) fn emit_shared_ras_and_pic_exits(
 
     pos.goto_bottom(check1_blk);
     let link1 = pos.ins().iadd_imm_s(link0, 32);
-    let (tfn1, hit1) = emit_link_slot_match(pos, link1, npc, trusted_mem);
+    let tpc1 = pos
+        .ins()
+        .load(types::I64, trusted_mem, link1, TL_TARGET_PC_OFF);
+    let pc1_ok = pos.ins().icmp(IntCC::Equal, tpc1, npc);
 
+    let check1_fn_blk = pos.func.dfg.make_block();
     let pic_miss_blk = pos.func.dfg.make_block();
+    pos.func.layout.append_block(check1_fn_blk);
     pos.func.layout.append_block(pic_miss_blk);
+    if is_cold {
+        pos.func.layout.set_cold(check1_fn_blk);
+    }
     pos.func.layout.set_cold(pic_miss_blk);
+    pos.ins()
+        .brif(pc1_ok, check1_fn_blk, &[], pic_miss_blk, &[]);
+
+    pos.goto_bottom(check1_fn_blk);
+    let tfn1 = pos
+        .ins()
+        .load(types::I64, trusted_mem, link1, TL_TARGET_FN_OFF);
     pos.ins().brif(
-        hit1,
+        tfn1,
         dispatch_blk,
         &[
             tfn1.into(),
@@ -1089,28 +1279,46 @@ pub(crate) fn emit_shared_ras_and_pic_exits(
     // On PIC miss: if either PIC slot is empty, preserve 2-way PIC warmup by
     // passing the empty slot (`link0` then `link1`) as `pending_link`. If BOTH
     // PIC slots are non-zero (proven 3+ target megamorphic indirect branch),
-    // probe the per-vCPU 2048-entry direct-mapped `native_xfer` cache inline
-    // before falling back to host with `pending_link = null`.
+    // probe the per-vCPU 4-way set-associative (1024 sets x 4 ways) `native_xfer`
+    // cache inline before falling back to host with `pending_link = null`.
     pos.goto_bottom(pic_miss_blk);
-    let fn0_is_zero = pos.ins().icmp_imm_s(IntCC::Equal, tfn0, 0);
-    let fn1_is_zero = pos.ins().icmp_imm_s(IntCC::Equal, tfn1, 0);
-    let has_empty = pos.ins().bor(fn0_is_zero, fn1_is_zero);
-
-    let pic_fill_miss_blk = pos.func.dfg.make_block();
+    let cold_fn0 = pos
+        .ins()
+        .load(types::I64, trusted_mem, link0, TL_TARGET_FN_OFF);
+    let check_empty1_blk = pos.func.dfg.make_block();
     let nx_probe_blk = pos.func.dfg.make_block();
-    pos.func.layout.append_block(pic_fill_miss_blk);
-    pos.func.layout.set_cold(pic_fill_miss_blk);
+    pos.func.layout.append_block(check_empty1_blk);
+    pos.func.layout.set_cold(check_empty1_blk);
     pos.func.layout.append_block(nx_probe_blk);
     pos.func.layout.set_cold(nx_probe_blk);
-    pos.ins()
-        .brif(has_empty, pic_fill_miss_blk, &[], nx_probe_blk, &[]);
-
-    pos.goto_bottom(pic_fill_miss_blk);
-    let pending = pos.ins().select(fn0_is_zero, link0, link1);
-    pos.ins().jump(
+    pos.ins().brif(
+        cold_fn0,
+        check_empty1_blk,
+        &[],
         miss_blk,
         &[
-            pending.into(),
+            link0.into(),
+            cur_jl.into(),
+            cur_tag.into(),
+            npc.into(),
+            ppt.sp.into(),
+            ppt.fp.into(),
+            ppt.x0.into(),
+            ppt.x1.into(),
+        ],
+    );
+
+    pos.goto_bottom(check_empty1_blk);
+    let cold_fn1 = pos
+        .ins()
+        .load(types::I64, trusted_mem, link1, TL_TARGET_FN_OFF);
+    pos.ins().brif(
+        cold_fn1,
+        nx_probe_blk,
+        &[],
+        miss_blk,
+        &[
+            link1.into(),
             cur_jl.into(),
             cur_tag.into(),
             npc.into(),
@@ -1144,32 +1352,79 @@ pub(crate) fn emit_shared_ras_and_pic_exits(
 
     pos.goto_bottom(nx_lookup_blk);
     let s2 = pos.ins().ushr_imm_u(npc, 2);
-    let s13 = pos.ins().ushr_imm_u(npc, 13);
-    let x = pos.ins().bxor(s2, s13);
-    let idx = pos.ins().band_imm_s(x, NATIVE_XFER_MASK as i64);
-    let off = pos.ins().ishl_imm_u(idx, 5); // * 32 (sizeof TailLink)
-    let nx_entry = pos.ins().iadd(nx_ptr, off);
-    let (ntfn, nx_hit) = emit_link_slot_match(pos, nx_entry, npc, trusted_mem);
-    pos.ins().brif(
-        nx_hit,
-        dispatch_blk,
-        &[
-            ntfn.into(),
-            nx_entry.into(),
-            cur_jl.into(),
-            cur_tag.into(),
-            npc.into(),
-            ppt.sp.into(),
-            ppt.fp.into(),
-            ppt.x0.into(),
-            ppt.x1.into(),
-        ],
-        miss_blk,
-        &nx_miss_args,
-    );
+    let s11 = pos.ins().ushr_imm_u(npc, 11);
+    let s20 = pos.ins().ushr_imm_u(npc, 20);
+    let x0 = pos.ins().bxor(s2, s11);
+    let x = pos.ins().bxor(x0, s20);
+    let set_idx = pos.ins().band_imm_s(x, NATIVE_XFER_SET_MASK as i64);
+    let set_off = pos.ins().ishl_imm_u(set_idx, 7); // * 128 (4 ways * 32B TailLink)
+    let nx_way0 = pos.ins().iadd(nx_ptr, set_off);
+    for way in 0..4usize {
+        let nx_way = if way == 0 {
+            nx_way0
+        } else {
+            pos.ins().iadd_imm_s(nx_way0, (way as i64) * 32)
+        };
+        let ntpc = pos
+            .ins()
+            .load(types::I64, trusted_mem, nx_way, TL_TARGET_PC_OFF);
+        let npc_ok = pos.ins().icmp(IntCC::Equal, ntpc, npc);
+        let check_fn_blk = pos.func.dfg.make_block();
+        pos.func.layout.append_block(check_fn_blk);
+        pos.func.layout.set_cold(check_fn_blk);
+
+        if way + 1 < 4 {
+            let next_way_blk = pos.func.dfg.make_block();
+            pos.func.layout.append_block(next_way_blk);
+            pos.func.layout.set_cold(next_way_blk);
+            pos.ins()
+                .brif(npc_ok, check_fn_blk, &[], next_way_blk, &[]);
+            pos.goto_bottom(check_fn_blk);
+            let ntfn = pos
+                .ins()
+                .load(types::I64, trusted_mem, nx_way, TL_TARGET_FN_OFF);
+            let hit_args: [BlockArg; 9] = [
+                ntfn.into(),
+                nx_way.into(),
+                cur_jl.into(),
+                cur_tag.into(),
+                npc.into(),
+                ppt.sp.into(),
+                ppt.fp.into(),
+                ppt.x0.into(),
+                ppt.x1.into(),
+            ];
+            pos.ins()
+                .brif(ntfn, dispatch_blk, &hit_args, next_way_blk, &[]);
+            pos.goto_bottom(next_way_blk);
+        } else {
+            pos.ins()
+                .brif(npc_ok, check_fn_blk, &[], miss_blk, &nx_miss_args);
+            pos.goto_bottom(check_fn_blk);
+            let ntfn = pos
+                .ins()
+                .load(types::I64, trusted_mem, nx_way, TL_TARGET_FN_OFF);
+            let hit_args: [BlockArg; 9] = [
+                ntfn.into(),
+                nx_way.into(),
+                cur_jl.into(),
+                cur_tag.into(),
+                npc.into(),
+                ppt.sp.into(),
+                ppt.fp.into(),
+                ppt.x0.into(),
+                ppt.x1.into(),
+            ];
+            pos.ins()
+                .brif(ntfn, dispatch_blk, &hit_args, miss_blk, &nx_miss_args);
+        }
+    }
 
     // Shared tail-dispatch block: check budget (+ IRQ only if `no_budget`), update cur_slot + cur_fn, tail-call!
     pos.func.layout.append_block(dispatch_blk);
+    if is_cold {
+        pos.func.layout.set_cold(dispatch_blk);
+    }
     pos.goto_bottom(dispatch_blk);
     let en = pos
         .ins()
@@ -1178,33 +1433,38 @@ pub(crate) fn emit_shared_ras_and_pic_exits(
     let jl_ok = pos
         .ins()
         .icmp(IntCC::UnsignedGreaterThanOrEqual, d_jl, target_ninsn);
-    let can_go = if let Some(ip) = irqp_ptr {
-        let irq_w = pos.ins().load(types::I32, trusted_mem, ip, 0);
-        let irq_ok = pos.ins().icmp_imm_s(IntCC::Equal, irq_w, 0);
-        pos.ins().band(irq_ok, jl_ok)
-    } else {
-        jl_ok
-    };
-
     let tail_go_blk = pos.func.dfg.make_block();
     pos.func.layout.append_block(tail_go_blk);
+    if is_cold {
+        pos.func.layout.set_cold(tail_go_blk);
+    }
     let null_pending = pos.ins().iconst(types::I64, 0);
-    pos.ins().brif(
-        can_go,
-        tail_go_blk,
-        &[],
-        miss_blk,
-        &[
-            null_pending.into(),
-            d_jl.into(),
-            d_tag.into(),
-            d_npc.into(),
-            d_pt.sp.into(),
-            d_pt.fp.into(),
-            d_pt.x0.into(),
-            d_pt.x1.into(),
-        ],
-    );
+    let d_miss_args: [BlockArg; 8] = [
+        null_pending.into(),
+        d_jl.into(),
+        d_tag.into(),
+        d_npc.into(),
+        d_pt.sp.into(),
+        d_pt.fp.into(),
+        d_pt.x0.into(),
+        d_pt.x1.into(),
+    ];
+    if let Some(ip) = irqp_ptr {
+        let check_irq_blk = pos.func.dfg.make_block();
+        pos.func.layout.append_block(check_irq_blk);
+        if is_cold {
+            pos.func.layout.set_cold(check_irq_blk);
+        }
+        pos.ins()
+            .brif(jl_ok, check_irq_blk, &[], miss_blk, &d_miss_args);
+        pos.goto_bottom(check_irq_blk);
+        let irq_w = pos.ins().load(types::I32, trusted_mem, ip, 0);
+        pos.ins()
+            .brif(irq_w, miss_blk, &d_miss_args, tail_go_blk, &[]);
+    } else {
+        pos.ins()
+            .brif(jl_ok, tail_go_blk, &[], miss_blk, &d_miss_args);
+    }
 
     pos.goto_bottom(tail_go_blk);
     emit_tail_call_dispatch(
@@ -1264,7 +1524,7 @@ impl TailExitCtx {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_ras_push(
     pos: &mut FuncCursor<'_>,
-    pc_rel: &mut PcRelEmitter,
+    pc_rel: &mut PcRelEmitter<'_>,
     tail: &mut TailExitCtx,
     rg: &RegionMemberFlow<'_>,
     ret_pc: u64,
@@ -1423,7 +1683,7 @@ fn emit_jump_pic_or_ras(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_static_exit(
     pos: &mut FuncCursor<'_>,
-    pc_rel: &mut PcRelEmitter,
+    pc_rel: &mut PcRelEmitter<'_>,
     flow: &mut MemberFlow<'_>,
     tail_ctx: &mut Option<&mut TailExitCtx>,
     ctx_ptr: Value,
@@ -1446,14 +1706,14 @@ pub(crate) fn emit_static_exit(
             if is_bl_call && rg.ro_sealed {
                 emit_ras_push(pos, pc_rel, tail, rg, end_pc, no_budget, trusted_mem);
             }
+            let pt = promoted.passthrough_or_reload(pos, x_ptr, trusted_mem);
             emit_tail_link_exit(
                 pos,
-                pc_rel,
                 tail,
                 cur_jl,
-                TailTarget::Static(target_pc),
+                target_pc,
                 cur_tag.map(CurTag::Const),
-                promoted.passthrough(),
+                pt,
             );
         } else {
             emit_host_done_pc(
@@ -1473,14 +1733,14 @@ pub(crate) fn emit_static_exit(
         if is_bl_call && flow.v1_ro_sealed {
             emit_ras_push_external(pos, tail, end_pc, trusted_mem);
         }
+        let pt = promoted.passthrough_or_reload(pos, x_ptr, trusted_mem);
         emit_tail_link_exit(
             pos,
-            pc_rel,
             tail,
             cur_jl,
-            TailTarget::Static(target_pc),
+            target_pc,
             None,
-            promoted.passthrough(),
+            pt,
         );
     } else {
         emit_host_done_pc(
@@ -1505,8 +1765,8 @@ pub(crate) fn emit_static_exit(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_indirect_exit(
     pos: &mut FuncCursor<'_>,
-    pc_rel: &mut PcRelEmitter,
-    flow: &MemberFlow<'_>,
+    pc_rel: &mut PcRelEmitter<'_>,
+    flow: &mut MemberFlow<'_>,
     tail_ctx: &mut Option<&mut TailExitCtx>,
     ctx_ptr: Value,
     x_ptr: Value,
@@ -1520,40 +1780,113 @@ pub(crate) fn emit_indirect_exit(
 ) {
     let no_budget = flow.no_budget;
     let end_pc = flow.end_pc;
-    if let Some(rg) = &flow.region {
+    let cur_tag = flow.cur_tag();
+    if let Some(rg) = flow.region.as_mut() {
         if rg.ro_sealed && is_blr {
             if let Some(tail) = tail_ctx.as_deref_mut() {
                 emit_ras_push(pos, pc_rel, tail, rg, end_pc, no_budget, trusted_mem);
             }
         }
-        if let Some(ind_ref) = rg.shared_indirect {
-            let prev_cur = pos.ins().iconst(types::I64, -(rg.member_idx as i64 + 1));
-            let mut args: Vec<BlockArg> = Vec::with_capacity(
-                8 + promoted.plan.x_slots.len() + promoted.plan.v_slots.len(),
-            );
-            args.push(untagged.into());
-            args.push(cur_jl.into());
-            args.push(prev_cur.into());
-            if ind_ref.has_link_param {
-                let tail = tail_ctx
-                    .as_deref_mut()
-                    .expect("tail_ctx present when ind_ref.has_link_param");
-                let link0_ref = tail.links.alloc_pair_dynamic();
-                let link0_v = emit_tail_link_addr(pos, link0_ref);
-                args.push(link0_v.into());
-                if ind_ref.has_is_ret_param {
-                    let is_ret_v = pos.ins().iconst(types::I32, if is_ret { 1 } else { 0 });
-                    args.push(is_ret_v.into());
+        // Fast intra-region `RET` dispatch for inlined leaf callees: compare `untagged`
+        // (X30) directly against the 1..=4 in-region `BL` return-site PCs BEFORE flushing
+        // registers or entering `SharedRasExit` (zero register spill, zero RAS/TailLink,
+        // zero LoopPage invalidation!). Only external callers fall through to `ext_blk`.
+        if is_ret && !rg.in_region_ret_targets.is_empty() {
+            let ret_tgts = rg.in_region_ret_targets;
+            let member_pcs = rg.member_start_pcs;
+            let ext_blk = pos.func.dfg.make_block();
+            for (k, &ret_m) in ret_tgts.iter().enumerate() {
+                let target_pc_v = pc_rel.emit_pc_va(pos, member_pcs[ret_m]);
+                let eq = pos.ins().icmp(IntCC::Equal, untagged, target_pc_v);
+                // Always route RET through `checked[ret_m]` so budget/IRQ/staleness stay exact.
+                let ce = rg
+                    .trampolines
+                    .get_or_create_checked(pos.func, promoted.plan, ret_m);
+                let prev_cur = pos.ins().iconst(types::I64, -(rg.member_idx as i64 + 1));
+                let tgt_has_loop = rg.trampolines.member_has_sw_loop(ret_m);
+                let n_loop_slots = rg.trampolines.n_sw_loop_slots;
+                let mut hit_args = SmallBlockArgs::new();
+                hit_args.push(cur_jl.into());
+                hit_args.push(prev_cur.into());
+                promoted.push_jump_args(&mut hit_args);
+                page_cache.push_region_args_for_target(pos, tgt_has_loop, n_loop_slots, &mut hit_args);
+                if let Some(m) = rg.checked_mask {
+                    hit_args.push(m.into());
+                }
+                if k + 1 < ret_tgts.len() {
+                    let next_blk = pos.func.dfg.make_block();
+                    pos.func.layout.append_block(next_blk);
+                    pos.ins().brif(eq, ce, &hit_args, next_blk, &[]);
+                    pos.goto_bottom(next_blk);
+                } else {
+                    pos.ins().brif(eq, ce, &hit_args, ext_blk, &[]);
                 }
             }
-            promoted.push_jump_args(&mut args);
-            page_cache.push_region_args(&mut args);
-            if let Some(m) = rg.checked_mask {
-                args.push(m.into());
+            pos.func.layout.append_block(ext_blk);
+            pos.func.layout.set_cold(ext_blk);
+            pos.goto_bottom(ext_blk);
+            if let Some(tail) = tail_ctx.as_deref_mut() {
+                promoted.flush_for_tail(pos, x_ptr, trusted_mem);
+                let pt = promoted.passthrough_or_reload(pos, x_ptr, trusted_mem);
+                emit_jump_pic_or_ras(
+                    pos,
+                    tail,
+                    true,
+                    untagged,
+                    cur_jl,
+                    -(rg.member_idx as i64 + 1),
+                    pt,
+                );
+            } else {
+                emit_host_done_pc_val(
+                    pos,
+                    ctx_ptr,
+                    x_ptr,
+                    cur_jl,
+                    untagged,
+                    cur_tag,
+                    promoted,
+                    trusted_mem,
+                );
             }
-            pos.ins().jump(ind_ref.blk, &args);
-        } else if let Some(tail) = tail_ctx.as_deref_mut() {
+            return;
+        }
+        // When `tail_ctx.is_some()`, `RET` routes straight to `SharedRasExit` and
+        // `BLR` routes straight to `SharedPicExit`; ONLY `BR` (switch tables) uses
+        // the in-region binary-search dispatcher!
+        let bypass_bsearch = tail_ctx.is_some() && (is_ret || is_blr);
+        if !bypass_bsearch {
+            if let Some(ind_ref) = rg.shared_indirect {
+                let prev_cur = pos.ins().iconst(types::I64, -(rg.member_idx as i64 + 1));
+                let mut args = SmallBlockArgs::new();
+                args.push(untagged.into());
+                args.push(cur_jl.into());
+                args.push(prev_cur.into());
+                if ind_ref.has_link_param {
+                    let tail = tail_ctx
+                        .as_deref_mut()
+                        .expect("tail_ctx present when ind_ref.has_link_param");
+                    let link0_ref = tail.links.alloc_pair_dynamic();
+                    let link0_v = emit_tail_link_addr(pos, link0_ref);
+                    args.push(link0_v.into());
+                }
+                promoted.push_jump_args(&mut args);
+                page_cache.push_region_args_for_target(
+                    pos,
+                    ind_ref.has_sw_loop_params,
+                    rg.trampolines.n_sw_loop_slots,
+                    &mut args,
+                );
+                if let Some(m) = rg.checked_mask {
+                    args.push(m.into());
+                }
+                pos.ins().jump(ind_ref.blk, &args);
+                return;
+            }
+        }
+        if let Some(tail) = tail_ctx.as_deref_mut() {
             promoted.flush_for_tail(pos, x_ptr, trusted_mem);
+            let pt = promoted.passthrough_or_reload(pos, x_ptr, trusted_mem);
             emit_jump_pic_or_ras(
                 pos,
                 tail,
@@ -1561,7 +1894,7 @@ pub(crate) fn emit_indirect_exit(
                 untagged,
                 cur_jl,
                 -(rg.member_idx as i64 + 1),
-                promoted.passthrough(),
+                pt,
             );
         } else {
             emit_host_done_pc_val(
@@ -1570,7 +1903,7 @@ pub(crate) fn emit_indirect_exit(
                 x_ptr,
                 cur_jl,
                 untagged,
-                flow.cur_tag(),
+                cur_tag,
                 promoted,
                 trusted_mem,
             );
@@ -1580,15 +1913,8 @@ pub(crate) fn emit_indirect_exit(
             emit_ras_push_external(pos, tail, end_pc, trusted_mem);
         }
         promoted.flush_for_tail(pos, x_ptr, trusted_mem);
-        emit_jump_pic_or_ras(
-            pos,
-            tail,
-            is_ret,
-            untagged,
-            cur_jl,
-            -1,
-            promoted.passthrough(),
-        );
+        let pt = promoted.passthrough_or_reload(pos, x_ptr, trusted_mem);
+        emit_jump_pic_or_ras(pos, tail, is_ret, untagged, cur_jl, -1, pt);
     } else {
         emit_host_done_pc_val(
             pos,
@@ -1612,7 +1938,7 @@ pub(crate) fn emit_indirect_exit(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_svc_exit(
     pos: &mut FuncCursor<'_>,
-    pc_rel: &mut PcRelEmitter,
+    pc_rel: &mut PcRelEmitter<'_>,
     flow: &mut MemberFlow<'_>,
     tail_ctx: &mut Option<&mut TailExitCtx>,
     syscall_sig_ref: Option<SigRef>,
@@ -1657,15 +1983,18 @@ pub(crate) fn emit_svc_exit(
                     .trampolines
                     .get_or_create_checked(pos.func, promoted.plan, t_idx);
                 let prev_cur = pos.ins().iconst(types::I64, -(rg.member_idx as i64 + 1));
-                let mut args: Vec<BlockArg> = Vec::with_capacity(
-                    5 + promoted.plan.x_slots.len() + promoted.plan.v_slots.len(),
-                );
+                let mut args = SmallBlockArgs::new();
                 args.push(cur_jl.into());
                 args.push(prev_cur.into());
                 promoted
                     .plan
                     .load_init(pos, x_ptr, None, trusted_mem, &mut args);
-                page_cache.push_region_args(&mut args);
+                page_cache.push_region_args_reset_sw_for_target(
+                    pos,
+                    rg.trampolines.member_has_sw_loop(t_idx),
+                    rg.trampolines.n_sw_loop_slots,
+                    &mut args,
+                );
                 if let Some(m) = rg.checked_mask {
                     args.push(m.into());
                 }
@@ -1676,10 +2005,9 @@ pub(crate) fn emit_svc_exit(
                 let post_pt = PassthroughRegs::load_from_mem(pos, x_ptr, trusted_mem);
                 emit_tail_link_exit(
                     pos,
-                    pc_rel,
                     tail,
                     cur_jl,
-                    TailTarget::Static(end_pc_u64),
+                    end_pc_u64,
                     cur_tag.map(CurTag::Const),
                     post_pt,
                 );
@@ -1691,10 +2019,9 @@ pub(crate) fn emit_svc_exit(
             let post_pt = PassthroughRegs::load_from_mem(pos, x_ptr, trusted_mem);
             emit_tail_link_exit(
                 pos,
-                pc_rel,
                 tail,
                 cur_jl,
-                TailTarget::Static(end_pc_u64),
+                end_pc_u64,
                 None,
                 post_pt,
             );
@@ -1711,25 +2038,19 @@ pub(crate) fn emit_svc_exit(
 }
 
 /// Emit a tiny jump to the per-function/per-region `SharedTailExit` epilogue.
+/// Static `TailLink` slots permanently carry `target_pc` at `TL_TARGET_PC_OFF`,
+/// so no `target_pc` immediate or `PcRel` relocation is emitted at the call site.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tail_link_exit(
     pos: &mut FuncCursor<'_>,
-    pc_rel: &mut PcRelEmitter,
     tail: &mut TailExitCtx,
     cur_jl: Value,
-    target: TailTarget,
+    target_pc: u64,
     cur_tag: Option<CurTag>,
     pt: PassthroughRegs,
 ) {
-    let link_ref = match target {
-        TailTarget::Static(pc) => tail.links.alloc_static(pc),
-        TailTarget::Dynamic(_) => tail.links.alloc_dynamic(),
-    };
+    let link_ref = tail.links.alloc_static(target_pc);
     let link_v = emit_tail_link_addr(pos, link_ref);
-    let pc_v = match target {
-        TailTarget::Static(pc) => pc_rel.emit_pc_va(pos, pc),
-        TailTarget::Dynamic(v) => v,
-    };
     let has_cur = tail.is_region;
     let tag_arg = if has_cur {
         Some(match cur_tag {
@@ -1749,7 +2070,6 @@ pub(crate) fn emit_tail_link_exit(
                 link_v.into(),
                 cur_jl.into(),
                 tv.into(),
-                pc_v.into(),
                 pt.sp.into(),
                 pt.fp.into(),
                 pt.x0.into(),
@@ -1762,7 +2082,6 @@ pub(crate) fn emit_tail_link_exit(
             &[
                 link_v.into(),
                 cur_jl.into(),
-                pc_v.into(),
                 pt.sp.into(),
                 pt.fp.into(),
                 pt.x0.into(),
@@ -1773,18 +2092,141 @@ pub(crate) fn emit_tail_link_exit(
 }
 
 
-/// Shared per-member cold hand-back block (`member_hb_blk`).
-/// Receives `(op_k: I64, cur_jl: I64, written_promoted_x..., written_promoted_v...)`
-/// so every memory/atomic guard in a member shares a single flush+return epilogue
-/// while preserving exact register values at each guard site.
+/// Shared per-region cold budget/IRQ/staleness stop block (`CODE_DONE_STOP`).
+/// Receives `(cur_jl: I64, prev_cur: I64, start_pc: I64, rw_written_x..., rw_written_v...)`
+/// so all member trampolines share ONE flush+return epilogue instead of duplicating
+/// up to 32-57 separate `stop_blk`s per region!
+pub(crate) struct SharedStopExit {
+    pub(crate) blk: cranelift_codegen::ir::Block,
+    pub(crate) jl_param: Value,
+    pub(crate) prev_cur_param: Value,
+    pub(crate) pc_param: Value,
+    pub(crate) written_x_slots: SmallSlotList,
+    pub(crate) x_params: [Option<Value>; 32],
+    pub(crate) written_v_slots: SmallSlotList,
+    pub(crate) v_params: [Option<Value>; 32],
+}
+
+impl SharedStopExit {
+    pub(crate) fn get_or_create<'a>(
+        slot: &'a mut Option<Self>,
+        func: &mut Function,
+        plan: &PromotedPlan,
+    ) -> &'a Self {
+        if slot.is_none() {
+            let blk = func.dfg.make_block();
+            let jl_param = func.dfg.append_block_param(blk, types::I64);
+            let prev_cur_param = func.dfg.append_block_param(blk, types::I64);
+            let pc_param = func.dfg.append_block_param(blk, types::I64);
+            let mut written_x_slots = SmallSlotList::new();
+            let mut x_params = [None; 32];
+            for &s in &plan.rw_x_slots {
+                if is_passthrough_x(s) || plan.written_x[s as usize] {
+                    let idx = written_x_slots.len();
+                    written_x_slots.push(s);
+                    x_params[idx] = Some(func.dfg.append_block_param(blk, types::I64));
+                }
+            }
+            let mut written_v_slots = SmallSlotList::new();
+            let mut v_params = [None; 32];
+            for &s in &plan.rw_v_slots {
+                if plan.written_v[s as usize] {
+                    let idx = written_v_slots.len();
+                    written_v_slots.push(s);
+                    v_params[idx] = Some(func.dfg.append_block_param(blk, types::I8X16));
+                }
+            }
+            *slot = Some(Self {
+                blk,
+                jl_param,
+                prev_cur_param,
+                pc_param,
+                written_x_slots,
+                x_params,
+                written_v_slots,
+                v_params,
+            });
+        }
+        slot.as_ref().unwrap()
+    }
+
+    pub(crate) fn build_args(
+        &self,
+        cur_jl: Value,
+        prev_cur: Value,
+        start_pc: Value,
+        promoted: &PromotedState<'_>,
+    ) -> SmallBlockArgs {
+        let mut args = SmallBlockArgs::new();
+        args.push(cur_jl.into());
+        args.push(prev_cur.into());
+        args.push(start_pc.into());
+        for &s in &self.written_x_slots {
+            args.push(
+                promoted.cur_x[s as usize]
+                    .expect("promoted written x slot")
+                    .into(),
+            );
+        }
+        for &s in &self.written_v_slots {
+            args.push(
+                promoted.cur_v[s as usize]
+                    .expect("promoted written v slot")
+                    .into(),
+            );
+        }
+        args
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_block(
+        self,
+        pos: &mut FuncCursor<'_>,
+        ctx_ptr: Value,
+        x_ptr: Value,
+        plan: &PromotedPlan,
+        entry_ro_x: &[Option<Value>; 36],
+        trusted_mem: MemFlagsData,
+    ) {
+        pos.func.layout.append_block(self.blk);
+        pos.func.layout.set_cold(self.blk);
+        pos.goto_bottom(self.blk);
+        for (i, &s) in self.written_x_slots.iter().enumerate() {
+            let val = self.x_params[i].expect("stop x param");
+            pos.ins().store(trusted_mem, val, x_ptr, (s as i32) * 8);
+        }
+        for &s in &plan.ro_x_slots {
+            if is_passthrough_x(s) {
+                if let Some(val) = entry_ro_x[s as usize] {
+                    pos.ins().store(trusted_mem, val, x_ptr, (s as i32) * 8);
+                }
+            }
+        }
+        for (i, &s) in self.written_v_slots.iter().enumerate() {
+            let val = self.v_params[i].expect("stop v param");
+            pos.ins()
+                .store(trusted_mem, val, x_ptr, SLOT_V0_OFF + (s as i32) * 16);
+        }
+        emit_store_cur_tag(pos, ctx_ptr, self.prev_cur_param, trusted_mem);
+        pos.ins()
+            .store(trusted_mem, self.pc_param, x_ptr, SLOT_PC_OFF);
+        emit_return_code(pos, self.jl_param, CODE_DONE_STOP);
+    }
+}
+
+/// Shared per-function / per-region cold hand-back block.
+/// Receives `(op_k_or_packed: I64, cur_jl: I64, rw_written_x..., rw_written_v...)`
+/// so every memory/atomic/exact-FP guard across an entire `v2` region shares a
+/// single flush+return epilogue while preserving exact register values and exact
+/// `cur_tag = -(m + 1)` packed into `((-(m + 1)) << 8) | (op_k & 0xff)`.
 pub(crate) struct SharedHandback {
     pub(crate) blk: cranelift_codegen::ir::Block,
     pub(crate) op_k_param: Value,
     pub(crate) jl_param: Value,
-    pub(crate) written_x_slots: Vec<u8>,
-    pub(crate) x_params: Vec<Value>,
-    pub(crate) written_v_slots: Vec<u8>,
-    pub(crate) v_params: Vec<Value>,
+    pub(crate) written_x_slots: SmallSlotList,
+    pub(crate) x_params: [Option<Value>; 32],
+    pub(crate) written_v_slots: SmallSlotList,
+    pub(crate) v_params: [Option<Value>; 32],
 }
 
 impl SharedHandback {
@@ -1797,20 +2239,22 @@ impl SharedHandback {
             let blk = func.dfg.make_block();
             let op_k_param = func.dfg.append_block_param(blk, types::I64);
             let jl_param = func.dfg.append_block_param(blk, types::I64);
-            let mut written_x_slots = Vec::new();
-            let mut x_params = Vec::new();
-            for &s in &plan.x_slots {
+            let mut written_x_slots = SmallSlotList::new();
+            let mut x_params = [None; 32];
+            for &s in &plan.rw_x_slots {
                 if is_passthrough_x(s) || plan.written_x[s as usize] {
+                    let idx = written_x_slots.len();
                     written_x_slots.push(s);
-                    x_params.push(func.dfg.append_block_param(blk, types::I64));
+                    x_params[idx] = Some(func.dfg.append_block_param(blk, types::I64));
                 }
             }
-            let mut written_v_slots = Vec::new();
-            let mut v_params = Vec::new();
-            for &s in &plan.v_slots {
+            let mut written_v_slots = SmallSlotList::new();
+            let mut v_params = [None; 32];
+            for &s in &plan.rw_v_slots {
                 if plan.written_v[s as usize] {
+                    let idx = written_v_slots.len();
                     written_v_slots.push(s);
-                    v_params.push(func.dfg.append_block_param(blk, types::I8X16));
+                    v_params[idx] = Some(func.dfg.append_block_param(blk, types::I8X16));
                 }
             }
             *slot = Some(Self {
@@ -1831,9 +2275,8 @@ impl SharedHandback {
         op_k_val: Value,
         cur_jl: Value,
         promoted: &PromotedState<'_>,
-    ) -> Vec<BlockArg> {
-        let mut args =
-            Vec::with_capacity(2 + self.written_x_slots.len() + self.written_v_slots.len());
+    ) -> SmallBlockArgs {
+        let mut args = SmallBlockArgs::new();
         args.push(op_k_val.into());
         args.push(cur_jl.into());
         for &s in &self.written_x_slots {
@@ -1853,32 +2296,49 @@ impl SharedHandback {
         args
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_block(
         self,
         pos: &mut FuncCursor<'_>,
         ctx_ptr: Value,
         x_ptr: Value,
-        cur_tag: Option<i64>,
+        is_region: bool,
+        plan: &PromotedPlan,
+        entry_ro_x: &[Option<Value>; 36],
         trusted_mem: MemFlagsData,
     ) {
         pos.func.layout.append_block(self.blk);
         pos.func.layout.set_cold(self.blk);
         pos.goto_bottom(self.blk);
-        for (&s, &val) in self.written_x_slots.iter().zip(self.x_params.iter()) {
+        for (i, &s) in self.written_x_slots.iter().enumerate() {
+            let val = self.x_params[i].expect("hb x param");
             pos.ins().store(trusted_mem, val, x_ptr, (s as i32) * 8);
         }
-        for (&s, &val) in self.written_v_slots.iter().zip(self.v_params.iter()) {
+        for &s in &plan.ro_x_slots {
+            if is_passthrough_x(s) {
+                if let Some(val) = entry_ro_x[s as usize] {
+                    pos.ins().store(trusted_mem, val, x_ptr, (s as i32) * 8);
+                }
+            }
+        }
+        for (i, &s) in self.written_v_slots.iter().enumerate() {
+            let val = self.v_params[i].expect("hb v param");
             pos.ins()
                 .store(trusted_mem, val, x_ptr, SLOT_V0_OFF + (s as i32) * 16);
         }
-        if let Some(tag) = cur_tag {
-            emit_store_cur_tag_imm(pos, ctx_ptr, tag, trusted_mem);
+        if is_region {
+            let tag = pos.ins().sshr_imm_u(self.op_k_param, 8);
+            let op_k = pos.ins().band_imm_s(self.op_k_param, 0xff);
+            emit_store_cur_tag(pos, ctx_ptr, tag, trusted_mem);
+            let shifted = pos.ins().ishl_imm_u(self.jl_param, 8);
+            let res = pos.ins().bor(shifted, op_k);
+            pos.ins().return_(&[res]);
         } else {
             emit_v1_store_cur_neg1_if_nonnull(pos, ctx_ptr, trusted_mem);
+            let shifted = pos.ins().ishl_imm_u(self.jl_param, 8);
+            let res = pos.ins().bor(shifted, self.op_k_param);
+            pos.ins().return_(&[res]);
         }
-        let shifted = pos.ins().ishl_imm_u(self.jl_param, 8);
-        let res = pos.ins().bor(shifted, self.op_k_param);
-        pos.ins().return_(&[res]);
     }
 }
 

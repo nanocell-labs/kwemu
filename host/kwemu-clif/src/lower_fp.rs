@@ -5,14 +5,14 @@
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Value, types};
+use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value, types};
 
 use crate::abi::{
     FPCR_FAST_AND_IXC_MASK, FPCR_FAST_MASK, FPCR_FZ, FPCR_RMODE_MASK, FPSR_IOC,
     FPSR_IOC_IXC_HI64, FPSR_IXC, FPSR_IXC_HI64, SLOT_FPCR_OFF, SLOT_FPSR_OFF,
 };
 use crate::exit::{SharedHandback, emit_single_branch_handback};
-use crate::plan::PromotedState;
+use crate::plan::{PromotedState, SmallBlockArgs};
 use crate::wire::{NO_VAL, WireError};
 
 // ============================================================================
@@ -149,7 +149,7 @@ pub(crate) fn prepare_fp_handback(
     op_k: i64,
     promoted: &PromotedState<'_>,
     shared_hb: &mut Option<SharedHandback>,
-) -> (cranelift_codegen::ir::Block, Vec<BlockArg>) {
+) -> (cranelift_codegen::ir::Block, SmallBlockArgs) {
     let op_k_val = pos.ins().iconst(types::I64, op_k);
     let hb = SharedHandback::get_or_create(shared_hb, pos.func, promoted.plan);
     let hb_blk = hb.blk;
