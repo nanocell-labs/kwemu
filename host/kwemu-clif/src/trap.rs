@@ -547,12 +547,33 @@ mod unix_a64 {
     }
 
     #[cfg(target_os = "linux")]
+    #[repr(C, align(16))]
+    struct LinuxArm64Mcontext {
+        fault_address: u64,
+        regs: [u64; 31],
+        sp: u64,
+        pc: u64,
+        pstate: u64,
+        _pad: u64,
+        reserved: [u8; 4096],
+    }
+
+    #[cfg(target_os = "linux")]
+    const _: () = {
+        assert!(
+            std::mem::size_of::<LinuxArm64Mcontext>() == std::mem::size_of::<libc::mcontext_t>()
+        );
+    };
+
+    #[cfg(target_os = "linux")]
     #[inline]
     unsafe fn read_vec_reg(ctx: *mut libc::c_void, reg: u8) -> u128 {
-        // Linux AArch64 FPSIMD context lives in `__reserved` with magic `0x46508001` (`FPSIMD_MAGIC`).
+        // Linux AArch64 FPSIMD context lives in `mcontext_t.__reserved` (private in
+        // `libc::mcontext_t`) with magic `0x46508001` (`FPSIMD_MAGIC`).
         let uc = unsafe { &*(ctx as *const libc::ucontext_t) };
-        let base = uc.uc_mcontext.__reserved.as_ptr() as *const u8;
-        let end = unsafe { base.add(uc.uc_mcontext.__reserved.len()) };
+        let mc = unsafe { &*((&raw const uc.uc_mcontext) as *const LinuxArm64Mcontext) };
+        let base = mc.reserved.as_ptr();
+        let end = unsafe { base.add(mc.reserved.len()) };
         let mut p = base;
         while unsafe { p.add(8) } <= end {
             let magic = unsafe { std::ptr::read_unaligned(p as *const u32) };
