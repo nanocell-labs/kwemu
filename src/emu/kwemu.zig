@@ -182,6 +182,8 @@ const nsets_default: u32 = 8192;
 const nops_default: u32 = @intCast((cpu_size - Layout.grown(0, 0).ops) / @sizeOf(Slot));
 /// Fast log of dirty 64 KiB VA chunks mapped into memory 1 (`CAP_HW_MMU`).
 const hw_log_cap = 128;
+/// Fast log of dirty 64-PFN words in `phys_cur_writable` for O(touched) UP clearing.
+const phys_cur_w_log_cap = 128;
 /// Direct-mapped cache of active `memory 1` `hw_gran` mappings so A/D upgrades
 /// and sub-page `mprotect` updates refresh `hw_perm` in place without OS syscalls.
 const hw_cache_n = 2048;
@@ -453,17 +455,25 @@ const Priv = extern struct {
     hw_gran: u32,
     hw_log_n: u32,
     /// Coarse 64 KiB dirty bitset (65,536 chunks across 4 GiB = 8 KiB) + fast log
-    /// + exact per-PFN `phys_ever_writable` & `phys_ro_sealed` 1-bit bitmaps (2 GiB)
-    /// + per-block `block_ro_sealed` bitmap + VA Bloom filter + active `memory 1` slot cache.
+    /// + exact per-PFN `phys_ever_writable` (monotonic, read by `.rodata` folding
+    /// guards), `phys_cur_writable` (reclaimed on UP full TLB+HW flush),
+    /// `phys_smc_tainted` (permanent for frames upgraded out of `phys_ro_sealed`),
+    /// and `phys_ro_sealed` 1-bit bitmaps (2 GiB) + per-block `block_ro_sealed`
+    /// bitmap + VA Bloom filter + active `memory 1` slot cache.
     ro_code_epoch: u64,
     ro_has_sealed: u32,
     hw_any_w_mapped: u8,
     hw_jit_entered: u8,
     hw_mapped_any: u8,
     _hw_flags_pad: u8,
+    phys_cur_w_log_n: u32,
+    _phys_w_pad: u32,
     hw_dirty: if (jc.enabled) [1024]u64 else [0]u64,
     hw_log: if (jc.enabled) [hw_log_cap]u16 else [0]u16,
+    phys_cur_w_log: if (jc.enabled) [phys_cur_w_log_cap]u16 else [0]u16,
     phys_ever_writable: if (jc.enabled) [phys_bitmap_words]u64 else [0]u64,
+    phys_cur_writable: if (jc.enabled) [phys_bitmap_words]u64 else [0]u64,
+    phys_smc_tainted: if (jc.enabled) [phys_bitmap_words]u64 else [0]u64,
     phys_ro_sealed: if (jc.enabled) [phys_bitmap_words]u64 else [0]u64,
     block_ro_sealed: if (jc.enabled) [block_bitmap_words]u64 else [0]u64,
     ro_vpn_bloom: if (jc.enabled) [128]u64 else [0]u64,
@@ -663,6 +673,15 @@ pub const Cpu = extern struct {
         if (jc.enabled) {
             jc.clearXfer(self);
             self.hwFlushAll();
+            // Both `tlb_w` and `hw_perm` are now 100% empty on this CPU. On UP
+            // (`!core.smp` or `cap_up`), zero live writable mappings exist, so
+            // reclaim `phys_cur_writable` (recycled heap/stack frames can now
+            // RO-seal cleanly as ELF `.text` pages), while keeping
+            // `phys_smc_tainted` (real SMC pages) and `phys_ever_writable`
+            // (`.rodata` constant-folding guards) intact.
+            if (!core.smp or (self.priv.jit.caps & jc.cap_up != 0)) {
+                self.clearPhysCurWritable();
+            }
         }
         if (rmap_check) {
             self.rmapCheck();
@@ -815,7 +834,24 @@ pub const Cpu = extern struct {
         if (!jc.enabled) return true;
         const pfn = host_page >> page_shift;
         if (pfn >= phys_bitmap_pages) return true;
-        return (self.priv.phys_ever_writable[@intCast(pfn >> 6)] & (@as(u64, 1) << @intCast(pfn & 63))) != 0;
+        const w: usize = @intCast(pfn >> 6);
+        const bit = @as(u64, 1) << @intCast(pfn & 63);
+        return ((self.priv.phys_cur_writable[w] | self.priv.phys_smc_tainted[w]) & bit) != 0;
+    }
+
+    inline fn clearPhysCurWritable(self: *Cpu) void {
+        if (!jc.enabled) return;
+        const n = self.priv.phys_cur_w_log_n;
+        if (n == 0) return;
+        if (n <= phys_cur_w_log_cap) {
+            for (self.priv.phys_cur_w_log[0..n]) |w| {
+                self.priv.phys_cur_writable[w] = 0;
+            }
+        } else {
+            const cw: [*]volatile u64 = &self.priv.phys_cur_writable;
+            for (0..phys_bitmap_words) |i| cw[i] = 0;
+        }
+        self.priv.phys_cur_w_log_n = 0;
     }
 
     inline fn physIsRoSealed(self: *const Cpu, host_page: u64) bool {
@@ -901,6 +937,13 @@ pub const Cpu = extern struct {
         const w: usize = @intCast(pfn >> 6);
         const bit = @as(u64, 1) << @intCast(pfn & 63);
         self.priv.phys_ever_writable[w] |= bit;
+        if (self.priv.phys_cur_writable[w] == 0) {
+            if (self.priv.phys_cur_w_log_n < phys_cur_w_log_cap) {
+                self.priv.phys_cur_w_log[self.priv.phys_cur_w_log_n] = @intCast(w);
+            }
+            self.priv.phys_cur_w_log_n +|= 1;
+        }
+        self.priv.phys_cur_writable[w] |= bit;
         if (self.priv.phys_ro_sealed[w] & bit != 0) {
             self.upgradeRoToSmcPfn(host_page & ~page_mask);
         }
@@ -931,6 +974,7 @@ pub const Cpu = extern struct {
             const w: usize = @intCast(pfn >> 6);
             const bit = @as(u64, 1) << @intCast(pfn & 63);
             self.priv.phys_ever_writable[w] |= bit;
+            self.priv.phys_smc_tainted[w] |= bit;
             self.priv.phys_ro_sealed[w] &= ~bit;
         }
         self.retireExecPage(host_page, true);
@@ -1118,7 +1162,9 @@ pub const Cpu = extern struct {
         const l0_base = self.phys_base +% table;
         var sub_perm: [16]u8 = @splat(0);
 
-        // 4 KiB fast path (untouched single-page behavior).
+        const guard_page_mode = if (comptime jc.enabled) (self.priv.jit.caps & jc.cap_hw_mmu_guard_page != 0) else false;
+
+        // 4 KiB fast path (untouched single-page behavior; exact prot when guard_page_mode).
         if (n_pages == 1) {
             const e = hostLoad(u64, l0_base +% idx0 * 8);
             if (e & pte_v == 0) return null;
@@ -1135,8 +1181,46 @@ pub const Cpu = extern struct {
                 self.markPhysWritable(host_p);
             }
             if (e & (pte_w | pte_a | pte_d) == (pte_w | pte_a | pte_d) and !self.isMarked(host_p)) p |= 2;
+            if (guard_page_mode) {
+                if (p & 1 == 0) return null;
+                sub_perm[0] = p;
+                return .{ .host_base = host_p, .block_prot = if (p & 2 != 0) 2 else 1, .sub_perm = sub_perm };
+            }
             sub_perm[0] = p;
             return .{ .host_base = host_p, .block_prot = if (any_w) 2 else 1, .sub_perm = sub_perm };
+        }
+
+        // Exact hardware-protection invariant for coarse host granularity (`g > 4096`)
+        // under `cap_hw_mmu_guard_page`: map the `g`-byte slot ONLY when ALL `n_pages`
+        // sub-pages are contiguous, user-readable+accessed; grant `PROT_RW` (2) ONLY
+        // when ALL `n_pages` are also writable+dirty+unmarked (else `PROT_R` = 1).
+        if (guard_page_mode) {
+            var host_base: u64 = 0;
+            var all_w = true;
+            for (0..n_pages) |k| {
+                const e = hostLoad(u64, l0_base +% (idx0 + k) * 8);
+                if (e & pte_v == 0) return null;
+                if (e & pte_u == 0) return null;
+                if (e & (pte_r | pte_w | pte_x) == 0) return null;
+                if (e & (pte_w | pte_r) == pte_w) return null;
+                if (e & (pte_r | pte_a) != (pte_r | pte_a)) return null;
+                const host_p = self.phys_base +% (((e >> 10) & ppn_mask) << page_shift);
+                if (k == 0) {
+                    if (host_p & (g - 1) != 0) return null;
+                    host_base = host_p;
+                } else if (host_p != host_base + @as(u64, k) * page_size) {
+                    return null;
+                }
+                if (e & pte_w != 0) {
+                    self.markPhysWritable(host_p);
+                }
+                if (e & (pte_w | pte_a | pte_d) != (pte_w | pte_a | pte_d) or self.isMarked(host_p)) {
+                    all_w = false;
+                }
+            }
+            const perm_byte: u8 = if (all_w) 3 else 1;
+            for (0..n_pages) |k| sub_perm[k] = perm_byte;
+            return .{ .host_base = host_base, .block_prot = if (all_w) 2 else 1, .sub_perm = sub_perm };
         }
 
         // Coarse host granularity (`g > 4096`): majority-bucket selection.
@@ -1376,6 +1460,7 @@ pub const Cpu = extern struct {
     }
 
     fn hwMarkCodeChunk(self: *Cpu, perm: [*]volatile u8, ch: usize, g: u64, n_pages: usize, target_pfn: u64, pfn_exact: bool) bool {
+        const guard_page_mode = if (comptime jc.enabled) (self.priv.jit.caps & jc.cap_hw_mmu_guard_page != 0) else false;
         const va_chunk: u64 = @as(u64, ch) << 16;
         const chunk_end: u64 = @min(va_chunk + (1 << 16), self.priv.hw_va_limit);
         var any_w_left = false;
@@ -1392,11 +1477,26 @@ pub const Cpu = extern struct {
             if (!slot_has_w) continue;
             const cidx = self.hwCacheIdx(va);
             const cached = self.priv.hw_map_cache[cidx];
-            if (pfn_exact and cached != 0 and (cached >> 44) == (va >> page_shift)) {
+            const owns_cache = cached != 0 and (cached >> 44) == (va >> page_shift);
+            if (pfn_exact and owns_cache) {
                 const host_base_pfn = (cached >> 12) & 0xffff_ffff;
                 if (target_pfn >= host_base_pfn and target_pfn < host_base_pfn + n_pages) {
-                    const k: usize = @intCast(target_pfn - host_base_pfn);
-                    perm[vpn_base + k] &= ~@as(u8, 2);
+                    if (guard_page_mode) {
+                        // Hardware Guard Page mode: downgrade OS protection of the
+                        // whole `g`-byte slot in `memory 1` from `PROT_RW` to `PROT_R`
+                        // (or `UNMAP` on error) so zero-check JIT stores trap on SMC!
+                        if (jc.hostMmu(3, va, g, 1) == 1) {
+                            self.priv.hw_map_cache[cidx] = hwCacheKey(va, host_base_pfn << page_shift, 1);
+                            for (0..n_pages) |k| perm[vpn_base + k] &= ~@as(u8, 2);
+                        } else {
+                            _ = jc.hostMmu(2, va, g, 0);
+                            self.priv.hw_map_cache[cidx] = 0;
+                            for (0..n_pages) |k| perm[vpn_base + k] &= hw_perm_ro_code;
+                        }
+                    } else {
+                        const k: usize = @intCast(target_pfn - host_base_pfn);
+                        perm[vpn_base + k] &= ~@as(u8, 2);
+                    }
                 }
                 for (0..n_pages) |k| {
                     if (perm[vpn_base + k] & 2 != 0) {
@@ -1407,6 +1507,17 @@ pub const Cpu = extern struct {
             } else {
                 // Collision in `hw_map_cache`: clear W only for this slot and
                 // unlink only its `tlb_w` entries so non-code pages refill cleanly.
+                if (guard_page_mode) {
+                    if (jc.hostMmu(3, va, g, 1) == 1) {
+                        if (owns_cache) {
+                            const host_base_pfn = (cached >> 12) & 0xffff_ffff;
+                            self.priv.hw_map_cache[cidx] = hwCacheKey(va, host_base_pfn << page_shift, 1);
+                        }
+                    } else {
+                        _ = jc.hostMmu(2, va, g, 0);
+                        if (owns_cache) self.priv.hw_map_cache[cidx] = 0;
+                    }
+                }
                 for (0..n_pages) |k| {
                     if (perm[vpn_base + k] & 2 != 0) {
                         perm[vpn_base + k] &= ~@as(u8, 2);
@@ -2882,6 +2993,11 @@ pub fn hostReset(cpu: *Cpu) void {
         cpu.hwFlushAll();
         const ew: [*]volatile u64 = &cpu.priv.phys_ever_writable;
         for (0..phys_bitmap_words) |i| ew[i] = 0;
+        const cw: [*]volatile u64 = &cpu.priv.phys_cur_writable;
+        for (0..phys_bitmap_words) |i| cw[i] = 0;
+        const st: [*]volatile u64 = &cpu.priv.phys_smc_tainted;
+        for (0..phys_bitmap_words) |i| st[i] = 0;
+        cpu.priv.phys_cur_w_log_n = 0;
         cpu.clearRoSealedState();
         cpu.priv.ro_code_epoch +%= 1;
         jc.forgetHost(cpu);
@@ -3870,4 +3986,113 @@ test "a64 jit: hwInspectSlot majority-bucket partial 16 KiB mapping and tie-brea
     try t.expectEqual(host_b0, info_4k.host_base);
     try t.expectEqual(@as(u64, 2), info_4k.block_prot);
     try t.expectEqual(@as(u8, 3), info_4k.sub_perm[0]);
+}
+
+test "a64 jit: CAP_RO_ZERO_SMC reclaims recycled writable frames on UP flush while keeping SMC-tainted frames permanent" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const t = std.testing;
+    const a64_mach = @import("../a64/machine.zig");
+    const m = try t.allocator.create(a64_mach.Machine);
+    defer t.allocator.destroy(m);
+    m.* = try a64_mach.Machine.init(t.allocator);
+    defer m.deinit();
+
+    const orig_caps = m.cpu.priv.jit.caps;
+    jc.applyCaps(m.cpu, orig_caps | jc.cap_up | jc.cap_ro_zero_smc);
+
+    const va_data: u64 = 0x10000;
+    const va_text: u64 = 0x20000;
+    const pa = m.frame();
+    const host_pa = @intFromPtr(m.bytes(pa).ptr);
+    const pfn = host_pa >> page_shift;
+    const w: usize = @intCast(pfn >> 6);
+    const bit = @as(u64, 1) << @intCast(pfn & 63);
+
+    // Prepare Process A (`root_a`, `pa` mapped RW) and Process B (`root_b`, `pa` mapped RX)
+    // up front so `Machine.map` flushes happen before the test sequence.
+    const root_a = m.root;
+    const root_b = m.frame();
+
+    m.root = root_b;
+    m.map(va_text, pa, pte_r | pte_x);
+
+    m.root = root_a;
+    m.map(va_data, pa, pte_r | pte_w);
+    setPgd(m.cpu, root_a);
+
+    // Step 1: Process A writes to `pa` (heap/stack lifetime, NOT executed).
+    // `tlb_w` fill sets `phys_cur_writable` -> `physEverWritable(host_pa) == true`,
+    // while `phys_smc_tainted` remains 0.
+    try m.cpu.store(u32, va_data, 0xdead_beef);
+    try t.expect(m.cpu.physEverWritable(host_pa));
+    try t.expect(!m.cpu.physIsRoSealed(host_pa));
+    if (pfn < phys_bitmap_pages) {
+        try t.expectEqual(@as(u64, 0), m.cpu.priv.phys_smc_tainted[w] & bit);
+    }
+
+    // Step 2: Frame `pa` is recycled as an RO ELF `.text` page (`add x0, x0, #1; svc #0`)
+    // and `setPgd` switches to Process B (`root_b`), flushing all `tlb_w` & `hw_perm`
+    // and reclaiming `phys_cur_writable` on UP.
+    const prog_v1 = [_]u32{ 0x9100_0400, 0xd400_0001 }; // add x0, x0, #1; svc #0
+    @memcpy(m.bytes(pa)[0..8], std.mem.sliceAsBytes(&prog_v1));
+    m.root = root_b;
+    setPgd(m.cpu, root_b);
+    try t.expect(!m.cpu.physEverWritable(host_pa));
+    // Monotonic `phys_ever_writable` stays set for `.rodata` constant-folding soundness.
+    if (pfn < phys_bitmap_pages) {
+        try t.expect((m.cpu.priv.phys_ever_writable[w] & bit) != 0);
+    }
+
+    m.regs.pc = va_text;
+    m.regs.x[0] = 0;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 1), m.regs.x[0]);
+
+    const blk_b = try m.cpu.lookupIn(a64_tier.Blocks, va_text);
+    try t.expect(m.cpu.physIsRoSealed(host_pa));
+    try t.expect(m.cpu.isBlockRoSealed(blk_b));
+    try t.expect(jc.slotOf(blk_b) != 0);
+
+    // Step 3: Switch back to Process A and write a new instruction (`add x0, x0, #9`)
+    // to `pa`. Because `tlb_w` was flushed, Process A's store MUST walk the PTE,
+    // call `markPhysWritable` -> `upgradeRoToSmcPfn`, evict Process B's RO-sealed slot,
+    // and permanently set `phys_smc_tainted`.
+    m.root = root_a;
+    setPgd(m.cpu, root_a);
+    try t.expect(m.cpu.physIsRoSealed(host_pa));
+    try t.expect(jc.slotOf(blk_b) != 0);
+    const epoch_before_store = m.cpu.priv.ro_code_epoch;
+
+    try m.cpu.store(u32, va_data, 0x9100_2400); // add x0, x0, #9
+    m.cpu.priv.smc = 0;
+
+    try t.expect(m.cpu.priv.ro_code_epoch > epoch_before_store);
+    try t.expect(!m.cpu.physIsRoSealed(host_pa));
+    try t.expect(!m.cpu.isBlockRoSealed(blk_b));
+    try t.expectEqual(@as(u32, 0), jc.slotOf(blk_b));
+    try t.expect(m.cpu.physEverWritable(host_pa));
+    if (pfn < phys_bitmap_pages) {
+        try t.expect((m.cpu.priv.phys_smc_tainted[w] & bit) != 0);
+    }
+
+    // Switch back to Process B and issue an explicit `flushAll()`:
+    // `phys_smc_tainted` keeps `physEverWritable(host_pa) == true` permanently
+    // (preventing `ro_seal <-> upgradeRoToSmcPfn` oscillation), and Process B
+    // executes the newly written instruction with zero stale code!
+    m.root = root_b;
+    setPgd(m.cpu, root_b);
+    m.cpu.flushAll();
+    try t.expect(m.cpu.physEverWritable(host_pa));
+    try t.expect(!m.cpu.physIsRoSealed(host_pa));
+
+    m.regs.pc = va_text;
+    m.regs.x[0] = 0;
+    try t.expectEqual(@as(u32, a64_mach.EV_SYSCALL), m.run(10_000));
+    try t.expectEqual(@as(u64, 9), m.regs.x[0]);
+    try t.expect(!m.cpu.physIsRoSealed(host_pa));
+    try t.expect(m.cpu.physEverWritable(host_pa));
+
+    // Restore root_a before teardown.
+    m.root = root_a;
+    setPgd(m.cpu, root_a);
 }

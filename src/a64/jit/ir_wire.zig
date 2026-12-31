@@ -26,6 +26,14 @@ pub const flag_up: u16 = 1 << 6;
 pub const flag_mem32: u16 = 1 << 7;
 pub const flag_fp_exact: u16 = 1 << 8;
 pub const flag_pic_pc: u16 = 1 << 9;
+/// Runtime (`tier.zig`) guarantees `left >= 128` on JIT entry (`!no_budget`, `!eager`),
+/// allowing `kwemu-clif` to coalesce acyclic forward `cur_jl` budget checks onto
+/// loop back-edges / check-points while preserving bit-exact `icount` and `CODE_DONE_STOP`.
+pub const flag_coalesce_fwd_budget: u16 = 1 << 10;
+/// `kwemu.zig` enforces exact OS page protections on `memory 1` (`cap_hw_mmu_guard_page`),
+/// allowing `kwemu-clif` to omit per-access `hw_perm` / `LoopPage` software checks and
+/// recover `PROT_NONE`/`PROT_READ` hardware faults via the `SIGBUS`/`SIGSEGV` trap table.
+pub const flag_hw_mmu_guard_page: u16 = 1 << 11;
 
 /// Returns true iff `op` is a scalar or vector FP arithmetic/conversion/compare
 /// op that requires ARMv8 bit-exact FPCR/FPSR guards when emitted with
@@ -567,4 +575,50 @@ test "ir_wire encodes Wave 2B AdvSIMD ops, addImmPair, operand remapping, and ex
     try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, p4[4..6], .little));
     try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, p4[6..8], .little));
     try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, p4[8..10], .little));
+}
+
+test "ir_wire encodes vsha256 (opcode 122) for 2-op and 3-op forms with SSA remapping" {
+    try std.testing.expectEqual(@as(u8, 122), @intFromEnum(ir_mod.Op.vsha256));
+
+    var buf: ir_mod.IrBuf = .{};
+    buf.reset();
+
+    // Dead nop shifts SSA indices so remapping of a/b/c (and preservation of no_val) is exercised.
+    _ = buf.append(.{ .op = .nop, .ty = .void });
+    const v0 = buf.append(.{ .op = .get_v, .ty = .v128, .aux = 0 }); // -> 0
+    const v1 = buf.append(.{ .op = .get_v, .ty = .v128, .aux = 1 }); // -> 1
+    const v2 = buf.append(.{ .op = .get_v, .ty = .v128, .aux = 2 }); // -> 2
+    const h = buf.append(.{ .op = .vsha256, .ty = .v128, .aux = 0, .a = v0, .b = v1, .c = v2 }); // -> 3 (SHA256H)
+    const h2 = buf.append(.{ .op = .vsha256, .ty = .v128, .aux = 1, .a = h, .b = v1, .c = v2 }); // -> 4 (SHA256H2)
+    const su0 = buf.append(.{ .op = .vsha256, .ty = .v128, .aux = 2, .a = h2, .b = v1, .c = ir_mod.no_val }); // -> 5 (SHA256SU0)
+    const su1 = buf.append(.{ .op = .vsha256, .ty = .v128, .aux = 3, .a = su0, .b = v1, .c = v2 }); // -> 6 (SHA256SU1)
+    _ = buf.append(.{ .op = .set_v, .ty = .void, .fl = .{ .side_fx = true }, .aux = 0, .a = su1 }); // -> 7
+
+    var out: [512]u8 = undefined;
+    const n = try encode(&buf, .{ .n_insn = 4, .pc_base = 0x4000_0000 }, &out);
+    try std.testing.expectEqual(header_size + 8 * inst_size, n);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, out[6..8], .little)); // pure, no mem, no exact FP
+
+    const p3 = out[header_size + 3 * inst_size ..][0..inst_size];
+    try std.testing.expectEqual(@as(u8, 122), p3[0]);
+    try std.testing.expectEqual(@intFromEnum(ir_mod.Ty.v128), p3[1]);
+    try std.testing.expectEqual(@as(u8, 0), p3[2]); // pure (side_fx == false)
+    try std.testing.expectEqual(@as(u8, 0), p3[3]); // SHA256H
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, p3[4..6], .little));
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, p3[6..8], .little));
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, p3[8..10], .little));
+
+    const p5 = out[header_size + 5 * inst_size ..][0..inst_size];
+    try std.testing.expectEqual(@as(u8, 122), p5[0]);
+    try std.testing.expectEqual(@as(u8, 2), p5[3]); // SHA256SU0
+    try std.testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, p5[4..6], .little));
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, p5[6..8], .little));
+    try std.testing.expectEqual(ir_mod.no_val, std.mem.readInt(u16, p5[8..10], .little));
+
+    const p6 = out[header_size + 6 * inst_size ..][0..inst_size];
+    try std.testing.expectEqual(@as(u8, 122), p6[0]);
+    try std.testing.expectEqual(@as(u8, 3), p6[3]); // SHA256SU1
+    try std.testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, p6[4..6], .little));
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, p6[6..8], .little));
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, p6[8..10], .little));
 }

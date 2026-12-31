@@ -7942,3 +7942,190 @@ test "a64 jit: exact IXC==0 fast path for FMADD/FMSUB/FNMADD/FNMSUB/FADD/FSUB/FM
         try t.expectEqualSlices(u8, std.mem.asBytes(&m_ref.regs), std.mem.asBytes(&m_jit.regs));
     }
 }
+
+test "a64 jit: KWIR lifts DC ZVA into 4x16B mem_store_v without legacy_op" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const ir_wire = @import("ir_wire.zig");
+    const lower = @import("lower.zig");
+
+    // 4-insn glibc-style memset loop body with DC ZVA x3 (0xd50b7423) and DC ZVA xzr (0xd50b743f).
+    const prog = [_]u32{
+        0xd50b_7423, // dc zva, x3
+        0x9101_0063, // add x3, x3, #64
+        0xd50b_743f, // dc zva, xzr
+        svc,
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &prog);
+    const blk = try m.cpu.lookupIn(tier.Blocks, 0x10000);
+    const bops = emit.ops(m.cpu, blk);
+
+    const e: *emit.Emit = @ptrCast(&m.cpu.priv.emit);
+    e.* = emit.Emit.init(m.cpu, null);
+    e.simd = true;
+    e.pc_base = 0x10000;
+
+    try t.expect(lower.buildIrForWire(e, blk, bops, false, true));
+
+    var n_store_v: usize = 0;
+    var saw_legacy = false;
+    var saw_sp_read = false;
+    for (e.x.ir.insts[0..e.x.ir.len]) |inst| {
+        if (inst.fl.dead or inst.op == .nop) continue;
+        if (inst.op == .legacy_op) saw_legacy = true;
+        if (inst.op == .get_x and inst.aux == 31) saw_sp_read = true;
+        if (inst.op == .mem_store_v) {
+            try t.expectEqual(@as(u16, 4), inst.aux16); // 16-byte vector store
+            try t.expect(inst.aux == 0 or inst.aux == 2);
+            n_store_v += 1;
+        }
+    }
+    try t.expect(!saw_legacy);
+    try t.expect(!saw_sp_read); // DC ZVA xzr must use 0, never SP (slot 31)
+    try t.expectEqual(@as(usize, 8), n_store_v); // 4 stores for x3 + 4 stores for xzr
+
+    var wire: [1024]u8 = undefined;
+    const wlen = try ir_wire.encode(&e.x.ir, .{
+        .n_insn = @intCast(bops.len),
+        .end_pc_offset = @intCast(bops.len * 4),
+        .pc_base = 0x10000,
+    }, &wire);
+    try t.expect(wlen > ir_wire.header_size);
+    const flags = std.mem.readInt(u16, wire[6..8], .little);
+    try t.expect((flags & ir_wire.flag_has_mem) != 0);
+}
+
+test "a64 jit: KWIR lifts SHA256H/H2/SU0/SU1 into vsha256 (opcode 122) without legacy_op" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const ir_mod = @import("ir.zig");
+    const ir_wire = @import("ir_wire.zig");
+    const lower = @import("lower.zig");
+
+    // OpenSSL sha256_block_data_order_hw instructions:
+    //   sha256h   q0, q1, v2.4s  (0x5e024020)
+    //   sha256h2  q0, q1, v2.4s  (0x5e025020)
+    //   sha256su0 v4.4s, v5.4s   (0x5e2828a4)
+    //   sha256su1 v4.4s, v5.4s, v6.4s (0x5e0660a4)
+    const prog = [_]u32{
+        0x5e02_4020, // sha256h q0, q1, v2.4s
+        0x5e02_5020, // sha256h2 q0, q1, v2.4s
+        0x5e28_28a4, // sha256su0 v4.4s, v5.4s
+        0x5e06_60a4, // sha256su1 v4.4s, v5.4s, v6.4s
+        svc,
+    };
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const saved_simd = jc.simd_ok;
+    defer jc.simd_ok = saved_simd;
+    jc.simd_ok = true;
+    m.code(0x10000, &prog);
+    const blk = try m.cpu.lookupIn(tier.Blocks, 0x10000);
+    const bops = emit.ops(m.cpu, blk);
+
+    const e: *emit.Emit = @ptrCast(&m.cpu.priv.emit);
+    e.* = emit.Emit.init(m.cpu, null);
+    e.simd = true;
+    e.pc_base = 0x10000;
+
+    try t.expect(lower.buildIrForWire(e, blk, bops, false, true));
+
+    var seen_aux: [4]u8 = @splat(0);
+    var saw_legacy = false;
+    for (e.x.ir.insts[0..e.x.ir.len]) |inst| {
+        if (inst.fl.dead or inst.op == .nop) continue;
+        if (inst.op == .legacy_op) saw_legacy = true;
+        if (inst.op == .vsha256) {
+            try t.expectEqual(ir_mod.Ty.v128, inst.ty);
+            try t.expect(!inst.fl.side_fx);
+            try t.expect(inst.aux <= 3);
+            if (inst.aux == 2) {
+                try t.expectEqual(ir_mod.no_val, inst.c);
+            } else {
+                try t.expect(inst.c != ir_mod.no_val);
+            }
+            seen_aux[inst.aux] += 1;
+        }
+    }
+    try t.expect(!saw_legacy);
+    try t.expectEqual([4]u8{ 1, 1, 1, 1 }, seen_aux);
+
+    var wire: [1024]u8 = undefined;
+    const wlen = try ir_wire.encode(&e.x.ir, .{
+        .n_insn = @intCast(bops.len),
+        .end_pc_offset = @intCast(bops.len * 4),
+        .pc_base = 0x10000,
+    }, &wire);
+    const n_inst = std.mem.readInt(u16, wire[8..10], .little);
+    const n_imm = std.mem.readInt(u16, wire[10..12], .little);
+    const inst_base = ir_wire.header_size + @as(usize, n_imm) * 8;
+    try t.expectEqual(inst_base + @as(usize, n_inst) * ir_wire.inst_size, wlen);
+    var wire_vsha: usize = 0;
+    for (0..n_inst) |idx| {
+        const p = wire[inst_base + idx * ir_wire.inst_size ..][0..ir_wire.inst_size];
+        if (p[0] == 122) wire_vsha += 1;
+    }
+    try t.expectEqual(@as(usize, 4), wire_vsha);
+
+    // When FEAT_SHA2 is disabled on the CPU, lifting must fall back to legacy_op
+    // so the interpreter raises ILLEGAL.
+    const saved_isa = m.cpu.priv.a64.isa;
+    defer m.cpu.priv.a64.isa = saved_isa;
+    m.cpu.priv.a64.isa &= ~c.featureBit(.sha2);
+    e.* = emit.Emit.init(m.cpu, null);
+    e.simd = true;
+    e.pc_base = 0x10000;
+    try t.expect(lower.buildIrForWire(e, blk, bops, false, true));
+    var legacy_cnt: usize = 0;
+    for (e.x.ir.insts[0..e.x.ir.len]) |inst| {
+        if (inst.fl.dead or inst.op == .nop) continue;
+        try t.expect(inst.op != .vsha256);
+        if (inst.op == .legacy_op) legacy_cnt += 1;
+    }
+    try t.expectEqual(@as(usize, 4), legacy_cnt);
+}
+
+test "a64 jit: markXferSlotClosed sets slot_closed_bit in-place without bumping xfer_epoch and baseThreshold keeps default under cap_ir_wire" {
+    if (!jc.enabled) return error.SkipZigTest;
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const st = &m.cpu.priv.jit;
+
+    // 1. baseThreshold keeps options.jit_threshold under cap_ir_wire (only cap_fast_jit shifts >> 2).
+    const def_th: u32 = @import("kwemu_options").jit_threshold;
+    try t.expectEqual(def_th, jc.baseThreshold(jc.cap_available | jc.cap_ir_wire));
+    try t.expectEqual(@max(@as(u32, 1), def_th >> 2), jc.baseThreshold(jc.cap_available | jc.cap_fast_jit | jc.cap_ir_wire));
+    try t.expectEqual(def_th, jc.baseThreshold(jc.cap_available));
+
+    // 2. markXferSlotClosed marks matching slot entries in xfer, ras, and cur_slot
+    //    without clearing xfer or bumping xfer_epoch.
+    const epoch0 = st.xfer_epoch;
+    const pc_a: u64 = 0x10000;
+    const pc_b: u64 = 0x20000;
+    const set_a = jc.xferSet(pc_a);
+    const set_b = jc.xferSet(pc_b);
+    const slot_a: u32 = 7;
+    const slot_b: u32 = 11;
+    const info_a: u64 = (@as(u64, 0x1234) << 48) | (@as(u64, slot_a) << 32) | 0x55;
+    const info_b: u64 = (@as(u64, 0x5678) << 48) | (@as(u64, slot_b) << 32) | 0xaa;
+    st.xfer[set_a][0] = .{ .pc = pc_a, .info = info_a };
+    st.xfer[set_b][1] = .{ .pc = pc_b, .info = info_b };
+    st.xfer_log[0] = @intCast(set_a);
+    st.xfer_log[1] = @intCast(set_b);
+    st.xfer_log_n = 2;
+    st.ras[0] = .{ .pc = pc_a, .info = info_a };
+    st.ras[1] = .{ .pc = pc_b, .info = info_b };
+    st.cur_slot = @intCast(slot_a);
+
+    jc.markXferSlotClosed(m.cpu, slot_a);
+
+    try t.expectEqual(epoch0, st.xfer_epoch);
+    try t.expectEqual(@as(u32, 2), st.xfer_log_n);
+    try t.expectEqual(pc_a, st.xfer[set_a][0].pc);
+    try t.expectEqual(info_a | (@as(u64, jc.slot_closed_bit) << 32), st.xfer[set_a][0].info);
+    try t.expectEqual(pc_b, st.xfer[set_b][1].pc);
+    try t.expectEqual(info_b, st.xfer[set_b][1].info);
+    try t.expectEqual(info_a | (@as(u64, jc.slot_closed_bit) << 32), st.ras[0].info);
+    try t.expectEqual(info_b, st.ras[1].info);
+    try t.expectEqual(@as(u16, @intCast(slot_a | jc.slot_closed_bit)), st.cur_slot);
+}

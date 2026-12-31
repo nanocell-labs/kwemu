@@ -235,6 +235,12 @@ pub const cap_up: u32 = 1 << 22; // 4194304
 /// stackification, bytecode rewriting, wasmparser validation, and CLIF
 /// de-stackification) for eligible single-block members.
 pub const cap_ir_wire: u32 = 1 << 23; // 8388608
+/// Host supports Hardware Guard Page + `SIGBUS`/`SIGSEGV` Trap Table zero-check
+/// `HwMmu` loads/stores (`kwemu-clif`). Requires `kwemu.zig` to maintain exact
+/// hardware page protections in `memory 1` (`PROT_NONE` for unmapped/partial
+/// slots, `PROT_R` for RO/!D/code-marked slots, `PROT_RW` only when every 4 KiB
+/// sub-page in the host-granularity slot is contiguous, R|W|A|D, and unmarked).
+pub const cap_hw_mmu_guard_page: u32 = 1 << 24; // 16777216
 /// Modest region limit for `cap_fast_jit` single-pass backends.
 pub const fast_jit_max_members: u32 = 15;
 /// Exits that stay in compiled code (`chainOut`) cost little, so a region
@@ -811,8 +817,32 @@ pub inline fn baseThreshold(caps: u32) u32 {
     return std.math.clamp(base, 1, ref_bit - 1);
 }
 
+/// Default region growth threshold (exits per KiB) for host capabilities `caps`.
+/// Under KWIR (`ir_only` or `cap_ir_wire`), mature and close open regions 4x
+/// faster (8,192 vs legacy Wasm's 32,768) so `TailLink` / `native_xfer`
+/// patching activates sooner while cold one-shot blocks still never waste compiles.
+/// `-Dkwemu-jit-grow=0` disables growth (`maxInt(u32)`).
+pub inline fn baseGrowThreshold(caps: u32) u32 {
+    if (options.jit_grow == 0) return std.math.maxInt(u32);
+    if (ir_only or (caps & cap_ir_wire != 0)) {
+        return @min(@as(u32, 8192), options.jit_grow);
+    }
+    return options.jit_grow;
+}
+
+/// Effective region growth threshold for `st`.
+/// Under KWIR (`ir_only` or `cap_ir_wire`), clamps the legacy default
+/// (`options.jit_grow`, 32,768) down to `8192` while preserving explicit
+/// runtime overrides (e.g. unit tests setting `1`, `8`, `1_000_000`, or `maxInt(u32)`).
+pub inline fn effGrowThreshold(st: *const State) u32 {
+    if ((ir_only or (st.caps & cap_ir_wire != 0)) and st.grow_threshold == options.jit_grow and options.jit_grow > 8192) {
+        return 8192;
+    }
+    return st.grow_threshold;
+}
+
 /// Apply host capability bits `caps` to `cpu` and update the cached host flags,
-/// compile threshold, region cap, and chaining eligibility.
+/// compile threshold, region cap, growth threshold, and chaining eligibility.
 pub fn applyCaps(cpu: *Cpu, caps: u32) void {
     const st = &cpu.priv.jit;
     st.caps = caps;
@@ -834,6 +864,7 @@ pub fn applyCaps(cpu: *Cpu, caps: u32) void {
         fast_jit_max_members
     else
         max_members;
+    st.grow_threshold = baseGrowThreshold(st.caps);
     if (ir_only or (st.caps & cap_ir_wire != 0)) {
         // Register exact comptime Cpu/State offsets with the host once so
         // native KWIR code can chain directly across regions via `st.xfer`
@@ -1034,6 +1065,47 @@ pub fn clearXfer(cpu: *Cpu) void {
     st.xfer_log_n = 0;
 }
 
+/// Mark every live `xfer` (and `ras` / `cur_slot`) entry referencing pool slot
+/// `s` with `slot_closed_bit` in place, WITHOUT clearing `st.xfer` or bumping
+/// `st.xfer_epoch`. Closing a pool slot never frees or modifies compiled code,
+/// so keeping `xfer_epoch` intact preserves live host `TailLink` / `native_xfer`
+/// entries across the entire vCPU.
+pub fn markXferSlotClosed(cpu: *Cpu, s: u32) void {
+    const st = &cpu.priv.jit;
+    const closed_mask: u64 = @as(u64, slot_closed_bit) << 32;
+    if ((st.cur_slot & cur_slot_mask) == s) {
+        st.cur_slot |= @intCast(slot_closed_bit);
+    }
+    inline for (0..4) |k| {
+        if (st.ras[k].pc != 1 and ((st.ras[k].info >> 32) & cur_slot_mask) == s) {
+            st.ras[k].info |= closed_mask;
+        }
+    }
+    const n = st.xfer_log_n;
+    if (n == 0) return;
+    if (n <= xfer_log_cap) {
+        for (st.xfer_log[0..n]) |set_idx| {
+            const epc = emptyXferPc(set_idx);
+            const set = &st.xfer[set_idx];
+            inline for (0..xfer_ways) |w| {
+                if (set[w].pc != epc and ((set[w].info >> 32) & cur_slot_mask) == s) {
+                    set[w].info |= closed_mask;
+                }
+            }
+        }
+    } else {
+        for (0..xfer_sets) |set_idx| {
+            const epc = emptyXferPc(set_idx);
+            const set = &st.xfer[set_idx];
+            inline for (0..xfer_ways) |w| {
+                if (set[w].pc != epc and ((set[w].info >> 32) & cur_slot_mask) == s) {
+                    set[w].info |= closed_mask;
+                }
+            }
+        }
+    }
+}
+
 inline fn dropXfer(cpu: *Cpu, pc: u64) void {
     if (pc != std.math.maxInt(u64)) {
         const s = xferSet(pc);
@@ -1066,8 +1138,9 @@ pub fn init(cpu: *Cpu) void {
     resetFnTracker(cpu);
     st.xfer_log_n = xfer_log_cap + 1;
     clearXfer(cpu);
-    // 0: never (no member counts that many exits)
-    st.grow_threshold = if (options.jit_grow == 0) std.math.maxInt(u32) else options.jit_grow;
+    // `st.threshold`, `st.region_max`, and `st.grow_threshold` are initialized by
+    // `askHost(cpu)` -> `applyCaps` above (with `8192` under KWIR and `options.jit_grow`
+    // under legacy Wasm, or `maxInt(u32)` when `-Dkwemu-jit-grow=0`).
     // Volatile stores: no memcpy import in the wasm object.
     if (comptime !ir_only) {
         const t: *volatile AesTab = &st.aes;
@@ -2174,7 +2247,7 @@ pub fn invalidateExactBlocks(cpu: *Cpu) void {
 /// Bit 15 of `State.cur_slot` and `Xfer.info[32..47]`: this slot is closed
 /// (`page_closed`), letting `chainOut` skip growth checks without loading
 /// `PoolEntry`.
-const slot_closed_bit: u32 = 0x8000;
+pub const slot_closed_bit: u32 = 0x8000;
 pub const cur_slot_mask: u32 = 0x7fff;
 
 /// `st` of member m of the region in pool entry i (without ref_bit).
@@ -2224,6 +2297,9 @@ fn addMember(rg: *Region, i: u32) void {
 ///   emitOp(e, o, k, pc, b, self_loop)
 ///   nextPc(o, pc) u64           pc of the next op in block order
 ///   selfLoop(last, b) bool      b's terminator `last` branches to b.pc
+///   isBackwardLoopBranch(last, b) bool (optional)
+///                               b's terminator `last` is an intra-function
+///                               backward branch (loop latch) within 4 KiB
 ///   targets(o, b) [2]?u64       pcs op o of member b may continue at that
 ///                               may join its region (branch targets, call
 ///                               return sites)
@@ -2399,7 +2475,7 @@ pub fn Jit(comptime I: type) type {
             kb_patch: if (ir_only) void else [max_members]usize = if (ir_only) {} else undefined,
             n_kb_patch: u8 = 0,
 
-            fn init(c: *Cpu, region: ?*Region) Emit {
+            pub fn init(c: *Cpu, region: ?*Region) Emit {
                 const st = &c.priv.jit;
                 const has_simd = st.caps & cap_simd != 0;
                 const has_hw_mmu = st.caps & cap_mem32 != 0 and st.caps & cap_hw_mmu != 0 and c.priv.hw_perm_base != 0 and c.priv.hw_gran != 0;
@@ -5053,7 +5129,12 @@ pub fn Jit(comptime I: type) type {
                         break n;
                     } else |e| switch (e) {
                         error.Unsupported => {
-                            if (hot) b.jx.st = never;
+                            if (grow) |g| {
+                                closePoolSlot(cpu, g);
+                                markXferSlotClosed(cpu, @intCast(g));
+                            } else if (hot) {
+                                b.jx.st = never;
+                            }
                             st.skips += 1;
                             return;
                         },
@@ -5072,7 +5153,7 @@ pub fn Jit(comptime I: type) type {
                                     continue;
                                 }
                                 closePoolSlot(cpu, g);
-                                clearXfer(cpu);
+                                markXferSlotClosed(cpu, @intCast(g));
                                 return;
                             }
                             if (rg.n > 1) {
@@ -5093,7 +5174,15 @@ pub fn Jit(comptime I: type) type {
                     const m = &cpu.blocks()[x];
                     cpu.tenure(m, I.slots(m));
                 }
-                if (b.op == kwemu.op_gone) return;
+                if (b.op == kwemu.op_gone) {
+                    if (grow) |g| {
+                        if (pool(cpu)[g].owner != 0) {
+                            closePoolSlot(cpu, g);
+                            markXferSlotClosed(cpu, @intCast(g));
+                        }
+                    }
+                    return;
+                }
                 var kept: usize = 0;
                 for (rg.idx[0..rg.n]) |x| {
                     if (cpu.blocks()[x].op == kwemu.op_gone) continue;
@@ -5126,7 +5215,15 @@ pub fn Jit(comptime I: type) type {
                 const m = &cpu.blocks()[x];
                 home = home or m.jx.st < compiled or (grow != null and slotOf(m) == grow.? + 1);
             }
-            if (!home) return;
+            if (!home) {
+                if (grow) |g| {
+                    if (pool(cpu)[g].owner != 0) {
+                        closePoolSlot(cpu, g);
+                        markXferSlotClosed(cpu, @intCast(g));
+                    }
+                }
+                return;
+            }
             st.max_bytes = @max(st.max_bytes, @as(u32, @intCast(len)));
             // What a region's size decides (`noteHot`) is its code: the branch
             // hints, which an engine may skip, do not count.
@@ -5136,7 +5233,7 @@ pub fn Jit(comptime I: type) type {
             if (r < 0) {
                 if (grow) |g| {
                     closePoolSlot(cpu, g);
-                    clearXfer(cpu);
+                    markXferSlotClosed(cpu, @intCast(g));
                 } else if (hot) {
                     b.jx.st = never;
                 }
@@ -5162,14 +5259,33 @@ pub fn Jit(comptime I: type) type {
             // A self-loop's own module takes no members either: `findRegion` would
             // otherwise pull it into the next region of its page (kbench fp's dgemm
             // loop: 457 MIPS as a member, 540 on its own).
+            const is_ir_wire = ir_only or (st.caps & cap_ir_wire != 0);
             if (no_inline) closed = true;
             if (st.caps & cap_no_grow != 0) closed = true;
-            // One-shot delayed growth under `cap_relocatable`: once a hot region
-            // performs its single batched grow, close it (`page_closed`) so it
-            // stops Russian-doll 4-5x recompilations and drops `can_grow` from `$xfer_exit`.
-            if (grow != null and (st.caps & cap_relocatable != 0)) closed = true;
-            if (rg.n == 1 and selfLoop(cpu, b)) closed = true;
+            // One-shot delayed growth under non-KWIR `cap_relocatable`: once a hot
+            // region performs its single batched grow, close it (`page_closed`) so it
+            // stops Russian-doll recompilations and drops `can_grow` from `$xfer_exit`.
+            // Under `is_ir_wire`, allow multi-step growth up to the full 16-member cap.
+            if (!is_ir_wire and grow != null and (st.caps & cap_relocatable != 0)) closed = true;
+            const b_root = if (rg.n > 0) rg.block(0) else b;
+            if (rg.n == 1 and selfLoop(cpu, b_root)) closed = true;
             if (rg.n >= @min(st.region_max, max_members)) closed = true;
+            if (is_ir_wire) {
+                // Under `cap_ir_wire`, close immediately at install time only when:
+                // - already at full region capacity (`>= 16` members, `>= 8 KiB` wire, or
+                //   `>= 640` guest insns), OR
+                // - containing an indirect `BR` dispatcher/PLT stub (needs immediate
+                //   `native_xfer` / 2-way PIC patching rather than open-slot skips), OR
+                // - a single-block `v1` slot that can never grow (`selfLoop`,
+                //   `isNoInlineBlock`, or `blockHasIndirectBr`).
+                if (rg.n >= 16 or pool(cpu)[i].size >= 8192 or regionInsns(rg) >= region_expand_insns_max or regionHasIndirectBr(cpu, rg)) {
+                    closed = true;
+                } else if (rg.n == 1 and (selfLoop(cpu, b_root) or isNoInlineBlock(cpu, b_root) or blockHasIndirectBr(cpu, b_root))) {
+                    closed = true;
+                }
+            } else if ((st.caps & cap_relocatable != 0) and (pool(cpu)[i].size >= 8192 or rg.n >= 16)) {
+                closed = true;
+            }
             const em_ptr = @as(*const Emit, @ptrCast(&cpu.priv.emit));
             const em_ro = em_ptr.ro_sealed;
             const em_has_ras = em_ptr.has_ras_push;
@@ -5235,7 +5351,14 @@ pub fn Jit(comptime I: type) type {
             if (bst & slot_mask == s) return false;
             // External AOT / native-intrinsic slots (`compile_ret_no_inline`) are never
             // absorbed into caller regions; clear `hits` so `chainOut` resumes tail-calling.
+            // Under `cap_ir_wire`, if an open caller hit its growth threshold exiting into
+            // a `page_no_inline` target, close it so `TailLink` can patch instead of skipping.
             if (pool(cpu)[bst & slot_mask].page & page_no_inline != 0) {
+                const is_ir_wire = ir_only or (cpu.priv.jit.caps & cap_ir_wire != 0);
+                if (is_ir_wire and (pool(cpu)[s].page & page_closed == 0) and b.jx.hits >= effGrowThreshold(&cpu.priv.jit)) {
+                    closePoolSlot(cpu, s);
+                    markXferSlotClosed(cpu, s);
+                }
                 b.jx.hits = 0;
                 return false;
             }
@@ -5282,35 +5405,52 @@ pub fn Jit(comptime I: type) type {
             // Called on every such exit: only the cheap tests before counting.
             if (st.caps & cap_no_grow != 0) return false;
             if (pool(cpu)[s].page & page_closed != 0) return false;
+            const gth = effGrowThreshold(st);
             b.jx.hits += 1;
-            if (b.jx.hits < st.grow_threshold) return false;
+            if (b.jx.hits < gth) return false;
             const pe = &pool(cpu)[s];
             const cur_n = pe.memberCount();
-            // Under `cap_relocatable`, already-large regions (`>= 8 KiB` Wasm or
-            // `>= 16` members) are already well-formed cached units: close them
-            // rather than tearing them down and thrashing `.cwasm` cache entries.
-            if ((st.caps & cap_relocatable != 0) and (pe.size >= 8192 or cur_n >= 16)) {
+            const is_ir_wire = ir_only or (st.caps & cap_ir_wire != 0);
+            // Under `cap_relocatable` or `cap_ir_wire`, already-large regions
+            // (`>= 8 KiB` or `>= 16` members) are already well-formed units: close
+            // them rather than tearing them down or skipping `TailLink` patching.
+            if (((st.caps & cap_relocatable != 0) or is_ir_wire) and (pe.size >= 8192 or cur_n >= 16)) {
                 closePoolSlot(cpu, s);
-                clearXfer(cpu);
+                markXferSlotClosed(cpu, s);
                 return false;
             }
             // A grow recompiles the whole region: scale hysteresis with both
             // module KiB and current member count to prevent multi-step thrash.
-            // Under `cap_relocatable` (one-shot delayed grow), enforce a minimum
-            // 2x scale so short-lived processes (`find`/`grep`/`sh`) skip growth
-            // while long loops (`awk`/`python`/`sqlite`) grow once and close.
+            // Under `cap_relocatable` (non-KWIR Wasm one-shot delayed grow), enforce
+            // a minimum 2x scale so short-lived processes skip growth while long loops
+            // grow once and close. Under `cap_ir_wire`, cap `eff_scale` at 2 so
+            // multi-step growth up to 16 members completes quickly without stalling
+            // open (and never exceeds `jit_host.rs`'s `kwir_grow_scale`).
             const scale = growScale(pe.size, cur_n);
-            const eff_scale = if (st.caps & cap_relocatable != 0) @max(@as(u32, 2), scale) else scale;
-            const need = st.grow_threshold *| eff_scale;
+            const eff_scale = if (is_ir_wire)
+                @min(@as(u32, 2), scale)
+            else if (st.caps & cap_relocatable != 0)
+                @max(@as(u32, 2), scale)
+            else
+                scale;
+            const need = gth *| eff_scale;
             if (b.jx.hits < need) return false;
             b.jx.hits = 0;
             // Already a member with this decode: the region stopped before it
-            // (budget, interrupt, a page revalidated since).
+            // (budget, interrupt, indirect branch, or a page revalidated since).
+            // Under `cap_ir_wire`, close `s` so it stops skipping `TailLink` patching forever.
             const me = memberEntry(cpu, b);
             for (pe.members[0..cur_n], pe.member_op[0..cur_n]) |m, o| {
-                if (m == me and o == b.op) return false;
+                if (m == me and o == b.op) {
+                    if (is_ir_wire) {
+                        closePoolSlot(cpu, s);
+                        markXferSlotClosed(cpu, s);
+                    }
+                    return false;
+                }
             }
             const limit = @min(st.region_max, max_members);
+            const max_batch_insns: u32 = 640;
             var rg: Region = .{ .cpu = cpu };
             var total_insns: u32 = 0;
             for (pe.members[0..cur_n]) |m| {
@@ -5322,11 +5462,29 @@ pub fn Jit(comptime I: type) type {
             }
             if (rg.n == 0 or rg.n >= limit) {
                 closePoolSlot(cpu, s); // full: stop counting its exits
-                clearXfer(cpu);
+                markXferSlotClosed(cpu, s);
                 return false;
+            }
+            const keep_ro = is_ir_wire and (pe.page & page_ro_sealed != 0);
+            if (is_ir_wire) {
+                // If the hot exit target cannot be merged cleanly (ineligible, self-loop,
+                // would strip `ro_sealed`, or exceeds `max_batch_insns`), close `s` now
+                // so `TailLink` / `native_xfer` patching activates instead of stalling open.
+                const b_eligible = usable(cpu, b) and current(cpu, b) and !isNoInlineBlock(cpu, b) and !selfLoop(cpu, b);
+                const ro_mismatch = keep_ro and !cpu.isBlockRoSealed(b);
+                if (!b_eligible or ro_mismatch or total_insns >= max_batch_insns or total_insns +| b.ninsn > max_batch_insns) {
+                    closePoolSlot(cpu, s);
+                    markXferSlotClosed(cpu, s);
+                    return false;
+                }
             }
             const orig_n = rg.n;
             addMember(&rg, blockIndex(cpu, b));
+            if (is_ir_wire and rg.n == orig_n) {
+                closePoolSlot(cpu, s);
+                markXferSlotClosed(cpu, s);
+                return false;
+            }
             total_insns +|= b.ninsn;
             const min_grow_n = rg.n;
             // Batched grow: pull all already-warm compiled exits of existing
@@ -5334,7 +5492,6 @@ pub fn Jit(comptime I: type) type {
             // newly added guests, and warm decoded blocks up to `limit` (capped
             // at ~640 total guest insns to fit comfortably in 32 KiB) in ONE
             // recompilation instead of thrashing 6-7 times step-by-step.
-            const max_batch_insns: u32 = 640;
             const prof = &st.branch_prof;
             const warm_hits = @max(@as(u32, 1), if (st.caps & cap_relocatable != 0) need >> 5 else need >> 4);
             for (0..orig_n) |mi| {
@@ -5347,6 +5504,7 @@ pub fn Jit(comptime I: type) type {
                             if (edgeScore(prof, m, o, k, ti) == 0) continue;
                             if (hotGuest(cpu, pc)) |ci| {
                                 const c = &cpu.blocks()[ci];
+                                if (keep_ro and !cpu.isBlockRoSealed(c)) continue;
                                 if (c.jx.hits >= warm_hits and total_insns +| c.ninsn <= max_batch_insns) {
                                     c.jx.hits = 0;
                                     const prev_n = rg.n;
@@ -5368,6 +5526,7 @@ pub fn Jit(comptime I: type) type {
                             if (edgeScore(prof, m, o, k, ti) == 0) continue;
                             if (hotGuest(cpu, pc)) |ci| {
                                 const c = &cpu.blocks()[ci];
+                                if (keep_ro and !cpu.isBlockRoSealed(c)) continue;
                                 if (total_insns +| c.ninsn <= max_batch_insns) {
                                     c.jx.hits = 0;
                                     const prev_n = rg.n;
@@ -5547,10 +5706,8 @@ pub fn Jit(comptime I: type) type {
                             return .interp;
                         }
                     }
-                    b.jx.st = s - b.ninsn;
-                } else {
-                    b.jx.st = s - b.ninsn;
                 }
+                b.jx.st = s - b.ninsn;
                 return .interp;
             }
             if (compile(cpu, b)) return .again;
@@ -7461,7 +7618,8 @@ pub fn Jit(comptime I: type) type {
 
         /// Index of the decoded block at pc t that may join b's region: valid under
         /// the current fill of its page (on b's page: also on b's host page), not
-        /// compiled, compilable, no self-loop.
+        /// compiled, compilable, not a self-loop (keeps tight `v1 self_loop`s like
+        /// DGEMM/SHA-256 standalone for `ivPlan` and `opt_level = "speed"`).
         fn candidate(cpu: *Cpu, b: *const Block, t: u64) ?u32 {
             const set = cpu.blockSet(t);
             for (cpu.blocks()[set..][0..kwemu.block_ways], set..) |*c, i| {
@@ -7554,12 +7712,16 @@ pub fn Jit(comptime I: type) type {
         /// Whether already-compiled block `c` is a small, RO-sealed pure leaf callee
         /// (no `BL`/`BLR`, `<= max_insns`) eligible to join a caller's region as a
         /// guest member (`CAP_RO_ZERO_SMC` tracks `page_ro_has_guest` & `ro_guest_slots`).
+        /// Under KWIR mode (`ir_only` or `cap_ir_wire`), small leaf self-loops
+        /// (e.g. inner char loops of `parse_string`/`parse_int`) are allowed so the
+        /// entire leaf helper stays inside the caller's v2 region.
         fn isRoLeafCallee(cpu: *Cpu, c: *const Block, max_insns: u8) bool {
+            const kwir_mode = ir_only or (cpu.priv.jit.caps & cap_ir_wire != 0);
             if (c.jx.st < compiled or isNoInlineBlock(cpu, c) or c.ninsn == 0 or c.ninsn > max_insns) return false;
             if (c.op == kwemu.op_gone or !cpu.isBlockRoSealed(c)) return false;
             const all = I.ops(cpu, c);
             if (all.len == 0 or !I.supported(all[0])) return false;
-            if (I.selfLoop(all[all.len - 1], c)) return false;
+            if (!kwir_mode and I.selfLoop(all[all.len - 1], c)) return false;
             const H = @TypeOf(all[0].h);
             for (all) |o| {
                 if (!I.supported(o)) return false;
@@ -7638,7 +7800,10 @@ pub fn Jit(comptime I: type) type {
             const st = &cpu.priv.jit;
             const prof = &st.branch_prof;
             const det_reloc = (st.caps & cap_relocatable != 0);
+            const kwir_mode = ir_only or (st.caps & cap_ir_wire != 0);
             const ro_guest_ok = (st.caps & cap_ro_zero_smc != 0) and (st.caps & cap_fast_jit == 0) and cpu.isBlockRoSealed(b);
+            const eff_max_guest_callees: usize = if (kwir_mode) 12 else max_guest_callees;
+            const eff_max_guest_insns: u16 = if (kwir_mode) 160 else max_guest_insns;
             const cand_cap = 64;
             var c_idx: [cand_cap]u32 = undefined;
             var c_score: [cand_cap]u8 = undefined;
@@ -7674,13 +7839,25 @@ pub fn Jit(comptime I: type) type {
                             var is_guest = false;
                             var g_depth: u8 = 0;
                             const ci = candidate(cpu, b, pc) orelse blk_g: {
-                                if (ro_guest_ok and guests_added < max_guest_callees and guest_insns < max_guest_insns) {
+                                if (ro_guest_ok and guests_added < eff_max_guest_callees and guest_insns < eff_max_guest_insns) {
                                     if (m_is_home and op_is_bl and ti == 0) {
                                         if (guestCalleeCandidate(cpu, b, pc, rg, true, ro_leaf_max_insns)) |gi| {
-                                            if (guest_insns +| cpu.blocks()[gi].ninsn <= max_guest_insns) {
+                                            if (guest_insns +| cpu.blocks()[gi].ninsn <= eff_max_guest_insns) {
                                                 is_guest = true;
                                                 g_depth = 1;
                                                 sc = 160; // Below unconditional/hot home edges, above lukewarm/unprofiled
+                                                break :blk_g gi;
+                                            }
+                                        }
+                                    } else if (kwir_mode and !op_is_bl and m_depth == 1) {
+                                        // Follow internal blocks of an inlined leaf callee (e.g.
+                                        // `parse_string` -> `ps_lp` self-loop -> `ps_done` RET)
+                                        // even if those blocks already compiled standalone!
+                                        if (guestCalleeCandidate(cpu, b, pc, rg, false, ro_leaf_max_insns)) |gi| {
+                                            if (guest_insns +| cpu.blocks()[gi].ninsn <= eff_max_guest_insns) {
+                                                is_guest = true;
+                                                g_depth = 1;
+                                                sc = 165;
                                                 break :blk_g gi;
                                             }
                                         }
@@ -7688,7 +7865,7 @@ pub fn Jit(comptime I: type) type {
                                         // Level-2 non-recursive leaf callee (ti == 0) OR small
                                         // post-BL continuation block inside the level-1 callee (ti == 1).
                                         if (guestCalleeCandidate(cpu, b, pc, rg, false, ro_leaf2_max_insns)) |gi| {
-                                            if (guest_insns +| cpu.blocks()[gi].ninsn <= max_guest_insns) {
+                                            if (guest_insns +| cpu.blocks()[gi].ninsn <= eff_max_guest_insns) {
                                                 is_guest = true;
                                                 g_depth = 2;
                                                 sc = 155;
@@ -7739,8 +7916,8 @@ pub fn Jit(comptime I: type) type {
                     const c_ni: u32 = c_blk.ninsn;
                     if (total_insns +| c_ni > max_insns) continue;
                     if (c_guest[fi]) {
-                        if (guests_added >= max_guest_callees) continue;
-                        if (guest_insns +| c_ni > max_guest_insns) continue;
+                        if (guests_added >= eff_max_guest_callees) continue;
+                        if (guest_insns +| c_ni > eff_max_guest_insns) continue;
                     }
                     if (c_score[fi] > best_sc or (det_reloc and c_score[fi] == best_sc and c_blk.pc < best_pc)) {
                         best_sc = c_score[fi];
@@ -7810,13 +7987,18 @@ pub fn Jit(comptime I: type) type {
             }
         }
 
+        /// True if block `blk` ends in a non-RET indirect `BR` (switch table or
+        /// bytecode/threaded-interpreter dispatcher).
+        fn blockHasIndirectBr(cpu: *Cpu, blk: *const Block) bool {
+            const all = I.ops(cpu, blk);
+            return all.len > 0 and I.clusterEdges(all[all.len - 1], blk).all;
+        }
+
         /// True if any member currently in `rg` contains a non-RET indirect `BR`
         /// (switch table or bytecode/threaded-interpreter dispatcher).
         fn regionHasIndirectBr(cpu: *Cpu, rg: *const Region) bool {
             for (0..rg.n) |m| {
-                const blk = rg.block(m);
-                const all = I.ops(cpu, blk);
-                if (all.len > 0 and I.clusterEdges(all[all.len - 1], blk).all) return true;
+                if (blockHasIndirectBr(cpu, rg.block(m))) return true;
             }
             return false;
         }
