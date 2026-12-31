@@ -52,6 +52,18 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  test-kwemu-clif:
+    name: Host kwemu-clif native JIT & Guard Page tests (linux/x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run kwemu-clif unit & hardware guard-page trap tests
+        run: cargo test --manifest-path host/kwemu-clif/Cargo.toml
+
   test-native:
     name: Native A64 unit tests
     runs-on: ubuntu-latest
